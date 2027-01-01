@@ -3,7 +3,7 @@ namespace bloodhand
 priv fn trace_blobs(dir: str) -> Map<str, str> needs { std.sys.Fs } fails { Problem } {
     let blobs: Map<str, str> = Map.new()
     let content = required(join(dir, "blobs.jsonl"))?
-    for row in content.lines() {
+    for row in std.text.lines_views(content) {
         if row.is_empty() { continue }
         if row.len() < 78 || !row.starts_with("{\"h\":\"") || row[70..76] != "\",\"v\":" || !row.ends_with("}") {
             fail problem("Malformed trace blob.")
@@ -109,7 +109,8 @@ priv fn inspect_trace(app: App, args: [str]) needs { Local } fails { Problem } {
     let count: u64 = 0
     let failures: u64 = 0
     let changes: u64 = 0
-    for row in required(join(dir, "requests.jsonl"))?.lines() {
+    let records=required(join(dir,"requests.jsonl"))?
+    for row in std.text.lines_views(records) {
         let rec = parse(row)
         let n = rec.n("n")
         if rec.s("kind") == "edit" {

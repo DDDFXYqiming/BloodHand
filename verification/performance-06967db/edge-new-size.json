@@ -1,0 +1,157 @@
+{
+  "load_us": 884757,
+  "open_us": 2345466,
+  "input": [
+    {
+      "task": "insert-32",
+      "harness": "Edge",
+      "median_us": 4567.5,
+      "mean_us": 5021.0,
+      "p95_us": 8888,
+      "trials_us": [
+        8196,
+        3616,
+        4579,
+        5235,
+        6175,
+        6530,
+        8888,
+        6079,
+        6611,
+        3636,
+        3485,
+        2898,
+        4122,
+        3065,
+        4556,
+        2665
+      ]
+    },
+    {
+      "task": "insert-64",
+      "harness": "Edge",
+      "median_us": 3251.0,
+      "mean_us": 3744.25,
+      "p95_us": 16380,
+      "trials_us": [
+        3892,
+        4061,
+        16380,
+        3955,
+        2962,
+        2347,
+        3540,
+        2308,
+        3564,
+        4384,
+        925,
+        1404,
+        2869,
+        970,
+        1146,
+        5201
+      ]
+    },
+    {
+      "task": "insert-96",
+      "harness": "Edge",
+      "median_us": 3536.0,
+      "mean_us": 3459.5,
+      "p95_us": 6426,
+      "trials_us": [
+        3219,
+        6426,
+        4574,
+        4199,
+        1173,
+        5159,
+        2678,
+        4915,
+        3465,
+        1901,
+        3841,
+        1411,
+        1182,
+        2158,
+        3607,
+        5444
+      ]
+    }
+  ],
+  "panels": [
+    {
+      "task": "sidebar-32",
+      "harness": "Edge",
+      "median_us": 84039.0,
+      "mean_us": 88634.5,
+      "p95_us": 104983,
+      "trials_us": [
+        104983,
+        83208,
+        84870,
+        81477
+      ]
+    },
+    {
+      "task": "sidebar-64",
+      "harness": "Edge",
+      "median_us": 98476.0,
+      "mean_us": 102700.75,
+      "p95_us": 121221,
+      "trials_us": [
+        121221,
+        94418,
+        92630,
+        102534
+      ]
+    },
+    {
+      "task": "sidebar-96",
+      "harness": "Edge",
+      "median_us": 143792.5,
+      "mean_us": 147881.25,
+      "p95_us": 174170,
+      "trials_us": [
+        174170,
+        150371,
+        137214,
+        129770
+      ]
+    }
+  ],
+  "sizes": [
+    {
+      "rows": 32,
+      "nodes": 1999,
+      "js_bytes": 1217404,
+      "backing_bytes": 65952,
+      "script_ms": 102.34899999999999,
+      "layout_ms": 247.037,
+      "task_ms": 1488.422,
+      "processes": 17,
+      "process_cpu_ms": 14344.393999999998
+    },
+    {
+      "rows": 64,
+      "nodes": 3705,
+      "js_bytes": 1443752,
+      "backing_bytes": 38020,
+      "script_ms": 164.249,
+      "layout_ms": 277.149,
+      "task_ms": 2417.845,
+      "processes": 17,
+      "process_cpu_ms": 16748.998
+    },
+    {
+      "rows": 96,
+      "nodes": 5404,
+      "js_bytes": 1615884,
+      "backing_bytes": 37570,
+      "script_ms": 241.518,
+      "layout_ms": 307.921,
+      "task_ms": 3446.915,
+      "processes": 17,
+      "process_cpu_ms": 18692.026
+    }
+  ]
+}

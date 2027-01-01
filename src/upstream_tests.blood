@@ -95,3 +95,16 @@ test "inline reply images survive path reuse, source removal and branching witho
         assert fingerprint(reply_image(other,app.cwd,source,1)?.view_of()) == original
     }
 }
+
+test "product version matches the checked FreeHand release and all workspace manifests" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let project=parent(resources()?)
+        let lock=read_object(join(project,"upstream.lock.json"))?
+        check_project_versions(project,lock)?
+        let reference=read_object(join(project,"verification/reference.json"))?
+        assert reference.s("version")==VERSION && reference.s("commit")==lock.get("reference").s("checked")
+        assert version_notice(obj([("latest",js(reference.s("version")))])).is_empty()
+        lock.put("version",js("99.0.0"))
+        assert (try check_project_versions(project,lock)).is_err()
+    }
+}

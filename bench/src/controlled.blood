@@ -28,7 +28,7 @@ priv struct Memory {
     priv private_bytes: u64 = 0
 }
 
-priv fn memory(pids: [u32]) -> Memory needs { Host, ProcessMemory } fails { Fault } {
+priv fn memory(pids: [u32]) -> Memory needs { std.sys.Process, ProcessMemory } fails { Fault } {
     let values = Memory { processes: pids.len }
     if std.os.target() is .Windows {
             for pid in pids {

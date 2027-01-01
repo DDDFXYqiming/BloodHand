@@ -12,23 +12,16 @@ priv fn sidebar_item(item:handui.Entry) -> SidebarLine {
     SidebarLine {kind,key:item.key.clone(),entry:item.clone()}
 }
 
-priv fn sidebar_pins(s:State,mut rows:Vec<SidebarLine>) {
+priv fn sidebar_pins(s:State,pins:[u64],mut rows:Vec<SidebarLine>) {
+    if pins.len==0 {return}
     let .Some(all)=handui.json_rows(s.state.raw,"sessions") else {return}
-    let any=for row in all {
-        if row.get_view("pinned") is .Some(.Bool(true)) {break true}
-    } else {false}
-    if !any {return}
-    let visible:Map<str,handui.Entry>=Map.new()
-    for item in handui.sidebar(s.state.raw,"") {
-        if item.pinned {let _=visible.put(item.key.clone(),item.clone())}
-    }
     let first_pin=true
-    for row in all {
-        if !(row.get_view("pinned") is .Some(.Bool(true))) {continue}
-        let item=Value {raw:row.clone()}
-        if !item.yes("pinned") || item.yes("archived") || item.has("interactive") && !item.yes("interactive") {continue}
+    let previous=all.len
+    for pos in pins {
+        if pos==previous {continue}
+        previous=pos
+        let item=Value {raw:all[pos].clone()}
         let id=item.s("id")
-        let .Ok(entry)=try visible.get(id) else {continue}
         if first_pin {
             rows.push(SidebarLine {kind:"section",key:"pinned"})
             if s.project_rail.folded.contains("pinned") {return}
@@ -36,7 +29,7 @@ priv fn sidebar_pins(s:State,mut rows:Vec<SidebarLine>) {
         }
         let name=item.s("project_name")
         let detail=if item.s("project").is_empty() {page_label(s,"无项目","No project")} else {first(name,basename(item.s("project")))}
-        rows.push(SidebarLine {key:":pin:$id",detail,entry:entry.clone()})
+        rows.push(SidebarLine {key:":pin:$id",detail,entry:handui.pinned_row(item.raw)})
     }
 }
 
@@ -45,8 +38,8 @@ priv fn sidebar_rows(s:State) -> Vec<SidebarLine> {
     let searching=s.filter=="search"
     let query=std.text.lower(s.query.trim())
     let filter=if searching && query.is_empty() {""} else {s.filter.clone()}
-    let items=handui.navigation(s.state.raw,filter,s.chosen,project_current(s),s.browse)
     if !filter.is_empty() || !s.browse.group.is_empty() {
+        let items=handui.navigation(s.state.raw,filter,s.chosen,project_current(s),s.browse)
         if searching {
             for project in s.state.children("projects") {
                 let path=project.s("path")
@@ -63,7 +56,8 @@ priv fn sidebar_rows(s:State) -> Vec<SidebarLine> {
         }
         return rows
     }
-    sidebar_pins(s,mut rows)
+    let (items,pins)=handui.recent_navigation(s.state.raw,s.chosen,project_current(s))
+    sidebar_pins(s,pins,mut rows)
     let split=if !items.is_empty() && items[0].project {items.len()} else {0u64}
     for i in 0..items.len() {
         if items[i].project && items[i].key=="@" {split=i;break}

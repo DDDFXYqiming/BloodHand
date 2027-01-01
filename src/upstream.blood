@@ -99,6 +99,23 @@ priv fn dependency_check(project: str, lock: J) -> J needs { std.sys.Fs } fails 
     strings(checked)
 }
 
+priv fn check_project_versions(project:str,lock:J) needs {std.sys.Fs} fails {Problem} {
+    let expected=lock.get("reference").s("version")
+    if VERSION!=expected || lock.s("version")!=expected {
+        fail invalid("version_mismatch","Expected FreeHand $expected, got BloodHand $VERSION and upstream.lock.json ${lock.s("version")}.")
+    }
+    for manifest in ["package.blood","client/package.blood","web/package.blood","desktop/package.blood","bench/package.blood"] {
+        let text=required(join(project,manifest))?
+        let version=for line in text.lines() {
+            let (key,value)=cut(line,":")
+            if key.trim()=="version" {break value.trim()}
+        } else {""}
+        if version!=std.json.encode(expected) {
+            fail invalid("version_mismatch","$manifest must specify version $expected to match FreeHand.")
+        }
+    }
+}
+
 priv fn upstream_cli(app: App, args: [str]) needs { Local } fails { Problem } {
     let project = real(parent(app.assets))
     let lock = read_object(join(project,"upstream.lock.json"))?
@@ -109,7 +126,8 @@ priv fn upstream_cli(app: App, args: [str]) needs { Local } fails { Problem } {
     let op = first(arg_at(args,0),"check")
     if op=="icons" { refresh_icon(app)?; return }
     if !member(["check","fetch","inventory","status"],op) { fail problem("Usage: bloodhand upstream [check|fetch|inventory|status] [--source PATH] [--remote]") }
-    let report = obj([("reference",reference.clone()),("bridges",dependency_check(project,lock)?)])
+    if op=="check" || op=="inventory" {check_project_versions(project,lock)?}
+    let report = obj([("bloodhand_version",js(VERSION)),("reference",reference.clone()),("bridges",dependency_check(project,lock)?)])
     if member(args,"--remote") { report.put("latest",js(upstream_latest(project)?)) }
     if op == "status" { line(report.pretty()); return }
     let supplied = flag_value(args,"--source")

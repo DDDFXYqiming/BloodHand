@@ -68,7 +68,7 @@ priv fn prune_transformed(mut items: Vec<J>, entries: J, fresh: [J]) {
     let at: u64 = 0
     for i in 0..items.len() {
         if items[i].s("type") == "reasoning" && ids.contains(items[i].s("id")) && !keep.contains(items[i].s("id")) { continue }
-        if at != i { items[at] = items[i].clone() }
+        if at != i { items[at] = std.mem.replace(mut items[i], J {}) }
         at += 1
     }
     items.truncate(at)

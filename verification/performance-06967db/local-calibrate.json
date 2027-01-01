@@ -1,0 +1,74 @@
+[
+  {
+    "version": {
+      "task": "version",
+      "harness": "before",
+      "median_us": 149904.0,
+      "mean_us": 157182.2,
+      "p95_us": 181122,
+      "trials_us": [
+        137260,
+        144132,
+        181122,
+        149904,
+        173493
+      ]
+    },
+    "shell": {
+      "task": "Bash",
+      "harness": "before",
+      "median_us": 1298574.0,
+      "mean_us": 1345975.4,
+      "p95_us": 1533173,
+      "trials_us": [
+        1223360,
+        1257882,
+        1533173,
+        1298574,
+        1416888
+      ]
+    },
+    "memory": {
+      "processes": 1,
+      "working_set": 6762496,
+      "private_bytes": 3813376
+    },
+    "shell_cpu_us": 62500
+  },
+  {
+    "version": {
+      "task": "version",
+      "harness": "after",
+      "median_us": 166358.0,
+      "mean_us": 169107.6,
+      "p95_us": 207492,
+      "trials_us": [
+        132407,
+        166358,
+        207492,
+        181052,
+        158229
+      ]
+    },
+    "shell": {
+      "task": "Bash",
+      "harness": "after",
+      "median_us": 1327632.0,
+      "mean_us": 1367937.6,
+      "p95_us": 1653784,
+      "trials_us": [
+        1217601,
+        1327632,
+        1653784,
+        1354739,
+        1285932
+      ]
+    },
+    "memory": {
+      "processes": 1,
+      "working_set": 6733824,
+      "private_bytes": 3801088
+    },
+    "shell_cpu_us": 46875
+  }
+]

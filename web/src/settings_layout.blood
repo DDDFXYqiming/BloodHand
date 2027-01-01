@@ -334,26 +334,24 @@ priv fn connection_list(s:State,mut v:web.View<Msg>) {
     }
 }
 
+priv fn preferences_pending(s:State,mut v:web.View<Msg>) -> bool {
+    if s.prefs.load!=0 {small_text(mut v,"muted",page_label(s,"正在加载…","Loading…"));return true}
+    if !s.prefs.issue.is_empty() {
+        small_text(mut v,"preferences-error",s.prefs.issue)
+        button(mut v,"soft settings-retry",binding("settings-retry",""),"",page_label(s,"重试","Try again"))
+        return true
+    }
+    false
+}
+
 priv fn preferences_contents(s:State,mut v:web.View<Msg>) {
     let tab=s.prefs.tab
     if tab=="defaults" {general_settings(s,mut v);return}
     if tab=="shortcuts" {preferences_shortcuts(s,mut v);return}
     if tab=="appearance" {appearance_settings(s,mut v);return}
     if tab=="context" {compaction_controls(s,mut v);return}
-    if tab=="about" {
-        v.div {v=>
-            v.class("about-product")
-            mark(mut v)
-            settings_label(mut v,"BloodHand ${s.state.s("version")}","Give the model a BloodHand!")
-        }
-        if s.window_bridge.enabled {window_preferences(s,mut v)}
-    }
-    if s.prefs.load!=0 {small_text(mut v,"muted",page_label(s,"正在加载…","Loading…"));return}
-    if !s.prefs.issue.is_empty() {
-        small_text(mut v,"preferences-error",s.prefs.issue)
-        button(mut v,"soft settings-retry",binding("settings-retry",""),"",page_label(s,"重试","Try again"))
-        return
-    }
+    if tab=="about" && s.form.mode.is_empty() {about_settings(s,mut v);return}
+    if preferences_pending(s,mut v) {return}
     if tab=="workspaces" && s.form.mode.is_empty() {
         workspace_settings(s,mut v)
         v.details {v=>
@@ -376,7 +374,6 @@ priv fn preferences_contents(s:State,mut v:web.View<Msg>) {
         return
     }
     if (tab=="skills" || tab=="mcp") && s.form.mode!="remove" {settings_tools(s,mut v);return}
-    if tab=="about" && s.form.mode.is_empty() {about_settings(s,mut v);return}
     if tab=="usage" {
         settings_usage_view(s,s.prefs.usage,mut v)
         settings_link(mut v,"tasks",page_label(s,"查看活动","Activity"))

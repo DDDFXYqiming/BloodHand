@@ -1,0 +1,29 @@
+namespace bloodhand_web
+
+test "opening a conversation transfers rows once and preserves the original page and active metadata" {
+    let state=State.open("test")
+    let cmds=web.Cmds.new<u32>()
+    let data=parse(r#"{"info":{"id":"trial","title":"Original"},"messages":[{"kind":"user","text":"one"},{"kind":"thought","text":"hidden"},{"kind":"reasoning"},{"kind":"assistant","text":"hello"}],"older":"4:16","first":4,"revision":17,"usage":{"turn":8}}"#)
+    accept_session(mut state,data,mut cmds)
+    assert state.active.get("messages").raw.is_null() && state.active.n("revision")==17
+    assert state.active.get("info").s("title")=="Original" && state.turn==8
+    assert state.records.len()==2 && state.records[0].s("text")=="one" && state.records[1].s("text")=="hello"
+    let older=parse(r#"{"info":{"id":"trial"},"messages":[{"kind":"user","text":"zero"}],"first":3}"#)
+    accept_earlier(mut state,move older,mut cmds)
+    assert state.records.len()==3 && state.records[0].s("text")=="zero" && state.records[2].s("text")=="hello"
+    assert data.children("messages").len()==4
+}
+
+test "browser typing updates draft without rebuilding settled rows until a visible control changes" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.standalone=true
+    let n=s.input_flow.revision
+    for (text,redraw) in [("a",true),("ab",false),("你好🎵",false),("!",true),("!pwd",false),("!!pwd",true),(" !!pwd",true),("a\nb",true),("a\nbc",false),(" ",true),("",true)] {
+        let changed=on(mut s,.Input("composer"),web.Event.text(web.EVENT_INPUT,text),mut cmds)
+        assert changed==redraw && s.composer==text
+        assert s.draft_timer
+    }
+    assert s.input_flow.revision==n+11
+    assert composer_state("x".repeat(161)).large && !composer_state("x".repeat(160)).large
+}

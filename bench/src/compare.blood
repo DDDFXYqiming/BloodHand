@@ -11,7 +11,7 @@ priv struct Comparison {
     priv controller_cpu_after_us:Option<u64>=.None
 }
 
-priv fn measure_controller(mut child:std.sys.IoChild,raw:str) -> (i64,str) needs { Host } fails { Fault } {
+priv fn measure_controller(mut child:std.sys.IoChild,raw:str) -> (i64,str) needs { std.sys.Clock } fails { Fault } {
     let t=std.sys.Clock.now()
     child.write_all("$raw\n") catch { _ => fail bad("Control channel unavailable") }
     let bytes=std.bytes.Bytes.new()
@@ -70,6 +70,7 @@ priv fn compare_versions(path:str,n:u64,dest:str) needs { Host,ProcessMemory } f
         ("sessions-1000",""),
         ("workspace-1000",r#"{"op":"state","track":true}"#),
         ("open-1200",r#"{"op":"open","id":"20261112-184211-100001"}"#),
+        ("recent-32",r#"{"op":"open","id":"20261112-184211-100001","history":"recent"}"#),
         ("sidebar-1000","{\"op\":\"sidebar\",\"kind\":\"sessions\",\"path\":${std.json.encode(box.work)},\"q\":\"task\"}")
     ] {
         let left:Vec<i64>=[]
@@ -91,8 +92,11 @@ priv fn compare_versions(path:str,n:u64,dest:str) needs { Host,ProcessMemory } f
                 if !wire.is_empty() {
                     let payload=parse(raw)
                     if !payload.is_object() || payload.get_view("error").is_some() { fail bad("$task returned an error: ${field(payload,"error")}") }
-                    let key=if task=="workspace-1000" { "sessions" } else if task=="open-1200" { "messages" } else { "rows" }
-                    let want:u64=if key=="sessions" {1000} else if key=="messages" {1200} else {60}
+                    let key=if task=="workspace-1000" { "sessions" } else if task=="open-1200" || task=="recent-32" { "messages" } else { "rows" }
+                    let want:u64=if key=="sessions" {1000} else if task=="recent-32" {64} else if key=="messages" {1200} else {60}
+                    if task=="recent-32" && (num(payload,"first")!=568 || (payload.get("previews") ?? .Null).len()!=568 || !field(payload,"older").starts_with("568:")) {
+                        fail bad("Incorrect recent history or pagination cursor")
+                    }
                     let count=(payload.get(key) ?? .Null).len()
                     if count!=want { fail bad("Missing rows for $task, expected $want and received $count, before=$original") }
                 }

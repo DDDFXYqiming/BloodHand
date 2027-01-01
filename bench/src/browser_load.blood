@@ -1,0 +1,114 @@
+namespace trials
+
+@derive(std.Json)
+priv struct BrowserCost {
+    priv rows:u64
+    priv nodes:u64
+    priv js_bytes:u64
+    priv backing_bytes:u64
+    priv script_ms:f64=0.0
+    priv layout_ms:f64=0.0
+    priv task_ms:f64=0.0
+    priv processes:u64=0
+    priv process_cpu_ms:f64=0.0
+}
+
+@derive(std.Json)
+priv struct BrowserCosts {
+    priv load_us:u64
+    priv open_us:u64
+    priv input:Vec<Timings>=[]
+    priv panels:Vec<Timings>=[]
+    priv sizes:Vec<BrowserCost>=[]
+}
+
+priv fn browser_load_data(box:Sandbox) needs {Host} fails {Fault} {
+    thousands(box.home,box.work)?
+    let root=join(box.home,"sessions/20261231-134501-123456")
+    let body=""
+    for i in 0..600u64 {
+        let turn=i+1
+        body.push("{\"kind\":\"user\",\"text\":\"第 $turn 个问题\",\"turn\":$i}\n")
+        body.push("{\"kind\":\"assistant\",\"turn\":$turn,\"text\":\"**检查完成** · $turn ✅\\n\\n| 项目 | 计数 |\\n| --- | --- |\\n| 测试 | 75 |\\n\\n```text\\nverify --item $i\\n```\"}\n")
+        body.push("{\"kind\":\"finish\",\"ts\":1798695915,\"turn\":$turn,\"status\":\"replied\"}\n")
+    }
+    write(join(root,"log/journal.jsonl"),body)?
+}
+
+priv fn browser_cost(mut page:BrowserPage,mut link:http.WsConn,rows:u64) -> BrowserCost needs {BrowserIO} fails {Fault} {
+    let metrics=browser_request(mut page,mut link,"Performance.getMetrics","{}")?.get("metrics") ?? .Null
+    let heap=browser_request(mut page,mut link,"Runtime.getHeapUsage","{}")?
+    let dom=browser_request(mut page,mut link,"Memory.getDOMCounters","{}")?
+    let out=BrowserCost {rows,nodes:num(dom,"nodes"),js_bytes:num(heap,"usedSize"),backing_bytes:num(heap,"backingStorageSize")}
+    for i in 0..metrics.len() {
+        let metric=metrics.at(i) ?? .Null
+        let ms=((metric.get("value") ?? .Null).as_f64() ?? 0.0)*1000.0
+        match field(metric,"name") {
+            "ScriptDuration"=>out.script_ms=ms
+            "LayoutDuration"=>out.layout_ms=ms
+            "TaskDuration"=>out.task_ms=ms
+            _=>{}
+        }
+    }
+    let session=std.mem.take(mut page.session)
+    let raw=browser_request(mut page,mut link,"SystemInfo.getProcessInfo","{}")?
+    page.session=session
+    let procs=raw.get("processInfo") ?? .Null
+    out.processes=procs.len()
+    for i in 0..procs.len() {
+        let proc=procs.at(i) ?? .Null
+        out.process_cpu_ms+=((proc.get("cpuTime") ?? .Null).as_f64() ?? 0.0)*1000.0
+    }
+    if out.script_ms<=0.0 || out.nodes==0 || out.js_bytes==0 || out.processes==0 {fail bad("Missing Edge counters")}
+    out
+}
+
+priv fn browser_pressure(mut page:BrowserPage,mut link:http.WsConn,start:u64) needs {BrowserIO} fails {Fault} {
+    let selector=".rail .session[title='Orbit Review']"
+    let _=browser_expect(mut page,mut link,selector,1)?
+    let opened=std.sys.Clock.now()
+    browser_click(mut page,mut link,selector)?
+    let _=browser_expect(mut page,mut link,".reply-actions time",32)?
+    let costs=BrowserCosts {load_us:(opened-start)/1000,open_us:(std.sys.Clock.now()-opened)/1000}
+    let draft=""
+    for stage in 1..=3u64 {
+        let count=stage*32
+        if stage>1 {
+            browser_click(mut page,mut link,".thread>button.soft")?
+            let _=browser_expect(mut page,mut link,".reply-actions time",count)?
+        }
+        let _=browser_expect(mut page,mut link,".thread .codebox",count)?
+        let _=browser_expect(mut page,mut link,".thread table",count)?
+        browser_click(mut page,mut link,"#composer")?
+        browser_key(mut page,mut link,"End",35,0)?
+        let input:Vec<i64>=[]
+        let panels:Vec<i64>=[]
+        for i in 0..17u64 {
+            let text=if i%2==0 {"界"} else {"Z"}
+            draft.push(text)
+            let at=std.sys.Clock.now()
+            browser_type(mut page,mut link,text)?
+            let us=((std.sys.Clock.now()-at)/1000).to_i64()
+            if i!=0 {input.push(us)}
+        }
+        browser_value(mut page,mut link,"#composer",draft)?
+        for i in 0..5u64 {
+            let at=std.sys.Clock.now()
+            browser_key(mut page,mut link,"b",66,2)?
+            let _=browser_expect(mut page,mut link,".shell.narrow",1)?
+            browser_key(mut page,mut link,"b",66,2)?
+            let _=browser_expect(mut page,mut link,".shell.wide",1)?
+            let us=((std.sys.Clock.now()-at)/1000).to_i64()
+            if i!=0 {panels.push(us)}
+        }
+        let _=browser_bounds(mut page,mut link,".rail footer .navitem",false)?
+        browser_value(mut page,mut link,"#composer",draft)?
+        browser_width(mut page,mut link)?
+        costs.input.push(timings("insert-$count","Edge",input))
+        costs.panels.push(timings("sidebar-$count","Edge",panels))
+        costs.sizes.push(browser_cost(mut page,mut link,count)?)
+        print_line("Edge $count turns, input median ${costs.input[stage-1].median_us} us")
+    }
+    let json=std.json.encode(costs)
+    write(join(page.root,"cost.json"),std.json.format_pretty(json) ?? json)?
+}

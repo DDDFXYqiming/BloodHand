@@ -1,0 +1,111 @@
+{
+  "base": "06967db0c3cf116894873879115645e845ec73ec",
+  "reference": "FreeHand 0.2.2 Preview 3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "blood": "0.0.26",
+  "os": "Windows 11 x64",
+  "native": "--release --opt 3 --lto thin",
+  "wasm": "--target wasm32-unknown-unknown --opt 3",
+  "artifacts": {
+    "baseline": {
+      "bloodhand.exe": {
+        "bytes": 16550912,
+        "sha256": "c52f49cc82995dfc2028081d96d89be8ea24990d330398e3148f3278a2ab796b"
+      },
+      "bloodhand-desktop.exe": {
+        "bytes": 3422208,
+        "sha256": "c26bff0d0b6fef464701dd4fa1e28ac922138ac611937ea5f4faa431fc3f362f"
+      },
+      "assets/app.wasm": {
+        "bytes": 3467166,
+        "sha256": "d0cc1878b362a81f505c02d5e21ac6f2deef86a4e077b61bff8000ea483deb8d"
+      },
+      "zip": {
+        "bytes": 12596716,
+        "sha256": "7f6a4e7a5998010e9c01a222c6a5d7a5ad464cf483866e4bebcef8f3d724872f"
+      }
+    },
+    "rotation": {
+      "bloodhand.exe": {
+        "bytes": 16554496,
+        "sha256": "4cc872af34b96af919f08f6473daefd2404d285c05e91a3eece015907c206c17"
+      },
+      "bloodhand-desktop.exe": {
+        "bytes": 3442688,
+        "sha256": "e57d89738eccaafa6cad6f4946eb2b17c757f2d75232a8dbfce2715ec70f35e1"
+      },
+      "assets/app.wasm": {
+        "bytes": 3482169,
+        "sha256": "03e72ac9d361ed2bef6b0778d1ef419e70a10f379c146f1b2d6c3aced749dadc"
+      }
+    },
+    "delivery": {
+      "bloodhand.exe": {
+        "bytes": 16554496,
+        "sha256": "3f6ac6de8a7eca4cb61bf69b4ff6ff07593695d78b655b890c6ae23b1b92b11d"
+      },
+      "bloodhand-desktop.exe": {
+        "bytes": 3442688,
+        "sha256": "e57d89738eccaafa6cad6f4946eb2b17c757f2d75232a8dbfce2715ec70f35e1"
+      },
+      "assets/app.wasm": {
+        "bytes": 3482169,
+        "sha256": "03e72ac9d361ed2bef6b0778d1ef419e70a10f379c146f1b2d6c3aced749dadc"
+      },
+      "zip": {
+        "bytes": 12620373,
+        "sha256": "4f953839574524c8c327579b86284b5e88d80f32029a5c18094e3ae40de46e1f"
+      }
+    },
+    "size_trial_wasm": {
+      "bytes": 2654974,
+      "sha256": "713f718346864177815e302127de449629f30ebe700ffdc25a94f984260bd507"
+    },
+    "full_lto_trial": {
+      "bytes": 16086016,
+      "sha256": "740ddfe9223d29673ebbc9322eae95442ec95042d02da191cb6f372bdbc24273"
+    }
+  },
+  "version": "bloodhand 0.1.0",
+  "check": true,
+  "lint_findings": 0,
+  "verdict_cache": false,
+  "tests": {
+    "core_and_tools": 1065,
+    "web_and_handui": 416,
+    "desktop": 73,
+    "final_trace_and_related": 15,
+    "final_tools": 16
+  },
+  "tests_note": "Grouped passes plus one additional rotation replay test included among the final 15. The tool rerun overlaps the core and tools group. Not a single aggregate invocation.",
+  "unique_test_definitions": 1555,
+  "replay": {
+    "requests": 69,
+    "followups": 57,
+    "bash": 60,
+    "summary_events": 63,
+    "BloodHand-before-verified-requests": 75,
+    "BloodHand-verified-requests": 71
+  },
+  "rotation_attempts": 36,
+  "single_browser_groups": 14,
+  "paired_steps_per_side": 435,
+  "paired_groups": 24,
+  "paired_boxes": 82,
+  "package_checks": 40,
+  "launcher_probe": [
+    "window visible",
+    "tray icon",
+    "minimize",
+    "restore",
+    "menu event",
+    "WebView2 ready",
+    "native drop registered",
+    "service stopped"
+  ],
+  "additional_probes": [
+    "dual PTY",
+    "ACP/MCP",
+    "Web/CLI handoff"
+  ],
+  "published": false
+}

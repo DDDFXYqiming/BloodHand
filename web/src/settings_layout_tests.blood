@@ -195,7 +195,7 @@ test "about separates local paths and draft export from safe diagnostic fields" 
     s.client="window"
     s.composer="保留草稿"
     click(mut s,"settings-tab","about",mut cmds)
-    let data=parse(r#"{"pid":158,"version":"0.1.0","home":"C:\\local-data","config_error":"local-only","config_ok":true,"git":true,"extra":"unlisted"}"#)
+    let data=parse(r#"{"pid":158,"version":"0.2.2","home":"C:\\local-data","config_error":"local-only","config_ok":true,"git":true,"extra":"unlisted"}"#)
     accept(mut s,s.prefs.load,data,mut cmds)
     let html=rendered_preferences(s)
     assert html.contains("C:\\local-data\\config.json") && html.contains("C:\\local-data\\sessions")

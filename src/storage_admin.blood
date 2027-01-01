@@ -134,11 +134,14 @@ priv fn can_shutdown(app:App,only_idle:bool) -> bool needs {Local} {
 }
 
 priv fn local_health(app: App) -> J needs { Local } {
+    let started=std.time.Timestamp {ns:(app.started*1000000000.0).to_i64()}
+    let wall=if app.started>0.0 {std.time.format_civil(std.time.local(started) ?? std.time.utc(started),"%F %T")} else {""}
     let size=if (try std.sys.Fs.stat(join(app.home,"workbench.sqlite3"))) is .Ok(st) { st.len } else { 0 }
     let busy=working_sessions(app)
     let git=!(std.sys.which("git",.BinaryOnly) ?? "").is_empty()
     obj([("ok",jb(true)),("version",js(VERSION)),("home",js(app.home)),("busy",jb(busy)),("git",jb(git)),("ui_bytes",jn(size)),
-        ("pid",jn(std.sys.Process.pid().to_u64())),("started",jf(app.started)),("disk_free",available_space(app.home)),
+        ("pid",jn(std.sys.Process.pid().to_u64())),("started",jf(app.started)),
+        ("started_local",js(wall)),("disk_free",available_space(app.home)),
         ("config_ok",jb(app.config_error.is_empty())),("config_error",js(app.config_error)),("terminals",jn(terminal_entries(app).len()))])
 }
 

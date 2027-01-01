@@ -1,0 +1,217 @@
+[
+  {
+    "task": "sessions-1000",
+    "checked_bytes": 88800,
+    "before": {
+      "task": "sessions-1000",
+      "harness": "before",
+      "median_us": 205669.0,
+      "mean_us": 209905.55555555556,
+      "p95_us": 235499,
+      "trials_us": [
+        205669,
+        198862,
+        207266,
+        224432,
+        199562,
+        219471,
+        201201,
+        197188,
+        235499
+      ]
+    },
+    "after": {
+      "task": "sessions-1000",
+      "harness": "after",
+      "median_us": 207827.0,
+      "mean_us": 206424.88888888888,
+      "p95_us": 222261,
+      "trials_us": [
+        218002,
+        197627,
+        201409,
+        195085,
+        191650,
+        211420,
+        212543,
+        207827,
+        222261
+      ]
+    },
+    "median_gain_pct": -1.0492587604354675,
+    "controller_cpu_before_us": null,
+    "controller_cpu_after_us": null
+  },
+  {
+    "task": "workspace-1000",
+    "checked_bytes": 11496820,
+    "before": {
+      "task": "workspace-1000",
+      "harness": "before",
+      "median_us": 126559.0,
+      "mean_us": 128608.33333333333,
+      "p95_us": 144241,
+      "trials_us": [
+        122891,
+        126691,
+        137254,
+        144241,
+        126559,
+        121794,
+        132867,
+        123187,
+        121991
+      ]
+    },
+    "after": {
+      "task": "workspace-1000",
+      "harness": "after",
+      "median_us": 126287.0,
+      "mean_us": 127207.11111111111,
+      "p95_us": 136188,
+      "trials_us": [
+        127251,
+        131164,
+        124563,
+        136188,
+        130942,
+        125583,
+        122865,
+        120021,
+        126287
+      ]
+    },
+    "median_gain_pct": 0.21491952370040757,
+    "controller_cpu_before_us": 4875000,
+    "controller_cpu_after_us": 4734375
+  },
+  {
+    "task": "open-1200",
+    "checked_bytes": 1889360,
+    "before": {
+      "task": "open-1200",
+      "harness": "before",
+      "median_us": 18171.0,
+      "mean_us": 17983.777777777777,
+      "p95_us": 20180,
+      "trials_us": [
+        17837,
+        15724,
+        18566,
+        20180,
+        18952,
+        19849,
+        17028,
+        15547,
+        18171
+      ]
+    },
+    "after": {
+      "task": "open-1200",
+      "harness": "after",
+      "median_us": 18826.0,
+      "mean_us": 18558.777777777777,
+      "p95_us": 21712,
+      "trials_us": [
+        15977,
+        19727,
+        18826,
+        16552,
+        21712,
+        17326,
+        19413,
+        19241,
+        18255
+      ]
+    },
+    "median_gain_pct": -3.604644763634357,
+    "controller_cpu_before_us": 156250,
+    "controller_cpu_after_us": 140625
+  },
+  {
+    "task": "recent-32",
+    "checked_bytes": 535860,
+    "before": {
+      "task": "recent-32",
+      "harness": "before",
+      "median_us": 16513.0,
+      "mean_us": 16364.333333333334,
+      "p95_us": 18373,
+      "trials_us": [
+        18310,
+        16805,
+        18373,
+        14876,
+        16650,
+        16087,
+        14163,
+        15502,
+        16513
+      ]
+    },
+    "after": {
+      "task": "recent-32",
+      "harness": "after",
+      "median_us": 16082.0,
+      "mean_us": 16215.555555555555,
+      "p95_us": 18123,
+      "trials_us": [
+        15147,
+        15002,
+        16082,
+        14426,
+        18123,
+        16594,
+        17331,
+        17458,
+        15777
+      ]
+    },
+    "median_gain_pct": 2.610064797432321,
+    "controller_cpu_before_us": 140625,
+    "controller_cpu_after_us": 140625
+  },
+  {
+    "task": "sidebar-1000",
+    "checked_bytes": 574420,
+    "before": {
+      "task": "sidebar-1000",
+      "harness": "before",
+      "median_us": 71037.0,
+      "mean_us": 70912.33333333333,
+      "p95_us": 83011,
+      "trials_us": [
+        65631,
+        65106,
+        83011,
+        75883,
+        63337,
+        71570,
+        71037,
+        74088,
+        68548
+      ]
+    },
+    "after": {
+      "task": "sidebar-1000",
+      "harness": "after",
+      "median_us": 67807.0,
+      "mean_us": 67737.44444444444,
+      "p95_us": 73499,
+      "trials_us": [
+        60918,
+        65910,
+        64158,
+        72847,
+        70251,
+        67807,
+        63769,
+        73499,
+        70478
+      ]
+    },
+    "median_gain_pct": 4.546926249700856,
+    "controller_cpu_before_us": 4562500,
+    "controller_cpu_after_us": 4234375
+  }
+]

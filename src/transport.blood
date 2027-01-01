@@ -120,18 +120,17 @@ priv fn delta(out: Output, kind: str, value: str) needs { std.sys.Fs, std.sys.St
 }
 
 priv fn stream_data(out: Output, value: J) needs { std.sys.Fs, std.sys.Stdio } {
-    let kind = value.s("type")
-    if kind == "response.output_text.delta" { delta(out, "text", value.s("delta")) }
-    if kind == "response.reasoning_summary_text.delta" { delta(out, "reasoning", value.s("delta")) }
-    if kind == "content_block_delta" {
-        let change = value.get("delta")
-        delta(out, "text", change.s("text"))
-        delta(out, "reasoning", change.s("thinking"))
+    let kind=value.string_view("type")
+    if kind=="response.output_text.delta" {delta(out,"text",value.string_view("delta"))}
+    if kind=="response.reasoning_summary_text.delta" {delta(out,"reasoning",value.string_view("delta"))}
+    if kind=="content_block_delta" && value.raw.get_view("delta") is .Some(change) {
+        delta(out,"text",field_text(change,"text"))
+        delta(out,"reasoning",field_text(change,"thinking"))
     }
-    if value.has("choices") {
-        let d = value.get("choices").at(0).get("delta")
-        delta(out, "text", d.s("content"))
-        delta(out, "reasoning", first(d.s("reasoning_content"), d.s("reasoning")))
+    if value.raw.get_view("choices") is .Some(list) && list.at_view(0) is .Some(choice) && choice.get_view("delta") is .Some(d) {
+        delta(out,"text",field_text(d,"content"))
+        let thought=field_text(d,"reasoning_content")
+        delta(out,"reasoning",if thought.is_empty() {field_text(d,"reasoning")} else {thought})
     }
 }
 
@@ -164,16 +163,17 @@ priv fn stream_received(mut w:StreamWatch,stamp:u64,progress:bool) {
 priv fn stream_lines(out: Output, bytes: [u8], mut offset: u64, mut scanned: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let advanced=false
     while scanned < bytes.len {
-        let b = bytes[scanned]
-        scanned += 1
-        if b != '\n' { continue }
-        if scanned - offset > 5 && bytes[offset] == 'd' {
-            let row = std.text.from_utf8_lossy(bytes[offset..scanned])
-            if row.starts_with("data:") {
-                let data=parse(without(row,"data:").trim())
-                if !member(["ping","keepalive"],data.s("type")) { advanced=true }
-                if out.mode!="silent" || !out.path.is_empty() { stream_data(out,data) }
+        let end=std.bytes.find_byte(bytes,scanned,bytes.len,'\n')
+        if end==bytes.len {scanned=end;break}
+        scanned=end+1
+        if end>=offset+5 && bytes[offset]=='d' && bytes[offset+1]=='a' && bytes[offset+2]=='t' && bytes[offset+3]=='a' && bytes[offset+4]==':' {
+            let payload=bytes[offset+5..end]
+            let data=match try std.json.Value.parse_bytes(payload) {
+                .Ok(raw)=>J {raw}
+                .Err(_)=>parse(std.text.trim_view(std.text.from_utf8_lossy(payload)))
             }
+            if !member(["ping","keepalive"],data.string_view("type")) {advanced=true}
+            if out.mode!="silent" || !out.path.is_empty() {stream_data(out,data)}
         }
         offset = scanned
     }

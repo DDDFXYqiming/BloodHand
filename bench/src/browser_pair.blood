@@ -1,14 +1,16 @@
 namespace trials
 
 priv struct ComparisonPage {
+    priv profile_load:bool=false
     priv file:str=""
     priv upstream:bool=false
+    priv version:str=""
     priv measures:Vec<str>=[]
     priv captures:Vec<str>=[]
     priv observed:Vec<str>=[]
 }
 
-priv fn service_address(mut child:std.sys.IoChild) -> str needs {Host} fails {Fault} {
+priv fn service_address(mut child:std.sys.IoChild,expected:str) -> str needs {Host} fails {Fault} {
     let buf=std.bytes.Bytes.new()
     let start=std.sys.Clock.now()
     while std.sys.Clock.now()-start<30000000000 && buf.len()<16384 {
@@ -20,7 +22,7 @@ priv fn service_address(mut child:std.sys.IoChild) -> str needs {Host} fails {Fa
         let line=buf.to_str_range(0,buf.len()) ?? ""
         if !line.contains("\n") {continue}
         let response=parse(before(line,"\n").trim())
-        if field(response,"version")!="0.2.2" {fail bad("Expected the locked FreeHand 0.2.2 build")}
+        if field(response,"version")!=expected {fail bad("Expected the locked FreeHand $expected build")}
         return field(response,"url")
     }
     fail bad("FreeHand did not return a local address. Check BH_REFERENCE, FH_SOURCE and FH_LIB.")
@@ -29,6 +31,7 @@ priv fn service_address(mut child:std.sys.IoChild) -> str needs {Host} fails {Fa
 priv fn paired_run(path:str,plan:ComparisonPage) needs {BrowserIO,std.sys.TlsRoots,http.HostLookup} fails {Fault} {
     let box=surface_fixture(path)?
     browser_records(box)?
+    if plan.profile_load {browser_load_data(box)?}
     let settings=read(join(box.home,"config.json")).trim()
     if !settings.ends_with("}") {fail bad("Missing local settings")}
     let base=settings[0..settings.len()-1]
@@ -38,7 +41,7 @@ priv fn paired_run(path:str,plan:ComparisonPage) needs {BrowserIO,std.sys.TlsRoo
     let child=std.sys.spawn_io(service,std.sys.SpawnOptions.piped()) catch {e=>fail bad(e.kind.message())}
     defer child.abort()
     let url=""
-    if plan.upstream {url=service_address(mut child)?}
+    if plan.upstream {url=service_address(mut child,plan.version)?}
     else {
         let start=std.sys.Clock.now()
         while std.sys.Clock.now()-start<30000000000 {
@@ -95,6 +98,19 @@ priv fn paired_steps(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox) need
 priv fn pair_action(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox,op:str,label:str,sel:str,value:u64) needs {BrowserIO} fails {Fault} {
     match op {
         "wait"=>std.sys.Clock.sleep(std.time.millis(value.to_i64()))
+        "same-text" | "same-version"=>{
+            let node=browser_expect(mut page,mut link,sel,1)?
+            let result=browser_request(mut page,mut link,"DOM.describeNode","{\"nodeId\":$node,\"depth\":1}")?
+            let children=(result.get("node") ?? .Null).get("children") ?? .Null
+            let child=children.at(0) ?? .Null
+            let text=field(child,"nodeValue").trim()
+            if children.len()!=1 || field(child,"nodeName")!="#text" || text.is_empty() {fail bad("Expected a single text node at $label")}
+            if op=="same-version" {
+                let version=after(text," ")
+                if version!=page.plan.version {fail bad("$label shows $text, expected version ${page.plan.version}")}
+                page.plan.observed.push("$label\tversion\t$version")
+            } else {page.plan.observed.push("$label\ttext\t$text")}
+        }
         "same"=>{
             let node=browser_expect(mut page,mut link,sel,1)?
             let result=browser_request(mut page,mut link,"Accessibility.getPartialAXTree","{\"nodeId\":$node,\"fetchRelatives\":false}")?
@@ -199,8 +215,14 @@ priv fn paired_browser(root:str,file:str) needs {BrowserIO,std.sys.TlsRoots,http
     if script.trim().is_empty() {fail bad("No browser steps")}
     let left=join(root,"FreeHand")
     let right=join(root,"BloodHand")
-    paired_run(left,ComparisonPage {file:file.clone(),upstream:true})?
-    paired_run(right,ComparisonPage {file:file.clone()})?
+    let dir=std.path.parent_in(std.path.host_flavor(),file) ?? "."
+    let version=for base in [join(dir,".."),".",".."] {
+        let lock=parse(read(join(base,"upstream.lock.json")))
+        if field(lock,"project")=="BloodHand" {break field(lock.get("reference") ?? .Null,"version")}
+    } else {""}
+    if version.is_empty() {fail bad("Missing FreeHand reference version in upstream.lock.json")}
+    paired_run(left,ComparisonPage {file:file.clone(),upstream:true,version:version.clone()})?
+    paired_run(right,ComparisonPage {file:file.clone(),version})?
     if read(join(left,"passed.json"))!=read(join(right,"passed.json")) {fail bad("Different completed workflows")}
     let observed=read(join(left,"observed.tsv"))
     let reference=read(join(left,"passed.json"))

@@ -1,0 +1,72 @@
+namespace bloodhand_web
+
+test "about follows the same locations service and help order in a browser and a desktop window" {
+    for desktop in [false,true] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.window_bridge.enabled=desktop
+        s.window_bridge.status=parse(r#"{"managed":false}"#)
+        click(mut s,"settings-tab","about",mut cmds)
+        let data=parse(r#"{"home":"C:\\My Data\\","version":"0.2.2","pid":158,"started_local":"2027-01-01 02:45:02","busy":false,"git":true,"disk_free":271840000000,"ui_bytes":28600000,"terminals":0,"config_ok":true}"#)
+        accept(mut s,s.prefs.load,data,mut cmds)
+        let html=rendered_preferences(s)
+        assert html.contains("BloodHand ${data.s("version")}")
+        assert html.find("about-product")?<html.find("文件位置")? && html.find("文件位置")?<html.find("本机服务")?
+        assert html.find("本机服务")?<html.find("service-health")? && html.find("service-health")?<html.find("about-help")?
+        assert html.contains("放手让模型去做！") && html.contains("C:\\My Data\\config.json")
+        assert html.contains("/BloodHand/blob/main/docs/config.md") && html.contains("配置参考文档") && html.contains("noopener noreferrer")
+        assert html.contains("启动于 2027/1/1 02:45:02") && html.contains("正常 · 空闲")
+        assert html.contains("界面数据 28.6 MB · 0 个终端") && html.contains("剩余 271.84 GB")
+        assert html.contains(">有效<") && !html.contains("备份并重置") && html.split("class=\"value\"").len()==6
+        assert !html.contains("桌面与更新") && !html.contains("开发目录运行中") && !html.contains("检查更新")
+        assert html.contains("restart-about")==desktop && html.contains("完全退出 BloodHand")==desktop
+        if desktop {
+            assert html.find("export-draft")?<html.find("restart-about")? && html.find("restart-about")?<html.find("完全退出 BloodHand")?
+            assert html.contains("Control+Q") && html.contains("托盘")
+        }
+    }
+}
+
+test "about retains desktop recovery actions when health fails and groups managed updates after restart" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.window_bridge.enabled=true
+    s.window_bridge.status=parse(r#"{"managed":true,"automatic":true,"available":true,"latest":"0.1.1"}"#)
+    s.state=parse(r#"{"settings":{"web_language":"en"}}"#)
+    click(mut s,"settings-tab","about",mut cmds)
+    let waiting=rendered_preferences(s)
+    assert waiting.contains("Loading") && waiting.contains("restart-about") && !waiting.contains("PID 0")
+    assert flow_failed(mut s,s.prefs.load,parse(r#"{"error":"offline"}"#),mut cmds)
+    let failure=rendered_preferences(s)
+    assert failure.contains("settings-retry") && failure.contains("restart-about") && failure.contains("Quit BloodHand completely")
+    click(mut s,"settings-retry","",mut cmds)
+    accept(mut s,s.prefs.load,parse(r#"{"config_ok":true,"busy":true,"terminals":1,"ui_bytes":1500,"pid":17}"#),mut cmds)
+    let managed=rendered_preferences(s)
+    assert managed.contains("Working") && managed.contains("1.5 KB of interface data · 1 terminal") && !managed.contains("0.00 GB")
+    assert managed.find("restart-about")?<managed.find("Automatic updates")? && managed.find("Check for updates")?<managed.find("Quit BloodHand completely")?
+    click(mut s,"desktop","confirm-install",mut cmds)
+    assert rendered_preferences(s).contains("Install 0.1.1") && s.window_bridge.request==0
+    click(mut s,"desktop","cancel-install",mut cmds)
+    assert !s.window_bridge.confirm && s.window_bridge.request==0
+}
+
+test "about reports the refreshed configuration after a confirmed repair" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","about",mut cmds)
+    accept(mut s,s.prefs.load,parse(r#"{"config_ok":false,"config_error":"broken file"}"#),mut cmds)
+    let bad=rendered_preferences(s)
+    assert bad.contains("broken file") && bad.contains("备份并重置") && bad.contains(">无效<")
+    click(mut s,"form-repair-config","",mut cmds)
+    assert s.form_id==0 && s.form.mode=="repair-config"
+    click(mut s,"form-apply","",mut cmds)
+    let repair=s.form_id
+    assert repair!=0 && workspace_request_body(cmds,repair).yes("confirm")
+    accept(mut s,repair,parse(r#"{"backup":"recovery.json"}"#),mut cmds)
+    let fresh=s.form_id
+    assert fresh!=0 && workspace_request_body(cmds,fresh).s("op")=="health"
+    accept(mut s,fresh,parse(r#"{"config_ok":true,"pid":27}"#),mut cmds)
+    let fixed=rendered_preferences(s)
+    assert fixed.contains(">有效<") && fixed.contains("PID 27") && fixed.contains("recovery.json")
+    assert !fixed.contains("broken file") && !fixed.contains("备份并重置")
+}

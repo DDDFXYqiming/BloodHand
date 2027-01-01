@@ -1,0 +1,17 @@
+namespace bloodhand_web
+
+@derive(Copy,Eq)
+priv struct ComposerState {
+    priv empty:bool
+    priv blank:bool
+    priv large:bool
+    priv shell:bool
+    priv command:bool
+    priv local:bool
+}
+
+priv fn composer_state(text:str) -> ComposerState {
+    let clean=std.text.trim_view(text)
+    ComposerState {empty:text.is_empty(),blank:clean.is_empty(),large:text.len()>160 || text.contains("\n"),
+        shell:text.starts_with("!"),command:clean.starts_with("!"),local:clean.starts_with("!!")}
+}

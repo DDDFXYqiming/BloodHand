@@ -1,0 +1,75 @@
+scheme	light
+wait	900
+click	focus	#input	#composer
+input	关于页草稿
+click	settings	#settings	.rail footer .navitem
+click	about	nav button[data-tab=about]
+check	1	.pane[data-tab=about]	.settings-body[data-tab=about]
+check	1	.config-path a[href$="/docs/config.md"][target=_blank][rel~=noopener][rel~=noreferrer]
+check	2	.pane .what .mono	.file-locations .what .mono
+check	5	.settings-more .card .value	.service-health .card .value
+check	2	.settings-more .card:has(.value) .what span	.service-health .card .what span
+check	2	.settings-more .card:has(button)	.about-help .card
+check	0	#restart-about, [aria-keyshortcuts="Control+Q"]
+wait	250
+same	config.docs	.config-path a
+same	config.open	.config-path button:first-of-type
+same	config.copy	.config-path button:last-child
+same-version	about.version	.about-hero b	.about-product .what strong
+same-text	about.slogan	.about-hero span	.about-product .what span
+same-text	locations.title	.pane[data-tab=about]>h3:first-of-type	.settings-body[data-tab=about]>h3:first-of-type
+same-text	service.title	.settings-more h3:first-of-type	.file-locations+.section-note+h3
+same-text	service.state	.settings-more .card:first-of-type .value	.service-health .card:first-child .value
+same-text	service.config	.settings-more .card:has(.value):not(:has(~ .card .value)) .what b	.service-health .card:last-child .what strong
+same-text	help.title	.settings-more h3:last-of-type	.service-health+h3
+same-text	service.status	.settings-more .card:first-of-type .what b	.service-health .card:first-child .what strong
+same-text	service.valid	.settings-more .card:has(.value):not(:has(~ .card .value)) .value	.service-health .card:last-child .value
+same	diagnostics	.settings-more .card:has(button:only-of-type) button	.about-help .card:first-child button
+same	draft.save	.settings-more .card:has(button+button) button:first-of-type	.about-help .card:last-child button:first-of-type
+same	draft.export	.settings-more .card:has(button+button) button:last-child	.export-draft
+box	about.nav	nav [data-tab=about]
+box	about.brand	.about-hero	.about-product
+box	about.files	.pane[data-tab=about]>h3:first-of-type	.settings-body[data-tab=about]>h3:first-of-type
+box	config.path	.config-path
+box	config.link	.config-path a
+box	config.open	.config-path button:first-of-type
+box	config.copy	.config-path button:last-child
+box	conversation.path	.config-path+.card
+box	conversation.hint	.config-path+.card+p	.file-locations+.section-note
+box	service.heading	.settings-more h3:first-of-type	.file-locations+.section-note+h3
+box	service.status	.settings-more .card:first-of-type	.service-health .card:first-child
+snap	about
+pass	E18 About locations, reference link, service summary and help labels
+click	export	.settings-more .card:has(button+button) button:last-child	.export-draft
+draft	关于页草稿
+box	help.export	.settings-more .card:has(button+button) button:last-child	.export-draft
+box	help.heading	.settings-more h3:last-of-type	.service-health+h3
+box	service.config	.settings-more .card:has(.value):not(:has(~ .card .value))	.service-health>.card:last-child
+snap	help
+click	close	.settings-close
+value	关于页草稿	#input	#composer
+pass	E18 E19 Export draft without leaving settings or losing input
+scheme	dark
+key	5	53,1
+check	5	.settings-more .card .value	.service-health .card .value
+size	1024	720
+box	short.nav	nav [data-tab=about]
+box	short.brand	.about-hero	.about-product
+snap	about-dark
+size	390	720
+box	narrow.open	.config-path button:first-of-type
+box	narrow.config	.config-path
+box	narrow.configCopy	.config-path button:last-child
+box	narrow.copy	.config-path+.card button
+box	narrow.hint	.config-path+.card+p	.file-locations+.section-note
+snap	about-narrow
+size	320	720
+box	small.config	.config-path
+box	small.open	.config-path button:first-of-type
+box	small.configCopy	.config-path button:last-child
+box	small.copy	.config-path+.card button
+snap	about-small
+size	1440	900
+click	close	.settings-close
+value	关于页草稿	#input	#composer
+pass	E18 About by shortcut, alternate theme, tablet and narrow layouts

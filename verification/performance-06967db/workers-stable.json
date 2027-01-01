@@ -1,0 +1,182 @@
+[
+  {
+    "edition": "FreeHand",
+    "count": 1,
+    "idle": {
+      "processes": 1,
+      "working_set": 48279552,
+      "private_bytes": 38256640
+    },
+    "wall_us": 0,
+    "reads": 0,
+    "cpu_us": 0,
+    "loaded_working_set": 0,
+    "loaded_private_bytes": 0,
+    "max_overlap": 0
+  },
+  {
+    "edition": "BloodHand-before",
+    "count": 1,
+    "idle": {
+      "processes": 1,
+      "working_set": 5545984,
+      "private_bytes": 3604480
+    },
+    "wall_us": 323852,
+    "reads": 12,
+    "cpu_us": 312500,
+    "loaded_working_set": 9953280,
+    "loaded_private_bytes": 6819840,
+    "max_overlap": 1
+  },
+  {
+    "edition": "BloodHand",
+    "count": 1,
+    "idle": {
+      "processes": 1,
+      "working_set": 5554176,
+      "private_bytes": 3608576
+    },
+    "wall_us": 344441,
+    "reads": 12,
+    "cpu_us": 328125,
+    "loaded_working_set": 9965568,
+    "loaded_private_bytes": 6631424,
+    "max_overlap": 1
+  },
+  {
+    "edition": "FreeHand",
+    "count": 5,
+    "idle": {
+      "processes": 5,
+      "working_set": 243781632,
+      "private_bytes": 192258048
+    },
+    "wall_us": 0,
+    "reads": 0,
+    "cpu_us": 0,
+    "loaded_working_set": 0,
+    "loaded_private_bytes": 0,
+    "max_overlap": 0
+  },
+  {
+    "edition": "BloodHand",
+    "count": 5,
+    "idle": {
+      "processes": 5,
+      "working_set": 27729920,
+      "private_bytes": 17997824
+    },
+    "wall_us": 354373,
+    "reads": 60,
+    "cpu_us": 1703125,
+    "loaded_working_set": 49270784,
+    "loaded_private_bytes": 33021952,
+    "max_overlap": 5
+  },
+  {
+    "edition": "BloodHand-before",
+    "count": 5,
+    "idle": {
+      "processes": 5,
+      "working_set": 27738112,
+      "private_bytes": 18038784
+    },
+    "wall_us": 362241,
+    "reads": 60,
+    "cpu_us": 1546875,
+    "loaded_working_set": 49152000,
+    "loaded_private_bytes": 33026048,
+    "max_overlap": 5
+  },
+  {
+    "edition": "FreeHand",
+    "count": 10,
+    "idle": {
+      "processes": 10,
+      "working_set": 485371904,
+      "private_bytes": 382828544
+    },
+    "wall_us": 0,
+    "reads": 0,
+    "cpu_us": 0,
+    "loaded_working_set": 0,
+    "loaded_private_bytes": 0,
+    "max_overlap": 0
+  },
+  {
+    "edition": "BloodHand-before",
+    "count": 10,
+    "idle": {
+      "processes": 10,
+      "working_set": 55468032,
+      "private_bytes": 36065280
+    },
+    "wall_us": 500378,
+    "reads": 120,
+    "cpu_us": 3859375,
+    "loaded_working_set": 98058240,
+    "loaded_private_bytes": 65626112,
+    "max_overlap": 10
+  },
+  {
+    "edition": "BloodHand",
+    "count": 10,
+    "idle": {
+      "processes": 10,
+      "working_set": 55545856,
+      "private_bytes": 36073472
+    },
+    "wall_us": 475786,
+    "reads": 120,
+    "cpu_us": 3968750,
+    "loaded_working_set": 99229696,
+    "loaded_private_bytes": 66547712,
+    "max_overlap": 10
+  },
+  {
+    "edition": "FreeHand",
+    "count": 20,
+    "idle": {
+      "processes": 20,
+      "working_set": 971702272,
+      "private_bytes": 773386240
+    },
+    "wall_us": 0,
+    "reads": 0,
+    "cpu_us": 0,
+    "loaded_working_set": 0,
+    "loaded_private_bytes": 0,
+    "max_overlap": 0
+  },
+  {
+    "edition": "BloodHand",
+    "count": 20,
+    "idle": {
+      "processes": 20,
+      "working_set": 111075328,
+      "private_bytes": 72110080
+    },
+    "wall_us": 2425320,
+    "reads": 240,
+    "cpu_us": 7531250,
+    "loaded_working_set": 201281536,
+    "loaded_private_bytes": 147185664,
+    "max_overlap": 15
+  },
+  {
+    "edition": "BloodHand-before",
+    "count": 20,
+    "idle": {
+      "processes": 20,
+      "working_set": 110804992,
+      "private_bytes": 71946240
+    },
+    "wall_us": 1261171,
+    "reads": 240,
+    "cpu_us": 7640625,
+    "loaded_working_set": 198713344,
+    "loaded_private_bytes": 134414336,
+    "max_overlap": 16
+  }
+]

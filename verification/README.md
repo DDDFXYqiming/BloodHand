@@ -1,11 +1,14 @@
 # BloodHand 验收记录
 
-本轮对照 [FreeHand 0.2.2 Preview](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，核心与桌面程序的产品版本为 `0.1.0`。Windows 成品及源码入口的用法见[安装说明](../docs/README.md)。
+本轮对照 [FreeHand 0.2.2 Preview](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，当前 BloodHand 与参照版本同号，均为 `0.2.2`。历史日志、截图及压缩包记录各自生成时的版本。Windows 成品及源码入口的用法见[安装说明](../docs/README.md)。
 
 ## 最新结果
 
 | 需要查证的内容 | 记录 |
 | --- | --- |
+| 0.2.2 版本对齐 | [关于页版本](about-3650ace/version-0.2.2.png) · [成品校验](about-3650ace/version-0.2.2.json) |
+| 设置中的关于页、健康状态、帮助和桌面操作 | [专项验证与桌面截图](about-3650ace/README.md) · [控件测量](about-3650ace/geometry.tsv) |
+| 第二轮性能、官方循环回放与最终包 | [性能报告](performance-06967db.md) · [重放方法](performance-06967db/method.md) · [构建信息](performance-06967db/build.json) |
 | 0.2.2 双端用户操作、设置与四档宽度 | [最新报告](paired-3650ace.md) · [原图对照](paired-3650ace/index.html) · [成品校验](paired-3650ace/result.json) |
 | 活动、已读、查找、附件、草稿与窗口布局 | [前端回归、验收截图和复现方式](flows-3650ace.md) |
 | 消息操作、时间、标题、工具和任务栏 | [真实会话与桌面通知复验](replies-3650ace.md) |

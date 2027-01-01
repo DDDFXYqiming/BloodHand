@@ -168,6 +168,13 @@ priv fn interface_clip(text:str) -> str {
     clipped_text(text,20000,"",true)
 }
 
+@inline
+priv fn utf8_heads(bytes:[u8],at:u64) -> u64 {
+    let block=std.simd.u8x32.load(bytes,at)
+    let rest=(block & std.simd.u8x32.splat(192u8))==std.simd.u8x32.splat(128u8)
+    32u64-rest.bitmask().popcount().to_u64()
+}
+
 priv fn clipped_text(text:str,limit:u64,path:str,display:bool) -> str {
     if limit == 0 || text.len() <= limit { return text.clone() }
     let count = std.text.char_count(text)
@@ -176,15 +183,25 @@ priv fn clipped_text(text:str,limit:u64,path:str,display:bool) -> str {
     let end = text.len() - (limit - start)
     if count != text.len() {
         let bytes: [u8] = text
-        let n: u64 = 0
-        for i in 0..bytes.len {
-            if bytes[i] & 0xc0 != 0x80 {
-                if n == limit / 2 { start = i; break }
-                n += 1
+        let left=limit/2
+        start=0
+        while left>=32 && bytes.len-start>=32 {
+            left-=utf8_heads(bytes,start)
+            start+=32
+        }
+        while start<bytes.len {
+            if bytes[start] & 0xc0 != 0x80 {
+                if left==0 {break}
+                left-=1
             }
+            start+=1
         }
         end = bytes.len
         let wanted = limit - limit / 2
+        while wanted>32 && end>=32 {
+            end-=32
+            wanted-=utf8_heads(bytes,end)
+        }
         while end > 0 && wanted > 0 {
             end -= 1
             if bytes[end] & 0xc0 != 0x80 { wanted -= 1 }

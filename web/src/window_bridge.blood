@@ -104,26 +104,50 @@ priv fn window_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bo
 
 priv fn window_preferences(s:State,mut v:web.View<Msg>) {
     let status=s.window_bridge.status
-    settings_section(mut v,page_label(s,"桌面与更新","Desktop and updates"),page_label(s,"本机服务与网页共用同一份会话。","The desktop app and browser use the same conversations."))
-    if status.yes("managed") {
-        button(mut v,"choice",binding("desktop","check-update"),"","检查更新")
-        let automatic=status.yes("automatic")
-        settings_switch(mut v,"自动安装更新",automatic,"desktop",if automatic {"auto-off"} else {"auto-on"})
-        if status.yes("available") {
-            if s.window_bridge.confirm {
-                button(mut v,"choice",binding("desktop","install-update"),"","确认安装 ${status.s("latest")}")
-                button(mut v,"choice",binding("desktop","cancel-install"),"","取消")
-            } else {button(mut v,"choice",binding("desktop","confirm-install"),"","安装更新…")}
-        }
-    } else if status.raw.is_object() {small_text(mut v,"path",page_label(s,"开发目录运行中。签名更新只适用于托管安装。","Development build. Signed updates are available for managed installations."))}
     v.div {v=>
         v.class("card")
-        settings_label(mut v,page_label(s,"重启本地服务","Restart the service"),page_label(s,"运行中的任务会阻止重启。本地终端将关闭，会话和已保存的草稿将保留。","Running turns stop a restart. Terminals close; conversations and drafts are kept."))
+        settings_label(mut v,page_label(s,"重启服务","Restart the service"),page_label(s,"运行中的任务会阻止重启。终端会关闭，会话与草稿会保留。","Running turns stop a restart. Terminals close; conversations and drafts are kept."))
         restart_entry(s,"about",mut v)
     }
-    button(mut v,"choice",binding("desktop","quit"),"",page_label(s,"完全退出 BloodHand","Quit BloodHand completely"))
-    if s.window_bridge.request!=0 {small_text(mut v,"path","正在处理…")}
-    if !s.window_bridge.notice.is_empty() {small_text(mut v,"path",s.window_bridge.notice)}
+    if status.yes("managed") {
+        v.div {v=>
+            v.class("card")
+            let title=page_label(s,"自动更新","Automatic updates")
+            let automatic=status.yes("automatic")
+            settings_label(mut v,title,page_label(s,"后台下载，退出时没有运行中的任务才安装。","Download in the background and install on quit when idle."))
+            settings_switch(mut v,title,automatic,"desktop",if automatic {"auto-off"} else {"auto-on"})
+        }
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"更新","Updates"),"")
+            button(mut v,"soft",binding("desktop","check-update"),"",page_label(s,"检查更新","Check for updates"))
+            if status.yes("available") {
+                if s.window_bridge.confirm {
+                    let version=status.s("latest")
+                    button(mut v,"soft",binding("desktop","install-update"),"",page_label(s,"确认安装 $version","Install $version"))
+                    button(mut v,"soft",binding("desktop","cancel-install"),"",page_label(s,"取消","Cancel"))
+                } else {button(mut v,"soft",binding("desktop","confirm-install"),"",page_label(s,"安装更新…","Install update…"))}
+            }
+        }
+    }
+    v.div {v=>
+        v.class("card")
+        settings_label(mut v,page_label(s,"应用","Application"),page_label(s,"关闭窗口后，BloodHand 仍在托盘运行。完全退出会停止本机服务。","Closing the window hides BloodHand in the tray. Quitting also stops the local service."))
+        v.button {v=>
+            v.type_attr("button")
+            v.class("soft")
+            v.attr("title","Ctrl+Q")
+            v.attr("aria-keyshortcuts","Control+Q")
+            v.disabled(s.window_bridge.request!=0)
+            v.on_click(.Click("desktop","quit"))
+            v.text(page_label(s,"完全退出 BloodHand","Quit BloodHand completely"))
+        }
+    }
+    if s.window_bridge.request!=0 && s.window_bridge.action!="ready" {
+        small_text(mut v,"card muted",page_label(s,"正在处理…","Working…"))
+    } else if !s.window_bridge.notice.is_empty() && s.window_bridge.notice!=s.error {
+        v.div {v=>v.class("card");v.role("status");v.text(s.window_bridge.notice)}
+    }
 }
 
 priv fn switch_service_when_idle(mut s:State,mut cmds:web.Cmds<u32>) -> bool {

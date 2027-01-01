@@ -1,0 +1,38 @@
+{
+  "reference": {
+    "version": "0.2.2",
+    "commit": "3650ace04a9d71e786bea5e60e77171f7be65fb5"
+  },
+  "bloodhand": {
+    "version": "0.2.2",
+    "binary_resources": [
+      {
+        "name": "bloodhand.exe",
+        "file": "0.2.2",
+        "product": "0.2.2",
+        "sha256": "e979aa1d17e54bd23d77260741bcfc7979bda3de25184006719599da64a9fa0a"
+      },
+      {
+        "name": "bloodhand-desktop.exe",
+        "file": "0.2.2",
+        "product": "0.2.2",
+        "sha256": "bc63ea7a403a34e9d43b4a46f63e7beb6518d0a695bb1dd80bbd54c98799518b"
+      }
+    ],
+    "desktop_label": "BloodHand 0.2.2"
+  },
+  "archive": {
+    "name": "BloodHand-Windows-x64-0.2.2.zip",
+    "sha256": "8ac1e40c563c638c1f728635b6b92d463afe1a89652825e26a0017b4f66954d3",
+    "verified_files": 40
+  },
+  "about": {
+    "steps": 75,
+    "plan_sha256": "75508c84c51a95e587593dfd8109ec0307f4109c2d39a6401a9c15a9e5d38afb"
+  },
+  "tests": {
+    "focused": 80,
+    "desktop": 73,
+    "lint": 0
+  }
+}

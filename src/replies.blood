@@ -36,7 +36,13 @@ priv fn stream_error(value: J) -> Problem {
 }
 
 priv fn sse_frames(body:str) -> Vec<J> fails {Problem} {
+    let (frames,_)=scan_events(body,false)?
+    frames
+}
+
+priv fn scan_events(body:str,responses:bool) -> (Vec<J>,u64) fails {Problem} {
     let frames:Vec<J>=[]
+    let count=0u64
     let kind=""
     let buffer=""
     let cursor=0u64
@@ -63,26 +69,28 @@ priv fn sse_frames(body:str) -> Vec<J> fails {Problem} {
         if first==last {kind="";continue}
         let value=J {}
         if buffer.is_empty() {
-            if body[first..last].trim()=="[DONE]" {break}
+            if body.byte(first)!='{' && std.text.trim_view(body[first..last])=="[DONE]" {break}
             value=parse(body[first..last])
         } else {
-            if buffer.trim()=="[DONE]" {break}
+            if std.text.trim_view(buffer)=="[DONE]" {break}
             value=parse(buffer)
             buffer=""
         }
         first=0
         last=0
         if value.raw.is_object() {
-            let tag=value.s("type")
-            if tag.is_empty() && !kind.is_empty() {tag=kind.clone();value.put("type",js(tag))}
+            if !kind.is_empty() && value.string_view("type").is_empty() {value.put("type",js(kind))}
+            let tag=value.string_view("type")
             if tag=="error" || value.is_object_field("error") {fail stream_error(value)}
             if tag=="response.failed" {fail stream_error(value.get("response"))}
-            frames.push(move value)
-            if tag=="response.completed" || tag=="response.incomplete" {break}
+            count+=1
+            let final_event=tag=="response.completed" || tag=="response.incomplete"
+            if !responses || final_event || tag=="response.output_item.done" || tag=="response.reasoning_summary_text.delta" || tag=="response.reasoning_summary_part.done" {frames.push(move value)}
+            if final_event {break}
         }
         kind=""
     }
-    frames
+    (frames,count)
 }
 
 priv fn interrupted_stream() -> Problem {
@@ -133,8 +141,8 @@ priv fn assemble_responses(frames: [J]) -> J fails { Problem } {
                 let output: Vec<J> = []
                 parts.sort_by_key(|part:CompletedItem| -> i64 {part.position})
                 output.reserve(parts.len())
-                for part in parts {output.push(part.value.clone())}
-                reply.put("output", arr(output))
+                for part in move parts {output.push(part.value)}
+                reply.put("output",take_rows(move output))
             }
             return reply
         }
@@ -188,24 +196,31 @@ priv fn assemble_chat_history(frames:[J],history:[J]) -> J fails {Problem} {
             if reason.as_str_view() is .Some(code) && !code.is_empty() {finish=code.to_owned()}
         }
         let .Some(delta)=choice.get_view("delta") else {continue}
-        let d=J {raw:delta.to_owned()}
-        if !d.s("refusal").is_empty() { msg.put("refusal", d.get("refusal")) }
-        if d.raw.get_view("content") is .Some(content) {
+        let refusal=field_text(delta,"refusal")
+        if !refusal.is_empty() {msg.put("refusal",J {raw:.Str(refusal.to_owned())})}
+        if delta.get_view("content") is .Some(content) {
             if content.as_str_view() is .Some(chunk) {text.push(chunk)}
             else {text.push(content_text(J {raw:content.to_owned()}))}
         }
-        let thought=d.string_view("reasoning_content")
-        thinking.push(if thought.is_empty() {d.string_view("reasoning")} else {thought})
-        if d.has("reasoning_details") {for entry in d.get("reasoning_details").list() {merge_details(mut details,entry)}}
-        if d.has("tool_calls") {for fragment in d.get("tool_calls").list() {chat_fragment(mut calls,fragment)?}}
+        let thought=field_text(delta,"reasoning_content")
+        thinking.push(if thought.is_empty() {field_text(delta,"reasoning")} else {thought})
+        if delta.get_view("reasoning_details") is .Some(.List(entries)) {
+            for i in 0..entries.len() {merge_details(mut details,J {raw:entries.get(i).clone()})}
+        }
+        if delta.get_view("tool_calls") is .Some(.List(parts)) {
+            for i in 0..parts.len() {chat_fragment(mut calls,J {raw:parts.get(i).clone()})?}
+        }
     }
     if finish.is_empty() { fail interrupted_stream() }
     if !thinking.is_empty() { msg.put("reasoning_content", J {raw:.Str(move thinking)}) }
     if !details.is_empty() { msg.put("reasoning_details", take_rows(move details)) }
     msg.put("content", J {raw:.Str(move text)})
     if !calls.slots.is_empty() { msg.put("tool_calls",chat_output(mut calls,history)) }
-    let choice = obj([("message", msg), ("finish_reason", js(finish))])
-    obj([("model", js(model)), ("choices", arr([choice])), ("usage", usage)])
+    let choice=obj([("message",J {}),("finish_reason",js(finish))])
+    choice.put("message",move msg)
+    let reply=obj([("model",js(model)),("choices",J {}),("usage",usage)])
+    reply.put("choices",J {raw:.List(std.buf.one(choice.raw))})
+    reply
 }
 
 priv fn assemble_claude(frames: [J]) -> J fails { Problem } {
@@ -222,9 +237,9 @@ priv fn assemble_claude(frames: [J]) -> J fails { Problem } {
             set_part(mut blocks, index, frame.get("content_block"))?
         } else if kind == "content_block_delta" {
             if index >= blocks.len() { fail interrupted_stream() }
-            let d = frame.get("delta")
+            let .Some(d)=frame.raw.get_view("delta") else {continue}
             for key in ["text", "thinking", "signature", "partial_json"] {
-                add_string(mut blocks[index],key,d.s(key))
+                if d.get_view(key) is .Some(entry) && entry.as_str_view() is .Some(chunk) {add_string(mut blocks[index],key,chunk.to_owned())}
             }
         } else if kind == "content_block_stop" {
             if index >= blocks.len() { fail interrupted_stream() }
@@ -355,8 +370,8 @@ priv fn visible_summaries(frames: [J]) -> Vec<str> {
     let saved:Vec<str>=[]
     let summary=""
     for frame in frames {
-        if frame.s("type")=="response.reasoning_summary_text.delta" { summary.push(frame.s("delta")) }
-        if frame.s("type")=="response.reasoning_summary_part.done" && !summary.is_empty() {
+        if frame.string_view("type")=="response.reasoning_summary_text.delta" { summary.push(frame.string_view("delta")) }
+        if frame.string_view("type")=="response.reasoning_summary_part.done" && !summary.is_empty() {
             saved.push(prefix_chars(summary,20000))
             summary=""
         }
@@ -374,8 +389,8 @@ priv fn read_response_history(cfg:J,body:str,stream:bool,history:[J]) -> Answer 
     let summaries:Vec<str>=[]
     let count:u64=0
     if stream {
-        let frames = sse_frames(body)?
-        count=frames.len()
+        let (frames,received)=scan_events(body,provider!=CHAT && provider!=CLAUDE)?
+        count=received
         if provider == CHAT { raw = assemble_chat_history(frames,history)? }
         else if provider == CLAUDE { raw = assemble_claude(frames)? }
         else {

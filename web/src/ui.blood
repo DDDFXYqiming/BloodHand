@@ -186,7 +186,8 @@ priv fn composer(s: State, mut v: web.View<Msg>) {
         v.class(if s.window_bridge.dragging && s.modal.is_empty() {"dock drag-files"} else {"dock"})
         if !s.chosen.is_empty() && !s.reading.follow {button(mut v,"chip latest",binding("log-bottom",""),"down",page_label(s,"回到最新","Back to latest"))}
         if !s.shell_job.is_empty() || starting_shell(s) { button(mut v,"chip",binding("shell-stop",""),"terminal",page_label(s,"本机命令运行中 · 停止命令","Stop local command")) }
-        if s.composer.trim().starts_with("!") { small_text(mut v,"muted",if s.composer.trim().starts_with("!!") { page_label(s,"仅本机执行，输出不共享","Run locally without sharing output") } else { page_label(s,"在本机执行，输出将共享给模型","Run locally and share output with the model") }) }
+        let composer=composer_state(s.composer)
+        if composer.command { small_text(mut v,"muted",if composer.local { page_label(s,"仅本机执行，输出不共享","Run locally without sharing output") } else { page_label(s,"在本机执行，输出将共享给模型","Run locally and share output with the model") }) }
         if !s.candidates.is_empty() && handui.mention(s.composer)==s.mention_token {
             v.div { v =>
                 v.class("mentions")
@@ -237,7 +238,7 @@ priv fn composer(s: State, mut v: web.View<Msg>) {
             }
             if !s.attachments.is_empty() {photo_strip(s,mut v)}
             v.div {v=>
-                v.class(if s.composer.starts_with("!") {"input-wrap shell-input"} else {"input-wrap"})
+                v.class(if composer.shell {"input-wrap shell-input"} else {"input-wrap"})
                 let suggested=can_suggest(s) && !s.hint.text.is_empty()
                 v.textarea { v =>
                     v.key("message-input")
@@ -245,7 +246,7 @@ priv fn composer(s: State, mut v: web.View<Msg>) {
                     v.on_focus(.Writing(true))
                     v.on_blur(.Writing(false))
                     if suggested {v.attr("aria-describedby","next-question-text")}
-                    v.attr("rows",if s.composer.contains("\n") || s.composer.len()>160 {"5"} else {"1"})
+                    v.attr("rows",if composer.large {"5"} else {"1"})
                     v.attr("aria-label", page_label(s,"消息","Message to the model"))
                     v.attr("placeholder",page_label(s,"问个问题，或描述你想完成的任务","Ask anything, or describe a task"))
                     v.value_prop(s.composer)
@@ -272,7 +273,7 @@ priv fn composer(s: State, mut v: web.View<Msg>) {
                 small_text(mut v, "space", "")
                 model_control(s,mut v)
                 let pending=s.attaching!=0 || !s.failed_files.is_empty()
-                let empty= !pending && s.composer.trim().is_empty() && s.attachments.is_empty() && s.files.is_empty()
+                let empty= !pending && composer.blank && s.attachments.is_empty() && s.files.is_empty()
                 let stop=s.busy && empty
                 v.button { v =>
                     v.class(if stop { "send stop" } else if empty {"send empty"} else { "send" })

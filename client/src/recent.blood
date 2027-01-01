@@ -1,0 +1,104 @@
+namespace handui
+
+priv struct RecentRows {
+    priv indices:Vec<u64>=[]
+    priv total:u64=0
+}
+
+priv fn include_recent(mut page:RecentRows,index:u64,selected:bool,limit:u64) {
+    if page.total<limit {page.indices.push(index)}
+    else if selected {page.indices[limit-1]=index}
+    page.total+=1
+}
+
+priv fn append_recent(mut result:Vec<Entry>,rows:[std.json.Value],page:RecentRows,key:str) {
+    for pos in page.indices {result.push(session_row(rows[pos]))}
+    if page.total>page.indices.len() {
+        result.push(Entry {browse:true,key:key.clone(),title:"查看所有对话  (${page.total})"})
+    }
+}
+
+pub fn recent_navigation(data:std.json.Value,chosen:str,cwd:str) -> (Vec<Entry>,Vec<u64>) {
+    let rows=json_rows(data,"sessions") ?? []
+    let groups=json_rows(data,"projects") ?? []
+    let limit=recent_limit(data,"sessions")
+    let loose_limit=recent_limit(data,"conversations")
+    let index:Map<str,u64>=Map.new()
+    let other=RecentRows {}
+    let pins:Vec<u64>=[]
+    let loose_selected=false
+    for i in 0..rows.len {
+        let row=rows[i]
+        let interactive=yes(row,"interactive")
+        if !interactive && row.get_view("interactive") is .Some(flag) && !flag.is_null() {continue}
+        let id=string(row,"id")
+        let chosen_row=id==chosen
+        if !groups.is_empty() {let _=index.put(id,i)}
+        if yes(row,"archived") {continue}
+        if interactive && row.get_view("project") is .Some(project) && project.as_str_view() is .Some(path) && !path.is_empty() {continue}
+        if chosen_row {loose_selected=true}
+        if yes(row,"pinned") {pins.push(i)}
+        include_recent(mut other,i,chosen_row,loose_limit)
+    }
+    let projects:Vec<Entry>=[]
+    let pages:Map<str,RecentRows>=Map.new()
+    let selected=cwd.clone()
+    projects.reserve(groups.len)
+    for group in groups {
+        let path=string(group,"path")
+        let name=string(group,"name")
+        let suffix=if yes(group,"missing") {" · 不可用"} else {""}
+        let page=RecentRows {}
+        for id in (json_rows(group,"ids") ?? []) {
+            let .Some(key)=id.as_str_view() else {continue}
+            let .Some(pos)=index.get_cloned_str(key) else {continue}
+            let here=key==chosen
+            if here {selected=path.clone()}
+            if yes(rows[pos],"pinned") && !yes(rows[pos],"archived") {pins.push(pos)}
+            include_recent(mut page,pos,here,limit)
+        }
+        let _=pages.put(path.clone(),move page)
+        projects.push(Entry {project:true,key:path,title:"$name$suffix"})
+    }
+    if loose_selected {selected="@"}
+    let shown:Vec<Entry>=[]
+    recent_entries(mut shown,projects,selected,recent_limit(data,"projects"),"projects")
+    let result:Vec<Entry>=[]
+    for row in move shown {
+        let key=row.key.clone()
+        let more=row.browse
+        result.push(move row)
+        if !more && pages.get_view_str(key) is .Some(page) {append_recent(mut result,rows,page,key)}
+    }
+    if other.total>0 {
+        if !projects.is_empty() {result.push(Entry {project:true,key:"@",title:"其他对话"})}
+        append_recent(mut result,rows,other,"@")
+    }
+    pins.sort()
+    (result,pins)
+}
+
+pub fn pinned_row(row:std.json.Value) -> Entry {session_row(row)}
+
+test "recent list picks the same limited entries as the full sidebar and keeps offscreen pins in source order" {
+    let all=std.buf.new<std.json.Value>()
+    let ids:Vec<str>=[]
+    for i in 0..130u64 {
+        let id="row-$i"
+        all.push(object([("id",text(id)),("interactive",.Bool(true)),("project",text("/p")),("title",text("Entry $i")),("pinned",.Bool(i==24 || i==124 || i==129))]))
+        if i!=129 {ids.push(id)}
+    }
+    let groups=std.buf.one(object([("path",text("/p")),("name",text("Project")),("ids",strings(ids))]))
+    let data=object([("projects",.List(groups)),("sessions",.List(all))])
+    let everything=sidebar(data,"")
+    for chosen in ["row-0","row-7","row-8","row-128","row-129",""] {
+        let (shown,pins)=recent_navigation(data,chosen,"/p")
+        let expected:Vec<Entry>=[]
+        recent_entries(mut expected,everything[1..],chosen,8,"/p")
+        assert shown.len()==expected.len()+1 && shown[0].key=="/p"
+        for i in 0..expected.len() {
+            assert shown[i+1].key==expected[i].key && shown[i+1].title==expected[i].title && shown[i+1].pinned==expected[i].pinned
+        }
+        assert pins==[24u64,124u64]
+    }
+}

@@ -444,6 +444,7 @@ priv fn click(mut s: State, name: str, arg: str, mut cmds: web.Cmds<u32>) {
 
 pub fn on(mut s: State, move msg: Msg, event: web.Event, mut cmds: web.Cmds<u32>) -> bool {
     if event.kind==web.EVENT_KEYDOWN && page_shortcut(web.KeyEvent.parse(event.value)) {cmds.stop_propagation()}
+    let redraw=true
     match msg {
         .OpenMenuKey(action,arg)=>{
             let key=web.KeyEvent.parse(event.value)
@@ -581,12 +582,15 @@ pub fn on(mut s: State, move msg: Msg, event: web.Event, mut cmds: web.Cmds<u32>
                 return true
             }
             if key == "composer" {
+                let before=composer_state(s.composer)
+                let refresh=s.continue_list || !s.menu.is_empty() || !s.candidates.is_empty() || !s.hint.text.is_empty()
                 clear_recall(mut s.sent)
                 s.composer=if s.continue_list {list_input(s.composer,event.value)} else {event.value.clone()}
                 s.continue_list=false
                 s.menu = ""
                 draft_changed(mut s,mut cmds,false)
                 find_candidates(mut s,mut cmds)
+                redraw=refresh || s.mention_id!=0 || before!=composer_state(s.composer)
             }
             if key == "input" {
                 s.input = event.value.clone()
@@ -650,5 +654,5 @@ pub fn on(mut s: State, move msg: Msg, event: web.Event, mut cmds: web.Cmds<u32>
     }
     if s.hint.status=="pending" && !can_suggest(s) { request_hint(mut s,mut cmds,true) }
     if s.hint.status=="waiting" && can_suggest(s) { cmds.timeout(7,250) }
-    true
+    redraw
 }

@@ -205,3 +205,66 @@ test "ordered request comparison and optional recorded FreeHand calls through th
         }
     }
 }
+
+priv fn replay_request_log(app:App,profile:str) -> u64 needs {Local} fails {Problem} {
+    let ids=session_ids(join(profile,"sessions"))
+    if ids.len()!=1 {fail problem("Expected one request log")}
+    let source=join(profile,"trace/${ids[0]}")
+    let original=trace_blobs(source)?
+    let records:Vec<J>=[]
+    let keys:Vec<str>=[]
+    let t=start_trace(app,random_id(16)?)?
+    for line in required(join(source,"requests.jsonl"))?.lines() {
+        let row=parse(line)
+        if row.s("kind")!="request" {continue}
+        trace_apply(mut keys,row)?
+        let body=trace_body(row,original,keys)?
+        trace_request(mut t,body,row.s("key"),row.n("turn"))?
+        records.push(row.omit(["ts"]))
+    }
+    let generated=trace_blobs(t.dir)?
+    keys.clear()
+    let count=0u64
+    for line in required(join(t.dir,"requests.jsonl"))?.lines() {
+        if count>=records.len() {fail problem("Extra request record")}
+        let saved=parse(line)
+        let expected=records[count]
+        same_item(expected,saved.omit(["ts"]),"request log[$count]")?
+        trace_apply(mut keys,saved)?
+        if trace_body(saved,generated,keys)?!=trace_body(expected,original,keys)? {fail problem("Request bytes changed")}
+        count+=1
+    }
+    if count==0 || count!=records.len() {fail problem("Missing request record")}
+    count
+}
+
+test "replay the three FreeHand rotations through the production loop with unchanged tools and stop positions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=env("BLOODHAND_ROTATION_INPUT")
+        let report=env("BLOODHAND_ROTATION_REPORT")
+        assert root.is_empty()==report.is_empty()
+        if root.is_empty() {return}
+        let temp=std.r#test.TempDir.with_prefix("bh-rotation-replay")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let results:Vec<J>=[]
+        for round in 1..=3u64 {
+            for name in ["fix-git","log-summary-date-ranges","constraints-scheduling","sqlite-db-truncate"] {
+                let profile=join(root,"$round/$name/FreeHand/profile")
+                let item=compare_capture(app,profile) catch { e=>{
+                    std.sys.Stdio.eprintln("Round $round $name ${e.message}")
+                    fail problem("Round $round $name ${e.message}")
+                } }
+                for edition in ["BloodHand-before","BloodHand"] {
+                    let count=replay_request_log(app,join(root,"$round/$name/$edition/profile"))?
+                    item.put("$edition-verified-requests",jn(count))
+                }
+                item.put("repetition",jn(round))
+                item.put("task",js(name))
+                results.push(move item)
+            }
+        }
+        let document=obj([("source",js("FreeHand 0.2.2")),("tasks",take_rows(move results))])
+        write(report,document.pretty())?
+    }
+}

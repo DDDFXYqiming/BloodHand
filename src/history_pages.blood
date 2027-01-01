@@ -7,10 +7,10 @@ priv struct HistoryIndex {
     priv scanned:u64=0
 }
 
-priv fn history_checkpoint(raw:str,saved:J) -> HistoryIndex {
+priv fn history_checkpoint(raw:str,move saved:J) -> HistoryIndex {
     let size=saved.n("consumed")
     if size==0 || size>raw.len() || raw.byte(size-1)!='\n' || fingerprint(raw[0..size])!=saved.s("hash") {return HistoryIndex {}}
-    let turns=saved.get("turns").list()
+    let turns=into_rows(saved.take_field("turns"))
     let lines=saved.n("lines")
     let cursor=0u64
     for turn in turns {
@@ -42,7 +42,7 @@ priv fn extend_history(mut index:HistoryIndex,raw:str) {
 
 priv fn history_index(raw:str,cache:str) -> HistoryIndex needs {std.sys.Fs} {
     let prior=if cache.is_empty() {J {}} else {load(cache)}
-    let idx=history_checkpoint(raw,prior)
+    let idx=history_checkpoint(raw,move prior)
     extend_history(mut idx,raw)
     if idx.scanned>0 && raw.ends_with("\n") && !cache.is_empty() {
         let saved=obj([("hash",js(fingerprint(raw))),("lines",jn(idx.lines)),("consumed",jn(idx.consumed)),("turns",arr(idx.turns))])

@@ -69,12 +69,15 @@ priv fn recent_entries(mut result: Vec<Entry>, entries: [Entry], chosen: str, li
 }
 
 pub fn navigation(data: std.json.Value, filter: str, chosen: str, cwd: str, b: Browse) -> Vec<Entry> {
+    if b.group.is_empty() && filter.is_empty() {
+        let (items,_)=recent_navigation(data,chosen,cwd)
+        return items
+    }
     let page=prop(data,"sidebar")
     if filter.is_empty() && !b.group.is_empty() && string(page,"path")==b.group && string(page,"q")==b.query { return listed(page) }
     let all=sidebar(data,filter)
     if !filter.is_empty() { return all }
     let projects:Vec<Entry>=[]
-    let selected=cwd.clone()
     let path="@"
     let grouped:Map<str,Vec<Entry>>=Map.new()
     let batch:Vec<Entry>=[]
@@ -84,35 +87,19 @@ pub fn navigation(data: std.json.Value, filter: str, chosen: str, cwd: str, b: B
             path=row.key.clone()
             if path!="@" { projects.push(move row) }
         } else {
-            if row.key==chosen { selected=path.clone() }
             batch.push(move row)
         }
     }
     if !batch.is_empty() { let _=grouped.put(path.clone(),move batch) }
     let result:Vec<Entry>=[]
-    if !b.group.is_empty() {
-        let query=std.text.lower(b.query.trim())
-        let list=if b.group=="projects" { move projects } else { grouped.get(b.group) ?? [] }
-        for row in move list {
-            if !query.is_empty() && !std.text.lower(row.title).contains(query) && !(row.project && std.text.lower(row.key).contains(query)) { continue }
-            if result.len()>=b.limit { result.push(Entry {browse:true,key:"more",title:"加载更多"}); break }
-            let item=move row
-            if item.project { item.browse=true }
-            result.push(move item)
-        }
-        return result
-    }
-    let shown:Vec<Entry>=[]
-    recent_entries(mut shown,projects,selected,recent_limit(data,"projects"),"projects")
-    let limit=recent_limit(data,"sessions")
-    for row in shown {
-        result.push(row.clone())
-        if row.browse { continue }
-        if grouped.get_view_str(row.key) is .Some(items) {recent_entries(mut result,items.view_of(),chosen,limit,row.key)}
-    }
-    if grouped.get_view_str("@") is .Some(other) {
-        if !projects.is_empty() { result.push(Entry {project:true,key:"@",title:"其他对话"}) }
-        recent_entries(mut result,other.view_of(),chosen,recent_limit(data,"conversations"),"@")
+    let query=std.text.lower(b.query.trim())
+    let list=if b.group=="projects" { move projects } else { grouped.get(b.group) ?? [] }
+    for row in move list {
+        if !query.is_empty() && !std.text.lower(row.title).contains(query) && !(row.project && std.text.lower(row.key).contains(query)) { continue }
+        if result.len()>=b.limit { result.push(Entry {browse:true,key:"more",title:"加载更多"}); break }
+        let item=move row
+        if item.project { item.browse=true }
+        result.push(move item)
     }
     result
 }

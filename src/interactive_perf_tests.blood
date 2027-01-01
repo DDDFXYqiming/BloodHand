@@ -1,0 +1,131 @@
+namespace bloodhand
+
+pub fn bench_event_reply(mut b:std.perf.Bencher) -> u64 {
+    let raw=parse_benchmark_batch().replace("\"response\":{}","\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"已完成\"}]}]}")
+    let cfg=obj([("provider",js(RESPONSES))])
+    let n=0u64
+    while b.step() {
+        let .Ok(answer)=try read_response(cfg,raw,true) else {return 0}
+        n+=(answer.stream_events+answer.text.len()).black_box()
+    }
+    n
+}
+
+pub fn bench_history_window(mut b:std.perf.Bencher) -> u64 {
+    let line=r#"{"kind":"user","text":"项目状态 / 0123456789","ts":12345,"turn":1}"#
+    let rows=("$line\n").repeat(1000)
+    let idx=HistoryIndex {}
+    extend_history(mut idx,rows)
+    let cache=obj([("hash",js(fingerprint(rows))),("lines",jn(idx.lines)),("consumed",jn(idx.consumed)),("turns",take_rows(move idx.turns))]).json()
+    let n=0u64
+    while b.step() {
+        let restored=history_checkpoint(rows,parse(cache))
+        n+=restored.turns.len().black_box()
+    }
+    n
+}
+
+pub fn bench_long_dialog(mut b:std.perf.Bencher) -> u64 {
+    let prompts=sample_dialog(200000)
+    for i in 0..384u64 {
+        let id="cmd$i"
+        prompts.push(tool_item(RESPONSES,obj([("name",js("bash")),("call_id",js(id)),("arguments",js(r#"{"command":"pwd"}"#))])))
+        prompts.push(tool_result(RESPONSES,id,"E:/Demo 项目 $i\n[exit 0, 0.13s]"))
+    }
+    let raw=frame_json(J {},prompts,false,false)
+    let n=0u64
+    while b.step() {
+        let .Ok((items,extra))=try transcript_data(raw) else {return 0}
+        n+=frame_json(extra,items,false,false).len().black_box()
+    }
+    n
+}
+
+test "trace reuses only exact complete items and supports edits, shrink, growth and changed headers" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reuse-wire")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let (_,t)=trace_fixture(app)?
+        let large="内".repeat(180000)
+        let inputs:Vec<str>=["1","10","10,2","10,3","10,3,{}","",r#"{"text":"新🙂"}"#,"1,\"$large\"","1,\"$large\",true","1,2","2,1"]
+        for i in 0..inputs.len() {
+            let raw="{\"turn\":$i,\"input\":[${inputs[i]}],\"tools\":[]}"
+            trace_request(mut t,raw,"input",i+2)?
+            assert t.prefix.text.len()<=TRACE_PREFIX_BYTES
+            let records=read(join(t.dir,"requests.jsonl")).lines()
+            let record=parse(records[records.len()-1])
+            assert trace_body(record,trace_blobs(t.dir)?,t.last)?==raw
+            assert record.s("sha")==fingerprint(raw)
+        }
+        assert (try trace_request(mut t,"{\"input\":[2,1x]}","input",20)).is_err()
+    }
+}
+
+test "simd clipping retains exact scalar boundaries at either end" {
+    let text="012汉字\n🇯🇵café𐐷x".repeat(55)
+    let positions:Vec<u64>=[]
+    for i in 0..text.len() {if text.byte(i)&192!=128 {positions.push(i)}}
+    for limit in 1..positions.len() {
+        let first=positions[limit/2]
+        let last=positions[positions.len()-(limit-limit/2)]
+        let expected="${text[..first]}\n…[${positions.len()-limit} chars truncated; full output: log]…\n${text[last..]}"
+        assert truncate_middle(text,limit,"log")==expected
+    }
+}
+
+test "a retained response stream keeps summaries, the terminal payload and all original frame counts" {
+    let raw=r#"data: {"type":"response.output_text.delta","delta":"hello"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"Update"}
+
+data: {"type":"response.reasoning_summary_part.done"}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}}
+
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12}}}
+
+data: {"type":"error"}
+"#
+    let frames=sse_frames(raw)?
+    let (used,n)=scan_events(raw,true)?
+    assert n==frames.len() && n==5 && used.len()==4
+    assert assemble_responses(used)?==assemble_responses(frames)?
+    assert visible_summaries(used)==visible_summaries(frames)
+    let answer=read_response(obj([("provider",js(RESPONSES))]),raw,true)?
+    assert answer.stream_events==5 && answer.text=="hello" && answer.summaries==["Update"]
+    assert (try scan_events("data: {\"type\":\"ignore\",\"error\":{}}\n\n",true)).is_err()
+}
+
+priv fn chain_benchmark(mut b:std.perf.Bencher,cached:bool,append_only:bool) -> u64 {
+    let chunk="字符串-0123456789".repeat(25)
+    let raw=""
+    for i in 0..768u64 {raw.push("{\"n\":$i,\"text\":\"$chunk\"},")}
+    let bodies:Vec<str>=[]
+    if append_only {
+        for i in 0..16u64 {
+            raw.push("{\"step\":$i}")
+            bodies.push("$raw]")
+            raw.push(",")
+        }
+    } else {bodies=["${raw}1]","${raw}2]"]}
+    let t=Trace {}
+    let n=0u64
+    let pos=0u64
+    while b.step() {
+        let body=bodies[pos]
+        let pending=""
+        let .Ok(change)=try trace_items(mut t,body,0,mut pending) else {return 0}
+        if !cached {change.prefix_bytes=0}
+        remember_trace(mut t,body,0,move change)
+        n+=t.last.len().black_box()
+        pos=(pos+1)%bodies.len()
+    }
+    n
+}
+
+pub fn bench_trace_scan(mut b:std.perf.Bencher) -> u64 {chain_benchmark(mut b,false,false)}
+pub fn bench_trace_prefix(mut b:std.perf.Bencher) -> u64 {chain_benchmark(mut b,true,false)}
+pub fn bench_trace_append_scan(mut b:std.perf.Bencher) -> u64 {chain_benchmark(mut b,false,true)}
+pub fn bench_trace_append_prefix(mut b:std.perf.Bencher) -> u64 {chain_benchmark(mut b,true,true)}

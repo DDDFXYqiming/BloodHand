@@ -67,6 +67,8 @@ Blood UI 在 Windows 上等到首个非空绘制帧才显示窗口，原生绘�
 
 ## 上游核对与重放
 
+BloodHand 使用 [版本锁](../upstream.lock.json) 中 `reference.version` 的原值。核对并采用新的 FreeHand 版本时，同步更新锁文件顶层 `version`、`src/main.blood` 中的 `VERSION` 和工作区五份 `package.blood`。`blood test` 与 `bloodhand upstream check` 会检查这些值。Windows 核心与桌面宿主的文件版本来自各自的包清单。相同版本内的修复用 Git 提交和构建校验值区分。
+
 在 `bench/` 运行 `blood run trials.main -- coverage <BloodHand 根目录> <输出 JSON 路径>` 可以重新生成[测试索引](../verification/coverage-022.json)。`FH_SOURCE` 指向已核对的 FreeHand 检出目录下的 `src`。工具读取[显式对应关系](../verification/test-links.json)，测试改名或删除会导致检查失败。先用 `bloodhand.cmd upstream check --source <FreeHand 检出目录>` 核对源码。索引里的关联仅说明各自测试涉及同一行为，不能换算为断言覆盖率。
 
 本批最初未关联的 1,929 个定义保存在[审查清单](../verification/review-map.json)。在 `bench/` 用同一份 `FH_SOURCE` 运行 `blood run trials.main -- review <BloodHand 根目录> <输出 Markdown 路径>` 生成[逐项记录](../verification/review-3650ace.md)，核对上游定义、断言位置和本地文件。每次新增对应关系后都要重新运行两个检查。

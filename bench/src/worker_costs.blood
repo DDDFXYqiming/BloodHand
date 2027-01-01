@@ -1,0 +1,102 @@
+namespace trials
+
+@derive(std.Json)
+priv struct Workers {
+    priv edition:str
+    priv count:u64
+    priv idle:Memory
+    priv wall_us:u64=0
+    priv reads:u64=0
+    priv cpu_us:u64=0
+    priv loaded_working_set:u64=0
+    priv loaded_private_bytes:u64=0
+    priv max_overlap:u64=0
+    priv synchronized:bool=false
+    priv start_spread_us:u64=0
+}
+
+priv struct WorkerSample {
+    priv start:u64
+    priv end:u64
+    priv reads:u64
+    priv cpu_us:u64
+    priv mem:Memory
+    priv content:str
+}
+
+priv fn read_group(cmd:std.sys.Command,count:u64,synchronized:bool) -> Vec<WorkerSample> needs {std.sys.Clock,std.sys.Process,ProcessMemory,std.tasks.Tasks} fails {Fault} {
+    if synchronized && std.tasks.Tasks.width()<count {fail bad("Set BLOOD_THREADS to at least $count for simultaneous controller reads")}
+    let ready=std.sync.Latch.new(if synchronized {count} else {0u64})
+    let indexes:Vec<u64>=[]
+    for i in 0..count {indexes.push(i)}
+    let result=std.tasks.par_map_dynamic(indexes.view_of(),1,|_| try worker_sample(cmd,ready))
+    let rows:Vec<WorkerSample>=[]
+    for row in move result {rows.push((move row)?)}
+    rows
+}
+
+priv fn worker_sample(cmd:std.sys.Command,ready:std.sync.Latch) -> WorkerSample needs {std.sys.Clock,std.sys.Process,ProcessMemory} fails {Fault} {
+    let options=std.sys.SpawnOptions.piped()
+    options.detached=std.os.target() is .Windows
+    let child=std.sys.spawn_io(cmd,options) catch {e=>fail bad(e.kind.message())}
+    defer child.abort()
+    let id=child.pid()
+    let wire=r#"{"op":"open","id":"20261112-184211-100001"}"#
+    let (_,raw)=measure_controller(mut child,wire)?
+    if (parse(raw).get("messages") ?? .Null).len()!=1200 {fail bad("Controller returned partial history")}
+    ready.count_down()
+    if !ready.wait_timeout(std.time.seconds(30)) {fail bad("Controller warmup did not finish in time")}
+    let cpu=process_cpu(id)?
+    let start=std.sys.Clock.now()
+    let reads=12u64
+    for i in 0..reads {
+        let (_,next)=measure_controller(mut child,wire)?
+        if raw!=next {fail bad("Controller history changed during the load test")}
+    }
+    let end=std.sys.Clock.now()
+    WorkerSample {start,end,reads,cpu_us:process_cpu(id)?-cpu,mem:memory([id])?,content:digest(raw)}
+}
+
+priv fn worker_costs(path:str,dest:str,synchronized:bool) needs {Host,ProcessMemory,std.tasks.Tasks} fails {Fault} {
+    let box=launch_trial(path)?
+    fixture_history(box)?
+    let results:Vec<Workers>=[]
+    let hash=""
+    let reverse=false
+    for n in [1u64,5u64,10u64,20u64] {
+        for edition in [Edition.Reference,if reverse {.Candidate} else {.Previous},if reverse {.Previous} else {.Candidate}] {
+            let cmd=edition_command(edition,box.home,box.work,["--json","-p","-"])?
+            let item=Workers {edition:edition_name(edition),count:n,idle:idle_group(cmd,[],n)?}
+            if edition!=.Reference {
+                let request=edition_command(edition,box.home,box.work,["control"])?
+                let samples=read_group(request,n,synchronized)?
+                item.synchronized=synchronized
+                let latest_start=0u64
+                let first=std.u64.MAX
+                let last=0u64
+                for s in samples {
+                    if hash.is_empty() {hash=s.content.clone()}
+                    if hash!=s.content {fail bad("Unequal worker responses")}
+                    item.reads+=s.reads
+                    item.cpu_us+=s.cpu_us
+                    item.loaded_working_set+=s.mem.working_set
+                    item.loaded_private_bytes+=s.mem.private_bytes
+                    first=std.num.min<u64>(first,s.start)
+                    latest_start=std.num.max<u64>(latest_start,s.start)
+                    last=std.num.max<u64>(last,s.end)
+                    let overlap=0u64
+                    for other in samples {if other.start<=s.start && s.start<other.end {overlap+=1}}
+                    item.max_overlap=std.num.max<u64>(item.max_overlap,overlap)
+                }
+                item.start_spread_us=(latest_start-first)/1000
+                item.wall_us=(last-first)/1000
+                if synchronized && item.max_overlap!=n {fail bad("Expected $n overlapping readers, saw ${item.max_overlap}")}
+            }
+            print_line("${item.edition}: $n processes, ${item.reads} checks, ${item.max_overlap} concurrent")
+            results.push(move item)
+            let data=std.json.encode(results)
+            write(dest,std.json.format_pretty(data) ?? data)?
+        }
+        reverse=!reverse
+    }
+}

@@ -9,6 +9,7 @@ priv struct Trace {
     priv n: u64 = 0
     priv known: Set<str> = Set.new()
     priv last: Vec<str> = []
+    priv prefix:TracePrefix=TracePrefix {}
 }
 
 priv fn trace_path(app: App, id: str) -> str { join(app.home, "trace/$id") }
@@ -25,12 +26,14 @@ priv fn start_trace(app: App, id: str) -> Trace needs { std.sys.Fs } fails { Pro
     if !simple_name(id) { fail problem("Invalid trace session.") }
     let dir = safe_folder(safe_folder(app.home, "trace")?, id)?
     let trace = Trace { dir: dir.clone() }
-    for line in read(join(dir, "blobs.jsonl")).lines() {
+    let blobs=read(join(dir,"blobs.jsonl"))
+    for line in std.text.lines_views(blobs) {
         if line.starts_with("{\"h\":\"") && line.len() > 70 && line.ends_with("}") {
             let _ = trace.known.insert(line[6..70].clone())
         }
     }
-    for line in read(join(dir, "requests.jsonl")).lines() {
+    let requests=read(join(dir,"requests.jsonl"))
+    for line in std.text.lines_views(requests) {
         let rec = parse(line)
         if rec.s("kind") == "request" {
             trace_apply(mut trace.last, rec)?
@@ -77,31 +80,75 @@ priv fn trace_request(mut t: Trace, body: str, key: str, turn: u64) needs { std.
     trace_wire(mut t,body,key,turn,body,[])?
 }
 
+priv const TRACE_PREFIX_BYTES:u64=524288
+
+priv struct TracePrefix {
+    priv text:str=""
+    priv count:u64=0
+}
+
+priv struct TraceDelta {
+    priv keep:u64=0
+    priv add:Vec<str>=[]
+    priv stop:u64=0
+    priv prefix_bytes:u64=0
+    priv prefix_count:u64=0
+}
+
+priv fn trace_items(mut t:Trace,body:str,start:u64,mut pending:str) -> TraceDelta fails {Problem} {
+    let data:[u8]=body
+    let at=start
+    let change=TraceDelta {}
+    let n=t.prefix.text.len()
+    if n>0 && at+n<data.len && (data[at+n]==',' || data[at+n]==']') && body[at..].starts_with(t.prefix.text) {
+        change.keep=t.prefix.count
+        change.prefix_bytes=n
+        change.prefix_count=change.keep
+        at+=n
+        if data[at]==',' {at+=1}
+    }
+    while at<data.len && data[at]!=']' {
+        let pos=at
+        std.json.skip_value(data,mut at) catch {_=>fail problem("Invalid request item.")}
+        let hash=trace_blob(mut t,body[pos..at],mut pending)
+        if change.add.is_empty() && change.keep<t.last.len() && t.last[change.keep]==hash {change.keep+=1}
+        else {change.add.push(move hash)}
+        if at==data.len || data[at]!=',' {break}
+        if at-start<=TRACE_PREFIX_BYTES {
+            change.prefix_bytes=at-start
+            change.prefix_count=change.keep+change.add.len()
+        }
+        at+=1
+    }
+    if at>=data.len || data[at]!=']' {fail problem("Unclosed request item array.")}
+    change.stop=at
+    change
+}
+
+priv fn remember_trace(mut t:Trace,body:str,start:u64,move change:TraceDelta) {
+    t.last.truncate(change.keep)
+    t.last.reserve(change.add.len())
+    for hash in move change.add {t.last.push(move hash)}
+    let n=change.prefix_bytes
+    if n==0 {t.prefix=TracePrefix {};return}
+    let old=t.prefix.text.len()
+    if old>n || !body[start..].starts_with(t.prefix.text) {t.prefix.text=body[start..start+n].clone()}
+    else if n>old {t.prefix.text.push(body[start+old..start+n])}
+    t.prefix.count=change.prefix_count
+}
+
 priv fn trace_wire(mut t:Trace,body:str,key:str,turn:u64,wire:str,points:[u64]) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
     if t.dir.is_empty() { return }
-    let data: [u8] = body
-    let at = trace_slot(body, key)?
-    if data[at] != '[' { fail problem("Request has no $key array.") }
-    let start = at
-    at += 1
-    let hashes: Vec<str> = []
-    hashes.reserve(t.last.len())
-    let pending = ""
-    while at < data.len && data[at] != ']' {
-        let pos = at
-        std.json.skip_value(data, mut at) catch { _ => fail problem("Invalid request item.") }
-        hashes.push(trace_blob(mut t, body[pos..at], mut pending))
-        if at == data.len || data[at] != ',' { break }
-        at += 1
-    }
-    if at >= data.len || data[at] != ']' { fail problem("Unclosed request item array.") }
+    let start=trace_slot(body,key)?
+    if body.byte(start)!='[' {fail problem("Request has no $key array.")}
+    let pending=""
+    let change=trace_items(mut t,body,start+1,mut pending)?
+    let at=change.stop
     let frame = "${body[0..start]}\"<items>\"${body[at + 1..body.len()]}"
     let id = trace_blob(mut t, frame, mut pending)
-    let keep: u64 = 0
-    while keep < t.last.len() && keep < hashes.len() && hashes[keep] == t.last[keep] { keep += 1 }
     let record = obj([("n", jn(t.n + 1)), ("kind", js("request")), ("turn", jn(turn)), ("frame", js(id)),
-        ("key", js(key)), ("offset", jn(start)), ("keep", jn(keep)), ("add", strings(hashes[keep..hashes.len()])),
-        ("items", jn(hashes.len())), ("sha", js(fingerprint(wire))), ("bytes", jn(wire.len()))])
+        ("key", js(key)), ("offset", jn(start)), ("keep", jn(change.keep)), ("add", strings(change.add)),
+        ("items", jn(change.keep+change.add.len())), ("sha", js(fingerprint(wire))), ("bytes", jn(wire.len()))])
     if points.len>0 {
         let marked:Vec<J>=[]
         for index in points {marked.push(jn(index))}
@@ -109,7 +156,7 @@ priv fn trace_wire(mut t:Trace,body:str,key:str,turn:u64,wire:str,points:[u64]) 
     }
     trace_record(t, record, pending)?
     t.n += 1
-    t.last = hashes
+    remember_trace(mut t,body,start+1,move change)
 }
 
 priv fn trace_response(mut t: Trace, result: Result<Answer, Problem>, start: u64) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {

@@ -1,0 +1,92 @@
+namespace trials
+
+@target(os:"windows")
+priv extern service DesktopCounters {
+    fn snapshot(flags:u32,pid:u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn first(handle:u64,@ptr mut row:[u32]) -> i32 = "Process32FirstW";
+    fn next(handle:u64,@ptr mut row:[u32]) -> i32 = "Process32NextW";
+}
+
+@derive(Copy,std.Json)
+priv struct DesktopCost {
+    priv peak_working_set:u64=0
+    priv peak_private:u64=0
+    priv max_processes:u64=0
+    priv ready_us:u64=0
+    priv samples:u64=0
+    priv webview_ready:bool=false
+    priv drop_ready:bool=false
+}
+
+priv fn sample_desktop(root:u32,service:u32) -> Memory needs {DesktopCounters,ProcessMemory,std.sys.Process} fails {Fault} {
+    let handle=DesktopCounters.snapshot(2,0)
+    if handle==std.u64.MAX {fail bad("Cannot take a process snapshot")}
+    defer {let _=ProcessMemory.close(handle)}
+    let entries:Vec<(u32,u32)>=[]
+    let row:[u32;142]=[0u32;142]
+    row[0]=568
+    let ok=DesktopCounters.first(handle,mut row)
+    while ok!=0 {
+        entries.push((row[2],row[8]))
+        ok=DesktopCounters.next(handle,mut row)
+    }
+    let ids:Set<u32>=Set.new()
+    let _=ids.insert(root)
+    if service!=0 {let _=ids.insert(service)}
+    let changed=true
+    while changed {
+        changed=false
+        for (pid,parent) in entries {
+            if ids.contains(parent) && ids.insert(pid) {changed=true}
+        }
+    }
+    let total=Memory {processes:0}
+    for (pid,_) in entries {
+        if !ids.contains(pid) {continue}
+        let .Ok(current)=try memory([pid]) else {continue}
+        total.processes+=1
+        total.working_set+=current.working_set
+        total.private_bytes+=current.private_bytes
+    }
+    total
+}
+
+priv fn desktop_cost(root:str,dest:str) needs {Host,DesktopCounters,ProcessMemory} fails {Fault} {
+    if !(std.os.target() is .Windows) {fail bad("Requires Windows x64")}
+    let box=surface_fixture(root)?
+    browser_records(box)?
+    let cmd=process(false,box.home,box.work,["desktop","--probe"])?
+    let start=std.sys.Clock.now()
+    let options=std.sys.SpawnOptions.piped()
+    options.own_group=false
+    let child=std.sys.spawn_io(cmd,options) catch {e=>fail bad(e.kind.message())}
+    let cost=DesktopCost {}
+    let service=0u32
+    let stdout=std.bytes.Bytes.new()
+    while std.sys.Clock.now()-start<90000000000 {
+        if (child.try_wait() ?? .None).is_some() {break}
+        if service==0 {service=num(parse(read(join(box.home,"web.json"))),"pid").to_u32()}
+        let mem=sample_desktop(child.pid(),service) catch {e=>{child.abort();fail e.clone()}}
+        cost.peak_working_set=std.num.max<u64>(cost.peak_working_set,mem.working_set)
+        cost.peak_private=std.num.max<u64>(cost.peak_private,mem.private_bytes)
+        cost.max_processes=std.num.max<u64>(cost.max_processes,mem.processes)
+        cost.samples+=1
+        let n=child.read_stdout_within(mut stdout,100000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            e=>{child.abort();fail bad(e.kind.message())}
+        }
+        if n==0 {break}
+        if cost.ready_us==0 && (stdout.to_str_range(0,stdout.len()) ?? "").contains("window ready") {cost.ready_us=(std.sys.Clock.now()-start)/1000}
+    }
+    let result=child.close() catch {e=>fail bad(e.kind.message())}
+    let log=stdout.into_str_lossy()
+    log.push(result.stdout)
+    let stop=process(false,box.home,box.work,["web","--stop"])?
+    let _=std.sys.Process.run_status(stop) catch {e=>fail bad(e.kind.message())}
+    cost.webview_ready=log.contains("WebView2 BloodHand window ready")
+    cost.drop_ready=log.contains("Native file drop registered")
+    if !(result.status is .Code(0)) || !cost.webview_ready || !cost.drop_ready || cost.max_processes<4 || cost.ready_us==0 || service==0 {fail bad("Incomplete desktop probe: ${result.stderr}")}
+    let json=std.json.encode(cost)
+    print_line(json)
+    write(dest,std.json.format_pretty(json) ?? json)?
+}

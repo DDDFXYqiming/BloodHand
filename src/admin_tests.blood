@@ -28,6 +28,20 @@ test "workbench administration protects standalone files shared by the trash" {
     }
 }
 
+test "about health reports the local start of the service across repeated reads" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-health")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.started=1700000090.5
+        let instant=std.time.Timestamp {ns:1700000090500000000}
+        let wall=std.time.format_civil(std.time.local(instant) ?? std.time.utc(instant),"%F %H:%M:%S")
+        let result=api(app,obj([("op",js("health"))]))?
+        assert result.num("started")==app.started && result.s("started_local")==wall
+        assert local_health(app).s("started_local")==wall && wall.len()==19
+    }
+}
+
 test "workbench administration can only reset an invalid file after confirmation and backs it up" {
     provide { std.sys.Host,std.tasks.PoolTasks } {
         let tmp=std.r#test.TempDir.with_prefix("bh-settings")?

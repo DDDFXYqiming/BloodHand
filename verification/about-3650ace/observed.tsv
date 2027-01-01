@@ -1,0 +1,14 @@
+config.docs	link	配置参考文档
+config.open	button	打开文件
+config.copy	button	复制路径
+about.slogan	text	放手让模型去做！
+locations.title	text	文件位置
+service.title	text	本机服务
+service.state	text	正常 · 空闲
+service.config	text	配置
+help.title	text	帮助
+service.status	text	状态
+service.valid	text	有效
+diagnostics	button	复制诊断信息
+draft.save	button	立即保存草稿
+draft.export	button	导出当前草稿

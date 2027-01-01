@@ -19,6 +19,10 @@ pub fn main() -> u8 {
                 provide {std.sys.TlsRoots.Live,std.sys.Dns.Live,http.DnsLookup} {paired_browser(args[1],args[2])?}
                 return 0
             }
+            if args.len()==2 && args[0]=="browser-load" {
+                provide {std.sys.TlsRoots.Live,std.sys.Dns.Live,http.DnsLookup} {paired_run(args[1],ComparisonPage {profile_load:true})?}
+                return 0
+            }
             if args.len()==2 && args[0]=="browser" {
                 provide {std.sys.TlsRoots.Live,std.sys.Dns.Live,http.DnsLookup} {browser_trial(args[1])?}
                 return 0
@@ -31,6 +35,18 @@ pub fn main() -> u8 {
                 let run=join(dir,"rotation-${std.time.wall_ns()}")
                 print_line("Public task run $run")
                 rotation(src,run,args[1])?
+                return 0
+            }
+            if args.len()==2 && args[0]=="desktop-cost" {
+                provide {ProcessMemory,DesktopCounters} {
+                    desktop_cost(join(dir,"desktop-${std.time.wall_ns()}"),args[1])?
+                }
+                return 0
+            }
+            if args.len()==2 && (args[0]=="workers" || args[0]=="workers-ready") {
+                provide {ProcessMemory,std.tasks.PoolTasks} {
+                    worker_costs(join(dir,"workers-${std.time.wall_ns()}"),args[1],args[0]=="workers-ready")?
+                }
                 return 0
             }
             if args.len()==3 && args[0]=="local-cost" {

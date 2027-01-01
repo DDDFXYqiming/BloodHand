@@ -20,71 +20,110 @@ priv fn health_copy(data:Value) -> str {
 priv fn location_card(s:State,mut v:web.View<Msg>,home:str,file:str,title:str) {
     let sep=if home.contains("\\") {"\\"} else {"/"}
     let path=if home.ends_with(sep) {"$home$file"} else {"$home$sep$file"}
+    let config=file=="config.json"
     v.div {v=>
-        v.class("card local-path")
-        settings_label(mut v,title,path)
-        if file=="config.json" {button(mut v,"soft",binding("open-settings",""),"",page_label(s,"打开文件","Open file"))}
+        v.class(if config {"card local-path config-path"} else {"card local-path"})
+        v.div {v=>
+            v.class("what")
+            v.strong {v=>v.text(title)}
+            small_text(mut v,"mono",path)
+            if config {
+                v.a("https://github.com/DDDFXYqiming/BloodHand/blob/main/docs/config.md") {v=>
+                    v.attr("target","_blank")
+                    v.attr("rel","noopener noreferrer")
+                    v.text(page_label(s,"配置参考文档","Configuration reference"))
+                }
+            }
+        }
+        if config {button(mut v,"soft",binding("open-settings",""),"",page_label(s,"打开文件","Open file"))}
         button(mut v,"soft",binding("copy",path),"",page_label(s,"复制路径","Copy path"))
     }
 }
 
-priv fn service_row(mut v:web.View<Msg>,name:str,value:str) {
+priv fn service_start(s:State,wall:str) -> str {
+    let parts=wall.split(" ")
+    if parts.len()!=2 {return ""}
+    let date=parts[0].split("-")
+    if date.len()!=3 {return ""}
+    let m=std.num.parse_u64(date[1]) ?? 0
+    let d=std.num.parse_u64(date[2]) ?? 0
+    let lang=locale_code(s)
+    let stamp=if lang=="zh-CN" {"${date[0]}/$m/$d ${parts[1]}"} else {wall.clone()}
+    page_label(s,r#"启动于 $1"#,r#"Started $1"#).replace(r#"$1"#,stamp)
+}
+
+priv fn service_row(mut v:web.View<Msg>,name:str,value:str,note:str) {
     v.div {v=>
         v.class("card")
-        settings_label(mut v,name,"")
-        small_text(mut v,"muted",value)
+        settings_label(mut v,name,note)
+        small_text(mut v,"value",value)
+    }
+}
+
+priv fn service_cards(s:State,mut v:web.View<Msg>,data:Value) {
+    settings_section(mut v,page_label(s,"本机服务","Local service"),"")
+    v.div {v=>
+        v.class("settings-cards service-health")
+        let status=if data.yes("busy") {page_label(s,"工作中","Working")} else {page_label(s,"正常 · 空闲","Healthy · idle")}
+        service_row(mut v,page_label(s,"状态","Status"),status,service_start(s,data.s("started_local")))
+        service_row(mut v,page_label(s,"进程","Process"),"PID ${data.n("pid")}","")
+        service_row(mut v,"Git",if data.yes("git") {page_label(s,"可用","Available")} else {page_label(s,"未找到","Not found")},"")
+        let n=data.n("terminals")
+        let detail=page_label(s,r#"界面数据 $1 · $2 个终端"#,if n==1 {r#"$1 of interface data · $2 terminal"#} else {r#"$1 of interface data · $2 terminals"#})
+        let free=if data.get("disk_free").raw.is_null() {"—"} else {page_label(s,r#"剩余 $1"#,r#"$1 free"#).replace(r#"$1"#,file_bytes(data.n("disk_free")))}
+        service_row(mut v,page_label(s,"存储","Storage"),free,detail.replace(r#"$1"#,file_bytes(data.n("ui_bytes"))).replace(r#"$2"#,"$n"))
+        let valid=data.yes("config_ok")
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"配置","Configuration"),if valid {""} else {data.s("config_error")})
+            small_text(mut v,"value",if !data.has("config_ok") {"—"} else if valid {page_label(s,"有效","Valid")} else {page_label(s,"无效","Invalid")})
+            if data.has("config_ok") && !valid {button(mut v,"soft warn",binding("form-repair-config",""),"",page_label(s,"备份并重置…","Back up and reset…"))}
+        }
     }
 }
 
 priv fn about_settings(s:State,mut v:web.View<Msg>) {
-    let data=s.prefs.page
-    let home=data.s("home")
-    if !home.is_empty() {
-        settings_section(mut v,page_label(s,"文件位置","File locations"),"")
-        v.div {v=>
-            v.class("settings-cards")
-            location_card(s,mut v,home,"config.json",page_label(s,"设置","Settings"))
-            location_card(s,mut v,home,"sessions",page_label(s,"会话","Conversations"))
-        }
-        small_text(mut v,"section-note",page_label(s,"终端里是同样的会话。bloodhand -c 继续最近的一个，bloodhand --resume 选择一个。","The same conversations in a terminal. bloodhand -c continues the last one, bloodhand --resume lets you choose."))
-    }
-    settings_section(mut v,page_label(s,"本机服务","Local service"),"")
+    let data=Value {raw:s.form.data.clone()}
     v.div {v=>
-        v.class("settings-cards")
-        let status=if data.yes("busy") {page_label(s,"运行中","Working")} else {page_label(s,"正常 · 空闲","Healthy · idle")}
-        service_row(mut v,page_label(s,"状态","Status"),status)
-        service_row(mut v,page_label(s,"进程","Process"),"PID ${data.n("pid")}")
-        service_row(mut v,"Git",if data.yes("git") {page_label(s,"可用","Available")} else {page_label(s,"不可用","Not available")})
-        if !data.get("disk_free").raw.is_null() {
-            let free=data.n("disk_free")
-            let units=(free/1048576)*100/1024
-            let fraction=units%100
-            let label=if fraction<10 {"0$fraction"} else {"$fraction"}
-            service_row(mut v,page_label(s,"存储","Storage"),page_label(s,"剩余 ${units/100}.$label GiB","${units/100}.$label GiB available"))
-        }
-        service_row(mut v,page_label(s,"终端","Terminals"),"${data.n("terminals")}")
-        service_row(mut v,page_label(s,"界面数据","Interface storage"),"${data.n("ui_bytes")/1024} KB")
-        if data.has("config_ok") && !data.yes("config_ok") {
+        v.class("about-product")
+        mark(mut v)
+        settings_label(mut v,"BloodHand ${first(data.s("version"),s.state.s("version"))}",page_label(s,"放手让模型去做！","Give the model a bloodhand!"))
+    }
+    let ready=!preferences_pending(s,mut v) && !s.form.waiting
+    if ready {
+        let home=data.s("home")
+        if !home.is_empty() {
+            settings_section(mut v,page_label(s,"文件位置","Where things are"),"")
             v.div {v=>
-                v.class("card")
-                settings_label(mut v,page_label(s,"配置错误","Configuration error"),data.s("config_error"))
-                button(mut v,"soft warn",binding("form-repair-config",""),"",page_label(s,"备份并重置配置","Back up and reset settings"))
+                v.class("settings-cards file-locations")
+                location_card(s,mut v,home,"config.json",page_label(s,"设置","Settings"))
+                location_card(s,mut v,home,"sessions",page_label(s,"会话","Conversations"))
+            }
+            v.p {v=>
+                v.class("section-note")
+                v.text(page_label(s,"终端里是同样的会话：bloodhand -c 继续最近的一个，bloodhand --resume 选择一个。","The terminal has the same conversations: bloodhand -c continues the latest one here, bloodhand --resume picks one."))
             }
         }
+        service_cards(s,mut v,data)
+        if !s.form.notice.is_empty() {small_text(mut v,"section-note",s.form.notice)}
     }
-    settings_section(mut v,page_label(s,"故障排除","Troubleshooting"),"")
+    if !ready && !s.window_bridge.enabled {return}
+    settings_section(mut v,page_label(s,"帮助","Help"),"")
     v.div {v=>
-        v.class("settings-cards")
-        v.div {v=>
-            v.class("card")
-            settings_label(mut v,page_label(s,"诊断信息","Diagnostics"),page_label(s,"用于报告问题的服务状态，不含文件和密钥。","The service's state for a bug report, without your files or keys"))
-            button(mut v,"soft",binding("copy",health_copy(data)),"",page_label(s,"复制诊断信息","Copy diagnostics"))
+        v.class("settings-cards about-help")
+        if ready {
+            v.div {v=>
+                v.class("card")
+                settings_label(mut v,page_label(s,"诊断信息","Diagnostics"),page_label(s,"用于反馈问题的服务状态，不含文件与密钥","The service's state for a bug report, without your files or keys"))
+                button(mut v,"soft",binding("copy",health_copy(data)),"",page_label(s,"复制诊断信息","Copy diagnostics"))
+            }
+            v.div {v=>
+                v.class("card")
+                settings_label(mut v,page_label(s,"输入框","The message box"),page_label(s,"输入的内容会随时保存","What you are writing is saved as you type"))
+                button(mut v,"soft",binding("flush-drafts",""),"",page_label(s,"立即保存草稿","Flush drafts"))
+                button(mut v,"soft export-draft",binding("export-draft",""),"",page_label(s,"导出当前草稿","Export current draft"))
+            }
         }
-        v.div {v=>
-            v.class("card")
-            settings_label(mut v,page_label(s,"消息输入框","The message box"),page_label(s,"输入时自动保存草稿。","What you are writing is saved as you type"))
-            button(mut v,"soft",binding("flush-drafts",""),"",page_label(s,"保存草稿","Flush drafts"))
-            button(mut v,"soft export-draft",binding("export-draft",""),"",page_label(s,"导出当前草稿","Export current draft"))
-        }
+        if s.window_bridge.enabled {window_preferences(s,mut v)}
     }
 }

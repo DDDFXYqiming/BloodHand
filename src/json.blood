@@ -52,7 +52,11 @@ pub fn J.has(j: J, name: str) -> bool { j.raw.get_view(name).is_some() }
 pub fn J.size(j: J) -> u64 { j.raw.len() }
 
 pub fn J.string_view(j:J,name:str) -> view str from {j} {
-    if j.raw.get_view(name) is .Some(v) {
+    field_text(j.raw,name)
+}
+
+priv fn field_text(data:std.json.Value,name:str) -> view str from {data} {
+    if data.get_view(name) is .Some(v) {
         if v.as_str_view() is .Some(text) {return text}
     }
     ""

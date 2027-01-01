@@ -1,6 +1,6 @@
 {
   "project": "BloodHand",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "reference": {
     "repository": "https://github.com/microsoft/FreeHand",
     "branch": "main",

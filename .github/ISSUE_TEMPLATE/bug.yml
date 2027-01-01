@@ -8,7 +8,7 @@ body:
     id: environment
     attributes:
       label: 系统、版本和使用入口
-      placeholder: Windows 11 · BloodHand 0.1.0 · 桌面端
+      placeholder: Windows 11 · BloodHand 0.2.2 · 桌面端
     validations:
       required: true
   - type: textarea

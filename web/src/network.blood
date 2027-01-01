@@ -441,16 +441,47 @@ priv fn previous_messages(mut s:State,mut cmds:web.Cmds<u32>) {
     s.earlier_request=send(mut s,mut cmds,"open",data)
 }
 
-priv fn accept_earlier(mut s:State,data:Value,mut cmds:web.Cmds<u32>) {
+priv fn pull_messages(mut data:Value) -> Vec<Value> {
+    let raw=std.mem.replace(mut data.raw,.Null)
+    let rows:Vec<Value>=[]
+    let .Object {keys,values}=raw else {return rows}
+    let i=keys.len()
+    while i>0 {
+        i-=1
+        if keys.get(i)!="messages" {continue}
+        let slot=values.slice_mut(i,i+1)
+        let field=std.mem.replace(mut slot[0],.Null)
+        if field.is_object() {rows=Value {raw:field}.entries();break}
+        let .List(items)=field else {break}
+        let list:Vec<std.json.Value>=Vec {items}
+        rows.reserve(list.len())
+        for item in move list {rows.push(Value {raw:move item})}
+        break
+    }
+    data.raw=.Object {keys,values}
+    rows
+}
+
+priv fn receive_rows(mut s:State,move rows:Vec<Value>,mut cmds:web.Cmds<u32>) -> Vec<Value> {
+    let target=0u64
+    for i in 0..rows.len() {
+        let kind=rows[i].s("kind")
+        if kind=="reasoning" || kind=="thought" {continue}
+        if kind=="assistant" && rows[i].raw.get_view("text") is .Some(text) && text.as_str_view() is .Some(body) && body.contains("![") {
+            request_media(mut s,mut cmds,body,rows[i].n("turn"))
+        }
+        if target!=i {rows[target]=std.mem.replace(mut rows[i],Value {})}
+        target+=1
+    }
+    rows.truncate(target)
+    rows
+}
+
+priv fn accept_earlier(mut s:State,move data:Value,mut cmds:web.Cmds<u32>) {
     s.earlier_request=0
     s.reading.searching=0
     if data.get("info").s("id")!=s.chosen || data.n("first")>=s.first_turn {return}
-    let all:Vec<Value>=[]
-    for row in move data.children("messages") {
-        if row.s("kind")=="reasoning" || row.s("kind")=="thought" {continue}
-        if row.s("kind")=="assistant" {request_media(mut s,mut cmds,row.s("text"),row.n("turn"))}
-        all.push(move row)
-    }
+    let all=receive_rows(mut s,pull_messages(mut data),mut cmds)
     let added=all.len()
     all.reserve(s.records.len())
     for row in move std.mem.replace(mut s.records,[]) {all.push(move row)}
@@ -469,6 +500,10 @@ priv fn accept_earlier(mut s:State,data:Value,mut cmds:web.Cmds<u32>) {
 }
 
 priv fn accept_session(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
+    load_session(mut s,data.clone(),mut cmds)
+}
+
+priv fn load_session(mut s:State,move data:Value,mut cmds:web.Cmds<u32>) {
     let meta = data.get("info")
     let changed = s.chosen != meta.s("id")
     if changed { save_draft(mut s); forget_work(mut s,mut cmds) }
@@ -480,7 +515,8 @@ priv fn accept_session(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
     s.cwd = meta.s("cwd")
     s.standalone = meta.get("project").raw.is_null()
     read_branches(mut s,mut cmds,false)
-    s.active = data.clone()
+    let incoming=pull_messages(mut data)
+    s.active=data.clone()
     discard_earlier(mut s)
     s.first_turn=data.n("first")
     s.older=data.s("older")
@@ -490,15 +526,7 @@ priv fn accept_session(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
         restore_hint(mut s,data.s("suggestion_turn"))
         if s.hint.watching() { cmds.timeout(7,250) }
     }
-    s.records.clear()
-    let incoming=data.children("messages")
-    s.records.reserve(incoming.len())
-    for item in move incoming {
-        let kind=item.s("kind")
-        if kind=="reasoning" || kind=="thought" {continue}
-        if kind=="assistant" {request_media(mut s,mut cmds,item.s("text"),item.n("turn"))}
-        s.records.push(move item)
-    }
+    s.records=receive_rows(mut s,move incoming,mut cmds)
     s.busy = data.yes("busy")
     s.phase=if data.yes("resuming") {"retrying"} else {"thinking"}
     retry_notice(mut s,if data.yes("busy") {data.get("retry")} else {Value {}},mut cmds)
@@ -756,6 +784,10 @@ priv fn submitted(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
 }
 
 priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
+    receive_payload(mut s,id,data.clone(),mut cmds)
+}
+
+priv fn receive_payload(mut s:State,id:u32,move data:Value,mut cmds:web.Cmds<u32>) {
     if task_stop_returned(mut s,id) {refresh(mut s,mut cmds);return}
     if download_reply(mut s,id,data,mut cmds) {return}
     if quick_reply(mut s,id,data,mut cmds) {return}
@@ -785,7 +817,7 @@ priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
     if navigated(mut s,id,data,mut cmds) {return}
     if id!=s.last_submit && finish_delivery(mut s,id,true,mut cmds) {return}
     if id!=0 && id==s.saving_star {s.saving_star=0;return}
-    if id!=0 && id==s.earlier_request {accept_earlier(mut s,data,mut cmds);return}
+    if id!=0 && id==s.earlier_request {accept_earlier(mut s,move data,mut cmds);return}
     if data.has("taken") {
         let token=data.s("token")
         if data.s("id")!=s.chosen || !token.is_empty() && s.returned.contains(token) {return}
@@ -893,10 +925,10 @@ priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
             other_finished(mut s,rows,mut cmds)
             s.sessions=move rows
         } else if s.input.trim().is_empty() {s.input_flow.quick.deferred=data.clone()}
-        s.state = data.clone()
+        s.state=move data
         activity_loaded(mut s)
-        if s.development.port!=data.n("service_port") && data.n("service_port")!=0 {
-            s.development.port=data.n("service_port")
+        if s.development.port!=s.state.n("service_port") && s.state.n("service_port")!=0 {
+            s.development.port=s.state.n("service_port")
             s.development.saved=Value {}
             cmds.storage_get(47,"bloodhand.previewURLs")
         }
@@ -909,7 +941,7 @@ priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
             let keep=s.input_flow.keep_picker && s.menu=="model"
             s.input_flow.keep_picker=false
             s.input_flow.previous_route=Value {}
-            if s.chosen.is_empty() && data.get("settings").s("active_connection")==wanted {
+            if s.chosen.is_empty() && s.state.get("settings").s("active_connection")==wanted {
                 s.connection=wanted
                 let effort=s.effort.clone()
                 choose_model(mut s,mut cmds,model,effort)
@@ -920,8 +952,8 @@ priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
                 }
                 s.info="默认连接已切换，新对话将使用 $model"
             } else {
-                s.connection=data.get("settings").s("active_connection")
-                s.model=data.get("config").s("model")
+                s.connection=s.state.get("settings").s("active_connection")
+                s.model=s.state.get("config").s("model")
                 s.input_flow.model_error="默认连接已更改，请重新选择模型。"
             }
         }
@@ -931,7 +963,7 @@ priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
     else if id == s.last_poll { process_events(mut s, data, mut cmds) }
     else if id == s.last_open {
         s.last_open=0
-        accept_session(mut s, data, mut cmds)
+        load_session(mut s,move data,mut cmds)
         activity_request(mut s,mut cmds,if id==s.reopen { "open" } else { "complete" },"")
     }
     else if id == s.last_work {
@@ -992,7 +1024,7 @@ priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
             s.info="更改将在当前轮结束后应用"
             return
         }
-        if !data.get("info").s("id").is_empty() { accept_session(mut s, data, mut cmds) }
+        if !data.get("info").s("id").is_empty() { load_session(mut s,move data,mut cmds) }
         refresh(mut s, mut cmds)
     } else if id!=0 && id==s.input_flow.stop_id {
         s.input_flow.stop_id=0
@@ -1002,7 +1034,7 @@ priv fn accept(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) {
         s.last_action=0
         if !data.get("info").s("id").is_empty() {
             let forked=data.get("info").s("id")!=s.chosen
-            accept_session(mut s,data,mut cmds)
+            load_session(mut s,move data,mut cmds)
             if forked {
                 s.info=page_label(s,"已创建分支，原会话不变","Branched. The original conversation is unchanged.")
                 cmds.focus_sel("#composer")
@@ -1246,7 +1278,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<u32>) -> bool 
                 if id == s.last_review { s.last_review = 0 }
                 if id == s.last_work { s.last_work = 0; s.work = data.clone();document_loaded(mut s,data) }
                 delivery_failed(mut s,id,mut cmds)
-            } else { accept(mut s, id, data, mut cmds) }
+            } else { receive_payload(mut s,id,move data,mut cmds) }
         }
         .FetchErr(id, _) => {
             if picker_warmed(mut s,id,Value {},mut cmds) {return true}

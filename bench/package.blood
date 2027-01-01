@@ -1,6 +1,6 @@
 Package {
     name: "trials"
-    version: "0.1.0"
+    version: "0.2.2"
     src: "src"
     entry: "trials.main"
     deps: [
@@ -9,7 +9,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
     ]
     ffi: Ffi {
-        symbols: ["OpenProcess", "CloseHandle", "K32GetProcessMemoryInfo", "GetProcessTimes", "GetStdHandle", "close"]
+        symbols: ["CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess", "CloseHandle", "K32GetProcessMemoryInfo", "GetProcessTimes", "GetStdHandle", "close"]
         windows: Link { libs: ["kernel32"] }
     }
 }

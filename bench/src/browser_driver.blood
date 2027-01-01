@@ -158,8 +158,10 @@ priv fn browser_session(root:str,box:Sandbox,url:str,plan:ComparisonPage) needs 
     page.session=field(tab,"sessionId")
     let _=browser_request(mut page,mut link,"Runtime.enable","{}")?
     browser_size(mut page,mut link,1440,900)?
+    if plan.profile_load {let _=browser_request(mut page,mut link,"Performance.enable","{}")?}
+    let start=std.sys.Clock.now()
     let _=browser_request(mut page,mut link,"Page.navigate","{\"url\":${std.json.encode(url)}}")?
-    let result=if plan.file.is_empty() {try browser_scenarios(mut page,mut link,box)} else {try paired_steps(mut page,mut link,box)}
+    let result=if plan.profile_load {try browser_pressure(mut page,mut link,start)} else if plan.file.is_empty() {try browser_scenarios(mut page,mut link,box)} else {try paired_steps(mut page,mut link,box)}
     if result.is_err() {browser_snapshot(mut page,mut link,"failed") ?? ()}
     page.session=""
     let closing=try browser_request(mut page,mut link,"Browser.close","{}")

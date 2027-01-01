@@ -413,7 +413,11 @@ priv fn answer_loop(app: App, mut s: Session) -> str needs { Local, TurnSource }
         observe_progress(mut reminder,ticks(),answer.text)
         let response_start=s.items.len()
         if answer.incomplete {s.notes.push("[harness] the model response was cut off: ${legacy_wire(answer.details.json())}")}
-        for item in answer.items { s.items.push(item.clone()) }
+        if answer.transformations.size()==0 {
+            for item in move std.mem.take(mut answer.items) {s.items.push(move item)}
+        } else {
+            for item in answer.items {s.items.push(item.clone())}
+        }
         if !answer.text.is_empty() {
             journal(s.dir, s.out.turn, "assistant", obj([("text", js(answer.text))]))?
         }
