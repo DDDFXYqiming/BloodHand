@@ -106,7 +106,7 @@ test "footer command start idle and post turn JSON stay separate from the transc
         footer_finish(mut c,mut runner,mut io)
         let initial=parse(c.footer)
         assert initial.size()==12 && initial.s("session")==leaf(c.dir) && initial.s("cwd")==c.app.cwd
-        assert initial.s("effort")=="high" && initial.s("model")==c.config.s("model") && initial.n("context_window")==400000
+        assert initial.s("effort")==c.config.s("reasoning_effort") && initial.s("model")==c.config.s("model") && initial.n("context_window")==400000
         assert initial.s("provider")==RESPONSES && initial.n("last_context_tokens")==0 && initial.s("status")=="idle"
         let earlier=runner.wake-1
         let _=footer_step(mut c,mut runner,mut io,earlier)
