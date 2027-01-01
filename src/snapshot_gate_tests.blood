@@ -66,6 +66,17 @@ test "snapshot gate clears stale index locks only after acquiring the shared loc
     }
 }
 
+priv fn slow_checkpoint(store:Store,label:str) -> str needs {Local} fails {Problem} {
+    let blob=snapshot_git(store,["rev-parse",":a"])?.trim()
+    let _=snapshot_git(store,["update-index","--cacheinfo","100644",blob.clone(),"a"])?
+    let slow=store.clone()
+    slow.env.push("GIT_CONFIG_COUNT=1")
+    slow.env.push("GIT_CONFIG_KEY_0=filter.slow-checkpoint.clean")
+    slow.env.push("GIT_CONFIG_VALUE_0=sleep 3; cat")
+    slow.timeout_ns=250000000
+    snapshot_begin(slow,label,"")?
+}
+
 test "snapshot gate recovers after one real git timeout and disables only that session after two in a row" {
     provide {std.sys.Host,std.tasks.PoolTasks} {
         let tmp=std.r#test.TempDir.with_prefix("bh-timeout")?
@@ -74,11 +85,10 @@ test "snapshot gate recovers after one real git timeout and disables only that s
         let path=join(store.cwd,"a")
         write(path,"v1")?
         let _=snapshot_begin(store,"initial","")?
-        let slow=store.clone()
-        slow.timeout_ns=1000000
+        append(join(store.repo,"info/attributes"),"a filter=slow-checkpoint\n")?
         write(path,"v2")?
         let health=join(store.dir,".state/snapshot-health.json")
-        let .Err(first)=try snapshot_begin(slow,"slow","") else {assert false;return}
+        let .Err(first)=try slow_checkpoint(store,"slow") else {assert false;return}
         if first.code!="snapshot_timeout" {std.sys.Stdio.eprintln(first.message)}
         assert first.code=="snapshot_timeout" && first.message.contains("until the next checkpoint succeeds")
         assert !file(join(store.repo,"index.lock")) && load(health).n("timeouts")==1
@@ -90,7 +100,7 @@ test "snapshot gate recovers after one real git timeout and disables only that s
         let _=undo_files(store,J {})?
         assert read(path)=="v3"
         for n in [1u64,2] {
-            let .Err(timed)=try snapshot_begin(slow,"again","") else {assert false;return}
+            let .Err(timed)=try slow_checkpoint(store,"again") else {assert false;return}
             assert timed.code=="snapshot_timeout" && load(health).n("timeouts")==n
         }
         let .Err(stopped)=try snapshot_begin(store,"disabled","") else {assert false;return}
