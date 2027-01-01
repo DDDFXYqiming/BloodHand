@@ -67,7 +67,10 @@ priv fn read_guarded_request(fd:std.os.Fd,host:str,token:str) -> Request needs {
     let req = Request { verb: "", path: "", query: J {}, headers: J {}, body: "" }
     let size: u64 = 0
     loop {
-        if ticks() - started > 10000 || !ready(mut poll, if input.len() == 0 { 200 } else { 2000 })? { fail problem("Incomplete request") }
+        if ticks() - started > 10000 || !ready(mut poll, if input.len() == 0 { 200 } else { 2000 })? {
+            if input.len()==0 {fail invalid("idle_connection","No HTTP request received.")}
+            fail problem("Incomplete request")
+        }
         let count = std.sys.Net.recv_upto(fd, mut input, 65536) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => continue
             e => fail network(e)
@@ -266,7 +269,7 @@ priv fn web_client(app: App, data: J) -> J needs { Local } fails { Problem } {
 
 priv fn guarded_web_request(web:WebService,fd:std.os.Fd) -> Option<Request> needs {Local} {
     let req=read_guarded_request(fd,web.host,web.token) catch {e=>{
-        if e.code!="forbidden" && e.message!="Closed request" {json_response(fd,"400 Bad Request",obj([("error",js(e.message))])) ?? ()}
+        if e.code!="idle_connection" && e.code!="forbidden" && e.message!="Closed request" {json_response(fd,"400 Bad Request",obj([("error",js(e.message))])) ?? ()}
         return .None
     }}
     .Some(req)

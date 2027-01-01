@@ -140,3 +140,25 @@ test "release 022 pending sign-ins are service specific and reusable with no sec
         assert (try web_signin(mut web,app,poll)).is_err()
     }
 }
+
+test "web access idle preconnect sends no unsolicited response and partial requests still fail" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-preconnect")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let client=std.sys.Net.connect(std.sys.SocketAddr.localhost(web.port),.Some(std.os.Timespec {sec:3,nsec:0}))?
+        defer std.sys.Net.close_quiet(move client)
+        let incoming=editor_accept(listener)?
+        serve_request(mut web,mut app,incoming)
+        std.sys.Net.close_quiet(move incoming)
+        let bytes=std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(client,mut bytes,128)?==0
+        let partial=web_packet(listener,mut web,mut app,"GET / HTTP/1.1\r\n","")?
+        assert partial.status==400 && parse(partial.body).s("error")=="Incomplete request"
+        let head=local_headers("GET",web.host,"mark.svg",obj([]),0)?
+        assert web_packet(listener,mut web,mut app,head,"")?.status==200
+    }
+}
