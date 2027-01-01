@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 私密报告安全漏洞
+    url: https://github.com/DDDFXYqiming/BloodHand/security/advisories/new
+    about: 请勿在公开 Issue 中披露漏洞细节或账号信息。
+  - name: 使用与配置文档
+    url: https://github.com/DDDFXYqiming/BloodHand/tree/main/docs
+    about: 查看安装、模型配置、工具、会话和故障排查说明。

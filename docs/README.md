@@ -1,5 +1,7 @@
 # BloodHand 使用与开发
 
+[中文](../README.md) · [English](i18n/README.en.md) · [Español](i18n/README.es.md) · [Français](i18n/README.fr.md) · [日本語](i18n/README.ja.md) · [한국어](i18n/README.ko.md)
+
 BloodHand 是独立的智能体运行环境，支持命令行、浏览器和 Windows 桌面。三种入口共用本机的会话记录。BloodHand 的版本号与所对齐的 FreeHand 版本一致。当前版本为 `0.2.2`，对应 [Microsoft FreeHand 0.2.2 Preview](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，由社区独立维护。
 
 ## 在 Windows 上开始

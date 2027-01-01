@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+version=$1
+stage=$2
+out=$3
+base="$RUNNER_TEMP/macos"
+app="$base/BloodHand.app"
+mac="$app/Contents/MacOS"
+mkdir -p "$mac" "$app/Contents/Resources"
+cp -R "$stage/." "$mac/"
+cat > "$mac/LaunchBloodHand" <<'LAUNCH'
+#!/bin/bash
+set -eu
+cd "$HOME"
+exec "$(dirname "$0")/bloodhand" desktop
+LAUNCH
+chmod 755 "$mac/LaunchBloodHand"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>io.github.DDDFXYqiming.BloodHand</string>
+<key>CFBundleName</key><string>BloodHand</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleExecutable</key><string>LaunchBloodHand</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+</dict></plist>
+PLIST
+plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict --verbose "$app"
+ditto -c -k --keepParent "$app" "$out/BloodHand-macOS-arm64-$version.zip"
+ln -s /Applications "$base/Applications"
+hdiutil create -volname BloodHand -srcfolder "$base" -format UDZO "$out/BloodHand-macOS-arm64-$version.dmg"
+hdiutil verify "$out/BloodHand-macOS-arm64-$version.dmg"
+ditto -x -k "$out/BloodHand-macOS-arm64-$version.zip" "$RUNNER_TEMP/check-app"
+cd "$RUNNER_TEMP/check-app/BloodHand.app/Contents/MacOS"
+shasum -a 256 -c SHA256SUMS
+test "$(./bloodhand --version)" = "bloodhand $version"

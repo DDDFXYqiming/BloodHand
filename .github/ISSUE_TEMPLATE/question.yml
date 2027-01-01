@@ -1,0 +1,20 @@
+name: 使用咨询
+description: 询问 BloodHand 的安装、配置或用法
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先查阅使用手册并搜索已有问题。不要提交私密信息、原始日志或含票据的网址。安全漏洞请使用私密报告渠道。
+  - type: textarea
+    id: question
+    attributes:
+      label: 想了解什么？
+      description: 请说明希望完成的操作、试过的方法和遇到的疑问。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 版本、系统和入口
+      placeholder: BloodHand 0.2.2 · Windows 11 · 桌面端

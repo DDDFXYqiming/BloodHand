@@ -1,0 +1,38 @@
+name: PR hygiene
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: pr-hygiene-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  guidance:
+    name: Review reminders
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check evidence and release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files" --jq '.[].filename' > "$RUNNER_TEMP/paths"
+          remind() {
+            echo "::notice::$1"
+            printf '%s\n' "- $1" >> "$GITHUB_STEP_SUMMARY"
+          }
+          echo '## BloodHand review' >> "$GITHUB_STEP_SUMMARY"
+          if grep -Eq '^(assets/|web/|client/|desktop/|src/(console|terminal|export))' "$RUNNER_TEMP/paths" && ! jq -e '(.pull_request.body // "") | test("!\\[|<img|user-attachments/|```|\\.(png|webp|gif|jpe?g|mp4|mov)";"i")' "$GITHUB_EVENT_PATH" >/dev/null; then
+            remind 'Include a redacted screenshot, recording or terminal example for visible changes.'
+          fi
+          if grep -qx CHANGELOG.md "$RUNNER_TEMP/paths" && [[ $GITHUB_HEAD_REF != release/* ]]; then
+            remind 'Maintainers normally collect changelog entries at release time.'
+          fi
+          if grep -Eq '^(assets/(prompt|progress|questions|reminder)\.|src/(agent|prompt|tool|provider|bash|shell|context|request)|bench/)' "$RUNNER_TEMP/paths"; then
+            remind 'Describe the effect on model inputs, tool results, termination and benchmark output.'
+          fi
+          echo 'Check offline results and remove private data before sharing evidence.' >> "$GITHUB_STEP_SUMMARY"
