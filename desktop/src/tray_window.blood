@@ -60,3 +60,19 @@ priv fn probe_tray(mut s:Model,mut tray:Tray) -> bool needs {TraySys,Attention} 
     let _=Attention.send(tray.hwnd,TRAY_EVENT,TRAY_ID,517)
     TraySys.take(tray.hwnd,tray_key())==TRAY_MENU
 }
+
+priv fn probe_taskbar(mut badge:Badge,hwnd:u64) -> bool needs {Attention,bloodhand_desktop.native_host.Host} {
+    if !(std.os.target() is .Windows) || hwnd==0 {return false}
+    let window_icon=Attention.send(hwnd,WM_GETICON,ICON_BIG,0)
+    let original=if window_icon!=0 {window_icon} else {Attention.class_value(hwnd,GCLP_HICON)}
+    if original==0 {return false}
+    for count in [1u64,2,0] {
+        badge.count=count
+        update_badge(mut badge)
+        let current=Attention.send(hwnd,WM_GETICON,ICON_BIG,0)
+        if badge.shown!=count || current==0 {return false}
+        if count==0 {return current==original && badge.owned==0}
+        if current==original || current!=badge.owned {return false}
+    }
+    false
+}

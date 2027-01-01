@@ -112,7 +112,7 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
             focus_changed(mut s,desktop_in_front(frame.hwnd))
             if s.badge.shown!=0 && s.badge.count==0 {
                 update_badge(mut s.badge)
-                log_notice("action=clear badge=0")
+                if s.badge.shown==0 {log_notice("action=clear badge=0")}
             }
             if was!=s.notices.len() {runner.invalidate_all();runner.wake_now()}
         }
@@ -259,6 +259,7 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
             }
             if std.os.target() is .Windows && check_tray {
                 if !attempted {runner.wake_now();continue}
+                if !probe_taskbar(mut s.badge,tray.hwnd) {fail failed("Windows did not restore the taskbar icon after clearing the badge.")}
                 if !probe_tray(mut s,mut tray) {fail failed("Windows tray registration, visibility or callback failed.")}
                 if !tray.from_file {fail failed("Windows could not load the shortcut icon for the tray.")}
                 probe_visible(tray.hwnd)?
@@ -266,7 +267,7 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
                 if TraySys.minimized(tray.hwnd)==0 {fail failed("Could not minimize the BloodHand window.")}
                 show_tray_window(tray.hwnd)
                 probe_visible(tray.hwnd)?
-                std.sys.Stdio.write_out("Windows tray ready with bloodhand.ico. Hidden, restored, minimized, reopened and menu event received.\n") ?? ()
+                std.sys.Stdio.write_out("Windows tray ready with bloodhand.ico. Taskbar badge set, incremented and cleared. Hidden, restored, minimized, reopened and menu event received.\n") ?? ()
             }
             let surface=if legacy {"Native"} else {"WebView2"}
             std.sys.Stdio.write_out("$surface BloodHand window ready. ${s.model} · ${s.effort}\n") ?? ()

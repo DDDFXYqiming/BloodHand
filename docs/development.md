@@ -53,7 +53,7 @@ BloodHand 单端和与 FreeHand 的双端实测统一使用本机 Magpie 的 `gr
 
 测试 MCP 标准输入输出及持久进程时，在 `bench/` 用 `blood build trials.main -o <测试程序路径>` 构建工具，设置 `BLOODHAND_TEST_MCP` 为该可执行文件的绝对路径。`serve-counter` 提供本机计数服务，`serve-redirects` 提供回环重定向检查。`serve-incomplete` 检查收到不完整响应时的等待和取消。服务均由测试启动。真实 TCP 连接、子进程、锁和磁盘读写均在本机完成。未设置程序路径时，这些检查可能提前返回，不能据此确认子进程行为。设置 `BLOOD_NO_VERDICT_CACHE=1` 可关闭测试结果复用。`BLOODHAND_SUMMARY_ROUNDS` 控制摘要回滚保留后续消息的重复轮数。
 
-在独立工作目录运行 `bloodhand.cmd desktop --probe` 时，Windows 会检查 WebView2 宿主是否已解除 DWM 隐藏且位于显示器内。设 `BLOODHAND_TRAY_PROBE=1` 还会检查托盘是否加载了快捷方式同款图标、隐藏和最小化后能否恢复，以及菜单回调。该检查会短时创建原生窗口。
+在独立工作目录运行 `bloodhand.cmd desktop --probe` 时，Windows 会检查 WebView2 宿主是否已解除 DWM 隐藏且位于显示器内。设置 `BLOODHAND_TRAY_PROBE=1` 后，程序会检查托盘图标、菜单回调、隐藏及最小化后的恢复，并依次设置角标 1、2 和 0。清零后，`WM_GETICON` 必须返回非零的原图标句柄。该检查会短时创建原生窗口。复测时还需对照同一任务栏按钮的实际画面，确认红色数字已消失。
 
 Blood UI 在 Windows 上等到首个非空绘制帧才显示窗口，原生绘制层位于 WebView2 子窗口上方。因此宿主只在角落绘制一个几乎透明的点。验收时还需从桌面快捷方式打开并确认能看到、操作聊天页，避免原生背景覆盖网页。
 

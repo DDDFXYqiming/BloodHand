@@ -14,7 +14,7 @@ Package {
             "bh_drag_*","CreateWindowExW","SetLayeredWindowAttributes","SetWindowPos","DestroyWindow","GetAsyncKeyState","ScreenToClient","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium","DragQueryFileW",
             "SHCreateItemFromParsingName","GetDriveTypeW","GetObjectW","DeleteObject","GetDC","ReleaseDC","GetDIBits",
             "DwmGetWindowAttribute","MonitorFromWindow","LoadImageW","GetSystemMetrics","MessageBoxW",
-            "blood_ui_desktop_*","SetCurrentProcessExplicitAppUserModelID","GetCurrentProcessId","GetForegroundWindow","GetAncestor","MonitorFromPoint","GetMonitorInfoW","GetWindowRect","GetDpiForMonitor","GetWindowThreadProcessId","FlashWindowEx","CreateIcon","DestroyIcon","SendMessageW","MessageBeep",
+            "blood_ui_desktop_*","SetCurrentProcessExplicitAppUserModelID","GetCurrentProcessId","GetForegroundWindow","GetClassLongPtrW","GetAncestor","MonitorFromPoint","GetMonitorInfoW","GetWindowRect","GetDpiForMonitor","GetWindowThreadProcessId","FlashWindowEx","CreateIcon","DestroyIcon","SendMessageW","MessageBeep",
             "bloodhand_tray_callback","SetWindowSubclass","RemoveWindowSubclass","DefSubclassProc","SetPropW","RemovePropW","Shell_NotifyIconW","CreatePopupMenu","AppendMenuW","GetCursorPos","TrackPopupMenu","DestroyMenu","ShowWindow","SetForegroundWindow","PostMessageW","RegisterWindowMessageW","IsWindowVisible","IsIconic"]
         common: Link { include_dirs: ["vendor/ui-desktop"] }
         macos: Link {

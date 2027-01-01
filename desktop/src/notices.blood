@@ -101,6 +101,7 @@ priv fn observe_sessions(mut s: Model,data: Data) {
 priv shareable extern service Attention {
     fn own() -> u32 = "GetCurrentProcessId";
     fn foreground() -> u64 = "GetForegroundWindow";
+    fn class_value(hwnd:u64,index:i32) -> u64 = "GetClassLongPtrW";
     fn root(hwnd:u64,mode:u32) -> u64 = "GetAncestor";
     fn monitor(point:u64,mode:u32) -> u64 = "MonitorFromPoint";
     fn monitor_info(screen:u64,@ptr mut data:[i32]) -> i32 = "GetMonitorInfoW";

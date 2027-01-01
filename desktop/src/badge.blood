@@ -51,6 +51,46 @@ priv fn badge_pixels(art:str,count:u64) -> Vec<u8> {
     pixels
 }
 
+priv const WM_GETICON:u32=127
+priv const WM_SETICON:u32=128
+priv const ICON_BIG:u64=1
+priv const GCLP_HICON:i32= -14
+
+priv fn plain_icon(badge:Badge,installed:u64,default_icon:u64) -> u64 {
+    if installed==0 {return default_icon}
+    if installed==badge.owned {return badge.original}
+    installed
+}
+
+priv fn apply_taskbar_icon(mut badge:Badge,hwnd:u64) -> bool needs {Attention} {
+    if !(std.os.target() is .Windows) || hwnd==0 {return false}
+    let installed=Attention.send(hwnd,WM_GETICON,ICON_BIG,0)
+    let original=plain_icon(badge,installed,Attention.class_value(hwnd,GCLP_HICON))
+    if original==0 {return false}
+    let icon=0u64
+    if badge.count>0 {
+        let pixels=badge_pixels(badge.art,badge.count)
+        if pixels.is_empty() {return false}
+        let mask:[u8;512]=[0u8;512]
+        icon=Attention.icon(0,64,64,1,32,mask,pixels.view_of())
+        if icon==0 {return false}
+    }
+    let target=if icon==0 {original} else {icon}
+    let _=Attention.send(hwnd,WM_SETICON,ICON_BIG,target)
+    if Attention.send(hwnd,WM_GETICON,ICON_BIG,0)!=target {
+        if icon!=0 {let _=Attention.destroy(icon)}
+        return false
+    }
+    if badge.owned!=0 {let _=Attention.destroy(badge.owned)}
+    badge.original=original
+    badge.owned=icon
+    if badge.count==0 {
+        let cancel:[u64;4]=[32,hwnd,0,0]
+        let _=Attention.flash(cancel)
+    }
+    true
+}
+
 priv fn update_badge(mut badge:Badge) needs {bloodhand_desktop.native_host.Host,Attention} {
     if badge.count==badge.shown { return }
     if std.os.target() is .MacOs {
@@ -58,26 +98,20 @@ priv fn update_badge(mut badge:Badge) needs {bloodhand_desktop.native_host.Host,
     }
     if std.os.target() is .Windows {
         let hwnd=if badge.window!=0 {badge.window} else {window_for_pid()}
-        if hwnd==0 { return }
-        if badge.count==0 {
-            let _=Attention.send(hwnd,128,1,badge.original)
-            let cancel:[u64;4]=[32,hwnd,0,0]
-            let _=Attention.flash(cancel)
-            if badge.owned!=0 { let _=Attention.destroy(badge.owned) }
-            badge.owned=0
-        } else {
-            let pixels=badge_pixels(badge.art,badge.count)
-            if pixels.is_empty() { return }
-            let mask:[u8;512]=[0u8;512]
-            let icon=Attention.icon(0,64,64,1,32,mask,pixels.view_of())
-            if icon==0 { return }
-            let prior=Attention.send(hwnd,128,1,icon)
-            if badge.owned==0 { badge.original=prior }
-            else { let _=Attention.destroy(badge.owned) }
-            badge.owned=icon
-        }
+        if !apply_taskbar_icon(mut badge,hwnd) {return}
     }
     badge.shown=badge.count
+}
+
+test "taskbar restores the class icon when the window has no explicit icon and respects a new DPI icon" {
+    let badge=Badge {}
+    assert plain_icon(badge,0,42)==42
+    assert plain_icon(badge,51,42)==51
+    badge.original=42
+    badge.owned=71
+    assert plain_icon(badge,71,42)==42
+    assert plain_icon(badge,83,42)==83
+    assert plain_icon(badge,0,42)==42
 }
 
 test "taskbar artwork preserves the original logo below a one two or three character badge" {
