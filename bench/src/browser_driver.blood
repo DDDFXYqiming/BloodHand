@@ -104,7 +104,8 @@ priv fn browser_click(mut page:BrowserPage,mut link:http.WsConn,selector:str) ne
 priv fn browser_key(mut page:BrowserPage,mut link:http.WsConn,key:str,code:u64,mods:u64) needs {BrowserIO} fails {Fault} {
     let name=if key.len()==1 && key.byte(0)>='0' && key.byte(0)<='9' {"Digit$key"} else if key.len()==1 {"Key${std.text.upper(key)}"} else {key.clone()}
     for kind in ["rawKeyDown","keyUp"] {
-        let body="{\"type\":\"$kind\",\"key\":\"$key\",\"code\":\"$name\",\"windowsVirtualKeyCode\":$code,\"modifiers\":$mods}"
+        let command=if std.os.target() is .MacOs && key=="a" && mods==4 && kind=="rawKeyDown" {",\"commands\":[\"selectAll\"]"} else {""}
+        let body="{\"type\":\"$kind\",\"key\":\"$key\",\"code\":\"$name\",\"windowsVirtualKeyCode\":$code,\"modifiers\":$mods$command}"
         let _=browser_request(mut page,mut link,"Input.dispatchKeyEvent",body)?
     }
 }

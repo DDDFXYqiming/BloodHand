@@ -142,8 +142,9 @@ priv fn browser_scenarios(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox)
     let _=browser_expect(mut page,mut link,"#log-query",1)?
     browser_type(mut page,mut link,"检查完成")?
     let _=browser_expect(mut page,mut link,".answer .find-here",1)?
-    browser_key(mut page,mut link,"a",65,2)?
+    browser_key(mut page,mut link,"a",65,if std.os.target() is .MacOs {4} else {2})?
     browser_type(mut page,mut link,"无法打开")?
+    browser_value(mut page,mut link,"#log-query","无法打开")?
     browser_click(mut page,mut link,".find-work")?
     let _=browser_bounds(mut page,mut link,"details.work-section[open] .command[open] #work-match",false)?
     browser_click(mut page,mut link,"#findscope")?

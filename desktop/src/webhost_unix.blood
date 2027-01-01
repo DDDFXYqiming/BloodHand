@@ -61,6 +61,11 @@ priv fn unix_browser_command(program:str,url:str,folder:str,probe:bool) -> std.s
     cmd.stderr=.Null
     if probe {
         cmd.timeout_ns=25000000000
+        if std.os.target() is .MacOs {
+            cmd.args.push("--use-mock-keychain")
+            cmd.args.push("--disable-gpu")
+            cmd.args.push("--timeout=15000")
+        }
         cmd.args.push("--headless")
         cmd.args.push("--dump-dom")
         cmd.args.push("--virtual-time-budget=5000")
@@ -82,7 +87,7 @@ priv fn unix_web_window(url:str,probe:bool) -> u8 needs {Native} fails {Failure}
     let folder=unix_window_folder(std.sys.temp_dir())?
     defer {std.sys.Fs.remove_tree(folder) ?? ()}
     let cmd=unix_browser_command(browser,url,folder,probe)?
-    let result=std.sys.Process.run_status(cmd) catch {_=>fail unix_window_error("无法启动独立浏览器窗口。")}
+    let result=std.sys.Process.run_status(cmd) catch {err=>fail unix_window_error("无法启动独立浏览器窗口。${err.kind.message()}")}
     if !(result.status is .Code(0)) {fail unix_window_error("独立浏览器窗口异常退出，请检查图形环境。")}
     if probe && !unix_window_ready(result.stdout) {fail unix_window_error("本机网页未能显示对话输入框。")}
     0

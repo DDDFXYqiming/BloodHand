@@ -27,6 +27,10 @@ test "unix web host passes the app URL and isolated profile as separate argument
         for entry in vars {assert !entry.starts_with("BLOODHAND_") && !entry.starts_with("CHROME_USER_DATA_DIR=")}
         let probe=unix_browser_command("/usr/bin/microsoft-edge",url,folder,true)?
         assert probe.args.contains("--headless") && probe.args.contains("--dump-dom") && probe.args.contains("--inprivate")
+        assert !app.args.contains("--use-mock-keychain") && !app.args.contains("--disable-gpu")
+        if std.os.target() is .MacOs {
+            assert probe.args.contains("--use-mock-keychain") && probe.args.contains("--timeout=15000")
+        }
         assert probe.args.contains(url) && !probe.args.contains("--app=$url") && probe.timeout_ns>0
     }
 }

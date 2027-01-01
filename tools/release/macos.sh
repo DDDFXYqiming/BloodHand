@@ -38,5 +38,7 @@ codesign --verify --strict --verbose "$copy"
 cd "$copy/Contents/Resources/runtime"
 shasum -a 256 -c SHA256SUMS
 test "$(./bloodhand --version)" = "bloodhand $version"
-"$copy/Contents/MacOS/LaunchBloodHand" --probe
+probe_dir=$(mktemp -d /tmp/bh.XXXXXXXX)
+trap 'rm -rf -- "$probe_dir"' EXIT
+TMPDIR="$probe_dir" "$copy/Contents/MacOS/LaunchBloodHand" --probe
 ./bloodhand web --stop
