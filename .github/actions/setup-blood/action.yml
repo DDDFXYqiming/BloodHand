@@ -1,0 +1,40 @@
+name: Set up Blood
+description: Verify the SDK, standard library and frozen package graph before going offline.
+runs:
+  using: composite
+  steps:
+    - name: Install Linux linker and desktop libraries
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends clang-18 lld-18 libxcb-randr0-dev libwayland-dev libxkbcommon-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev fonts-noto-cjk
+        echo BLOOD_CC=/usr/bin/clang-18 >> "$GITHUB_ENV"
+        echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+    - name: Install WebAssembly linker on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+      run: |
+        if ! command -v wasm-ld >/dev/null; then
+          if ! test -f "$(brew --prefix lld)/bin/wasm-ld"; then brew install lld; fi
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+        fi
+    - name: Set up x64 Visual Studio environment
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+        & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+        foreach ($name in 'INCLUDE','LIB','WindowsSdkDir','VCToolsInstallDir','UniversalCRTSdkDir') {
+          "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+        }
+        "$env:VCToolsInstallDir\bin\Hostx64\x64" >> $env:GITHUB_PATH
+        "$env:WindowsSdkDir\bin\$env:WindowsSDKVersion\x64" >> $env:GITHUB_PATH
+        "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+        "BLOOD_CC=$env:ProgramFiles\LLVM\bin\clang.exe" >> $env:GITHUB_ENV
+    - name: Verify Blood archives and dependencies
+      shell: pwsh
+      run: ./tools/ci/bootstrap.ps1

@@ -1,0 +1,103 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  BLOOD_NO_VERDICT_CACHE: '1'
+  BLOODHAND_NO_UPDATE_CHECK: '1'
+  BLOOD_JOBS: '2'
+  BLOOD_CPU: generic
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Check and lint
+        shell: bash
+        run: |
+          blood check --frozen --all-errors
+          blood lint --frozen | tee "$RUNNER_TEMP/lint.txt"
+          grep -Fx 'ok: 0 lint findings' "$RUNNER_TEMP/lint.txt"
+      - name: Verify locked FreeHand tag, source inventory, prompts and bridges
+        shell: bash
+        run: |
+          version=$(jq -er .reference.version upstream.lock.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          ref="$RUNNER_TEMP/FreeHand"
+          git clone --depth 1 --branch "v$version" https://github.com/microsoft/FreeHand.git "$ref"
+          test "$(git -C "$ref" rev-parse HEAD)" = "$(jq -er .reference.checked upstream.lock.json)"
+          blood run bloodhand.main -- --version
+          blood run bloodhand.main -- upstream check --source "$ref"
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Compile CLI and WebAssembly
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = if ($IsWindows) { 'bloodhand.exe' } else { 'bloodhand' }
+          New-Item -ItemType Directory build | Out-Null
+          blood build bloodhand.main --frozen -o "build/$exe"
+          $version = (Get-Content upstream.lock.json -Raw | ConvertFrom-Json).version
+          if ((& "./build/$exe" --version) -ne "bloodhand $version") { throw 'Version mismatch' }
+          Set-Location web
+          blood build bloodhand_web.root --frozen -o ../assets/app.wasm --emit cdylib --target wasm32-unknown-unknown --opt 3
+          Copy-Item ../assets ../build/assets -Recurse
+      - name: Browser regression with isolated fixtures
+        if: ${{ !cancelled() && hashFiles('build/assets/app.wasm') != '' }}
+        shell: pwsh
+        run: ./tools/ci/browser.ps1 -Application build
+      - name: Offline core, tools, web and shared UI tests
+        if: ${{ !cancelled() && env.BLOOD_OFFLINE == '1' }}
+        shell: pwsh
+        run: blood test --frozen --engine native -k bloodhand. -k bloodhand_web. -k handui. -k trials. --timeout 120
+      - name: Native desktop build and offline tests
+        if: ${{ !cancelled() && env.BLOOD_OFFLINE == '1' }}
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = if ($IsWindows) { 'bloodhand-desktop.exe' } else { 'bloodhand-desktop' }
+          blood build bloodhand_desktop.main --frozen -o "../build/$exe"
+          blood test --frozen --engine native -k bloodhand_desktop. --timeout 120
+      - name: Save fixture screenshots and pass list
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: browser-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/browser-run/*.png
+            ${{ runner.temp }}/browser-run/passed.json
+          if-no-files-found: ignore
+          retention-days: 7
+  required:
+    name: CI result
+    if: always()
+    needs: [quality, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$QUALITY" = success && test "$TEST" = success
+        env:
+          QUALITY: ${{ needs.quality.result }}
+          TEST: ${{ needs.test.result }}

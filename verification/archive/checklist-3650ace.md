@@ -8,7 +8,7 @@
 
 | 项目 | 记录 |
 | --- | --- |
-| 对照基线 | [FreeHand 0.2.2 · 3650ace](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，Blood 与标准库 0.0.26。见 [版本锁](../../upstream.lock.json) 和 [开发约定](../../AGENTS.md) |
+| 对照基线 | [FreeHand 0.2.2 · 3650ace](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，Blood 与标准库 0.0.26。见 [版本锁](../../upstream.lock.json) 和 [开发约定](../../docs/development.md) |
 | 收尾结果 | F1–F12 和 E01–E20 均有结论。原 33 项待办均已完成或按约定验收范围结案。B1–B6 属历史基线，单独计算 |
 | 消息和桌面维护 | [回复操作、消息时钟、中文输出和 Windows 通知](../replies-3650ace.md) |
 | 界面维护 | [新建会话与工作台的实测记录](../workbench-3650ace.md) |
@@ -112,7 +112,7 @@
 
 ## 范围与交接记录
 
-第一方逻辑、工具、测试和基准使用 Blood，例外遵循 [AGENTS.md](../../AGENTS.md)。无本机设备或账号的路径做源码对照和可行的离线验证，单列未实测范围。新增上游版本另行跟踪，不在本清单中滚动扩大目标。不得记录密钥或可直接登录的链接。
+第一方逻辑、工具、测试和基准使用 Blood，例外遵循 [开发约定](../../docs/development.md)。无本机设备或账号的路径做源码对照和可行的离线验证，单列未实测范围。新增上游版本另行跟踪，不在本清单中滚动扩大目标。不得记录密钥或可直接登录的链接。
 
 | 日期 | 完成或变化 | 未完成与下一项 |
 | --- | --- | --- |
