@@ -1,18 +1,27 @@
 namespace bloodhand
 
+priv layer ObserveCheckpointWait(signal:str):std.sys.Fs needs {std.sys.Fs} {
+    fn lock(fd:std.os.Fd,how:std.os.FlockMode) fails {std.sys.IoError} {
+        if how is .Exclusive {std.sys.Fs.write_atomic(signal,"waiting")?}
+        std.sys.Fs.lock(fd,how)?
+    }
+    ..
+}
+
 priv fn finish_test_checkpoint(dir:str,ready_path:str) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
     let guard=guard_session(dir,true,false)?
     defer close_file(move guard)
     write(ready_path,"writing")?
     let deadline=ticks()+2500
-    while ticks()<deadline {
-        match try session_lock(dir) {
-            .Ok(fd)=>close_file(move fd)
-            .Err(_)=>{write(join(dir,"checkpoint-evidence"),"written")?;return}
-        }
+    while read(ready_path)!="waiting" {
+        if ticks()>=deadline {fail problem("No simultaneous deletion attempted.")}
         pause(5)
     }
-    fail problem("No simultaneous deletion attempted.")
+    if (try session_lock(dir)) is .Ok(unexpected) {
+        close_file(move unexpected)
+        fail problem("Deletion did not hold the session lock while waiting for the checkpoint.")
+    }
+    write(join(dir,"checkpoint-evidence"),"written")?
 }
 
 test "checkpoint lifecycle web trash waits for its controller to finish and includes the final write" {
@@ -30,7 +39,7 @@ test "checkpoint lifecycle web trash waits for its controller to finish and incl
             let writer=fork {try finish_test_checkpoint(dir,signal)}
             let deadline=ticks()+2000
             while !file(signal) && ticks()<deadline {pause(5)}
-            let result=try move_session(app,id,false)
+            let result=provide {ObserveCheckpointWait(signal.clone())} {try move_session(app,id,false)}
             (result,writer.join_ok())
         }
         moved?
