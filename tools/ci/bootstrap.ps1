@@ -39,7 +39,8 @@ Write-Host $reported
 if (($reported -split ' ')[1] -ne $version) { throw 'Unexpected Blood version' }
 clang --version
 wasm-ld --version
-blood pkg fetch --frozen
+blood pkg fetch
+blood pkg fetch --offline --frozen
 git diff --exit-code -- package.lock
 $env:BLOOD_OFFLINE = '1'
 foreach ($name in 'BLOOD_STD_STORE','BLOOD_CACHE_DIR','BLOOD_OFFLINE','BLOODHAND_ASSETS','BLOODHAND_HOME','BLOODHAND_BASH') {
