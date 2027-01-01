@@ -1,6 +1,6 @@
 # BloodHand 验收记录
 
-本轮对照 [FreeHand 0.2.2 Preview](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，核心与桌面程序的产品版本为 `0.1.0`。Windows 成品及源码入口的用法见[项目说明](../README.md)。
+本轮对照 [FreeHand 0.2.2 Preview](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，核心与桌面程序的产品版本为 `0.1.0`。Windows 成品及源码入口的用法见[安装说明](../docs/README.md)。
 
 ## 最新结果
 
@@ -24,6 +24,6 @@
 
 ## 存档与工具输入
 
-[旧版存档](archive/README.md)保留早期版本的说明和原始证据。历史数字和未完事项按当时版本阅读，当前结论以[项目清单](../TODO.md)为准。
+[旧版存档](archive/README.md)保留早期版本的说明和原始证据。[重构清单](archive/checklist-3650ace.md)记录了当时的任务编号，当前状态见[双端验收报告](paired-3650ace.md)。
 
-供 `upstream check` 和 `trials.main` 使用的[文件清单](reference.json)、[测试映射](test-links.json)、[审查分组](review-map.json)、`*-514.json`、`review-658.json` 及 `review-added.json` 保留在此目录。优化前的 [0.2.2 测试索引](coverage-022.json) 保留原始行号和分类，可从[项目说明](../README.md)中的命令生成新索引。
+供 `upstream check` 和 `trials.main` 使用的[文件清单](reference.json)、[测试映射](test-links.json)、[审查分组](review-map.json)、`*-514.json`、`review-658.json` 及 `review-added.json` 保留在此目录。优化前的 [0.2.2 测试索引](coverage-022.json) 保留原始行号和分类，可从[开发文档](../docs/development.md)中的命令生成新索引。

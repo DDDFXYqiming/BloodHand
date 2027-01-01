@@ -22,8 +22,8 @@ The terminal uses the official Blood `md` and `ansi` packages from the same Bloo
 
 The interface dictionaries in `assets/locale-*.json` are data extracted by `bench/src/locale_import.blood`
 from the FreeHand web translations at fbdbc26fd92b05710768b5c36816b0434ad325c1 with product names adapted.
-BloodHand adapts FreeHand prompts, resources and behavior from Microsoft FreeHand under the MIT license in
-`LICENSE`. The notices below are retained from FreeHand. Paths beginning with `src/freehand/` refer to that
+BloodHand is an independent project. It adapts prompts, resources and behavior from
+[Microsoft FreeHand](https://github.com/microsoft/FreeHand) under the MIT license in [LICENSE](LICENSE). The notices below are retained from FreeHand. Paths beginning with `src/freehand/` refer to that
 upstream repository. The model catalog and icons used here are stored under `assets/`.
 
 ---

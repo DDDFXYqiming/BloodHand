@@ -1,0 +1,26 @@
+name: 问题反馈
+description: 复现 BloodHand 的异常行为或界面差异
+body:
+  - type: markdown
+    attributes:
+      value: 请先移除密钥、带访问票据的网址和私人会话。安全漏洞请通过 Security 页面私下报告。
+  - type: input
+    id: environment
+    attributes:
+      label: 系统、版本和使用入口
+      placeholder: Windows 11 · BloodHand 0.1.0 · 桌面端
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 如何复现
+      description: 请以空白项目为起点。界面问题可附窗口尺寸、缩放比例和脱敏截图。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期和实际结果
+    validations:
+      required: true

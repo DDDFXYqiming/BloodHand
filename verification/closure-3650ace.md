@@ -89,7 +89,7 @@ blood lint
 blood run bloodhand.main -- --version
 ```
 
-真实任务使用独立上游检出、单独的 Python 环境及两份空的应用配置和临时项目。`FH_SOURCE` 指向上游的 `src`，`FH_LIB` 指向独立环境的包目录，`BH_REFERENCE` 指向其解释器，`BH_CANDIDATE` 和 `BLOODHAND_ASSETS` 指向被验收的核心和资源。按 [运行方法](../README.md) 设置 `TRIAL_HOME`、`TB_ROOT`，通过 `trials.main` 执行 `handoff`、`live`、`terminal` 和 `mcp`。不使用原版用户配置或令牌。
+真实任务使用独立上游检出、单独的 Python 环境及两份空的应用配置和临时项目。`FH_SOURCE` 指向上游的 `src`，`FH_LIB` 指向独立环境的包目录，`BH_REFERENCE` 指向其解释器，`BH_CANDIDATE` 和 `BLOODHAND_ASSETS` 指向被验收的核心和资源。按 [运行方法](../docs/development.md) 设置 `TRIAL_HOME`、`TB_ROOT`，通过 `trials.main` 执行 `handoff`、`live`、`terminal` 和 `mcp`。不使用原版用户配置或令牌。
 
 首次全量运行遇到两项 120 秒超时、一项 3 秒内 Git Bash 未能产生样本和一项原浏览器桥完整性断言失败。更新桥测试后，这四项在原时限分别复跑通过，再跑完整核心组通过。并行编译期间一轮真实快照也超时，单独复跑通过。首次真实对照双方交付相同，但 FreeHand 的 Windows 架构字符串为空。已在 [双方共用的进程环境](../bench/src/fixtures.blood#L22) 传入本机架构变量，未更改任务或放宽首请求比较。复验两边的规范化首请求一致。上游日志跨客户端序号复用时仍在副本校验，原始记录不变。
 
