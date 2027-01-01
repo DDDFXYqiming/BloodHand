@@ -23,7 +23,7 @@ Comment=Run BloodHand in a dedicated browser window
 Exec=bloodhand desktop
 Icon=bloodhand
 Terminal=false
-Categories=Development;Utility;
+Categories=Development;
 DESKTOP
 desktop-file-validate "$root/share/applications/bloodhand.desktop"
 cp -a "$base/payload" "$base/deb"
@@ -88,3 +88,5 @@ chmod 755 payload/AppRun
 image="$out/BloodHand-$version-x86_64.AppImage"
 ARCH=x86_64 ./tool --appimage-extract-and-run --runtime-file runtime payload "$image"
 test "$("$image" --appimage-extract-and-run --version)" = "bloodhand $version"
+"$base/check/bloodhand" desktop --probe
+"$base/check/bloodhand" web --stop

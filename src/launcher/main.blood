@@ -1,0 +1,21 @@
+namespace bloodhand.launcher
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let path = std.sys.Process.self_path() catch {err=>{std.sys.Stdio.eprintln(err.kind.message());return 1}}
+        let mac = std.path.parent_in(std.path.host_flavor(),path) ?? ""
+        let bundle = std.path.parent_in(std.path.host_flavor(),mac) ?? ""
+        if !std.path.is_abs_in(std.path.host_flavor(),bundle) {return 1}
+        let cmd = std.sys.command("$bundle/Resources/runtime/bloodhand")
+        cmd.cwd = std.sys.Env.var("HOME") ?? "/"
+        std.sys.arg(mut cmd,"desktop")
+        if std.os.args().contains("--probe") {std.sys.arg(mut cmd,"--probe")}
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdin = .Null
+        opts.stdout = .Inherit
+        opts.stderr = .Inherit
+        let child = std.sys.spawn_io(cmd,opts) catch {err=>{std.sys.Stdio.eprintln(err.kind.message());return 1}}
+        let status = child.close_exit() catch {err=>{std.sys.Stdio.eprintln(err.kind.message());return 1}}
+        if status is .Code(0) {0} else {1}
+    }
+}

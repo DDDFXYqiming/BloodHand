@@ -26,6 +26,9 @@ jobs:
       - name: Build CLI, WebAssembly, desktop host and installers
         shell: pwsh
         run: ./tools/release/build.ps1
+      - name: Check local install, tampered manifests and existing destinations
+        shell: pwsh
+        run: ./tools/ci/install-check.ps1 -Packages packages
       - name: Test packaged files in an isolated browser
         shell: pwsh
         run: ./tools/ci/browser.ps1 -Application stage

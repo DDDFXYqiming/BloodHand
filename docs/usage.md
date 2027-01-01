@@ -79,4 +79,4 @@
 - `models --sync` 刷新模型目录。默认来源为 `https://models.dev/api.json`，可设置 `"model_catalog_url": null` 关闭。后台刷新成功后一天、失败后一小时内不重复触发。
 - 普通公网站点的图标会向 Google 图标服务请求域名，省略路径、查询参数和来源。数值地址、已识别的私有域名和内置代码托管站点使用本地图标。
 - `stats --by-model --days 7 --json` 读取 BloodHand 会话和当前用户目录内 Codex、Claude Code 的本地记录，统计在本机完成。缺少价格的项目单独标记。
-- `gc --dry-run` 预览清理范围。托管安装支持 `update --check` 和 `update --rollback`。仓库提供的是未签名开发包。
+- `gc --dry-run` 预览清理范围。托管安装支持 `update --check` 和 `update --rollback`。本项目的 [GitHub 预览包](releasing.md)采用手动更新。
