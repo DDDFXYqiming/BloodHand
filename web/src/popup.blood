@@ -67,6 +67,18 @@ priv fn place_popup(anchor:web.Rect,screen:web.Rect,popup:web.Rect,center:bool) 
     "left:${(x+0.5).to_u64()}px;$side:${(y+0.5).to_u64()}px;--available:${limit.to_u64()}px;transform-origin:$side"
 }
 
+priv fn session_position(anchor:web.Rect,screen:web.Rect,popup:web.Rect) -> str {
+    let width=(popup.width+0.5).to_u64().to_f64()
+    let height=(popup.height+0.5).to_u64().to_f64()
+    let x=std.num.max<f64>(8.0,std.num.min<f64>(screen.width-width-8.0,anchor.left+anchor.width-width))
+    let below=anchor.top+anchor.height+6.0
+    let down=below+height<screen.height
+    let y=if down {below} else {std.num.max<f64>(8.0,anchor.top-height-6.0)}
+    let middle=std.num.max<f64>(0.0,std.num.min<f64>(width,anchor.left+anchor.width*0.5-x))
+    let side=if down {"top"} else {"bottom"}
+    "left:${x}px;top:${y}px;transform-origin:${(middle+0.5).to_u64()}px $side"
+}
+
 priv fn pointer_popup(p:PopupLayout,box:web.Rect) -> str {
     let x=std.num.max<f64>(8.0,std.num.min<f64>(p.pointer_x,p.screen.width-box.width-8.0))
     let y=std.num.max<f64>(8.0,std.num.min<f64>(p.pointer_y,p.screen.height-box.height-8.0))
@@ -93,6 +105,8 @@ priv fn popup_measured(mut s:State,id:u32,r:web.Rect) -> bool {
     let box=if s.menu=="file" && s.file_info.pending!=0 {web.Rect {height:300.0,..r}} else {r}
     s.popup.style=if s.menu=="file" && s.file_info.source=="picture-context" && (s.popup.pointer_x>0.0 || s.popup.pointer_y>0.0) {
         pointer_popup(s.popup,box)
+    } else if s.menu=="sidebar-session" || s.menu=="conversation" || s.menu=="conversation-more" {
+        session_position(s.popup.anchor,s.popup.screen,box)
     } else {place_popup(s.popup.anchor,s.popup.screen,box,s.menu=="project")}
     true
 }

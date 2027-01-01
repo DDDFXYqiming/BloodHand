@@ -37,3 +37,15 @@ test "desktop webview navigation checks the port separator and forbids non-loopb
     assert wv_id(VIEW_READY)!=wv_id(ENV_READY)
     assert wv_id(LOADED)!=wv_id(NAVIGATING)
 }
+
+test "desktop cold start waits for the WebView page even when the controller has already replied" {
+    let s=Model {web_host:true,ready:true}
+    assert !ready_to_show(s,false,1500000000)
+    assert ready_to_show(s,true,200000000)
+    assert ready_to_show(s,false,5000000000)
+    s.web_host=false
+    assert ready_to_show(s,false,200000000)
+    s.ready=false
+    assert !ready_to_show(s,false,200000000)
+    assert ready_to_show(s,false,1000000000)
+}

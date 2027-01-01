@@ -1,4 +1,6 @@
 wait	900
+check	1	#model .model-logo	#model-chip .model-symbol
+check	1	.chip.branch:not([hidden])	#branch-chip:not([title='Git'])
 scheme	light
 size	1440	900
 wait	270

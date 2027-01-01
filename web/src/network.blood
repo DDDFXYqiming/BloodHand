@@ -197,6 +197,11 @@ priv fn select_session(mut s: State, mut cmds: web.Cmds<u32>, id: str) {
     reload_current(mut s,mut cmds)
     s.menu = ""
     s.modal = ""
+    focus_session_input(s,mut cmds)
+}
+
+priv fn focus_session_input(s:State,mut cmds:web.Cmds<u32>) {
+    if !s.input_flow.phone && can_focus_composer(s) {cmds.focus_sel("#composer")}
 }
 
 priv fn reload_current(mut s:State,mut cmds:web.Cmds<u32>) {
@@ -721,6 +726,7 @@ priv fn submitted(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
             s.area=""
         }
         consume_route(mut s,mut cmds)
+        if s.chosen.is_empty() {focus_session_input(s,mut cmds)}
     }
     let submitted_images=s.pending_images.clone()
     if data.s("job").is_empty() && !s.pending_text.trim().is_empty() {
@@ -896,11 +902,13 @@ priv fn receive_payload(mut s:State,id:u32,move data:Value,mut cmds:web.Cmds<u32
     }
     if id == s.last_state {
         overview_finished(mut s,mut cmds)
-        if !s.ready { if data.yes("ready") && s.modal.is_empty() && !s.input_flow.phone {cmds.focus_sel("#composer")}
-            cmds.set_title("BloodHand");cmds.storage_get(5,NEXT_ROUTE);cmds.storage_get(4, LAST_SESSION) }
-        if !s.watching { cmds.timeout(9,if s.panel=="tasks" {3000} else {4000}); s.watching=true }
+        if !s.ready {
+            focus_session_input(s,mut cmds)
+            cmds.set_title("BloodHand");cmds.storage_get(5,NEXT_ROUTE);cmds.storage_get(4, LAST_SESSION)
+        }
         review_receipt(mut s,data.get("activity"),mut cmds)
         s.ready = true
+        if !s.watching {schedule_overview(mut s,mut cmds)}
         s.auth = false
         s.home=first(data.s("launch_cwd"),data.s("cwd"))
         if s.cwd.is_empty() {
@@ -1068,6 +1076,15 @@ priv fn receive_payload(mut s:State,id:u32,move data:Value,mut cmds:web.Cmds<u32
     }
 }
 
+priv fn can_poll_sidebar(s:State) -> bool {
+    s.ready && !s.hidden && !s.auth && !s.recovering && s.modal.is_empty() && s.menu.is_empty() && s.filter!="trash" && s.query.is_empty()
+}
+
+priv fn schedule_overview(mut s:State,mut cmds:web.Cmds<u32>) {
+    s.watching=s.ready
+    if s.watching {cmds.timeout(9,if s.panel=="tasks" {3000} else {4000})}
+}
+
 pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<u32>) -> bool {
     match ev {
         .PopState(url)=>{address_changed(mut s,url,mut cmds);return true}
@@ -1210,10 +1227,14 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<u32>) -> bool 
             return false
         }
         .Timeout(9) => {
-            s.watching=false
             if s.window_bridge.enabled && !s.hidden && s.window_bridge.request==0 {window_request(mut s,"ready",mut cmds)}
-            if s.ready && !s.hidden && !s.auth && !s.recovering && s.modal.is_empty() && s.filter!="trash" && s.query.is_empty() { refresh(mut s,mut cmds) }
-            else if s.ready { cmds.timeout(9,4000); s.watching=true }
+            if can_poll_sidebar(s) {cmds.measure(87,".recent:focus-within")}
+            else {schedule_overview(mut s,mut cmds)}
+            return false
+        }
+        .Measure(87,focused)=>{
+            if focused.width>0.0 || !can_poll_sidebar(s) {schedule_overview(mut s,mut cmds)}
+            else {s.watching=false;refresh(mut s,mut cmds)}
             return false
         }
         .FetchOk(id, reply) => {

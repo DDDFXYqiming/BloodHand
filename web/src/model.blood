@@ -137,6 +137,8 @@ pub enum Msg {
     ContextMenu(str,str)
     OpenMenuKey(str,str)
     CompositionKey
+    UndoHover(bool)
+    UndoFocus(bool)
     SearchPress(str)
     QuickHover(u64)
     SideSearchKey

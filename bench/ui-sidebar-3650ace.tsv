@@ -1,0 +1,63 @@
+wait	900
+scheme	light
+wait	280
+exact	light-new	#new	.rail nav .navitem:first-child
+exact	light-search	#quick	#quick-search
+exact	light-activity	#inbox
+exact	light-project-heading	#projects .side-head	.rail-section
+exact	light-project	#project-list .proj-head	.project-heading
+hover	session	#project-list .row	.rail .session-row
+wait	240
+exact	light-row	#project-list .row	.rail .session-row
+exact	light-more	#project-list .row .x	.rail .session-more
+hold	open	#project-list .row .x	.rail .session-more
+wait	240
+exact	light-menu	.pop[role=menu]	.side-actions[role=menu]
+snap	light-sidebar
+hover	rename	.pop [role=menuitem]:first-child	.side-actions #session-item-0
+wait	200
+exact	light-rename-hover	.pop [role=menuitem]:first-child	.side-actions #session-item-0
+key	Escape	27,0
+check	0	.pop[role=menu]	.side-actions[role=menu]
+hover	away	#side .brand	.rail .wordmark
+pass	light sidebar controls and conversation menu
+scheme	dark
+wait	280
+exact	dark-new	#new	.rail nav .navitem:first-child
+exact	dark-search	#quick	#quick-search
+exact	dark-activity	#inbox
+exact	dark-project-heading	#projects .side-head	.rail-section
+exact	dark-project	#project-list .proj-head	.project-heading
+hover	session	#project-list .row	.rail .session-row
+wait	240
+exact	dark-row	#project-list .row	.rail .session-row
+exact	dark-more	#project-list .row .x	.rail .session-more
+hold	open	#project-list .row .x	.rail .session-more
+wait	240
+exact	dark-menu	.pop[role=menu]	.side-actions[role=menu]
+snap	dark-sidebar
+hover	rename	.pop [role=menuitem]:first-child	.side-actions #session-item-0
+wait	200
+exact	dark-rename-hover	.pop [role=menuitem]:first-child	.side-actions #session-item-0
+key	Escape	27,0
+check	0	.pop[role=menu]	.side-actions[role=menu]
+hover	away	#side .brand	.rail .wordmark
+pass	dark sidebar controls and conversation menu
+scheme	light
+hover	session	#project-list .row	.rail .session-row
+hold	open	#project-list .row .x	.rail .session-more
+wait	250
+click	archive	.pop [role=menuitem]:nth-of-type(4)	.side-actions #session-item-3
+check	0	#project-list .row	.rail .session-row
+check	1	.toast button	.session-notice .undo-action
+wait	320
+exact	archive	.toast	.session-notice
+click	undo	.toast button	.session-notice .undo-action
+check	1	#project-list .row	.rail .session-row
+hover	restored	#project-list .row	.rail .session-row
+hold	reopen	#project-list .row .x	.rail .session-more
+wait	250
+exact	restored-menu	.pop[role=menu]	.side-actions[role=menu]
+snap	restored
+key	Escape	27,0
+pass	E04 E06 E19 archive, immediate undo and hold the restored menu

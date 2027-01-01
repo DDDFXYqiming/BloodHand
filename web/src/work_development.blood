@@ -168,15 +168,18 @@ priv fn development_view(s:State,mut v:web.View<Msg>) {
             v.value_prop(s.development.address)
             v.on_input(.Input("dev-address"))
         }
-        for (mode,label) in [("wide",page_label(s,"宽屏","Wide")),("phone",page_label(s,"手机","Phone"))] {
-            v.button {v=>
-                v.type_attr("button")
-                v.class("soft")
-                v.attr("aria-label",label)
-                v.attr("title",label)
-                v.on_click(.Click("dev-size",mode.clone()))
-                v.attr("aria-pressed",if (mode=="phone")==s.development.phone {"true"} else {"false"})
-                icon(mut v,if mode=="wide" {"monitor"} else {"phone"})
+        v.div {v=>
+            v.class("dev-devices")
+            for (mode,label) in [("wide",page_label(s,"宽屏","Wide")),("phone",page_label(s,"手机","Phone"))] {
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class("iconbtn")
+                    v.attr("aria-label",label)
+                    v.attr("title",label)
+                    v.on_click(.Click("dev-size",mode.clone()))
+                    v.attr("aria-pressed",if (mode=="phone")==s.development.phone {"true"} else {"false"})
+                    icon(mut v,if mode=="wide" {"monitor"} else {"phone"})
+                }
             }
         }
         if !valid.is_empty() {

@@ -45,7 +45,7 @@ priv fn landing(s:State,mut v:web.View<Msg>) {
                 icon(mut v,"folder")
                 if !s.standalone {v.span {v=>v.text(page_label(s,"工作于","Work in"))}}
                 v.strong {v=>v.text(if s.standalone {page_label(s,"对话","Conversation")} else {project_caption(s)})}
-                icon(mut v,"down")
+                icon(mut v,"chevron")
             }
         }
     }
@@ -105,14 +105,15 @@ priv fn model_control(s:State,mut v:web.View<Msg>) {
             v.on_click(.Click("menu","model"))
             let model=picker_model(s)
             let key=if s.model_mark.model==model && !s.model_mark.icon.is_empty() {s.model_mark.icon.clone()} else {s.model_icons.s(model)}
-            if !key.is_empty() {
-                v.img("/api/model-icons/$key.svg","") {v=>v.class("model-symbol")}
-            }
             let current=composer_model(s)
             let base=pretty_model(model)
             let prefix="$base · "
             let route=if current.starts_with(prefix) {current[prefix.len()..].clone()} else {model_route(model)}
-            small_text(mut v,"model-name",base)
+            v.span {v=>
+                v.class("model-name")
+                if !key.is_empty() {v.img("/api/model-icons/$key.svg","") {v=>v.class("model-symbol")}}
+                v.text(base)
+            }
             if !route.is_empty() {small_text(mut v,"model-hint model-source","· $route")}
             if levels {small_text(mut v,"model-hint model-effort","· ${effort_caption(s)}")}
             icon(mut v,"down")
@@ -133,7 +134,8 @@ priv fn branch_control(s:State,mut v:web.View<Msg>) {
         popup_trigger(mut v,s.menu=="branches")
         v.disabled(s.branches.action!=0)
         v.on_click(.Click("branch-menu",""))
-        icon(mut v,"branch")
+        icon(mut v,"git-branch")
         v.span {v=>v.text(label)}
+        icon(mut v,"down")
     }
 }

@@ -52,6 +52,11 @@ priv fn pump(mut s: Model, mut child: std.sys.IoChild, mut data: std.bytes.Bytes
     true
 }
 
+priv fn ready_to_show(s:Model,page_ready:bool,elapsed:u64) -> bool {
+    if s.web_host {return page_ready || elapsed>=5000000000}
+    s.ready || s.disconnected || !s.error.is_empty() || elapsed>=1000000000
+}
+
 priv fn window_spec(s:Model,defer_first:bool) -> ui.app.WindowSpec {
     ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(1120.0, 760.0), min: .Some(ui.Size.new(720.0, 510.0)),visible:!defer_first || s.first_frame },
         theme: if s.dark { .Dark } else { .Light }, capacity: 1024 }
@@ -117,11 +122,6 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
             }
         }
         if runner.open_error_count() > 0 { fail failed("The native window could not be opened.") }
-        if !s.first_frame && runner.open_count()>0 && (s.ready || s.disconnected || !s.error.is_empty() || std.sys.Clock.now()-begin>1000000000) {
-            s.first_frame=true
-            runner.invalidate_all()
-            runner.wake_now()
-        }
         if s.quitting is .Done {runner.request_quit();continue}
         if std.os.target() is .Windows && s.quitting is .Terminals(_) {
             ask_terminal_quit(mut s,frame.hwnd)
@@ -137,7 +137,7 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
                     start_webview(mut frame,hwnd)?
                 }
             }
-            if frame.hwnd!=0 {page_ready=frame_tick(mut frame,url)?}
+            if frame.hwnd!=0 {page_ready=frame_tick(mut frame,url,!s.first_frame)?}
             let empty=s.notices.is_empty()
             bridge_tick(mut frame,mut s)
             if !s.notices.is_empty() {
@@ -157,6 +157,12 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
                 if probe {fail failed("Timed out waiting for the WebView2 client to load its first state.")}
                 if frame.view==0 {fail failed("Timed out opening WebView2.")}
             }
+        }
+        let presented=s.first_frame
+        if !presented && runner.open_count()>0 && ready_to_show(s,frame.confirmed,std.sys.Clock.now()-begin) {
+            s.first_frame=true
+            runner.invalidate_all()
+            runner.wake_now()
         }
         if std.os.target() is .Windows && s.ready && (!probe || check_tray) {
             if !attempted && runner.open_count()>0 {
@@ -242,7 +248,7 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
             runner.invalidate_all()
             runner.wake_now()
         }
-        if probe && s.ready && page_ready && runner.open_count() > 0 && std.sys.Clock.now() - begin > 300000000 {
+        if probe && presented && s.ready && page_ready && runner.open_count() > 0 && std.sys.Clock.now() - begin > 300000000 {
             if std.os.target() is .Windows && !legacy {
                 probe_visible(frame.hwnd)?
             }

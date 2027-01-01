@@ -6,7 +6,11 @@ priv fn browser_events(bridge:str) -> str fails {Problem} {
     let hook=r#"else if(n==="popstate")te("popstate",()=>"#
     if bridge.split(hook).len()!=2 {fail problem("Unsupported Blood Web history binding.")}
     let initial=r#"else if(n==="popstate")((h)=>{if(h)queueMicrotask(()=>{if(!m)e(je,g,"/"+h)});return te})(s?.location?.hash)("popstate",()=>"#
+    let element="r?.isComposing?1:0"
+    let window=r#"i?.key||"""#
+    if bridge.split(element).len()!=2 || bridge.split(window).len()!=2 {fail problem("Unsupported Blood Web key event binding.")}
     bridge.replace(anchor,r#"19:"select",20:"contextmenu"}"#).replace(hook,initial)
+        .replace(element,"r?.isComposing||r?.keyCode===229?1:0").replace(window,r#"i?.keyCode===229?"Process":i?.key||"""#)
 }
 
 priv fn page_theme(settings:J) -> str {

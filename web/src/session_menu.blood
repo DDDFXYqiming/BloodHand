@@ -56,7 +56,7 @@ priv fn menu_entries(s:State) -> Vec<MenuEntry> {
         rows.push(menu_entry(archive,binding("archive",""),"archive"))
         rows.push(menu_entry(page_label(s,"更多操作…","More actions…"),binding("menu","conversation-more"),"dots"))
     }
-    let trash=page_label(s,"移到回收站","Delete")
+    let trash=page_label(s,"删除","Delete")
     rows.push(MenuEntry {section:true,..menu_entry(trash,binding(if side {"side-action"} else {"trash"},if side {"trash"} else {""}),"bin")})
     rows
 }
@@ -113,11 +113,19 @@ priv fn conversation_menu(s:State,mut v:web.View<Msg>) {
                 small_text(mut v,"menu-note",caption)
             }
         }
-        menu_items(rows,mut v)
+        session_items(rows,mut v)
     }
 }
 
 priv fn menu_items(rows:[MenuEntry],mut v:web.View<Msg>) {
+    draw_menu_items(rows,mut v,true)
+}
+
+priv fn session_items(rows:[MenuEntry],mut v:web.View<Msg>) {
+    draw_menu_items(rows,mut v,false)
+}
+
+priv fn draw_menu_items(rows:[MenuEntry],mut v:web.View<Msg>,icons:bool) {
     let count=rows.len
     for i in 0..count {
         let row=rows[i]
@@ -132,8 +140,10 @@ priv fn menu_items(rows:[MenuEntry],mut v:web.View<Msg>) {
             v.attr("tabindex","-1")
             v.on_click(.Click(row.action.clone(),row.arg.clone()))
             v.on_keydown(.MenuKey(i,count))
-            if !row.icon.is_empty() {icon(mut v,row.icon)}
-            v.span {v=>v.text(row.label)}
+            if icons {
+                if !row.icon.is_empty() {icon(mut v,row.icon)}
+                v.span {v=>v.text(row.label)}
+            } else {v.text(row.label)}
             if row.checked {v.span {v=>v.class("menu-tick");icon(mut v,"check")}}
         }
     }

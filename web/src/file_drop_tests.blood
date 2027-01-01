@@ -112,3 +112,17 @@ test "stale desktop service waits for saved drafts and clean editor before resum
     assert !switch_service_when_idle(mut s,mut cmds) && saved_drafts(mut s,save)
     assert switch_service_when_idle(mut s,mut cmds) && s.composer=="do not lose" && s.window_bridge.draft=="active"
 }
+
+test "desktop bridge rejection gives recovery guidance and leaves API access and the draft intact" {
+    let s=State.open("local")
+    s.ready=true
+    s.auth=false
+    s.window_bridge.enabled=true
+    s.composer="草稿"
+    let cmds=web.Cmds.new<u32>()
+    window_request(mut s,"ready",mut cmds)
+    let denied=parse(r#"{"code":"forbidden","error":"raw HTTP rejection"}"#)
+    assert window_reply(mut s,s.window_bridge.request,denied,mut cmds)
+    assert s.ready && !s.auth && s.composer=="草稿" && s.window_bridge.request==0
+    assert s.error.contains("重试") && !s.error.contains("raw HTTP")
+}

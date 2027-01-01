@@ -344,7 +344,7 @@ priv fn click(mut s: State, name: str, arg: str, mut cmds: web.Cmds<u32>) {
         else {apply_settings(mut s,mut cmds,obj([("reasoning_effort",val(arg))]));dismiss(mut s)}
         if keep {s.menu="model";s.input_flow.source_open=false;cmds.focus_sel("#model-picker")}
     }
-    else if name == "submit" { submit(mut s, mut cmds, false) }
+    else if name == "submit" { submit(mut s, mut cmds, false);focus_session_input(s,mut cmds) }
     else if name == "enqueue" { submit(mut s, mut cmds, true) }
     else if name == "stop" {
         if s.input_flow.stopping {return}
@@ -464,6 +464,8 @@ pub fn on(mut s: State, move msg: Msg, event: web.Event, mut cmds: web.Cmds<u32>
             click(mut s,action,arg,mut cmds)
             return true
         }
+        .UndoHover(active)=>{s.undo.hovered=active;arm_undo(mut s,mut cmds);return false}
+        .UndoFocus(active)=>{s.undo.focused=active;arm_undo(mut s,mut cmds);return false}
         .CompositionKey => {
             let was=s.input_flow.composing
             s.input_flow.composing=web.KeyEvent.parse(event.value).composing

@@ -51,3 +51,22 @@ test "desktop path insertion never reads a file and native file selection keeps 
         }
     }
 }
+
+test "desktop bridge keeps simultaneous file drop readiness and clipboard deferrals paired in arrival order" {
+    if !(std.os.target() is .Windows) {return}
+    provide {std.Unsafe,WebWin} {
+        let bridge=WebWin.alloc(88+16*BRIDGE_CAPACITY)
+        assert bridge!=0
+        defer WebWin.free(bridge)
+        let h=std.ffi.MutPtr.from_raw<u64>(bridge)
+        h.write_at(4,0)
+        h.write_at(5,0)
+        for i in 1..BRIDGE_CAPACITY+1 {assert enqueue_bridge(bridge,i,i+100)}
+        assert !enqueue_bridge(bridge,99,199)
+        assert take_bridge(bridge)==(1u64,101u64)
+        assert enqueue_bridge(bridge,99,199)
+        for i in 2..BRIDGE_CAPACITY+1 {assert take_bridge(bridge)==(i,i+100)}
+        assert take_bridge(bridge)==(99u64,199u64)
+        assert take_bridge(bridge)==(0u64,0u64)
+    }
+}

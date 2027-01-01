@@ -162,3 +162,39 @@ test "sidebar manual review only marks its own row and the trash list has no ses
     click(mut s,"side-menu","b",mut cmds)
     assert s.menu.is_empty()
 }
+
+test "sidebar polling leaves an open menu and the focused row alone until focus leaves the list" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","b",mut cmds)
+    let _=notify(mut s,.Timeout(9),mut cmds)
+    assert s.menu=="sidebar-session" && s.last_state==0 && s.watching
+    let _=close_popup(mut s,true,mut cmds)
+    cmds.clear()
+    let _=notify(mut s,.Timeout(9),mut cmds)
+    assert cmds.host.len()==1 && cmds.host[0].kind==web.CMD_MEASURE && cmds.host[0].req_id==87
+    let _=notify(mut s,.Measure(87,web.Rect.parse("12,206,239,420,1")),mut cmds)
+    assert s.last_state==0 && s.watching
+    let _=notify(mut s,.Timeout(9),mut cmds)
+    let _=notify(mut s,.Measure(87,web.Rect.parse("0,0,0,0,1")),mut cmds)
+    assert s.last_state!=0 && s.chosen=="a" && s.composer=="草稿不动"
+}
+
+test "sidebar archive keeps Undo available while hovered or focused and ignores stale timeouts" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    session_action(mut s,"archive","b",mut cmds)
+    accept(mut s,s.undo.request,parse("{}"),mut cmds)
+    let timer=s.undo.timer
+    assert timer>=9000 && can_undo(s.undo)
+    let event=web.Event.text(web.EVENT_FOCUS,"")
+    let _=on(mut s,.UndoHover(true),event,mut cmds)
+    let _=on(mut s,.UndoFocus(true),event,mut cmds)
+    let _=on(mut s,.UndoHover(false),event,mut cmds)
+    let _=notify(mut s,.Timeout(timer),mut cmds)
+    assert s.undo.timer==0 && !s.undo.message.is_empty()
+    let _=on(mut s,.UndoFocus(false),event,mut cmds)
+    assert s.undo.timer>=9000 && s.undo.timer!=timer
+    let _=notify(mut s,.Timeout(s.undo.timer),mut cmds)
+    assert s.undo.message.is_empty()
+}

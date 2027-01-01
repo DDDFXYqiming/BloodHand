@@ -27,6 +27,7 @@ priv fn browser_request(mut page:BrowserPage,mut link:http.WsConn,method:str,par
         if field(message,"method")=="Runtime.exceptionThrown" {fail bad("Uncaught exception in the test page during $method")}
         if num(message,"id")!=seq {continue}
         if message.get_view("error") is .Some(error) {
+            if method=="Accessibility.getPartialAXTree" && field(error,"message")=="Could not find node with given id" {return .Null}
             if method=="DOM.getBoxModel" || method=="DOM.querySelectorAll" || method=="DOM.scrollIntoViewIfNeeded" {return .Null}
             fail bad("Browser refused $method: ${field(error,"message")}")
         }
@@ -88,6 +89,20 @@ priv fn inspect_box(mut page:BrowserPage,mut link:http.WsConn,selector:str,scrol
         if std.sys.Clock.now()-start>2500000000 {fail bad("Invisible or outside ${page.screen_w} x ${page.screen_h}: $selector ${quad.encode()}")}
         std.sys.Clock.sleep(std.time.millis(35))
     }
+}
+
+priv fn browser_hold(mut page:BrowserPage,mut link:http.WsConn,selector:str) needs {BrowserIO} fails {Fault} {
+    let rect=browser_bounds(mut page,mut link,selector,true)?
+    let x=(rect.x+rect.right)*0.5
+    let y=rect.y+(rect.bottom-rect.y)*0.25
+    let point="\"x\":$x,\"y\":$y"
+    let _=browser_request(mut page,mut link,"Input.dispatchMouseEvent","{\"type\":\"mouseMoved\",$point}")?
+    let button="$point,\"button\":\"left\",\"clickCount\":1"
+    let _=browser_request(mut page,mut link,"Input.dispatchMouseEvent","{\"type\":\"mousePressed\",$button}")?
+    std.sys.Clock.sleep(std.time.millis(160))
+    let held=browser_bounds(mut page,mut link,selector,false)?
+    let _=browser_request(mut page,mut link,"Input.dispatchMouseEvent","{\"type\":\"mouseReleased\",$button}")?
+    if held.y>y || held.bottom<y {fail bad("Session menu moved away from the pointer at $y while pressed (top ${rect.y} to ${held.y}).")}
 }
 
 priv fn browser_click(mut page:BrowserPage,mut link:http.WsConn,selector:str) needs {BrowserIO} fails {Fault} {
@@ -185,7 +200,7 @@ priv fn browser_value(mut page:BrowserPage,mut link:http.WsConn,selector:str,exp
         let result=browser_request(mut page,mut link,"Accessibility.getPartialAXTree","{\"nodeId\":$node,\"fetchRelatives\":false}")?
         let tree=result.get("nodes") ?? .Null
         let entry=tree.at(0) ?? .Null
-        if field(entry.get("value") ?? .Null,"value")==expected {return}
+        if !entry.is_null() && field(entry.get("value") ?? .Null,"value")==expected {return}
         if std.sys.Clock.now()-start>5500000000 {fail bad("Incorrect accessible value for $selector")}
         std.sys.Clock.sleep(std.time.millis(95))
     }

@@ -21,6 +21,7 @@ priv struct WebFrame {
     priv loaded:u64=0
     priv view:u64=0
     priv hwnd:u64=0
+    priv screen_origin:[i32;2]=[0;2]
     priv width:i32=0
     priv height:i32=0
     priv visible:bool=false
@@ -70,6 +71,7 @@ priv fn web_events(mut frame:WebFrame,url:str) needs {std.Unsafe,WebCall,WebWin}
         if hr<0 {fail failed("Cannot register WebView2 navigation policy.")}
     }
     frame.bridge=wv_handler(DESKTOP_REQUEST,web_port(url))?
+    std.ffi.MutPtr.from_raw<u64>(frame.bridge).write_at(10,web_handler_value(frame.env)?)
     let token=0u64
     let pattern="${web_origin(web_port(url))}__desktop/*"
     if WebCall.event(wv_method(view,55),view,frame.bridge,mut token)<0 ||
@@ -93,7 +95,7 @@ priv fn web_title_ready(view:u64) -> bool needs {std.Unsafe,WebWin,WebCall} {
     false
 }
 
-priv fn frame_tick(mut frame:WebFrame,url:str) -> bool needs {std.Unsafe,WebWin,WebCall,TraySys} fails {Failure} {
+priv fn frame_tick(mut frame:WebFrame,url:str,preparing:bool) -> bool needs {std.Unsafe,WebWin,WebCall,TraySys} fails {Failure} {
     if frame.controller==0 {
         let env=web_handler_value(frame.env)?
         if env==0 {return false}
@@ -117,10 +119,18 @@ priv fn frame_tick(mut frame:WebFrame,url:str) -> bool needs {std.Unsafe,WebWin,
         frame.width=bounds[2]
         frame.height=bounds[3]
     }
+    if visible {
+        let origin:[i32;2]=[0;2]
+        if WebWin.client_point(frame.hwnd,mut origin)!=0 && (!frame.visible || origin!=frame.screen_origin) {
+            let _=WebCall.notify_position(wv_method(controller,23),controller)
+            frame.screen_origin=origin
+        }
+    }
     if frame.drop_target!=0 {track_file_drag(mut frame,visible)}
-    if visible!=frame.visible {
-        let _=WebCall.set(wv_method(controller,4),controller,if visible {1} else {0})
-        frame.visible=visible
+    let render=preparing || visible
+    if render!=frame.visible {
+        if WebCall.set(wv_method(controller,4),controller,if render {1} else {0})<0 {fail failed("Cannot change WebView2 visibility.")}
+        frame.visible=render
     }
     let state=std.ffi.Ptr.from_raw<u64>(frame.loaded).read_at(4)
     if state==2 {fail failed("The local BloodHand page did not finish loading.")}
@@ -131,6 +141,7 @@ priv fn frame_tick(mut frame:WebFrame,url:str) -> bool needs {std.Unsafe,WebWin,
 
 priv fn close_webview(frame:WebFrame) needs {WebCall,std.Unsafe,WebWin} {
     if !(std.os.target() is .Windows) {return}
+    release_bridge(frame.bridge)
     finish_wait(frame.drop_wait,frame.drop_args)
     if frame.drop_target!=0 {
         if frame.drop_child!=0 {let _=WebWin.revoke_drop(frame.drop_child);let _=WebWin.destroy_surface(frame.drop_child)}
@@ -138,7 +149,6 @@ priv fn close_webview(frame:WebFrame) needs {WebCall,std.Unsafe,WebWin} {
         clear_drop(frame.drop_target)
         wv_drop(frame.drop_target)
     }
-    release_bridge(frame.bridge)
     wv_drop(frame.bridge)
     if frame.controller!=0 {
         let controller=web_handler_value(frame.controller) ?? 0

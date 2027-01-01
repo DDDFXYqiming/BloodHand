@@ -5,20 +5,20 @@ priv fn page_shortcut(key:web.KeyEvent) -> bool {
 }
 
 priv fn page_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
-    if !s.ready || s.auth || s.hidden || s.recovering || key.composing {return false}
-    if page_shortcut(key) {return global_key(mut s,key,mut cmds)}
-    type_on_page(mut s,key,mut cmds)
+    if !s.ready || s.auth || s.hidden || s.recovering {return false}
+    if page_shortcut(key) {return !key.composing && global_key(mut s,key,mut cmds)}
+    type_on_page(s,key,mut cmds)
 }
 
-priv fn type_on_page(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
-    if s.writing_focus || !s.ready || s.auth || s.hidden || s.recovering || !s.modal.is_empty() || !s.menu.is_empty() {return false}
-    if rail_covering(s) || s.reading.open || s.term.open || !s.panel.is_empty() || !s.pic.sources.is_empty() || !s.questions.is_empty() {return false}
-    if key.composing || key.mods & (web.MOD_CTRL | web.MOD_META | web.MOD_ALT)!=0 || std.text.char_count(key.key)!=1 {return false}
-    if key.key.byte(0)<=32 || key.key.byte(0)==127 {return false}
-    clear_recall(mut s.sent)
-    s.composer.push(key.key)
-    draft_changed(mut s,mut cmds,false)
-    find_candidates(mut s,mut cmds)
+priv fn can_focus_composer(s:State) -> bool {
+    s.modal.is_empty() && s.menu.is_empty() && !rail_covering(s) && !s.reading.open && !s.term.open &&
+        s.panel.is_empty() && s.pic.sources.is_empty() && s.questions.is_empty()
+}
+
+priv fn type_on_page(s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if s.writing_focus || !can_focus_composer(s) {return false}
+    if key.mods & (web.MOD_CTRL | web.MOD_META | web.MOD_ALT)!=0 {return false}
+    if key.key!="Process" && (key.composing || std.text.char_count(key.key)!=1 || key.key.byte(0)<=32 || key.key.byte(0)==127) {return false}
     cmds.focus_sel("#composer")
     true
 }

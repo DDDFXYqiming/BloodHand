@@ -80,3 +80,20 @@ BloodHand 使用 [版本锁](../upstream.lock.json) 中 `reference.version` 的�
 `bloodhand.cmd upstream check --remote` 核对上游 main、独立源码目录、文件清单、官方桥接和替换品牌名后的系统提示词。仅做源码检查时使用 `--source` 指定独立检出目录。移植和验证未完成前，`ported` 与 `verified` 保持为空。
 
 对照程序运行在独立目录，使用上游原版解释器和依赖，双方独立保存配置、上下文和产物。任务取自 [Terminal-Bench legacy](https://github.com/harbor-framework/terminal-bench/tree/4e1e52fc6ce5f00ac0cfc5572e015a0d2c7aaf4e/legacy)，在 Windows 上将题目中的 `/app` 映射到任务目录。Blood 校验器检查初始文件、题面、规范化首请求和交付物。模型自行选择的命令、调用数和最终措辞可变。这是本机功能对照，不能直接当作官方排行榜成绩或性能结论。
+
+## 前端逐像素对照
+
+以 `upstream.lock.json` 锁定的 FreeHand 源码为参照。两端使用同一台机器、同一浏览器、相同的窗口尺寸、语言、主题、初始文件和输入。先核对页面上看见的文字、颜色、位置、尺寸，再核对鼠标按下、松开、悬停、焦点、键盘和异步刷新期间的行为。品牌名和标志保留 BloodHand 自身的资源。记录整页截图的差异，包括品牌区域。
+
+在仓库根目录运行 `./bloodhand build-web`。将 `BH_CANDIDATE` 设为本次构建的核心程序，`BLOODHAND_ASSETS` 指向本仓库的 `assets`，`BLOODHAND_BASH` 指向 Bash，`BLOODHAND_BROWSER` 指向 Edge 或 Chromium。`BH_REFERENCE` 指向独立的 Python 解释器，`FH_SOURCE` 指向锁定源码的 `src`，`FH_LIB` 指向其依赖目录。使用绝对路径，给每次运行分配未使用的输出目录。以下命令在 `bench/` 下执行，`OUT` 为输出目录的绝对路径。
+
+```bash
+blood build trials.main --frozen -o "$OUT/trials"
+"$OUT/trials" ui-pair "$OUT/sidebar" "$PWD/ui-sidebar-3650ace.tsv"
+"$OUT/trials" ui-pair "$OUT/controls" "$PWD/ui-controls-3650ace.tsv"
+"$OUT/trials" ui-pair "$OUT/layout" "$PWD/ui-layout-3650ace.tsv"
+"$OUT/trials" ui-pair "$OUT/primary" "$PWD/ui-3650ace.tsv"
+"$OUT/trials" browser "$OUT/browser"
+```
+
+Windows 下使用 `trials.exe`。测试程序在独立的项目和配置目录创建固定会话，页面对照无需调用模型。`exact` 从浏览器整帧裁剪控件，逐通道比较 RGBA，并核对四舍五入到 CSS 像素的左、上、宽、高。任意位置、尺寸或像素不同都会使该组失败。`hold` 会在按钮上半部按住 160 毫秒，松开前再次读取按钮位置。单端 `browser` 场景包含启用动效时的归档撤销回归。`snap` 和 `box` 在 `pixels.tsv` 和 `geometry.tsv` 中报告整页与布局差异。`different_pixels` 是有任一通道不同的像素数，`delta_above_24` 只用于与历史报告对照。整页快照和交互通过不能单独证明所有画面一致。

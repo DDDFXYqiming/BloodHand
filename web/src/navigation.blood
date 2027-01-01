@@ -93,6 +93,7 @@ priv fn navigated(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool 
         s.questions.clear()
         s.error=""
         accept_session(mut s,data,mut cmds)
+        focus_session_input(s,mut cmds)
         activity_request(mut s,mut cmds,"open","")
         return true
     }

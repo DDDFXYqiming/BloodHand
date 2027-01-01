@@ -84,16 +84,52 @@ priv fn bridge_method(args:u64,port:u64,mut suggested:str) -> str needs {std.Uns
     action
 }
 
+priv const BRIDGE_CAPACITY:u64=32
+
+priv fn enqueue_bridge(bridge:u64,args:u64,pending:u64) -> bool needs {std.Unsafe} {
+    let h=std.ffi.MutPtr.from_raw<u64>(bridge)
+    let count=h.read_at(5)
+    if count>=BRIDGE_CAPACITY {return false}
+    let slot=11+2*((h.read_at(4)+count)%BRIDGE_CAPACITY)
+    h.write_at(slot,args)
+    h.write_at(slot+1,pending)
+    h.write_at(5,count+1)
+    true
+}
+
+priv fn take_bridge(bridge:u64) -> (u64,u64) needs {std.Unsafe} {
+    let h=std.ffi.MutPtr.from_raw<u64>(bridge)
+    let count=h.read_at(5)
+    if count==0 {return (0,0)}
+    let head=h.read_at(4)
+    let slot=11+2*head
+    h.write_at(4,(head+1)%BRIDGE_CAPACITY)
+    h.write_at(5,count-1)
+    (h.read_at(slot),h.read_at(slot+1))
+}
+
+priv fn defer_request(bridge:u64,args:u64) needs {std.Unsafe,WebWin,WebCall} {
+    let env=std.ffi.Ptr.from_raw<u64>(bridge).read_at(10)
+    if env==0 {return}
+    let pending=0u64
+    if WebCall.get(wv_method(args,6),args,mut pending)>=0 && pending!=0 {
+        let _=WebCall.refcount(wv_method(args,1),args)
+        if enqueue_bridge(bridge,args,pending) {return}
+        bridge_return(env,args,object([("error",text("桌面窗口正忙，请稍后重试。"))]))
+        finish_wait(pending,args)
+        return
+    }
+    bridge_return(env,args,object([("error",text("无法接收桌面请求，请重试。"))]))
+}
+
 priv fn release_bridge(bridge:u64) needs {std.Unsafe,WebCall} {
     if bridge==0 {return}
-    let h=std.ffi.MutPtr.from_raw<u64>(bridge)
-    let pending=h.read_at(10)
-    let args=h.read_at(5)
-    h.write_at(10,0)
-    h.write_at(5,0)
-    if pending!=0 {let _=WebCall.close(wv_method(pending,3),pending)}
-    wv_drop(pending)
-    wv_drop(args)
+    std.ffi.MutPtr.from_raw<u64>(bridge).write_at(10,0)
+    loop {
+        let (args,pending)=take_bridge(bridge)
+        if args==0 {break}
+        finish_wait(pending,args)
+    }
 }
 
 priv fn bridge_return(env:u64,args:u64,result:Data) needs {WebWin,WebCall,std.Unsafe} {
@@ -113,29 +149,34 @@ priv fn bridge_tick(mut frame:WebFrame,mut s:Model) needs {ThumbnailWin,Native,s
     let env=web_handler_value(frame.env) ?? 0
     if env==0 {return}
     send_drop(mut frame,env)
-    let h=std.ffi.MutPtr.from_raw<u64>(frame.bridge)
-    let args=h.read_at(5)
-    if args==0 {return}
-    defer release_bridge(frame.bridge)
+    let port=std.ffi.Ptr.from_raw<u64>(frame.bridge).read_at(3)
+    for i in 0..BRIDGE_CAPACITY {
+        let (args,pending)=take_bridge(frame.bridge)
+        if args==0 {break}
+        handle_bridge(mut frame,mut s,env,port,args,pending)
+    }
+}
+
+priv fn handle_bridge(mut frame:WebFrame,mut s:Model,env:u64,port:u64,args:u64,pending:u64) needs {ThumbnailWin,Native,std.Unsafe,WebCall,WebWin} {
     let suggested=""
-    let action=bridge_method(args,h.read_at(3),mut suggested)
+    let action=bridge_method(args,port,mut suggested)
+    if action=="file-drop" && frame.drop_target!=0 {
+        if frame.drop_wait!=0 {bridge_return(env,frame.drop_args,object([("dragging",flag(frame.drag_visible))]))}
+        finish_wait(frame.drop_wait,frame.drop_args)
+        frame.drop_wait=pending
+        frame.drop_args=args
+        frame.drop_until=std.sys.Clock.now()+15000000000
+        send_drop(mut frame,env)
+        return
+    }
+    defer finish_wait(pending,args)
     if action.is_empty() {return}
     if action=="finished" {
         let outcome=finish_from_view(mut s,suggested)
         bridge_return(env,args,outcome)
         return
     }
-    if action=="file-drop" {
-        if frame.drop_target==0 {bridge_return(env,args,object([("disabled",flag(true))]));return}
-        finish_wait(frame.drop_wait,frame.drop_args)
-        frame.drop_wait=h.read_at(10)
-        frame.drop_args=args
-        frame.drop_until=std.sys.Clock.now()+15000000000
-        h.write_at(5,0)
-        h.write_at(10,0)
-        send_drop(mut frame,env)
-        return
-    }
+    if action=="file-drop" {bridge_return(env,args,object([("disabled",flag(true))]));return}
     if action=="picture-save" || action=="picture-copy" {
         let result=native_picture(args,action,suggested) catch {e=>object([("error",text(e.reason))])}
         bridge_return(env,args,result)

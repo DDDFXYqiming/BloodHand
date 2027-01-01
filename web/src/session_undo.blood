@@ -19,6 +19,8 @@ priv struct SessionUndo {
     priv message:str=""
     priv origin:str=""
     priv reopen:bool=true
+    priv hovered:bool=false
+    priv focused:bool=false
     priv title:str=""
 }
 
@@ -33,15 +35,13 @@ priv fn session_action(mut s:State,action:str,target:str,mut cmds:web.Cmds<u32>)
     let op=if patch.raw.is_object() {"meta"} else {action.clone()}
     let data=if op=="meta" {obj([("patch",patch.clone())])} else {Value {}}
     let request=send_to(mut s,mut cmds,op,data,target)
-    s.undo=SessionUndo {origin:s.chosen.clone(),session:target.clone(),action:action.clone(),request,timer:9000+request%1000,title:patch.s("title")}
+    s.undo=SessionUndo {origin:s.chosen.clone(),session:target.clone(),action:action.clone(),request,title:patch.s("title")}
     dismiss(mut s)
 }
 
 priv fn undo_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
     if sidebar_click(mut s,name,arg,mut cmds) {return true}
-    if name=="session-forget" {
-        if s.undo.request==0 {s.undo=SessionUndo {}}
-    } else if name=="session-undo" {
+    if name=="session-undo" {
         if s.undo.request!=0 || s.undo.message.is_empty() {return true}
         let op=if s.undo.action=="archive" {"unarchive"} else if s.undo.action=="trash" {"restore"} else {return true}
         let id=s.undo.session.clone()
@@ -88,7 +88,7 @@ priv fn undo_reply(mut s:State,id:u32,mut cmds:web.Cmds<u32>) -> bool {
             if action=="rename" {cmds.set_title("${s.undo.title} · BloodHand")}
         }
         s.undo.message=match action {
-            "pin"=>page_label(s,"会话已置顶","Pinned to the top of the list")
+            "pin"=>page_label(s,"已置顶","Pinned to the top of the list")
             "unpin"=>page_label(s,"已取消置顶","Unpinned")
             _=>page_label(s,"会话已重命名","Renamed")
         }
@@ -101,21 +101,42 @@ priv fn undo_reply(mut s:State,id:u32,mut cmds:web.Cmds<u32>) -> bool {
                 s.active=with_field(s.active,"info",changed)
             }
         }
-        s.undo.message=if action=="archive" {page_label(s,"会话已归档","Conversation archived")} else {page_label(s,"会话已回到列表","Back in the list")}
+        s.undo.message=if action=="archive" {page_label(s,"已归档：不再显示在列表中，仍可通过搜索找到","Archived: out of the list, and found by search")} else {page_label(s,"已回到列表","Back in the list")}
     }
     refresh(mut s,mut cmds)
-    cmds.timeout(s.undo.timer,6500)
+    arm_undo(mut s,mut cmds)
     true
+}
+
+priv fn can_undo(undo:SessionUndo) -> bool {
+    undo.action=="archive" || undo.action=="trash"
+}
+
+priv fn arm_undo(mut s:State,mut cmds:web.Cmds<u32>) {
+    s.undo.timer=0
+    if s.undo.message.is_empty() || s.undo.request!=0 || s.undo.hovered || s.undo.focused {return}
+    s.seq+=1
+    s.undo.timer=9000+s.seq%1000
+    cmds.timeout(s.undo.timer,if can_undo(s.undo) {6000} else {3000})
 }
 
 priv fn undo_toast(s:State,mut v:web.View<Msg>) {
     v.div {v=>
-        v.class("toast")
+        v.key("session-notice-${s.undo.action}")
+        v.class("toast session-notice")
         v.role("status")
-        v.text(s.undo.message)
-        if s.undo.action=="archive" || s.undo.action=="trash" {
-            button(mut v,"undo-action",binding("session-undo",""),"",page_label(s,"撤销","Undo"))
-            action(mut v,binding("session-forget",""),"close",page_label(s,"关闭","Dismiss"))
+        v.on_pointer_enter(.UndoHover(true))
+        v.on_pointer_leave(.UndoHover(false))
+        v.span {v=>v.text(s.undo.message)}
+        if can_undo(s.undo) {
+            v.button {v=>
+                v.type_attr("button")
+                v.class("undo-action")
+                v.on_focus(.UndoFocus(true))
+                v.on_blur(.UndoFocus(false))
+                v.on_click(.Click("session-undo",""))
+                v.text(page_label(s,"撤销","Undo"))
+            }
         }
     }
 }

@@ -113,7 +113,7 @@ priv fn sidebar_menu(s:State,mut v:web.View<Msg>) {
         v.class("popup side-actions")
         popup_attrs(s,mut v,if s.side_session.exporting {page_label(s,"导出","Export")} else {page_label(s,"会话操作","Session menu")})
         v.on_keydown(.MenuKey(count,count))
-        menu_items(rows,mut v)
+        session_items(rows,mut v)
     }
 }
 

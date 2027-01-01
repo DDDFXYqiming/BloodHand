@@ -95,6 +95,29 @@ priv fn paired_steps(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox) need
     write(join(page.root,"captures.txt"),std.text.join(page.plan.captures,"\n"))?
 }
 
+priv fn capture_control(mut page:BrowserPage,mut link:http.WsConn,name:str,selector:str) needs {BrowserIO} fails {Fault} {
+    if name.contains("/") || name.contains("\\") || name.contains(":") || page.plan.captures.contains(name) {fail bad("Invalid control capture name")}
+    let r=browser_bounds(mut page,mut link,selector,false)?
+    let x=(r.x+0.5).to_u64()
+    let y=(r.y+0.5).to_u64()
+    let w=(r.right-r.x+0.5).to_u64()
+    let h=(r.bottom-r.y+0.5).to_u64()
+    let data=browser_request(mut page,mut link,"Page.captureScreenshot",r#"{"format":"png","fromSurface":true}"#)?
+    let frame=std.enc.base64_decode_vec(field(data,"data"),.Standard) ?? []
+    let full=image.decode(frame.view_of(),image.Caps {}) catch {_=>fail bad("Missing browser frame for $name")}
+    if w==0 || h==0 || x+w>full.w.to_u64() || y+h>full.h.to_u64() {fail bad("Control outside browser frame: $name")}
+    let pixels:Vec<u8>=[]
+    pixels.reserve(w*h*4)
+    for row in y..y+h {
+        let start=(row*full.w.to_u64()+x)*4
+        for i in start..start+w*4 {pixels.push(full.pixels[i])}
+    }
+    let png=image.png_encode(image.Image {w:w.to_u32(),h:h.to_u32(),pixels:move pixels}) catch {_=>fail bad("Could not encode $name")}
+    std.sys.Fs.write_atomic(join(page.root,"$name.png"),png) catch {_=>fail bad("Could not save $name")}
+    page.plan.captures.push(name.clone())
+    page.plan.measures.push("$name\t$x\t$y\t$w\t$h")
+}
+
 priv fn pair_action(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox,op:str,label:str,sel:str,value:u64) needs {BrowserIO} fails {Fault} {
     match op {
         "wait"=>std.sys.Clock.sleep(std.time.millis(value.to_i64()))
@@ -183,6 +206,14 @@ priv fn pair_action(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox,op:str
             let _=browser_request(mut page,mut link,"DOM.setFileInputFiles","{\"nodeId\":$node,\"files\":[$file]}")?
             if !page.plan.upstream {browser_click(mut page,mut link,".upload-form button[type=submit]")?}
         }
+        "hover"=>{
+            let target=browser_bounds(mut page,mut link,sel,true)?
+            let x=(target.x+target.right)*0.5
+            let y=(target.y+target.bottom)*0.5
+            let _=browser_request(mut page,mut link,"Input.dispatchMouseEvent","{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}")?
+        }
+        "hold"=>browser_hold(mut page,mut link,sel)?
+        "exact"=>capture_control(mut page,mut link,"exact-$label",sel)?
         "click"=>browser_click(mut page,mut link,sel)?
         "input"=>browser_type(mut page,mut link,label)?
         "value"=>browser_value(mut page,mut link,sel,label)?
@@ -231,12 +262,17 @@ priv fn paired_browser(root:str,file:str) needs {BrowserIO,std.sys.TlsRoots,http
     write(join(root,"observed.tsv"),observed)?
     let shots=read(join(left,"captures.txt"))
     if shots!=read(join(right,"captures.txt")) || shots.is_empty() {fail bad("Unmatched visual states")}
-    let report="state\tpixels\tdelta_above_24\tmax_channel_delta\n"
+    let report="state\tpixels\tdelta_above_24\tmax_channel_delta\tdifferent_pixels\n"
+    let mismatch=false
     for name in shots.lines() {
         let a=pair_image(left,name)?
         let b=pair_image(right,name)?
+        let strict=name.starts_with("exact-")
+        if strict && (a.w!=b.w || a.h!=b.h) {report.push("$name\t-\t-\t-\tsize mismatch\n");mismatch=true;continue}
         let delta=image.diff(a,b,image.DiffOptions.within(24)) catch {_=>fail bad("Different viewport sizes for $name")}
-        report.push("$name\t${delta.total_pixels()}\t${delta.mismatched}\t${delta.max_delta}\n")
+        let different=delta.total_pixels()-delta.exact
+        if strict && different!=0 {mismatch=true}
+        report.push("$name\t${delta.total_pixels()}\t${delta.mismatched}\t${delta.max_delta}\t$different\n")
     }
     write(join(root,"pixels.tsv"),report)?
     let a=read(join(left,"measures.tsv")).lines()
@@ -247,11 +283,13 @@ priv fn paired_browser(root:str,file:str) needs {BrowserIO,std.sys.TlsRoots,http
         let x=a[i].split("\t")
         let y=b[i].split("\t")
         if x.len()!=5 || y.len()!=5 || x[0]!=y[0] {fail bad("Unmatched measured control")}
+        if x[0].starts_with("exact-") && a[i]!=b[i] {mismatch=true}
         rows.push(a[i]);rows.push("\t");rows.push(after(b[i],"\t"))
         for n in 1..5 {let diff=(std.num.parse_u64(y[n]) ?? 0).to_i64()-(std.num.parse_u64(x[n]) ?? 0).to_i64();rows.push("\t$diff")}
         rows.push("\n")
     }
     write(join(root,"geometry.tsv"),rows)?
+    if mismatch {fail bad("Control pixels or position differ. See geometry.tsv and pixels.tsv.")}
     if observed!=read(join(right,"observed.tsv")) {fail bad("Accessible roles or text differ. Compare observed.tsv for both releases.")}
     write(join(root,"complete.json"),"{\"steps\":${script.lines().len()},\"plan_sha256\":\"${digest(script)}\"}")?
 }

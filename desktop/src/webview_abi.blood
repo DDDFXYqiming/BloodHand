@@ -65,6 +65,7 @@ priv extern service WebCall {
     @indirect fn rect(fp:u64,obj:u64,@ptr bounds:[i32]) -> i32;
     @indirect fn event(fp:u64,obj:u64,handler:u64,mut token:u64) -> i32;
     @indirect fn navigate(fp:u64,obj:u64,@ptr uri:[u16]) -> i32;
+    @indirect fn notify_position(fp:u64,obj:u64) -> i32;
     @indirect fn close(fp:u64,obj:u64) -> i32;
 }
 
@@ -100,7 +101,7 @@ priv fn wv_id(kind:u64) -> (u64,u64) {
 }
 
 priv fn wv_handler(kind:u64,port:u64) -> u64 needs {std.Unsafe,WebWin} fails {Failure} {
-    let raw=WebWin.alloc(88)
+    let raw=WebWin.alloc(if kind==DESKTOP_REQUEST {88+16*BRIDGE_CAPACITY} else {88})
     if raw==0 {fail failed("Cannot allocate a WebView2 event handler.")}
     let h=std.ffi.MutPtr.from_raw<u64>(raw)
     h.write(raw+48)
@@ -206,14 +207,7 @@ pub fn wv_invoke(obj:u64,sender:u64,value:u64) -> i32 {
                     }
                     return 0
                 }
-                if kind==DESKTOP_REQUEST && h.read_at(5)==0 {
-                    let pending=0u64
-                    if WebCall.get(wv_method(value,6),value,mut pending)>=0 && pending!=0 {
-                        let _=WebCall.refcount(wv_method(value,1),value)
-                        h.write_at(5,value)
-                        h.write_at(10,pending)
-                    }
-                }
+                if kind==DESKTOP_REQUEST {defer_request(obj,value)}
                 if kind==PERMISSION {return WebCall.set(wv_method(value,7),value,2)}
             }
             0

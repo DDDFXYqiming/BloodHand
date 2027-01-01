@@ -110,7 +110,11 @@ test "web access the initial page consumes one connection grant and static files
                     let native=r#"else if(n==="popstate")te("popstate",()=>"#
                     let delivered=r#"else if(n==="popstate")((h)=>{if(h)queueMicrotask(()=>{if(!m)e(je,g,"/"+h)});return te})(s?.location?.hash)("popstate",()=>"#
                     assert bytes.body.split(delivered).len()==2
-                    assert bytes.body.replace(r#",20:"contextmenu""#,"").replace(delivered,native)==original
+                    let element="r?.isComposing||r?.keyCode===229?1:0"
+                    let window=r#"i?.keyCode===229?"Process":i?.key||"""#
+                    assert bytes.body.split(element).len()==2 && bytes.body.split(window).len()==2
+                    let keys=bytes.body.replace(element,"r?.isComposing?1:0").replace(window,r#"i?.key||"""#)
+                    assert keys.replace(r#",20:"contextmenu""#,"").replace(delivered,native)==original
                 }
             }
         }

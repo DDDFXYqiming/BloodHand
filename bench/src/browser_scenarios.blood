@@ -71,7 +71,19 @@ priv fn browser_scenarios(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox)
     let _=browser_expect(mut page,mut link,".act-review",1)?
     browser_click(mut page,mut link,".act-open")?
     let _=browser_expect(mut page,mut link,".nav-badge.unread",0)?
-    browser_pass(mut page,"mark unread, bulk review, undo, reopen and badge clearance")?
+    let more=".rail .session[title='Orbit Review'] + .session-more"
+    browser_hold(mut page,mut link,more)?
+    let _=browser_bounds(mut page,mut link,"#picker-popup.side-actions",false)?
+    let _=browser_expect(mut page,mut link,".session-row.menu-open > .session-more[aria-expanded=true]",1)?
+    browser_click(mut page,mut link,".side-actions #session-item-3")?
+    let _=browser_expect(mut page,mut link,".rail .session[title='Orbit Review']",0)?
+    browser_click(mut page,mut link,".toast .undo-action")?
+    browser_hold(mut page,mut link,more)?
+    let _=browser_bounds(mut page,mut link,"#picker-popup.side-actions",false)?
+    let _=browser_expect(mut page,mut link,".session-row.menu-open > .session-more[aria-expanded=true]",1)?
+    browser_key(mut page,mut link,"Escape",27,0)?
+    let _=browser_expect(mut page,mut link,"#picker-popup",0)?
+    browser_pass(mut page,"mark unread, bulk review, archive, undo and reopen the sidebar menu")?
     let _=browser_expect(mut page,mut link,".act-list",0)?
     browser_click(mut page,mut link,".conversation-title")?
     browser_value(mut page,mut link,"#chat-title","Orbit Review")?

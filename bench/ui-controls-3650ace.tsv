@@ -1,0 +1,35 @@
+wait	900
+click	title	#title	.head-context h1
+wait	220
+check	1	#model .model-logo	#model-chip .model-symbol
+check	1	.chip.branch:not([hidden])	#branch-chip:not([title='Git'])
+scheme	light
+wait	500
+exact	light-title	#title	.head-context h1
+exact	light-tools	.head-tools
+exact	light-where	.welcome .where	#project-chip
+exact	light-attach	#attach	.compose>.tools>.iconbtn:first-child
+exact	light-branch	.chip.branch	#branch-chip
+exact	light-model	#model	#model-chip
+exact	light-send	#send	.send
+snap	light-start
+wait	340
+exact	light-compose	#composer	.compose
+exact	light-input	#input	#composer
+exact	light-keys	#hint	.meter
+pass	light controls
+scheme	dark
+wait	500
+exact	dark-title	#title	.head-context h1
+exact	dark-tools	.head-tools
+exact	dark-where	.welcome .where	#project-chip
+exact	dark-attach	#attach	.compose>.tools>.iconbtn:first-child
+exact	dark-branch	.chip.branch	#branch-chip
+exact	dark-model	#model	#model-chip
+exact	dark-send	#send	.send
+snap	dark-start
+wait	340
+exact	dark-compose	#composer	.compose
+exact	dark-input	#input	#composer
+exact	dark-keys	#hint	.meter
+pass	dark controls

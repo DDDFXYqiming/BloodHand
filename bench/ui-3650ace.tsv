@@ -1,5 +1,6 @@
 scheme	light
 wait	900
+check	1	#model .model-logo	#model-chip .model-symbol
 check	1	#more:disabled	#session-actions:disabled
 box	home.composer	#composer	.compose
 box	home.input	#input	#composer

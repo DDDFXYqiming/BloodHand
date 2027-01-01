@@ -18,24 +18,44 @@ test "closing the workbench leaves Ctrl K available even if focus falls back to 
     assert local.stop_prop && local.prevent_def && s.modal=="search" && s.last_submit==0
 }
 
-test "page typing routes a printable key to the composer without capturing edits hotkeys or composition" {
+test "page typing focuses the composer without inserting the printable or IME key twice" {
+    let s=State.open("local")
+    s.ready=true
+    s.auth=false
+    s.composer="已有草稿"
+    for raw in ["x\tKeyX\t0\t0\t0","Process\tKeyN\t0\t0\t0","Process\tKeyN\t0\t0\t1"] {
+        let cmds=web.Cmds.new<u32>()
+        assert notify(mut s,.WindowKey(15,web.KeyEvent.parse(raw)),mut cmds)
+        assert cmds.host.len()==1 && composer_focused(cmds)
+        assert !cmds.prevent_def && s.composer=="已有草稿" && s.dirty.is_empty()
+    }
+    let cmds=web.Cmds.new<u32>()
+    let _=on(mut s,.Writing(true),web.Event.text(web.EVENT_FOCUS,""),mut cmds)
+    let _=on(mut s,.Input("composer"),web.Event.text(web.EVENT_INPUT,"已有草稿你"),mut cmds)
+    assert s.composer=="已有草稿你" && s.last_submit==0
+}
+
+test "page typing leaves edits shortcuts and composition confirmation alone" {
     let s=State.open("local")
     s.ready=true
     s.auth=false
     let cmds=web.Cmds.new<u32>()
-    let key=web.KeyEvent.parse("x\tKeyX\t0\t0\t0")
-    assert notify(mut s,.WindowKey(15,key.clone()),mut cmds) && s.composer=="x"
-    s.writing_focus=true
-    assert !type_on_page(mut s,key,mut cmds)
-    s.writing_focus=false
-    for key_text in ["x\tKeyX\t2\t0\t0","中\tKeyX\t0\t0\t1","Enter\tEnter\t0\t0\t0"] {
-        assert !type_on_page(mut s,web.KeyEvent.parse(key_text),mut cmds)
+    for raw in ["x\tKeyX\t2\t0\t0","中\tKeyX\t0\t0\t1","Enter\tEnter\t0\t0\t0","Escape\tEscape\t0\t0\t1","Process\tKeyN\t4\t0\t0"] {
+        assert !page_key(mut s,web.KeyEvent.parse(raw),mut cmds)
     }
-    s.modal="search"
-    assert !type_on_page(mut s,key,mut cmds)
-    s.modal=""
-    s.reading.open=true
-    assert !type_on_page(mut s,key,mut cmds) && s.composer=="x" && s.last_submit==0
+    for raw in ["x\tKeyX\t0\t0\t0","Process\tKeyN\t0\t0\t0"] {
+        let key=web.KeyEvent.parse(raw)
+        s.writing_focus=true
+        assert !page_key(mut s,key,mut cmds)
+        s.writing_focus=false
+        s.modal="search"
+        assert !page_key(mut s,key,mut cmds)
+        s.modal=""
+        s.reading.open=true
+        assert !page_key(mut s,key,mut cmds)
+        s.reading.open=false
+    }
+    assert cmds.host.is_empty() && s.composer.is_empty() && s.last_submit==0
 }
 
 test "progress settings use confirmed global values and omit unsupported switches on older services" {
@@ -72,4 +92,45 @@ test "the session menu trigger accepts global shortcuts immediately after Escape
     let key=web.Event.text(web.EVENT_KEYDOWN,"k\tKeyK\t2\t0\t0")
     assert on(mut s,.OpenMenuKey("menu","conversation"),key,mut cmds)
     assert s.modal=="search" && s.chosen=="selected"
+}
+
+test "page typing restores the new composer on first send and session changes without moving focus on later replies" {
+    let s=State.open("local")
+    s.ready=true
+    s.auth=false
+    let cmds=web.Cmds.new<u32>()
+    submitted(mut s,parse(r#"{"id":"one","run":"first"}"#),mut cmds)
+    assert s.chosen=="one" && composer_focused(cmds)
+    cmds.clear()
+    submitted(mut s,parse(r#"{"id":"one","run":"next"}"#),mut cmds)
+    assert !composer_focused(cmds)
+    cmds.clear()
+    browse_session(mut s,"two",mut cmds)
+    accept(mut s,s.navigation.history,parse(r#"{"info":{"id":"two"}}"#),mut cmds)
+    assert s.chosen=="two" && composer_focused(cmds)
+    cmds.clear()
+    s.modal="search"
+    focus_session_input(s,mut cmds)
+    assert !composer_focused(cmds)
+}
+
+priv fn composer_focused(cmds:web.Cmds<u32>) -> bool {
+    for cmd in cmds.host {
+        if cmd.kind==web.CMD_FOCUS_SEL && std.text.from_utf8_lossy(cmd.payload)=="#composer" {return true}
+    }
+    false
+}
+
+test "page typing focuses before the first keystroke and after clicking send on desktop" {
+    for phone in [false,true] {
+        let s=State.open("local")
+        s.input_flow.phone=phone
+        let cmds=web.Cmds.new<u32>()
+        refresh(mut s,mut cmds)
+        accept(mut s,s.last_state,parse(r#"{"ready":false}"#),mut cmds)
+        assert composer_focused(cmds)==!phone
+        cmds.clear()
+        click(mut s,"submit","",mut cmds)
+        assert composer_focused(cmds)==!phone
+    }
 }

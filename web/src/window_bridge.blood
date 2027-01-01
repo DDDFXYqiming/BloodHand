@@ -84,7 +84,9 @@ priv fn window_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bo
     }
     if data.yes("pending") {cmds.timeout(71,450)}
     else if action=="ready" && data.yes("ok") && data.yes("idle") && switch_service_when_idle(mut s,mut cmds) {return true}
-    let issue=if !data.raw.is_object() {"桌面服务没有响应，请重新打开窗口。"} else {data.s("error")}
+    let issue=if data.s("code")=="forbidden" {
+        page_label(s,"桌面窗口未能接收请求，请重试。若反复出现，请退出并重新打开 BloodHand。","The desktop window could not receive the request. Try again. If this continues, quit and reopen BloodHand.")
+    } else if !data.raw.is_object() {"桌面服务没有响应，请重新打开窗口。"} else {data.s("error")}
     if !issue.is_empty() {
         s.window_bridge.notice=issue.clone()
         s.error=issue
