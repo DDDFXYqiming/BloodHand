@@ -1,0 +1,109 @@
+namespace bloodhand
+
+test "turn restore ignore rules changed or deleted during a turn never include previously private files" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-0")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let rules=join(store.cwd,".gitignore")
+        let mine=join(store.cwd,".env")
+        let note=join(store.cwd,"notes/todo.md")
+        let added=join(store.cwd,"new.txt")
+        mkdir(parent(note))?
+        write(rules,".env\nnotes/\n")?
+        write(mine,"private")?
+        write(note,"mine")?
+        for replacement in ["*.log\n",""] {
+            let key=snapshot_begin(store,"change rules","")?
+            if replacement.is_empty() {erase_file(rules)} else {write(rules,replacement)?}
+            write(added,"agent")?
+            let end=snapshot_finish(store,key,true)?
+            let preview=undo_files(store,obj([("preview",jb(true))]))?
+            assert preview.get("files").size()==2
+            assert preview.get("files").at(0).s("path")==".gitignore" && preview.get("files").at(1).s("path")=="new.txt"
+            let diff=snapshot_diff(store,key,end)?
+            assert diff.get("files").size()==2 && !diff.s("patch").contains("private")
+            let _=undo_files(store,J {})?
+            assert read(rules)==".env\nnotes/\n" && !exists(added)
+            assert read(mine)=="private" && read(note)=="mine"
+        }
+    }
+}
+
+test "turn restore rewind to before a rule change restores a later deleted file to its earliest known contents" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-1")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let rules=join(store.cwd,".gitignore")
+        let mine=join(store.cwd,".env")
+        write(rules,".env\n")?
+        write(mine,"mine\n")?
+        let key=snapshot_begin(store,"change rules","")?
+        write(rules,"*.log\n")?
+        let _=snapshot_finish(store,key,true)?
+        let next=snapshot_begin(store,"delete","")?
+        erase_file(mine)
+        let _=snapshot_finish(store,next,true)?
+        let _=undo_files(store,obj([("commit",js(key))]))?
+        assert read(rules)==".env\n" && read(mine)=="mine\n"
+    }
+}
+
+test "turn restore new files matching old rules are removed alongside tracked additions but older logs stay" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-2")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let rules=join(store.cwd,".gitignore")
+        let dir=join(store.cwd,"logs")
+        mkdir(dir)?
+        write(rules,"*.log\n")?
+        write(join(dir,"old.log"),"mine\n")?
+        let key=snapshot_begin(store,"add","")?
+        write(rules,"")?
+        write(join(dir,"new.txt"),"agent")?
+        write(join(dir,"new.log"),"agent")?
+        let _=snapshot_finish(store,key,true)?
+        let _=undo_files(store,J {})?
+        assert read(join(dir,"old.log"))=="mine\n" && entries(dir).len()==1
+    }
+}
+
+test "turn restore unfinished turns and selected restores never claim newly visible private files" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-3")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let rules=join(store.cwd,".gitignore")
+        let mine=join(store.cwd,".env")
+        write(rules,".env\n")?
+        write(mine,"personal\n")?
+        let key=snapshot_begin(store,"rules","")?
+        write(rules,"")?
+        let result=restore_selection(store,obj([("commit",js(key)),("paths",strings([".env"]))]))?
+        assert result.get("files").size()==0 && read(mine)=="personal\n"
+        assert (try undo_files(store,J {})).is_err() && read(mine)=="personal\n"
+        let _=snapshot_finish(store,key,true)?
+        let _=undo_files(store,J {})?
+        assert read(rules)==".env\n" && read(mine)=="personal\n"
+    }
+}
+
+test "turn restore removing the git directory from an unborn repository keeps the existing work files" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-4")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let dir=join(store.cwd,"inner")
+        mkdir(dir)?
+        let repo=Repo {root:dir.clone(),program:store.git.clone()}
+        let _=repo_write(repo,["init","-q"])?
+        write(join(dir,"work"),"mine\n")?
+        let key=snapshot_begin(store,"unregister","")?
+        std.sys.Fs.rename(join(dir,".git"),join(tmp.path(),"saved"))?
+        let _=snapshot_finish(store,key,true)?
+        let _=undo_files(store,J {})?
+        assert read(join(dir,"work"))=="mine\n"
+    }
+}

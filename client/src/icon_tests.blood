@@ -1,0 +1,23 @@
+namespace handui
+
+test "connection icon generated labels and choice edits target only the selected connection and support reset" {
+    let state=std.json.Value.parse(r#"{"settings":{"active_connection":"a"},"connections":[{"id":"a","name":"Default"},{"id":"b","name":"代理"}]}"#)?
+    assert connection_name(state,"")=="Default" && connection_name(state,"b")=="代理"
+    let data=std.json.Value.parse(r#"{"items":[{"id":"a","name":"Default"},{"id":"b","name":"LLM Proxy"}]}"#)?
+    let form=panel("connections",data)
+    let _=form.act("icon","1")
+    assert form.mode=="icon" && form.field("glyph")=="L" && template_keys(form).contains("color")
+    form.edit("glyph","bad")
+    assert form.act("apply","").op.is_empty() && !form.notice.is_empty()
+    form.edit("glyph","代理")
+    let _=form.act("swatch","#7c3aed")
+    let action=form.act("apply","")
+    let req=prop(action.body,"request")
+    assert action.op=="connection" && req.len()==3 && string(req,"id")=="b" && string(req,"operation")=="icon"
+    let (glyph,color)=connection_mark(req)
+    assert glyph=="代理" && color=="#7c3aed"
+    let again=panel("connections",data)
+    let _=again.act("icon","1")
+    let restored=prop(again.act("auto-icon","").body,"request")
+    assert string(restored,"id")=="b" && restored.get_view("icon").is_some() && prop(restored,"icon").is_null()
+}

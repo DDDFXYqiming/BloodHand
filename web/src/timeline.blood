@@ -1,0 +1,165 @@
+namespace bloodhand_web
+
+priv struct Timeline {
+    priv row:u64=0
+    priv preview:str=""
+    priv jump:str=""
+    priv settling:bool=false
+    priv checks:u64=0
+    priv height:f64=0.0
+    priv measuring:bool=false
+    priv top:f64=0.0
+    priv lo:u64=0
+    priv hi:u64=0
+    priv turns:Vec<u64>=[]
+}
+
+priv fn timeline_rows(s:State) -> Vec<u64> {
+    let rows:Vec<u64>=[]
+    for i in 0..s.records.len() {if handui.user_boundary(s.records[i].raw) {rows.push(i)}}
+    rows
+}
+
+priv fn timeline_marks(count:u64) -> Vec<(u64,u64)> {
+    let marks:Vec<(u64,u64)>=[]
+    let at=0u64
+    if count>16 {
+        for size in 2..count {
+            let saved=size*10-16
+            let bars=(count*10-168+saved-1)/saved
+            if bars*size>count-2 {continue}
+            for i in 0..bars {marks.push((i*size,(i+1)*size-1))}
+            at=bars*size
+            break
+        }
+    }
+    for i in at..count {marks.push((i,i))}
+    marks
+}
+
+priv fn timeline(s:State,turns:[u64],mut v:web.View<Msg>) {
+    let marks=timeline_marks(turns.len)
+    let current=if s.reading.follow {turns[turns.len-1]} else {s.reading.timeline.row}
+    let preview=std.num.parse_u64(s.reading.timeline.preview) ?? marks.len()
+    v.nav {v=>
+        v.class("timeline")
+        v.attr("aria-label",page_label(s,"消息时间线","Conversation timeline"))
+        v.on_pointer_leave(.RailHover(""))
+        v.div {v=>
+            v.class("timeline-marks")
+            for i in 0..marks.len() {
+                let (start,end)=marks[i]
+                let next=if end+1<turns.len {turns[end+1]} else {s.records.len()}
+                let row=turns[start]
+                let text=if start==end {snippet(first(s.records[row].s("text"),"附件"),110)} else {page_label(s,"第 ${start+1}–${end+1} 轮","Turns ${start+1}–${end+1}")}
+                v.button {v=>
+                    v.class(if start==end {"timeline-mark"} else {"timeline-mark group"})
+                    v.type_attr("button")
+                    v.id("timeline-$i")
+                    v.attr("aria-label",text)
+                    v.attr("data-start","$start")
+                    v.attr("data-end","$end")
+                    if current>=row && current<next {v.attr("aria-current","true")}
+                    v.on_focus(.RailHover("$i"))
+                    v.on_pointer_enter(.RailHover("$i"))
+                    v.on_keydown(.RailKey(i))
+                    if start==end {v.on_click(.Click("log-jump","$row"))}
+                    else {v.on_click(.RailHover("$i"))}
+                }
+            }
+        }
+        if preview<marks.len() {
+            let (start,end)=marks[preview]
+            let size=end-start+1
+            v.aside {v=>
+                v.class("timeline-preview")
+                if size>1 {small_text(mut v,"timeline-meta",page_label(s,"$size 轮对话","$size turns"))}
+                v.div {v=>
+                    v.class("timeline-list")
+                    for i in start..end+1 {
+                        let row=turns[i]
+                        let text=snippet(first(s.records[row].s("text"),"附件"),240)
+                        v.button {v=>
+                            v.class("timeline-row")
+                            v.type_attr("button")
+                            v.on_click(.Click("log-jump","$row"))
+                            v.on_keydown(.RailKey(preview))
+                            v.text(text)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn rail_key(mut s:State,i:u64,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing {return false}
+    let marks=timeline_marks(timeline_rows(s).len())
+    if i>=marks.len() {return false}
+    let j=i
+    if key.key=="Home" {j=0}
+    else if key.key=="End" {j=marks.len()-1}
+    else if key.key=="ArrowUp" {j=if i>0 {i-1} else {0u64}}
+    else if key.key=="ArrowDown" {j=std.num.min<u64>(i+1,marks.len()-1)}
+    else if key.key=="Escape" || key.key=="ArrowLeft" {
+        s.reading.timeline.preview=""
+        cmds.focus_sel("#timeline-$i")
+        cmds.prevent_default()
+        return true
+    } else if key.key=="ArrowRight" {
+        s.reading.timeline.preview="$i"
+        cmds.focus_sel(".timeline-row")
+        cmds.prevent_default()
+        return true
+    } else {return false}
+    s.reading.timeline.preview="$j"
+    cmds.focus_sel("#timeline-$j")
+    cmds.prevent_default()
+    true
+}
+
+priv fn scrolled_log(mut s:State,event:web.ScrollEvent,mut cmds:web.Cmds<u32>) -> bool {
+    let changed=track_reading(mut s.reading,event)
+    if !s.reading.follow && s.reading.timeline.jump=="#end" {s.reading.timeline.jump=""}
+    if !s.reading.follow && !s.reading.timeline.measuring {
+        s.reading.timeline.measuring=true
+        cmds.timeout(41,55)
+    }
+    changed
+}
+
+priv fn check_timeline(mut s:State,mut cmds:web.Cmds<u32>) -> bool {
+    if !s.reading.timeline.measuring {return false}
+    s.reading.timeline.measuring=false
+    if s.reading.follow || s.chosen.is_empty() {return false}
+    let rows=timeline_rows(s)
+    if rows.len()<2 {return false}
+    s.reading.timeline.lo=0
+    s.reading.timeline.hi=rows.len()
+    s.reading.timeline.turns=rows
+    cmds.measure(41,"#conversation-log")
+    false
+}
+
+priv fn measured_turn(mut s:State,id:u32,rect:web.Rect,mut cmds:web.Cmds<u32>) -> bool {
+    if s.reading.follow || s.reading.timeline.turns.is_empty() {return false}
+    let low=s.reading.timeline.lo
+    let high=s.reading.timeline.hi
+    if low>=high || high>s.reading.timeline.turns.len() {return false}
+    if id==41 {s.reading.timeline.top=rect.top+24.0}
+    else if rect.top<=s.reading.timeline.top {s.reading.timeline.lo=(low+high)/2+1}
+    else {s.reading.timeline.hi=(low+high)/2}
+    let a=s.reading.timeline.lo
+    let b=s.reading.timeline.hi
+    if a>=b {
+        let row=s.reading.timeline.turns[if a>0 {a-1} else {0u64}]
+        s.reading.timeline.turns.clear()
+        if row==s.reading.timeline.row {return false}
+        s.reading.timeline.row=row
+        return true
+    }
+    let row=s.reading.timeline.turns[(a+b)/2]
+    cmds.measure(42,"#entry-$row")
+    false
+}

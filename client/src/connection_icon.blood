@@ -1,0 +1,52 @@
+namespace handui
+
+pub fn valid_connection_icon(icon:std.json.Value) -> bool {
+    if !icon.is_object() || icon.len()!=2 {return false}
+    let name=string(icon,"text")
+    let color=string(icon,"color")
+    if name.is_empty() || name!=name.trim() || std.text.char_count(name)>2 {return false}
+    for x:u32 in name.chars() {
+        if x<32 || x>=127 && x<=160 || x==173 || x==1564 || x==5760 || x==6158 ||
+            x>=8192 && x<=8207 || x>=8232 && x<=8239 || x>=8287 && x<=8303 ||
+            x==12288 || x>=57344 && x<=63743 || x==65279 || x>=65529 && x<=65531 ||
+            x>=983040 || (x&65535u32)>=65534u32 {return false}
+    }
+    color.len()==7 && color.starts_with("#") && std.enc.is_lower_hex(std.text.lower(color[1..]))
+}
+
+pub fn connection_mark(item:std.json.Value) -> (str,str) {
+    let icon=prop(item,"icon")
+    if valid_connection_icon(icon) {return (string(icon,"text"),string(icon,"color"))}
+    let name=first(string(item,"name").trim(),"代理")
+    let swatches=["#047857","#2563eb","#7c3aed","#b45309","#be185d","#0e7490"]
+    let index:u64=0
+    for b in 0..name.len() {index=(index*31+name.byte(b).to_u64())%swatches.len()}
+    (std.text.upper(name[0..std.text.next_grapheme_bytes(name,0)]),swatches[index].clone())
+}
+
+pub fn connection_name(state:std.json.Value,id:str) -> str {
+    let selected=first(id,first(string(prop(state,"settings"),"active_connection"),"current"))
+    for profile in rows(state,"connections") {
+        if string(profile,"id")==selected {return first(string(profile,"name"),selected)}
+    }
+    selected
+}
+
+priv fn icon_request(mut form:Form,op:str,key:str,item:std.json.Value) -> Request {
+    if op=="icon" {
+        change_mode(mut form,"icon",key)
+        let (glyph,color)=connection_mark(item)
+        form.edit("name",string(item,"name"))
+        form.edit("glyph",glyph)
+        form.edit("color",color)
+        return Request {}
+    }
+    if op=="swatch" {form.edit("color",key);form.revision+=1;return Request {}}
+    let icon:std.json.Value=if op=="auto-icon" {.Null} else {object([("text",text(form.field("glyph"))),("color",text(form.field("color")))])}
+    if op!="auto-icon" && !valid_connection_icon(icon) {
+        form.notice="请选择一到两个可见字符和六位十六进制背景色。"
+        return Request {}
+    }
+    let request=object([("operation",text("icon")),("id",prop(item,"id")),("icon",icon)])
+    Request {op:"connection",body:object([("request",request)])}
+}

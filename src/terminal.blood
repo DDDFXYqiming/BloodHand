@@ -1,0 +1,286 @@
+namespace bloodhand
+
+priv fn editor_cursor(program:str,text:str) -> str {
+    let parts=text.split("\n")
+    let row=std.num.max<u64>(1,parts.len())
+    let col=if parts.is_empty() {1u64} else {1+std.text.char_count(parts[row-1])}
+    match untrail(std.text.lower(leaf(program)),".exe") {
+        "nano" | "rnano"=>"+$row,$col"
+        "vi" | "nvi" | "pico"=>"+$row"
+        "vim" | "nvim" | "gvim" | "mvim"=>"+normal! G$$"
+        "emacs" | "emacsclient" | "micro"=>"+$row:$col"
+        _=>""
+    }
+}
+
+priv fn edit_transcript(c: Console) needs { Local } fails { Problem } {
+    let which = first(env("VISUAL"), first(env("EDITOR"), if windows() { "notepad.exe" } else { "vi" }))
+    let from_path = std.sys.which(which, .BinaryOnly) ?? ""
+    let parts:Vec<str>=if from_path.is_empty() {handui.command_words(which,windows()) ?? []} else {[from_path.clone()]}
+    if parts.is_empty() || parts[0].is_empty() {fail problem("Set EDITOR to an editor executable.")}
+    let program = if from_path.is_empty() { std.sys.which(parts[0], .BinaryOnly) ?? "" } else { from_path.clone() }
+    if program.is_empty() { fail problem("Set EDITOR to an editor executable.") }
+    let args: Vec<str> = []
+    for i in 1..parts.len() {args.push(parts[i].clone())}
+    if c.editing {
+        let cursor=editor_cursor(program,read(c.launch))
+        if !cursor.is_empty() {args.push(cursor)}
+    }
+    args.push(c.launch.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    options.own_group = false
+    let child = std.sys.spawn_io(command(program, args, c.app.cwd, 0), options) catch { e => fail problem(e.kind.message()) }
+    if !((child.close_exit() ?? .Unknown) is .Code(0)) { fail problem("Editor did not exit successfully.") }
+}
+
+priv fn handle_launch(mut c: Console) needs { Interactive } {
+    if c.launch.is_empty() { return }
+    if c.launch=="@authentication" {
+        c.launch=""
+        terminal_authenticate(mut c) catch {e=>{back_to_composer(mut c,e.message)}}
+        return
+    }
+    if c.launch != "@redraw" {
+        let path=c.launch.clone()
+        let before=if c.editing {""} else {read(path)}
+        let result=try edit_transcript(c)
+        if result is .Err(e) {
+            c.info=e.message.clone()
+            if c.editing {erase_file(path)}
+        } else if c.editing {
+            finish_draft(mut c,path) catch {e=>{c.info=e.message.clone()}}
+        } else {c.info=context_note(before,read(path))}
+        c.editing=false
+    }
+    c.launch = ""
+}
+
+priv fn display_menu(c: Console) needs { std.sys.Stdio } {
+    if c.mode.is_empty() { return }
+    line(menu_header(c))
+    if c.mode=="trust" {line(safe_terminal_text(c.trust_path));line(TRUST_DETAIL)}
+    for i in 0..c.choices.len() { line("${i + 1}. ${safe_terminal_text(c.choices[i])}") }
+}
+
+priv fn terminal_lines(event:J,verbose:bool,thinking:bool) -> Vec<str> {
+    let kind=event.s("kind")
+    let text=event.s("text")
+    if kind=="interrupt" {return [" ╰─ Interrupted"]}
+    if kind=="reasoning" {
+        if !thinking {return []}
+        return [render_reasoning(text,"full",!event.flag("interrupted",false),true)]
+    }
+    if kind=="tool_call" {return [" ├─ ${command_header(event,verbose)}"]}
+    if kind=="tool_result" {
+        let rows:Vec<str>=[]
+        for value in command_excerpt(text,verbose) {rows.push(" │    $value")}
+        return rows
+    }
+    if kind=="transcript_edit" {return [" ◆ ${without(text,"↺ ")}"]}
+    if kind=="assistant" {
+        let rows:Vec<str>=[]
+        for part in reply_lines(text,76) {
+            let lead=if rows.is_empty() {" ├─ "} else {" │  "}
+            rows.push("$lead${part.text}".trim_end())
+        }
+        return rows
+    }
+    let prefix=if kind=="user" {"› "} else {""}
+    ["$prefix$text"]
+}
+
+priv fn show_lines(c: Console, index: u64) needs { std.sys.Stdio } {
+    if index >= c.log.len() {return}
+    for i in index..c.log.len() {
+        for value in terminal_lines(c.log[i],c.verbose,c.show_thinking) {line(safe_terminal_text(value))}
+        if (try c.receipts.get(i+1)) is .Ok(receipt) {line(safe_terminal_text(receipt))}
+        if c.resumed_at==i+1 {line(safe_terminal_text(resumed_line(c)))}
+    }
+}
+
+priv fn accept_line(mut c:Console,input:str) needs {Local} {
+    run_input(mut c,input,false) catch {e=>{c.info=e.message.clone()}}
+}
+
+priv fn line_console(mut c: Console) needs { Interactive } fails { Problem } {
+    let written = c.log.len()
+    line("BloodHand · ${c.app.cwd}")
+    if !c.sign_in.is_empty() {line(safe_terminal_text(c.sign_in))}
+    console_start(mut c)?
+    while !c.done {
+        if c.picker.listing {let _=poll_listing(mut c); if c.picker.listing {pause(50);continue}}
+        if !c.job.is_empty() {
+            let _ = console_poll(mut c)?
+            if !c.job.is_empty() && c.mode != "answer" { pause(70); continue }
+        }
+        show_lines(c, written)
+        written = c.log.len()
+        if !c.info.is_empty() { line(safe_terminal_text(c.info)); c.info = "" }
+        display_menu(c)
+        let input = input_line("› ") catch { Problem { code: "eof", .. } => return, e => fail e.clone() }
+        if terminal_auth_mode(c.mode) && input.trim().is_empty() {cancel_input(mut c,false)?}
+        else if c.mode.is_empty() && !c.draft.is_empty() {
+            let saved=std.mem.replace(mut c.draft,"")
+            c.pos=0
+            accept_line(mut c,if input.is_empty() {saved} else {input})
+        } else {accept_line(mut c,input)}
+        handle_launch(mut c)
+        if written > c.log.len() { written = 0 }
+    }
+}
+
+priv fn terminal_event(mut c: Console, screen: terminal.Screen, ev: terminal.Event) needs { Local } fails { Problem } {
+    match ev {
+        .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE {
+            if c.mode.is_empty() {c.last_edit=ticks()}
+            c.selection=LogSelection {}
+            if !completion_key(mut c,code,mods)? {
+                let old=c.pos
+                let size=c.draft.len()
+                console_key(mut c, code, mods)?
+                if c.terminal && (c.pos!=old || c.draft.len()!=size) {update_completion(mut c)}
+            }
+        }
+        .Mouse { kind,button,col,row,.. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { c.page = std.num.min<u64>(10000000, c.page + 3) }
+            if kind == terminal.MOUSE_SCROLL_DOWN { c.page = if c.page > 3 { c.page - 3 } else { 0 } }
+            if c.mouse && (kind==terminal.MOUSE_PRESS || kind==terminal.MOUSE_DRAG || kind==terminal.MOUSE_RELEASE) {
+                if question_mouse(mut c,screen,kind,button,row.to_u64())? {return}
+                let selected=log_mouse(mut c,screen,kind,button,col.to_u64(),row.to_u64(),ticks())
+                if !selected.is_empty() {console_copy(selected)?}
+                else if kind==terminal.MOUSE_RELEASE && !c.selection.link.is_empty() {follow_link(mut c)?}
+            }
+        }
+        .Paste { span } => {
+            let pasted = std.text.from_utf8_lossy(screen.rx.view_span(span)).replace("\r\n", "\n").replace("\r", "\n")
+            paste_input(mut c, pasted)
+            if c.terminal {update_completion(mut c)}
+        }
+        .Background { light, .. } => {
+            c.reported=true
+            c.reported_light=light
+            if !member(["dark", "light"], c.app.settings.s("theme")) { c.light = light }
+        }
+        _ => ()
+    }
+    if c.mode=="recall" && c.recall_query!=c.draft {
+        let query=c.draft.clone()
+        recall_rows(mut c,query)
+    }
+    if c.mode=="find" && c.find_query!=c.draft {find_log(mut c,0)}
+    if c.mode=="signin-services" {
+        let query=c.draft.clone()
+        if query!=c.resume_query {filter_services(mut c,query)}
+    }
+    if c.mode=="model" && !c.picker.listing && c.draft.trim()!=c.picker.query {
+        let query=c.draft.clone()
+        model_rows(mut c,query)
+    }
+    save_answer_activity(mut c)
+}
+
+priv fn terminal_probes(input_tty:bool,output_tty:bool,theme:str) -> bool {
+    input_tty && output_tty && !member(["dark","light"],theme)
+}
+
+priv fn background_query(mut c:Console) -> str {
+    if !c.theme_probe || !c.terminal {return ""}
+    c.theme_probe=false
+    "\x1b]11;?\x1b\\"
+}
+
+priv fn terminal_session(mut c: Console) needs { Interactive } fails { Problem } {
+    c.true_color=member(["truecolor","24bit"],std.text.lower(env("COLORTERM"))) && env("NO_COLOR").is_empty()
+    c.answer_key=answer_shortcut(c.app.settings.get("keys").get("answer"))
+    if !c.answer_key.valid {c.info="Invalid answer shortcut. F2 answers questions."}
+    let query=terminal_probes(std.sys.Stdio.is_tty(0),std.sys.Stdio.is_tty(1),c.app.settings.s("theme"))
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: c.mouse,probes:query })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { fail problem("Cannot open this terminal.") }
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), if c.light { .Light } else { .Dark }, size.ws_col, size.ws_row)
+    let data: [u8; 8192] = [0u8; 8192]
+    let rev: u64 = 0
+    let dirty = true
+    let drawn: u64 = 0
+    let footer=FooterRunner {}
+    let io:Option<std.sys.IoChild> = .None
+    defer close_footer(move io,footer.base)
+    defer stop_listing(c.picker)
+    while !c.done && c.launch.is_empty() {
+        if !c.shell.is_empty() {
+            terminal_shell(mut c, mut host, mut screen, mut rev) catch { e => { c.info = e.message.clone() } }
+            dirty = true
+            if c.done { return }
+        }
+        let stamp = ticks()
+        if c.theme_probe {
+            let request=background_query(mut c)
+            if !request.is_empty() {let _=host.write(request)}
+        }
+        if c.last_ctrl_d!=0 && (stamp<c.last_ctrl_d || stamp-c.last_ctrl_d>=3000 || c.job.is_empty()) {
+            c.last_ctrl_d=0
+            if c.info.contains("Ctrl+D") {c.info="";dirty=true}
+        }
+        if console_poll(mut c)? { dirty = true }
+        if open_waiting_question(mut c,stamp) {dirty=true}
+        if c.picker.listing && poll_listing(mut c) {dirty=true}
+        if meter_tick(mut c,stamp) {dirty=true}
+        if c.dir.is_empty() && c.mode.is_empty() && footer.pending && !footer_config(c.app.settings).script.is_empty() {ensure_session(mut c)?}
+        if footer_step(mut c,mut footer,mut io,stamp) {dirty=true}
+        if !c.job.is_empty() && stamp - drawn > 115 { dirty = true }
+        let bytes: u64 = 0
+        if dirty {
+            c.frame_tick=stamp
+            size_console(mut c,screen.cols.to_u64(),screen.rows.to_u64())
+            console_view(mut screen, c, stamp)
+            rev += 1
+            bytes = screen.present(rev)
+            drawn = stamp
+            dirty = false
+        }
+        if !host.show(mut screen, bytes) { c.done = true; return }
+        let deadline = if c.meter.active {host.now()+16666667u64}
+            else if !c.job.is_empty() || footer.running || c.picker.listing {host.now()+75000000u64}
+            else if footer.wake>0 {host.now()+std.num.min<u64>(60000,if footer.wake>stamp {footer.wake-stamp} else {1})*1000000}
+            else {0}
+        let due = screen.wait_deadline(deadline)
+        host.sync_input_deadline(due)
+        let n = host.read(due, mut data)
+        if n < 0 { c.done = true; return }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event(data[0..n.to_u64()])
+            if event is .None { break }
+            dirty = true
+            terminal_event(mut c, screen, event) catch { e => { c.info = e.message.clone() } }
+            if c.done || !c.launch.is_empty() { break }
+        }
+    }
+}
+
+priv fn interactive_main(app: App, options: Options) -> u8 needs { Interactive } fails { Problem } {
+    if !std.sys.Stdio.is_tty(0) { fail problem("The interactive session needs a terminal; use `bloodhand -p \"<task>\"` for scripts.") }
+    let tty = std.sys.Stdio.is_tty(1)
+    let c = setup_console(app, options, tty)?
+    c.setup_due=true
+    defer end_console_hooks(c)
+    if c.dir.is_empty() && c.mode.is_empty() {begin_warm(app,app.cwd) ?? ()}
+    push_line(mut c,"info",update_notice(app))
+    sync_catalog_later(app)
+    if !tty { line_console(mut c)?; return 0 }
+    console_start(mut c)?
+    while !c.done {
+        terminal_session(mut c)?
+        handle_launch(mut c)
+    }
+    if !c.job.is_empty() && job_busy(c.job) { cancel_job(c.job) ?? () }
+    if !c.dir.is_empty() {
+        show_lines(c, if c.log.len() > 5000 { c.log.len() - 5000 } else { 0 })
+        line("\n  ${terminal_goodbye(c)}")
+    }
+    0
+}

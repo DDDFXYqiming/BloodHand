@@ -1,0 +1,79 @@
+namespace bloodhand
+
+priv fn auth_url(value: str) -> bool {
+    if !mcp_url(value) { return false }
+    if value.starts_with("https://") { return true }
+    let host = cut(cut(without(value,"http://"),"/").0,"?").0
+    host == "127.0.0.1" || host.starts_with("127.0.0.1:") || host == "[::1]" || host.starts_with("[::1]:")
+}
+
+priv fn oauth_fetch(app: App, url: str, fields: J, json: bool) -> Reply needs { Local } fails { Problem } {
+    if !auth_url(url) { fail invalid("oauth_url","OAuth requires HTTPS or an explicit loopback address.") }
+    let sending = fields.raw.is_object()
+    let body = if !sending { "" } else if json { fields.json() } else { form(fields) }
+    let headers = obj([("Accept",js("application/json"))])
+    if sending { headers.put("Content-Type",js(if json { "application/json" } else { "application/x-www-form-urlencoded" })) }
+    let reply = http(app, if sending { "POST" } else { "GET" }, url, headers, body, Output {}, 30000)?
+    if reply.status >= 300 && reply.status < 400 { fail invalid("oauth_redirect", "Unexpected redirect during sign-in.") }
+    reply
+}
+
+priv fn oauth_post(app: App, url: str, fields: J, json: bool) -> J needs { Local } fails { Problem } {
+    let reply = oauth_fetch(app,url,fields,json)?
+    let data = parse(reply.body)
+    if reply.status < 200 || reply.status >= 300 || !data.raw.is_object() || data.has("error") {
+        let kind = data.s("error")
+        let safe = if command_chars(kind) { " ($kind)" } else { "" }
+        fail invalid("oauth", "Sign-in failed with HTTP ${reply.status}$safe.")
+    }
+    data
+}
+
+priv fn b64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+priv fn pkce(verifier: str) -> str { b64url(std.crypto.sha256(verifier)) }
+
+priv fn oauth_listen(port: u64) -> std.os.Fd needs { Local } fails { Problem } {
+    if port > 65535 { fail problem("Invalid login port.") }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()),std.sys.ListenOptions { backlog: 8 }) catch {
+        _ => fail problem("Could not listen on 127.0.0.1:$port for sign-in.")
+    }
+}
+
+priv fn oauth_reply(sock: std.os.Fd, path: str, state: str, timeout_ms: u64) -> J needs { Local } fails { Problem } {
+    let port = std.sys.Net.local_port(sock) catch { e => fail network(e) }
+    let start = ticks()
+    let poll = watch(sock,false)?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    while ticks() - start < timeout_ms {
+        if !ready(mut poll,250)? { continue }
+        let client = std.sys.Net.accept(sock) catch {
+            std.sys.IoError {kind:.WouldBlock,..} => continue
+            e => fail network(e)
+        }
+        defer std.sys.Net.close_quiet(move client)
+        let .Ok(req)=try read_request(client) else { continue }
+        let expected = "127.0.0.1:$port"
+        let params = req.query
+        if req.verb != "GET" || req.path != path || !member([expected,"localhost:$port"],req.headers.s("host")) ||
+            !params.has("code") && !params.has("error") {
+            raw_response(client,"404 Not Found","text/plain",b"Not found.","") ?? ()
+            continue
+        }
+        if params.s("state") != state {
+            raw_response(client,"400 Bad Request","text/plain",b"Invalid state.","") ?? ()
+            if path == CHATGPT_AUTH_PATH { continue }
+            fail invalid("oauth_state","The sign-in came back with the wrong state. Try again.")
+        }
+        raw_response(client,"200 OK","text/plain; charset=utf-8",b"You can close this window. Return to BloodHand to check your sign-in status.","") ?? ()
+        if params.has("error") || params.s("code").is_empty() { fail invalid("oauth_denied","The authorization server refused sign-in.") }
+        return params
+    }
+    fail invalid("oauth_timeout","Timed out waiting for sign-in.")
+}
+
+priv fn authorize(link: str, open: bool, label: str) needs { Local } fails { Problem } {
+    if !auth_url(link) { fail problem("Cannot open invalid sign-in URL.") }
+    warn("Sign in to $label in your browser. If it does not open, visit:\n$link")
+    if copy_login_url(label,link,std.sys.Stdio.is_tty(1)) && (try console_copy(link)).is_ok() {warn("The link is on the clipboard too.")}
+    if open { open_link(link) ?? () }
+}

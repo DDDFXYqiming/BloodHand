@@ -1,0 +1,71 @@
+namespace bloodhand
+
+priv fn model_letters(name:str) -> Vec<u32> {
+    let out:Vec<u32>=[]
+    for ch:u32 in name.chars() {out.push(ch)}
+    out
+}
+
+priv fn matching_letters(a:[u32],b:[u32]) -> u64 {
+    if a.len==0 || b.len==0 {return 0}
+    let row:Vec<u64>=[]
+    for _ in 0..(b.len+1) {row.push(0)}
+    let left=0u64
+    let right=0u64
+    let best=0u64
+    for i in 0..a.len {
+        let prev=0u64
+        for j in 0..b.len {
+            let n=if a[i]==b[j] {1+prev} else {0u64}
+            prev=row[j+1]
+            row[j+1]=n
+            if n>best {best=n;left=i+1-n;right=j+1-n}
+        }
+    }
+    if best==0 {return 0}
+    best+matching_letters(a[0..left],b[0..right])+matching_letters(a[left+best..],b[right+best..])
+}
+
+priv fn confirm_model_name(mut c:Console,name:str,known:[str]) -> bool {
+    if known.len==0 {return false}
+    for id in known {if id==name {return false}}
+    let query=model_letters(name)
+    let scores:Vec<f64>=[]
+    console_menu(mut c,"confirm-model")
+    for id in known {
+        if id.is_empty() || id.len()>4000 || query.len()>1000 || c.values.contains(id) {continue}
+        let other=model_letters(id)
+        let size=query.len()+other.len()
+        if std.num.min<u64>(query.len(),other.len())*5<size {continue}
+        let score=2.0*matching_letters(query,other).to_f64()/size.to_f64()
+        if score<0.4 {continue}
+        let j=scores.len()
+        scores.push(score)
+        c.values.push(id.clone())
+        while j>0 && (scores[j-1]<score || scores[j-1]==score && c.values[j-1]<id) {
+            scores[j]=scores[j-1]
+            c.values[j]=c.values[j-1].clone()
+            j-=1
+        }
+        scores[j]=score
+        c.values[j]=id.clone()
+        if scores.len()>3 {scores.truncate(3);c.values.truncate(3)}
+    }
+    c.choices=c.values.clone()
+    pick_option(mut c,"仍使用 $name（服务未列出此模型）",name)
+    pick_option(mut c,"保留 ${c.config.s("model")}","")
+    true
+}
+
+priv fn apply_named_model(mut c:Console,name:str) needs {Local} fails {Problem} {
+    let names=clean_models(strings([name.clone()]))?
+    if names.size()!=1 {fail problem("Choose a model (1–1000 characters).")}
+    let id=first(c.config.s("connection_id"),"current")
+    let selected=names.at(0).text()
+    console_config(mut c,"model",js(selected))?
+    if first(c.app.settings.s("active_connection"),"current")==id {
+        update_settings(c.app,obj([("model",js(selected))]))?
+        load_preferences(mut c.app)
+    }
+    c.info="Model: $selected"
+}

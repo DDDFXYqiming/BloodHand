@@ -1,0 +1,41 @@
+namespace bloodhand
+
+priv fn preserved_prefix(saved:J,field:str,count:u64,next:J) -> J {
+    let joined:Vec<J>=[]
+    let prior=saved.get(field)
+    for i in 0..std.num.min<u64>(count,prior.size()) {joined.push(prior.at(i))}
+    for row in next.get(field).list() {joined.push(row.clone())}
+    arr(joined)
+}
+
+priv fn edited_draft(saved:J,change:J) -> J {
+    let fields=change.n("changed_parts")
+    if fields==0 {return saved.clone()}
+    let next=change.get("replacement")
+    let restored=saved.s("returned_run")
+    let unseen=!restored.is_empty() && restored!=change.s("observed_return")
+    let prefix=if unseen {saved.get("returned_prefix")} else {J {}}
+    if unseen && prefix.raw.is_null() {return saved.clone()}
+    let value=if saved.raw.is_object() {saved.omit(["delivery"])} else {obj([("text",js(draft_text(saved)))])}
+    if (fields&1)!=0 {
+        let text=next.s("text")
+        let n=prefix.n("text")
+        if n>0 {
+            let prior=saved.s("text")
+            if n>prior.len() || prior.floor_char_boundary(n)!=n {return saved.clone()}
+            let before=prior[0..n].clone()
+            text=if text.is_empty() {before.clone()} else {"$before\n\n$text"}
+        }
+        value.put("text",js(text))
+    }
+    if (fields&2)!=0 {
+        for field in ["images","image_labels"] {value.put(field,preserved_prefix(saved,field,prefix.n("images"),next))}
+    }
+    if (fields&4)!=0 {value.put("files",preserved_prefix(saved,"files",prefix.n("files"),next))}
+    if (fields&8)!=0 {value.put("failed_files",next.get("failed_files"))}
+    if !unseen {value=value.omit(["returned_prefix","returned_run"])}
+    if !unseen && !restored.is_empty() {value.put("consumed_return",js(restored))}
+    if value.s("text").is_empty() && value.get("images").size()==0 && value.get("files").size()==0 &&
+        value.get("failed_files").size()==0 && !unseen {return J {}}
+    value
+}

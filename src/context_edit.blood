@@ -1,0 +1,135 @@
+namespace bloodhand
+
+@derive(Copy)
+priv struct ContextSize {
+    priv chars:u64=0
+    priv images:u64=0
+}
+
+priv fn measure_edit(mut size:ContextSize,value:std.json.Value) {
+    match value {
+        .List(items)=>{
+            size.chars+=2
+            for i in 0..items.len() {
+                if i!=0 {size.chars+=2}
+                measure_edit(mut size,items.get(i))
+            }
+        }
+        .Object {keys,values}=>{
+            let kind=if value.get_view("type") is .Some(t) {t.as_str() ?? ""} else {""}
+            if member(["image","input_image","image_url"],kind) {
+                size.chars+=12+kind.len()
+                size.images+=1
+                return
+            }
+            size.chars+=2
+            for i in 0..keys.len() {
+                if i!=0 {size.chars+=2}
+                size.chars+=std.text.char_count(js(keys.get(i)).json())+2
+                measure_edit(mut size,values.get(i))
+            }
+        }
+        _=>size.chars+=std.text.char_count(value.encode())
+    }
+}
+
+priv fn edit_measure(items:[J]) -> ContextSize {
+    let size=ContextSize {chars:2}
+    for i in 0..items.len {
+        if i!=0 {size.chars+=2}
+        measure_edit(mut size,items[i].raw)
+    }
+    size
+}
+
+priv fn edit_estimate(t0:u64,before:[J],after:[J]) -> J {
+    let b=edit_measure(before)
+    let a=edit_measure(after)
+    let data=obj([("tokens_before",J {}),("tokens_after_est",J {}),("images_before",jn(b.images)),("images_after",jn(a.images))])
+    if t0>0 {
+        let text=if t0>b.images*1500 {t0-b.images*1500} else {0}
+        let next=text.to_f64()*a.chars.to_f64()/b.chars.to_f64()+a.images.to_f64()*1500.0
+        data.put("tokens_before",jn(t0))
+        data.put("tokens_after_est",jn(next.round().to_u64()))
+    }
+    data
+}
+
+priv struct EditParts {
+    priv items:Vec<J>=[]
+    priv images:Vec<str>=[]
+}
+
+priv fn edit_parts(mut parts:EditParts,entry:J) {
+    if entry.raw.is_str() {parts.items.push(entry.clone());return}
+    if entry.raw.is_array() {
+        for part in entry.list() {edit_parts(mut parts,part)}
+        return
+    }
+    if entry.raw.is_null() {return}
+    if !entry.raw.is_object() {parts.items.push(entry.clone());return}
+    let kind=entry.s("type")
+    if member(["image","input_image","image_url"],kind) {
+        parts.images.push(image_url(entry))
+    } else if member(["","text","input_text","output_text"],kind) && entry.get("text").raw.is_str() && !entry.has("content") {
+        parts.items.push(entry.get("text"))
+    } else {
+        parts.items.push(entry.omit(["content"]))
+        edit_parts(mut parts,entry.get("content"))
+    }
+}
+
+priv fn only_image_message(entry:J) -> bool {
+    if entry.s("role")!="user" || !member(["","message"],entry.s("type")) {return false}
+    let parts=EditParts {}
+    edit_parts(mut parts,entry.get("content"))
+    for item in parts.items {if !item.raw.is_str() {return false}}
+    !parts.images.is_empty()
+}
+
+priv fn measured_picture(source:str) -> J {
+    let s=if source.starts_with("data:") {cut(source,"base64,").1} else {source.clone()}
+    let result=obj([("kb",jn(s.len()*3/4/1024))])
+    let prefix=head(s,87384)
+    while prefix.len()%4!=0 {prefix.push("=")}
+    let .Ok(bytes)=try std.enc.base64_decode_vec(prefix,.Standard) else {return result}
+    let mime=image_mime(bytes)
+    if mime=="image/png" && bytes.len()>=24 {
+        result.put("w",jn(word(bytes,16,true).to_u64()))
+        result.put("h",jn(word(bytes,20,true).to_u64()))
+    } else if mime=="image/gif" && bytes.len()>=10 {
+        result.put("w",jn(bytes[6].to_u64()+bytes[7].to_u64()*256))
+        result.put("h",jn(bytes[8].to_u64()+bytes[9].to_u64()*256))
+    } else if mime=="image/jpeg" {
+        let i=2u64
+        while i+9<bytes.len() && bytes[i]==255 {
+            let mark=bytes[i+1]
+            if mark>=192 && mark<=207 && mark!=196 && mark!=200 && mark!=204 {
+                result.put("w",jn(bytes[i+7].to_u64()*256+bytes[i+8].to_u64()))
+                result.put("h",jn(bytes[i+5].to_u64()*256+bytes[i+6].to_u64()))
+                break
+            }
+            i+=2+bytes[i+2].to_u64()*256+bytes[i+3].to_u64()
+        }
+    }
+    result
+}
+
+priv fn viewed_images(before:[J],after:[J]) -> J {
+    let a=EditParts {}
+    let b=EditParts {}
+    for item in after {edit_parts(mut b,item)}
+    if b.images.is_empty() {return J {}}
+    for item in before {edit_parts(mut a,item)}
+    let i=0u64
+    let count=0u64
+    for item in b.items {
+        if i<a.items.len() && item==a.items[i] {i+=1}
+        else if item.raw.is_str() {count+=std.text.char_count(item.text())}
+        else if item.s("role")!="user" || !member(["","message"],item.s("type")) {return J {}}
+    }
+    if i<a.items.len() || count>400 {return J {}}
+    let added:Vec<J>=[]
+    for src in b.images {if !a.images.contains(src) {added.push(measured_picture(src))}}
+    if added.is_empty() {J {}} else {take_rows(move added)}
+}

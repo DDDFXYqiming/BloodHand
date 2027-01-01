@@ -1,0 +1,85 @@
+namespace bloodhand
+
+priv const INSTALL_ACCOUNT_CLI:str="npm install -g @openai/codex"
+
+priv fn account_program(program:str) -> str needs {std.sys.Env,std.sys.Fs} {
+    if program!="npm" && program!="codex" {return ""}
+    if std.sys.which(program,.BinaryOnly) is .Some(found) {return found}
+    let name=if windows() {"$program.cmd"} else {program.clone()}
+    if windows() && std.sys.which(name,.AllowScripts) is .Some(found) {return found}
+    let places:Vec<str>=[]
+    if std.sys.which("node",.BinaryOnly) is .Some(node) {places.push(parent(first(real(node),node)))}
+    if program=="codex" {
+        if windows() {places.push(join(first(env("APPDATA"),join(user_home(),"AppData/Roaming")),"npm"))}
+        else {
+            places.push(join(user_home(),".local/bin"))
+            places.push("/opt/homebrew/bin")
+            places.push("/usr/local/bin")
+        }
+    }
+    for folder in places {
+        if !absolute(folder) {continue}
+        let path=join(folder,name)
+        if windows() && file(path) {return path}
+        if !windows() && std.sys.which(path,.BinaryOnly) is .Some(found) {return found}
+    }
+    ""
+}
+
+priv fn account_command(program:str,home:str,install:bool) -> std.sys.Command needs {std.sys.Env} fails {Problem} {
+    if !absolute(program) || program.contains("\"") || program.contains("\r") || program.contains("\n") {fail problem("Invalid account program.")}
+    let args:Vec<str>=if install {["install","-g","@openai/codex"]} else {["app-server"]}
+    let timeout=if install {300u64} else {15u64}
+    if !windows() || !std.text.lower(program).ends_with(".cmd") {return command(program,args,home,timeout)}
+    let shell=join(env("SystemRoot"),"System32/cmd.exe")
+    if !absolute(shell) || program.contains("%") {fail problem("Invalid program path.")}
+    let flags:Vec<str>=["/d","/v:off","/c","%BLOODHAND_ACCOUNT_CLI%"]
+    flags.append_cloned(args)
+    let cmd=command(shell,flags,home,timeout)
+    cmd.env=.Some(child_env(J {},obj([("BLOODHAND_ACCOUNT_CLI",js("\"$program\""))])))
+    cmd
+}
+
+priv fn install_account_tool(app:App,body:J) -> J needs {Local} fails {Problem} {
+    if body.s("service")!="chatgpt" || !body.flag("confirm",false) {fail problem("Confirm the ChatGPT usage tool installation first.")}
+    let npm=account_program("npm")
+    if npm.is_empty() {return parse(r#"{"ok":false,"detail":"npm was not found. Install Node.js first, then try again."}"#)}
+    let cmd=account_command(npm,app.home,true)?
+    let result=pipe_input(cmd,"") catch {e=>return obj([("ok",jb(false)),("detail",js(e.message))])}
+    let ok=exit_number(result.status)==0 && !account_program("codex").is_empty()
+    erase_file(join(app.home,"limits.json"))
+    let reason=if ok {"Codex CLI installed."} else {"Could not install Codex CLI. Check npm and try again."}
+    obj([("ok",jb(ok)),("detail",js(reason))])
+}
+
+priv fn service_display(app:App,cfg:J,auth:str,account:J) -> str {
+    let provider=first(cfg.s("provider"),RESPONSES)
+    let base=untrail(cfg.s("api_base"),"/")
+    if provider==COPILOT {return "GitHub Copilot"}
+    let own=endpoint(provider)
+    if !base.is_empty() && !own.is_empty() && base!=own || provider==CHAT {
+        if base.is_empty() {return "No service set"}
+        if provider==CHAT {
+            let spec=app.catalog.get("services").get(service_of(app,cfg))
+            if !spec.s("label").is_empty() && untrail(spec.s("api_base"),"/")==base {return "${spec.s("label")} API"}
+        }
+        let host=cut(cut(base,"://").1,"/").0
+        if host.is_empty() || host.contains("@") || host.contains("?") || host.contains("#") {return "the server"}
+        return host
+    }
+    if provider==CLAUDE {return "Anthropic API"}
+    if auth=="chatgpt" || auth.is_empty() && use_plan(cfg,account) {"ChatGPT plan"} else {"OpenAI API"}
+}
+
+priv fn quota_item(raw:J,can_install:bool) -> J {
+    let item=obj([("id",js("chatgpt")),("name",js("ChatGPT")),("service",js("ChatGPT plan")),
+        ("source",js("Codex CLI")),("manage",js("https://chatgpt.com/settings/usage"))])
+    item.put("state",js(first(raw.s("state"),"error")))
+    if raw.s("state")=="ok" {item.merge(raw.pick(["plan","windows"]))}
+    else {item.put("login",js("codex login"))}
+    if raw.s("state")=="missing" {
+        item.put("install",js(INSTALL_ACCOUNT_CLI))
+        item.put("can_install",jb(can_install))
+    }
+    item
+}

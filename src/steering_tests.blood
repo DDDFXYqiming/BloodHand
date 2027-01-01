@@ -1,0 +1,116 @@
+namespace bloodhand
+
+test "steering WebSocket stream exhaustion switches once and preserves terminal errors" {
+    let cfg=parse(r#"{"provider":"openai-responses","mid_turn_steering":"on","stream_max_retries":1}"#)
+    let out=Output {steerable:true}
+    let trace=Trace {}
+    let state=RetryState {}
+    let error=interrupted_stream()
+    assert !exhausted_socket(trace,cfg,out,state,error)
+    assert next_retry(mut state,cfg,error,1.0).is_some() && state.streams==1
+    assert next_retry(mut state,cfg,error,1.0).is_none()
+    assert exhausted_socket(trace,cfg,out,state,error)
+    assert !exhausted_socket(trace,cfg,out,state,invalid("http_401","unauthorized"))
+    assert !exhausted_socket(trace,cfg,out,state,interrupted())
+    assert !exhausted_socket(trace,cfg,out,state,invalid("http_400","invalid image"))
+    trace.ws_off=true
+    assert !exhausted_socket(trace,cfg,out,state,error)
+}
+
+test "steering preserves the image barrier and claims only messages offered to the transport" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-live-claim")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        let state=Steering {current:"resp"}
+        save(inbox_file(dir),parse(r#"[{"id":"first","text":"before"},{"id":"screen","images":["image.png"],"text":"look"},{"id":"last","text":"after"}]"#))?
+        let claims=claim_steering(state,dir)?
+        assert claims.len()==1 && claims[0].s("text")=="before"
+        assert (try change_queue(dir,"first","remove",J {})).is_err()
+        let _=change_queue(dir,"screen","remove",J {})?
+        let _=state.sent.insert("first")
+        assert claim_steering(state,dir)?[0].s("text")=="after"
+    }
+}
+
+test "steering create preserves input and tools and excludes transport controls" {
+    let body=parse(r#"{"input":[{"role":"user","content":"text"}],"stream":true,"background":false,"tools":[{"name":"bash"}]}"#)
+    let request=parse(ws_request(body.json())?)
+    assert request.s("type")=="response.create" && !request.has("stream") && !request.has("background")
+    assert request.get("input")==body.get("input") && request.get("tools")==body.get("tools")
+}
+
+test "steering auto follows the direct Responses family and leaves Magpie and headless alone" {
+    let cfg=parse(r#"{"provider":"openai-responses","model":"group/deepseek-v4.1-flash","api_base":"http://127.0.0.1:3425/v1"}"#)
+    assert !steerable(cfg,true)
+    cfg.put("model",js("gpt-6-mini"))
+    assert !steerable(cfg,true)
+    cfg.put("api_base",js("https://api.openai.com/v1"))
+    assert steerable(cfg,true) && !steerable(cfg,false)
+    for model in ["gpt-5","gpt-6x","gpt-9x","deepseek"] {
+        cfg.put("model",js(model))
+        assert !steerable(cfg,true)
+    }
+    cfg.put("model",js("vendor/gpt-10.2"))
+    assert steerable(cfg,true)
+    cfg.put("model",js("gpt-09"))
+    assert steerable(cfg,true)
+    cfg.put("mid_turn_steering",jb(false))
+    assert !steerable(cfg,true)
+    cfg.put("mid_turn_steering",js("on"))
+    cfg.put("api_base",js("http://localhost:3000/v1"))
+    assert steerable(cfg,true)
+    cfg.put("provider",js(CHAT))
+    assert !steerable(cfg,true)
+}
+
+test "steering consumes accepted input only when a continuation actually begins" {
+    let state=Steering {}
+    let entry=parse(r#"{"id":"id1","text":"correct this"}"#)
+    let _=steering_event(mut state,parse(r#"{"type":"response.created","response":{"id":"r1"}}"#))?
+    let request=steering_payload(state,entry)
+    assert request.s("previous_response_id")=="r1" && request.s("input")=="correct this"
+    state.pending.push(entry)
+    assert !steering_event(mut state,parse(r#"{"type":"response.steer.accepted"}"#))?
+    assert !steering_event(mut state,parse(r#"{"type":"response.completed","response":{"output":[],"usage":{"input_tokens":7}}}"#))?
+    assert state.consumed.is_empty()
+    let _=steering_event(mut state,parse(r#"{"type":"response.created","response":{"id":"r2"}}"#))?
+    assert state.consumed.len()==1 && state.output[0].s("role")=="user"
+    let _=steering_event(mut state,parse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}"#))?
+    assert steering_event(mut state,parse(r#"{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":11}}}"#))?
+    let result=steering_answer(state,true)?
+    assert result.text=="ok" && result.items.len()==2 && result.earlier.len()==1
+    assert result.usage.n("input_tokens")==11 && result.earlier[0].get("usage").n("input_tokens")==7
+}
+
+test "steering failure after completion and tool calls leave messages for the next loop" {
+    let state=Steering {}
+    state.pending.push(parse(r#"{"id":"one","text":"a"}"#))
+    assert !steering_event(mut state,parse(r#"{"type":"response.completed","response":{"output":[]}}"#))?
+    assert steering_event(mut state,parse(r#"{"type":"response.steer.failed"}"#))?
+    assert state.consumed.is_empty()
+    let tools=Steering {}
+    tools.pending.push(parse(r#"{"id":"two","text":"b"}"#))
+    let _=steering_event(mut tools,parse(r#"{"type":"response.steer.accepted"}"#))?
+    assert steering_event(mut tools,parse(r#"{"type":"response.completed","response":{"output":[{"type":"function_call","name":"bash","arguments":"{}","call_id":"c"}]}}"#))?
+    assert tools.consumed.is_empty()
+}
+
+test "steering never steals queued text, images or duplicate followups" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-steer")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let entries=parse(r#"[{"id":"a","text":"same","queued":true},{"id":"b","text":"same"},{"id":"c","text":"same"},{"id":"d","images":["x"],"text":"same"}]"#)
+        save(inbox_file(s.out.control),entries)?
+        let state=Steering {current:"resp"}
+        assert !can_steer(state,entries.at(0)) && !can_steer(state,entries.at(3))
+        assert can_steer(state,entries.at(1))
+        let _=state.sent.insert("b")
+        assert !can_steer(state,entries.at(1)) && can_steer(state,entries.at(2))
+        collect_steered(mut s,[entries.at(1)])?
+        let left=inbox(s.out.control)
+        assert left.len()==3 && left[0].s("id")=="a" && left[1].s("id")=="c" && left[2].s("id")=="d"
+    }
+}

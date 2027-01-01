@@ -1,0 +1,158 @@
+namespace bloodhand_web
+
+priv struct InterfaceLocale {
+    priv language:str=""
+    priv words:Map<str,str>=Map.new()
+    priv loading:u32=0
+    priv saving:u32=0
+    priv selected:str=""
+    priv failed:bool=false
+    priv font:str="system"
+    priv density:str="comfortable"
+}
+
+priv fn language_choices() -> Vec<(str,str)> {
+    [("en","English"),("zh-CN","简体中文"),("zh-TW","繁體中文"),("ja","日本語"),("ko","한국어"),
+        ("es","Español"),("fr","Français"),("de","Deutsch"),("pt-BR","Português (Brasil)"),("ru","Русский"),
+        ("it","Italiano"),("tr","Türkçe"),("vi","Tiếng Việt"),("id","Bahasa Indonesia"),("pl","Polski"),("uk","Українська")]
+}
+
+priv fn language_code(tag:str) -> str {
+    let lower=std.text.lower(tag.replace("_","-"))
+    let base=lower.split("-")[0]
+    if base=="zh" {
+        if lower.contains("-hant") || lower=="zh-tw" || lower=="zh-hk" || lower=="zh-mo" {return "zh-TW"}
+        return "zh-CN"
+    }
+    if base=="pt" {return "pt-BR"}
+    for (code,_) in language_choices() {if code==base {return code.clone()}}
+    "zh-CN"
+}
+
+priv fn locale_code(s:State) -> str {
+    if !s.locale.language.is_empty() {return s.locale.language.clone()}
+    language_code(s.state.get("settings").s("web_language"))
+}
+
+priv fn locale_text(s:State,key:str) -> str {
+    if key.is_empty() {return ""}
+    page_label(s,key,locale_key(key))
+}
+
+priv fn load_language(mut s:State,code:str,mut cmds:web.Cmds<u32>) {
+    if s.locale.language==code && !s.locale.failed {return}
+    if s.locale.loading!=0 {
+        let _=s.old_reads.insert(s.locale.loading)
+        cmds.fetch_abort(s.locale.loading)
+    }
+    s.locale.loading=0
+    cmds.set_doc_attr("lang",code)
+    s.locale.language=code.clone()
+    s.locale.words=Map.new()
+    s.locale.failed=false
+    if code=="zh-CN" {return}
+    s.locale.loading=send(mut s,mut cmds,"translations",obj([("language",val(code))]))
+}
+
+priv fn sync_language(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.locale.saving!=0 {return}
+    let code=language_code(first(s.state.get("settings").s("web_language"),s.state.s("browser_language")))
+    if !s.locale.selected.is_empty() {
+        if code!=s.locale.selected {return}
+        s.locale.selected=""
+    }
+    if code!=s.locale.language {load_language(mut s,code,mut cmds)}
+}
+
+priv fn locale_input(mut s:State,key:str,value:str,mut cmds:web.Cmds<u32>) -> bool {
+    if key=="settings-language" {
+        let code=language_code(value)
+        if value!=code || s.locale.saving!=0 {return true}
+        if locale_code(s)==code {
+            if s.locale.failed {load_language(mut s,code,mut cmds)}
+            return true
+        }
+        s.locale.selected=code.clone()
+        let patch=obj([("web_language",val(code))])
+        s.locale.saving=send(mut s,mut cmds,"preferences",obj([("patch",patch)]))
+        return true
+    }
+    if key=="settings-density" && (value=="comfortable" || value=="compact") {
+        s.locale.density=value.clone()
+        cmds.storage_set("bloodhand.density",value)
+        return true
+    }
+    if key=="settings-face" && (value=="system" || value=="serif" || value=="mono") {
+        s.locale.font=value.clone()
+        cmds.storage_set("bloodhand.font",value)
+        return true
+    }
+    false
+}
+
+priv fn locale_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 {return false}
+    if id==s.locale.saving {
+        s.locale.saving=0
+        if data.raw.is_null() || !data.s("error").is_empty() {
+            s.locale.selected=""
+            s.error=first(data.s("error"),page_label(s,"无法保存语言设置。","Could not save language."))
+            return true
+        }
+        let code=s.locale.selected.clone()
+        load_language(mut s,code,mut cmds)
+        refresh(mut s,mut cmds)
+        return true
+    }
+    if id!=s.locale.loading {return false}
+    s.locale.loading=0
+    if data.s("language")!=s.locale.language || !data.get("translations").raw.is_object() {
+        s.locale.failed=true
+        return true
+    }
+    if data.get("translations").raw is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if values.get(i).as_str() is .Some(word) && !word.is_empty() {
+                let _=s.locale.words.put(keys.get(i).clone(),word.clone())
+            }
+        }
+    }
+    true
+}
+
+priv fn appearance_options(s:State,mut v:web.View<Msg>,key:str,title:str,note:str,choices:[(str,str)],active:str) {
+    v.div {v=>
+        v.class("card")
+        settings_label(mut v,title,note)
+        v.select {v=>
+            v.attr("aria-label",title)
+            v.on_change(.Input(key.clone()))
+            if key=="settings-language" {v.disabled(s.locale.saving!=0)}
+            for (code,label) in choices {
+                v.option {v=>
+                    v.attr("value",code)
+                    if key=="settings-language" {v.attr("lang",code)}
+                    if code==active {v.attr("selected","")}
+                    v.text(label)
+                }
+            }
+        }
+    }
+}
+
+priv fn appearance_language(s:State,mut v:web.View<Msg>) {
+    let title=page_label(s,"语言","Language")
+    settings_section(mut v,title,"")
+    v.div {v=>
+        v.class("settings-cards")
+        let note=page_label(s,"仅影响 BloodHand 界面，模型仍会用你的语言回答。","Of BloodHand's own words; the model answers in yours")
+        appearance_options(s,mut v,"settings-language",title,note,language_choices(),first(s.locale.selected,locale_code(s)))
+        if s.locale.failed {
+            v.div {v=>
+                v.class("card")
+                small_text(mut v,"muted",page_label(s,"无法加载语言包。","Could not load the language."))
+                button(mut v,"soft",binding("locale-retry",""),"",page_label(s,"重试","Retry"))
+            }
+        }
+    }
+}

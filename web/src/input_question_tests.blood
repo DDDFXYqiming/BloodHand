@@ -1,0 +1,71 @@
+namespace bloodhand_web
+
+test "question groups mobile starts folded, rejects empty and composing Enter and preserves multi page selections" {
+    let s=State.open("local")
+    s.input_flow.phone=true
+    s.chosen="session"
+    let cmds=web.Cmds.new<u32>()
+    let groups=parse(r#"{"questions":[{"id":"one","questions":[{"title":"Format","options":["CSV","JSON","Markdown","XML"]},{"title":"Folder"}]}]}"#)
+    update_questions(mut s,groups)
+    assert s.question_pages.collapsed && !answer_complete(s)
+    click(mut s,"question-toggle","",mut cmds)
+    click(mut s,"question-submit","",mut cmds)
+    assert !s.question_pages.collapsed && s.question_pages.index==0 && s.last_answer==0
+    click(mut s,"question-pick","invalid",mut cmds)
+    assert s.answers==["",""]
+    click(mut s,"question-pick","CSV",mut cmds)
+    click(mut s,"question-submit","",mut cmds)
+    assert s.question_pages.index==1 && s.answers==["CSV",""]
+    update_questions(mut s,groups)
+    assert s.question_pages.index==1 && s.answers==["CSV",""]
+    edit_answer(mut s,1,"  ",mut cmds)
+    assert !answer_complete(s)
+    click(mut s,"question-submit","",mut cmds)
+    assert s.last_answer==0
+    edit_answer(mut s,1,"  ./测试  ",mut cmds)
+    assert answer_complete(s)
+    assert !question_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t1\t1"),mut cmds)
+    assert s.last_answer==0
+    assert question_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.question_pages.collapsed
+    click(mut s,"question-toggle","",mut cmds)
+    assert question_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert s.last_answer!=0 && s.answering=="one"
+}
+
+test "question groups explicit navigation between requests keeps answers attached to their own ids" {
+    let s=State.open("local")
+    s.chosen="session"
+    let cmds=web.Cmds.new<u32>()
+    let groups=parse(r#"{"questions":[{"id":"one","questions":[{"title":"Format"}]},{"id":"two","wait":true,"questions":[{"title":"Code"},{"title":"Folder"}],"draft":["A","B"]}]}"#)
+    update_questions(mut s,groups)
+    edit_answer(mut s,0,"CSV",mut cmds)
+    move_question(mut s,true,mut cmds)
+    assert s.questions[0].s("id")=="two" && s.answers==["A","B"]
+    edit_answer(mut s,0,"C",mut cmds)
+    move_question(mut s,true,mut cmds)
+    update_questions(mut s,groups)
+    let (pos,count)=question_position(s)
+    assert pos==2 && count==3 && s.answers==["C","B"]
+    move_question(mut s,false,mut cmds)
+    move_question(mut s,false,mut cmds)
+    assert s.questions[0].s("id")=="one" && s.answers==["CSV"]
+    move_question(mut s,true,mut cmds)
+    assert s.questions[0].s("id")=="two" && s.answers==["C","B"]
+    update_questions(mut s,parse(r#"{"questions":[]}"#))
+    assert s.question_pages.order.is_empty() && s.question_pages.index==0 && s.answers.is_empty()
+}
+
+test "release 022 question cards keep a single column and distinguish blocking and optional replies" {
+    let s=State.open("local")
+    s.chosen="one"
+    s.busy=true
+    let data=parse(r#"{"questions":[{"id":"one","questions":[{"title":"Choose","options":["A","B","C","D"]}]}]}"#)
+    update_questions(mut s,data)
+    assert question_note(s,1).contains("任务仍在进行")
+    s.questions[0]=with_field(s.questions[0],"wait",bit(true))
+    let v=web.View.new<Msg>()
+    question(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("正在等待你的回答") && html.contains("question-body") && !html.contains("question-body four")
+}

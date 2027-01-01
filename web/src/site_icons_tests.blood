@@ -1,0 +1,82 @@
+namespace bloodhand_web
+
+priv fn link_targets(value:str) -> Vec<str> {
+    let urls:Vec<str>=[]
+    for p in pieces(value) {if p.kind=="link" {urls.push(p.path.clone())}}
+    urls
+}
+
+test "site icons send only public hostnames with no referrer or credentials" {
+    for (url,host) in [("https://pypi.org/project/rich/","pypi.org"),("https://docs.python.org/3/","docs.python.org"),
+        ("https://user@Example.COM./x","example.com")] {
+        let v=web.View.new<Msg>()
+        site_icon(mut v,url)
+        let image=false
+        let privacy=false
+        for attr in v.attrs {
+            if attr.name=="src" && attr.val=="https://www.google.com/s2/favicons?domain=$host&sz=32" {image=true}
+            if attr.name=="referrerpolicy" && attr.val=="no-referrer" {privacy=true}
+        }
+        assert image && privacy
+    }
+    for host in ["localhost:3000","127.0.0.1","[::1]","192.168.1.20","0x7f.1","nas.local","build.corp.example.com",
+        "wiki.internal","box.ts.net","intranet","site.test","host.onion","private.home.arpa","router.0x10","a....com","x.private","a\\@e.com"] {
+        let v=web.View.new<Msg>()
+        site_icon(mut v,"http://$host/path")
+        assert site_domain("http://$host/path").is_empty()
+        for attr in v.attrs {assert attr.name!="src"}
+    }
+}
+
+test "site icons for code hosts inherit the current colour without requesting hosted user logos" {
+    for (host,name) in [("github.com","github"),("gist.github.com","github"),("raw.githubusercontent.com","github"),("acme.ghe.com","github"),
+        ("gitlab.com","gitlab"),("bitbucket.org","bitbucket"),("codeberg.org","codeberg"),("gitea.com","gitea"),("gitee.com","gitee"),("git.sr.ht","sourcehut")] {
+        assert site_brand(host)==name && !brand_mark(name).is_empty()
+        let v=web.View.new<Msg>()
+        site_icon(mut v,"https://$host/owner/path")
+        let fill=false
+        for attr in v.attrs {
+            assert attr.name!="src"
+            if attr.name=="fill" && attr.val=="currentColor" {fill=true}
+        }
+        assert fill
+    }
+    assert site_brand("someone.github.io").is_empty() && site_brand("notgithub.com").is_empty()
+}
+
+test "site icons retain the first character or entire scheme and are absent on files" {
+    let s=State.open("local")
+    let v=web.View.new<Msg>()
+    inline_text(s,1,mut v,"see https://pypi.org/a and [**x**](https://pypi.org/b) and [é](https://pypi.org/c) and [file](notes/a.md)")
+    let urls=0u64
+    for a in v.attrs {if a.name=="src" {urls+=1}}
+    let scheme=false
+    let first=false
+    for n in v.nodes {
+        if n.value=="https://" {scheme=true}
+        if n.value=="é" {first=true}
+    }
+    assert urls==3 && scheme && first
+}
+
+test "bare addresses in Chinese prose preserve balanced delimiters and the complete URL" {
+    for url in ["https://github.com/microsoft/FreeHand/blob/main/README.zh-CN.md","https://example.test/中文?q=one&lang=zh#section"] {
+        for (a,b) in [("",""),("英文版： ",""),("中文版：","。"),("查看","，"),("（","）"),("【","】"),("《","》"),("“","”"),("\"","\""),("(",")."),("[","]"),("**","**"),("~~","~~")] {
+            assert link_targets("$a$url$b")==[url.clone()]
+        }
+    }
+    for (text,url) in [("https://example.test/a_(b_(c)).","https://example.test/a_(b_(c))"),("http://[::1]:8000/path","http://[::1]:8000/path"),
+        ("HTTPS://example.test/path!","HTTPS://example.test/path"),("https://example.test/?a=1&","https://example.test/?a=1&"),
+        ("https://example.test/\" onclick=\"alert(1)","https://example.test/"),("<https://example.test/?a=1&b=2>","https://example.test/?a=1&b=2")] {
+        assert link_targets(text)==[url.clone()]
+    }
+}
+
+test "bare addresses exclude code and stay separate from adjacent links and formulas" {
+    for text in ["`https://example.test/path`","nothttps://example.test/path","javascript:alert(1)","data:text/html,test"] {
+        assert link_targets(text).is_empty()
+    }
+    let source="https://example.test/a`code` [https://label.test](https://target.test) https://example.test/b $$x^2$$"
+    assert link_targets(source)==["https://example.test/a","https://target.test","https://example.test/b"]
+    assert pieces(source)[1].kind=="code" && pieces(source)[pieces(source).len()-1].kind=="math"
+}

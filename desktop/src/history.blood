@@ -1,0 +1,53 @@
+namespace bloodhand_desktop
+
+priv fn starts_turn(entry:Data) -> bool {
+    handui.user_boundary(entry.raw)
+}
+
+priv fn visible_turns(s:Model) -> (u64,u64) {
+    let count=s.timeline.len()
+    let end=if s.view_offset>=count {count} else {count-s.view_offset}
+    let start=if end>5 {end-5} else {0u64}
+    while start>0 && !starts_turn(s.timeline[start]) {start-=1}
+    (start,end)
+}
+
+priv fn earlier_turns(mut s:Model) {
+    let (start,_)=visible_turns(s)
+    if start>0 {
+        s.view_offset=s.timeline.len()-start
+        load_pictures(mut s)
+        return
+    }
+    if s.older.is_empty() || s.fetching_history || s.chosen.is_empty() {return}
+    s.fetching_history=true
+    let ask=object([("history",text("recent")),("before",text(s.older))])
+    request(mut s,"open",ask)
+}
+
+priv fn later_turns(mut s:Model) {
+    if s.view_offset==0 {return}
+    let (_,end)=visible_turns(s)
+    let next=std.num.min<u64>(s.timeline.len(),end+5)
+    while next<s.timeline.len() && !starts_turn(s.timeline[next]) {next+=1}
+    s.view_offset=s.timeline.len()-next
+    load_pictures(mut s)
+}
+
+priv fn receive_history(mut s:Model,req:Request,data:Data) {
+    let source=decode(req.body)
+    if !s.fetching_history || source.s("id")!=s.chosen || source.s("before")!=s.older {return}
+    s.fetching_history=false
+    if data.s("code")=="history_changed" {request(mut s,"open",Data {});return}
+    if !data.s("error").is_empty() {s.error=data.s("error");return}
+    if data.get("info").s("id")!=s.chosen || data.n("first")>=s.first_turn {return}
+    let rows=data.get("messages").entries()
+    if rows.is_empty() {return}
+    s.view_offset=s.timeline.len()
+    for item in move std.mem.replace(mut s.timeline,[]) {rows.push(move item)}
+    s.timeline=rows
+    s.first_turn=data.n("first")
+    s.older=data.s("older")
+    if s.find.open {let term=s.find.term.clone();find_query(mut s,term)}
+    load_pictures(mut s)
+}

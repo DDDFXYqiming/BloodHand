@@ -1,0 +1,86 @@
+namespace bloodhand
+
+test "MCP content writes image and audio parts by position, keeps resources and uses one space for structured JSON" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-content")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let img=obj([("type",js("image")),("data",js(TINY_PNG)),("mimeType",js("image/png"))])
+        let text=parse(r#"{"type":"text","text":"a chart"}"#)
+        let msg=obj([("content",arr([text,img]))])
+        let path=join(app.cwd,"image-2.png")
+        assert mcp_content(app,msg,app.cwd)=="a chart\n[image (image/png) saved to $path]"
+        assert std.sys.Fs.read(path)?.view_of().eq(std.enc.base64_decode_vec(TINY_PNG,.Standard)?)
+        let structured=parse(r#"{"content":[],"structuredContent":{"n":1}}"#)
+        assert mcp_text(app,structured)=="{\n \"n\": 1\n}"
+        let resources=parse(r#"{"content":[{"type":"resource","resource":{"text":"hi"}},{"type":"resource_link","uri":"file:///a"},{"type":"audio","mimeType":"audio/WAV; charset=binary","data":"YWJj"}]}"#)
+        let audio=join(app.cwd,"audio-3.wav")
+        assert mcp_content(app,resources,app.cwd)=="hi\n[resource file:///a]\n[audio (audio/WAV; charset=binary) saved to $audio]"
+        assert read(audio)=="abc"
+    }
+}
+
+test "MCP content cannot use a media subtype as a relative path or unbounded extension" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-path")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let mime="image/../../evil;x=1"
+        let img=obj([("type",js("image")),("data",js(TINY_PNG)),("mimeType",js(mime))])
+        let result=mcp_content(app,obj([("content",arr([img]))]),app.cwd)
+        assert result.contains(join(app.cwd,"image-1.bin")) && entries(app.cwd).len()==1
+        assert mcp_extension("image/svg+xml")=="svg" && mcp_extension("audio/12345678901")=="bin"
+        assert mcp_extension("image/x_y")=="bin"
+    }
+}
+
+test "MCP channel invalid timeouts closed sockets and non object replies report a protocol error" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Err(timeout)=try channel_request(J {},"health",J {},0) else {fail problem("Expected invalid timeout.")}
+        assert timeout.code=="mcp" && timeout.message.contains("positive finite")
+        for s in ["","not-json\n","[]\n","42","null"] {
+            let .Err(err)=try channel_reply(Reply {status:200,body:s.clone()}) else {fail problem("Expected invalid reply.")}
+            assert err.code=="mcp"
+            if s.is_empty() {assert err.message.contains("closed without answering")}
+            else {assert err.message.contains("invalid reply")}
+        }
+        let socket=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:2})?
+        let port=std.sys.Net.local_port(socket) catch {e=>{std.sys.Net.close_quiet(move socket);fail network(e)}}
+        std.sys.Net.close_quiet(move socket)
+        let addr=obj([("port",jn(port.to_u64())),("token",js("0".repeat(64)))])
+        let .Err(closed)=try channel_request(addr,"health",obj([]),500) else {fail problem("Unexpected listener.")}
+        assert closed.code=="mcp"
+    }
+}
+
+test "MCP persistent timeout retains the live child and discards a late result while closed output restarts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if !mcp_test_programs() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-channel-timeout")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=prepare_counter(app,"normal")?
+        defer retire_test_channel(path)
+        let initial=counter_call(app,"counter",0)?
+        let pid=cut(initial,"/").0
+        let addr=load(path)
+        let request=mcp_subprocess(app,["mcp","call","counter","slow","--timeout","0.5"])?
+        let result=mcp_result(move request,1)?
+        assert result.contains("no answer from the server in 0.5 seconds")
+        if windows() {
+            assert !file(path) && !channel_valid(addr)
+            assert counter_call(app,"counter",0)?.ends_with("/1")
+            return
+        }
+        assert channel_valid(addr) && load(path).s("token")==addr.s("token")
+        assert counter_call(app,"counter",0)?=="$pid/3"
+        let address=prepare_counter(app,"close-second")?
+        defer retire_test_channel(address)
+        let args=["mcp","tools","counter","--timeout","2"]
+        assert mcp_result(mcp_subprocess(app,args)?,0)?.contains("counter-1")
+        let previous=load(address).s("token")
+        assert mcp_result(mcp_subprocess(app,args)?,1)?.contains("closed its output before replying")
+        assert mcp_result(mcp_subprocess(app,args)?,0)?.contains("counter-1")
+        assert load(address).s("token")!=previous
+    }
+}

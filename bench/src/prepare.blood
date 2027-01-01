@@ -1,0 +1,52 @@
+namespace trials
+
+priv const REVISION: str = "4e1e52fc6ce5f00ac0cfc5572e015a0d2c7aaf4e"
+
+priv fn fixture_file(src: str, path: str, hash: str) needs { Host } fails { Fault } {
+    let dest = join(src, path)
+    if std.sys.Fs.exists(dest) ?? false {
+        if file_digest(dest) != hash { fail bad("Missing or modified benchmark source: $path") }
+        return
+    }
+    let exe = std.sys.which("curl", .BinaryOnly) ?? ""
+    if exe.is_empty() { fail bad("A system curl executable is required.") }
+    let parent = std.path.parent_in(std.path.host_flavor(), dest) ?? ""
+    make(parent)?
+    let url = "https://raw.githubusercontent.com/harbor-framework/terminal-bench/$REVISION/legacy/$path"
+    let cmd = program(exe, ["-q", "--fail", "--silent", "--show-error", "--max-time", "45", "--", url], src, 50)
+    let result = std.sys.run_bytes(cmd, 33554432) catch { e => fail bad("Unable to retrieve $path: ${e.kind}") }
+    if !(result.status is .Code(0)) || result.truncated || std.enc.hex_32(std.crypto.sha256(result.stdout.view_of())) != hash {
+        fail bad("Invalid or unavailable source: $path")
+    }
+    std.sys.Fs.write_atomic(dest, result.stdout.view_of()) catch { _ => fail bad("Cannot write $dest") }
+    if file_digest(dest) != hash { fail bad("Missing or modified benchmark source: $path") }
+}
+
+priv fn sources(src: str) needs { Host } fails { Fault } {
+    if !std.path.is_abs_in(std.path.host_flavor(), src) { fail bad("TB_ROOT must be absolute.") }
+    make(src)?
+    let inputs: Vec<(str, str)> = [
+        ("$FIX_GIT/instruction.md", "f98174e47ba5ce040f6fad22ef3cbca4dd27b3192868ea5d082077222c3ec4e8"),
+        ("$FIX_GIT/tests/test_outputs.py", "6ae4dd70595cf7d1eb81bc342be319de338dc0e7fd67aab8645700047e31fb37"),
+        ("$FIX_GIT/environment/resources/patch_files/about.md", "2e09260b011012f9f7f491cd02809903449924cf8f825acd369fb8990b04e768"),
+        ("$FIX_GIT/environment/resources/patch_files/default.html", "fb3fad17b83338002f5fd6a99ea1ec3a662cea570f9fff9240b8abc1861be655"),
+        ("$LOGS/instruction.md", "c1d4516ad4ec2238209740eaf01291df9ab48b0028a3fc5df383c6f831453484"),
+        ("$LOGS/tests/test_outputs.py", "2fc06a6ce1944ad82f84fb437395fa75ed8c0eadd385b92e375c27e5bc9cb2b4"),
+        ("$LOGS/environment/log_generator_deterministic.py", "beb6eff59979e9aa0be63ce8a0f1b0df1178f92871f04ba9f76fa70cf8beb81c"),
+    ]
+    inputs.push(("$SCHEDULE/instruction.md", TASK_ICS))
+    inputs.push(("$RECOVER/instruction.md", SQLITE_TASK))
+    inputs.push(("$RECOVER/tests/test_outputs.py", SQLITE_CHECKS))
+    inputs.push(("$RECOVER/environment/trunc.db", SQLITE_DATA))
+    inputs.push(("$SCHEDULE/tests/test_outputs.py", TEST_ICS))
+    for pair in calendars() { inputs.push(("$SCHEDULE/environment/inputs/${pair.0}_calendar.ics", pair.1.clone())) }
+    for pair in inputs { fixture_file(src, pair.0, pair.1)? }
+    let site = join(src, "site")
+    if !(std.sys.Fs.exists(site) ?? false) {
+        let _ = git(src, ["clone", "--no-checkout", "--no-tags", "--", "https://github.com/AI-Harness-Evals/personal-site.git", site.clone()])?
+    }
+    if git(site, ["rev-parse", "$BASE_COMMIT^{commit}"])? != BASE_COMMIT {
+        fail bad("Incorrect repository fixture")
+    }
+    print_line("Verified ${inputs.len()} files and $BASE_COMMIT.")
+}

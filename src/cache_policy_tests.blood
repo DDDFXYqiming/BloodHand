@@ -1,0 +1,169 @@
+namespace bloodhand
+
+priv fn priced_session() -> J {
+    parse(r#"{"provider":"anthropic","model":"claude-opus-5-5","reasoning_effort":"high","pricing_per_token":{"input":0.00001,"cached_input":0.000001,"cache_write":0.0000125,"output":0.00005}}"#)
+}
+
+priv fn refresh_usage(cached:u64,written:u64,output:u64) -> J {
+    let usage=obj([("input_tokens",jn(1000)),("cached_tokens",jn(cached)),("cache_write_tokens",jn(written)),("output_tokens",jn(output))])
+    obj([("ok",jb(true)),("usage",usage)])
+}
+
+test "cache policy generation time counts toward expiry and ordinary protocols never qualify" {
+    let cfg=priced_session()
+    let state=CacheRefresh {body:"present",started:1000,tokens:900}
+    let period=refresh_interval(cfg)
+    assert period==240000
+    assert refresh_due(state,period,240900,241500)==.Some(241000)
+    assert refresh_due(state,period,302000,302600).is_none()
+    assert refresh_due(state,period,1100,1200).is_none()
+    assert refresh_due(state,period,1100,241000).is_none()
+    state.tokens=0
+    assert refresh_due(state,period,240900,241500).is_none() && state.charges.is_empty() && !state.disabled
+    for route in [CHAT,RESPONSES,COPILOT] {
+        cfg.put("provider",js(route))
+        assert refresh_interval(cfg)==0
+    }
+    cfg.put("provider",js(CLAUDE))
+    for setting in ["null","0","-1","300",r#""240""#,"false"] {
+        cfg.put("cache_keepalive_s",parse(setting))
+        assert refresh_interval(cfg)==0
+    }
+}
+
+test "cache policy repeated reads reproduce the last marked request exactly except stream and output limit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-refresh-cost")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        s.cfg=priced_session()
+        let history=[user_message(CLAUDE,"first",[]),assistant_message(CLAUDE,"before"),user_message(CLAUDE,"next",[])]
+        let original=claude_request(s.cfg,"sys",history,model_tools(app,CLAUDE,true,true))
+        let (body,points,_)=request_marks([1,2],original.json())?
+        assert points.len()==2
+        let ping=parse(refresh_body(body)?)
+        assert ping.has("max_tokens") && ping.n("max_tokens")==0 && !ping.has("stream")
+        assert ping.omit(["max_tokens"])==parse(body).omit(["max_tokens","stream"])
+        assert ping.has("tools") && ping.has("thinking") && ping.has("output_config")
+        let normal=parse(r#"{"input_tokens":1000,"cached_tokens":850,"cache_write_tokens":50,"output_tokens":40}"#)
+        account(mut s,Answer {usage:normal.clone()},0.0)?
+        s.cache=CacheRefresh {body:body.clone(),tokens:900}
+        for _ in 0..2u64 {
+            let _=refresh_result(mut s.cache,s.cfg,refresh_usage(995,0,0))
+            assert s.cache.body==body
+        }
+        apply_refresh(mut s)
+        account(mut s,Answer {usage:normal},0.0)?
+        assert s.meta.n("model_calls")==2 && s.meta.n("cache_keepalives")==2
+        assert s.meta.num("cache_keepalive_cost_usd")==0.00209 && s.meta.num("cost_usd")==0.01104
+        assert s.meta.n("cached_tokens")==3690 && s.meta.n("output_tokens")==80 && s.meta.n("last_context_tokens")==1000
+        assert read(join(s.dir,"log/journal.jsonl")).split("cache_keepalive").len()==3
+    }
+}
+
+test "cache policy partial rewrite a miss and generated tokens stop refresh while counting the incurred cost" {
+    let cfg=priced_session()
+    for read in [0u64,400,950] {
+        let state=CacheRefresh {body:"prompt",tokens:900}
+        let cost=refresh_result(mut state,cfg,refresh_usage(read,1000-read,0))
+        assert state.body.is_empty() && !state.charges[0].flag("hit",true)
+        assert usd(cost)==usd((1000-read).to_f64()*0.0000125+read.to_f64()*0.000001)
+    }
+    let state=CacheRefresh {body:"prompt",tokens:900}
+    let _=refresh_result(mut state,cfg,refresh_usage(995,0,1))
+    assert state.body.is_empty() && !state.charges[0].flag("hit",true)
+}
+
+test "cache policy refusal disables only unsupported refresh and transient errors do not abort real Bash" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let temp=std.r#test.TempDir.with_prefix("bh-refresh-refused")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        for status in [400u64,404,422,529] {
+            s.cache=CacheRefresh {body:"last request",tokens:900}
+            let raw=obj([("ok",jb(false)),("status",jn(status)),("detail",js("private body"))])
+            assert refresh_result(mut s.cache,s.cfg,raw)==0.0
+            assert s.cache.body.is_empty() && s.cache.disabled==(status!=529)
+            assert s.cache.charges.len()==1 && !s.cache.charges[0].has("detail")
+            apply_refresh(mut s)
+        }
+        run_call(app,mut s,tool_input("bash",r#"{"command":"printf fine","description":"Check result"}"#),1)?
+        assert s.items[0].s("output").contains("fine") && !s.meta.has("cache_keepalives")
+        let log=read(join(s.dir,"log/journal.jsonl"))
+        assert !log.contains("private body") && log.contains("529") && log.contains("400")
+    }
+}
+
+test "cache policy stops before an unprofitable read and checks the budget after every charge" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-refresh-budget")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        s.cfg=priced_session()
+        s.cfg.put("max_cost_usd",jf(0.00552))
+        let base=0.004475
+        s.meta.put("cost_usd",jf(base))
+        s.cache=CacheRefresh {body:"in use",tokens:900}
+        let rate=cache_price(s.cfg,1000)
+        assert !refresh_allowed(J {},900,0.0,0.0,0.0)
+        for cap in [0.004f64,0.005] {assert !refresh_allowed(rate,900,0.0,cap,base)}
+        assert refresh_allowed(rate,900,0.0,s.cfg.num("max_cost_usd"),base)
+        let fee=refresh_result(mut s.cache,s.cfg,refresh_usage(995,0,0))
+        assert !refresh_allowed(rate,900,fee,s.cfg.num("max_cost_usd"),base)
+        rate.put("cache_write",jf(0.000003))
+        assert refresh_allowed(rate,900,0.0,0.0,base) && !refresh_allowed(rate,900,fee,0.0,base)
+        apply_refresh(mut s)
+        assert s.meta.num("cost_usd")==0.00552 && s.meta.n("cache_keepalives")==1
+        let .Err(e)=try check_budget(s,0) else {assert false;return}
+        assert e.code=="max_cost"
+    }
+}
+
+test "cache policy short commands and disabled sessions issue no refresh and settings apply to new sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let temp=std.r#test.TempDir.with_prefix("bh-refresh-off")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        app.settings=priced_session()
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let s=open_session(dir,true,Output {turn:1})?
+        s.cache=CacheRefresh {body:"no transmission",tokens:900,started:ticks()}
+        run_call(app,mut s,tool_input("bash",r#"{"command":"printf quick","description":"Finish immediately"}"#),1)?
+        assert !s.meta.has("cache_keepalives") && s.items[0].json().contains("quick")
+        app.settings.put("cache_keepalive_s",jn(0))
+        app.settings.put("cache_keepalive_max",jn(3))
+        let other=new_session(app,app.cwd,true,false,J {})?
+        let cfg=load(join(other,"config.json"))
+        assert cfg.has("cache_keepalive_s") && refresh_interval(cfg)==0 && cfg.n("cache_keepalive_max")==3
+        assert refresh_interval(load(join(dir,"config.json")))==240000
+    }
+}
+
+test "cache policy a stalled helper releases on command completion timeout or cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-refresh-stall")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for mode in ["exit","timeout","cancel"] {
+            let end=if mode=="exit" {"exit 0"} else {"sleep 20"}
+            let script=command(find_bash(),["-c",end],app.cwd,25)
+            let stall=command(find_bash(),["-c","sleep 20"],app.cwd,25)
+            let child=std.sys.spawn_io(script,std.sys.SpawnOptions.piped())?
+            defer child.abort()
+            let worker=std.sys.spawn_io(stall,std.sys.SpawnOptions.piped())?
+            defer worker.abort()
+            let log=ToolTail {path:"",offset:0,next:0}
+            let start=ticks()
+            let out=Output {deadline:if mode=="cancel" {start+80} else {0}}
+            let deadline=start+if mode=="timeout" {100u64} else {10000u64}
+            let result=await_refresh(mut child,mut worker,out,deadline,mut log)?
+            assert result.raw.is_null() && ticks()-start<5000
+            if mode=="cancel" {assert stopped(out)}
+            if mode=="timeout" {assert ticks()>=deadline}
+            if mode=="exit" {assert (child.try_wait() ?? .None).is_some()}
+        }
+    }
+}

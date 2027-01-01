@@ -1,0 +1,129 @@
+namespace bloodhand_web
+
+priv struct BranchPicker {
+    priv cwd:str=""
+    priv session:str=""
+    priv query:str=""
+    priv request:u32=0
+    priv action:u32=0
+    priv target:str=""
+    priv data:Value=Value {}
+    priv error:str=""
+}
+
+priv fn read_branches(mut s:State,mut cmds:web.Cmds<u32>,force:bool) {
+    if s.standalone || s.cwd.is_empty() || !s.state.yes("git") && s.chosen.is_empty() {return}
+    if s.branches.session==s.chosen && s.branches.cwd==s.cwd {
+        if s.branches.request!=0 || !force {return}
+    } else {
+        if s.branches.request!=0 {let _=s.old_reads.insert(s.branches.request)}
+        s.branches=BranchPicker {cwd:s.cwd.clone(),session:s.chosen.clone()}
+    }
+    s.branches.error=""
+    let query=obj([("cwd",val(s.cwd)),("pr",bit(false))])
+    s.branches.request=send(mut s,mut cmds,"git-summary",query)
+}
+
+priv fn branch_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.branches.request && id!=s.branches.action {return false}
+    if s.cwd!=s.branches.cwd || s.chosen!=s.branches.session {return true}
+    let action=id==s.branches.action
+    if action {s.branches.action=0} else {s.branches.request=0}
+    if !data.s("error").is_empty() || data.raw.is_null() {
+        s.branches.error=first(data.s("error"),"读取分支失败")
+        if action {s.error=s.branches.error.clone()}
+        return true
+    }
+    if !action {s.branches.data=data.clone();return true}
+    let name=s.branches.target.clone()
+    s.branches.data=with_field(s.branches.data,"branch",val(name))
+    s.info="已切换到 $name"
+    cmds.timeout(3,2300)
+    if s.panel=="status" || s.panel=="diff" {
+        let panel=s.panel.clone()
+        request_panel(mut s,mut cmds,panel,"")
+    }
+    refresh_changes(mut s,mut cmds)
+    read_branches(mut s,mut cmds,true)
+    true
+}
+
+priv fn branch_key(mut s:State,at:u64,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || s.menu!="branches" {return false}
+    let names=handui.branch_matches(s.branches.data.raw,s.branches.query)
+    let n=names.len()
+    if key.key=="Escape" || key.key=="Tab" {
+        s.menu=""
+        s.branches.query=""
+        cmds.focus_sel("#branch-chip")
+        if key.key!="Tab" {cmds.prevent_default()}
+        return true
+    }
+    if key.key=="Enter" {
+        cmds.prevent_default()
+        if n==0 || key.repeat {return false}
+        let target=names[if at>=n {0u64} else {at}].clone()
+        return branch_click(mut s,"pick-branch",target,mut cmds)
+    }
+    if key.key!="ArrowUp" && key.key!="ArrowDown" && key.key!="Home" && key.key!="End" {return false}
+    if at==std.u64.MAX && (key.key=="Home" || key.key=="End") {return false}
+    cmds.prevent_default()
+    if n==0 {return false}
+    let next=if key.key=="Home" {0u64} else if key.key=="End" {n-1}
+        else if key.key=="ArrowUp" {if at>=n || at==0 {n-1} else {at-1}}
+        else if at>=n || at+1==n {0u64} else {at+1}
+    cmds.focus_sel("#branch-$next")
+    false
+}
+
+priv fn branch_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="branch-menu" {
+        if s.branches.action!=0 {return true}
+        s.menu=if s.menu=="branches" {""} else {"branches"}
+        s.branches.query=""
+        if !s.menu.is_empty() {
+            read_branches(mut s,mut cmds,true)
+            measure_popup(mut s,mut cmds)
+            cmds.focus_sel("#branch-query")
+        }
+        return true
+    }
+    if name=="branch-create" && s.modal=="new-branch" {
+        let value=s.input.trim()
+        if !value.is_empty() && s.branches.action==0 && !s.busy && !s.chosen.is_empty() {
+            s.branches.target=value.clone()
+            let data=obj([("action",val("branch")),("branch",val(value))])
+            s.branches.action=send(mut s,mut cmds,"git",data)
+            dismiss(mut s)
+        }
+        return true
+    }
+    if s.menu!="branches" {return false}
+    if name=="pick-branch" {
+        if !handui.branch_matches(s.branches.data.raw,s.branches.query).contains(arg) {return true}
+        if s.chosen.is_empty() {
+            s.input=s.tree_name.clone()
+            s.extra=arg.clone()
+            s.modal="tree"
+            cmds.focus_sel("#branch-name")
+        } else {
+            if s.busy || s.branches.action!=0 || s.sending {return true}
+            s.branches.target=arg.clone()
+            let data=obj([("action",val("switch")),("branch",val(arg))])
+            s.branches.action=send(mut s,mut cmds,"git",data)
+        }
+    } else if name=="branch-local" {
+        if s.chosen.is_empty() {s.tree_name="";s.tree_base=""}
+    } else if name=="branch-new" {
+        s.modal=if s.chosen.is_empty() {"tree"} else {"new-branch"}
+        s.input=""
+        s.extra=s.branches.data.s("branch")
+        cmds.focus_sel("#branch-name")
+    } else {
+        s.menu=""
+        return false
+    }
+    s.menu=""
+    s.branches.query=""
+    true
+}

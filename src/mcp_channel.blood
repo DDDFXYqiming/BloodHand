@@ -1,0 +1,178 @@
+namespace bloodhand
+
+priv fn channel_request(addr: J, path: str, body: J, timeout: u64) -> J needs { Local } fails { Problem } {
+    if timeout==0 {fail invalid("mcp","MCP timeout must be positive finite seconds.")}
+    let port = addr.n("port")
+    let token = addr.s("token")
+    if port == 0 || port > 65535 || token.len() != 64 || !std.enc.is_lower_hex(token) { fail problem("MCP connection unavailable.") }
+    let headers = obj([("Authorization", js("Bearer $token")), ("Content-Type", js("application/json"))])
+    let reply = loopback_http("POST", "http://127.0.0.1:$port/$path", headers, body.json(), Output {}, timeout) catch {e=>
+        fail invalid("mcp","MCP connection failed: ${e.message}")
+    }
+    channel_reply(reply)?
+}
+
+priv fn channel_reply(reply:Reply) -> J fails {Problem} {
+    if reply.body.is_empty() {fail invalid("mcp","MCP server closed without answering.")}
+    let result = parse(reply.body)
+    if reply.status != 200 || !result.raw.is_object() { fail invalid("mcp","MCP server sent an invalid reply.") }
+    if result.has("error") { fail invalid("mcp", result.s("error")) }
+    result
+}
+
+priv fn start_channel(cmd: std.sys.Command, body: J) needs { std.sys.Process } fails { Problem } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail problem(e.kind.message()) }
+    if (try child.write_all(body.json())).is_err() { child.abort(); fail problem("Cannot prepare MCP connection.") }
+    child.close_stdin()
+    match move child.detach() {
+        .Ok(_) => ()
+        .Err(err) => {
+            let std.sys.IoDetachError { child: failed, .. } = move err
+            failed.abort()
+            fail problem("Cannot detach MCP process.")
+        }
+    }
+}
+
+priv fn channel_valid(addr: J) -> bool needs { Local } {
+    if addr.s("token").is_empty() { return false }
+    let check = channel_request(addr, "health", obj([]), 500) ?? J {}
+    check.flag("ok", false)
+}
+
+priv fn channel_id(name: str, spec: J, nonce: str) -> str {
+    fingerprint("$name\0${if nonce.is_empty() { spec.json() } else { nonce.clone() }}")
+}
+
+priv fn mcp_channel(app: App, name: str, spec: J, marker: str, nonce: str) -> J needs { Local } fails { Problem } {
+    let key = channel_id(name, spec, nonce)
+    let root = safe_folder(app.home, "mcp-channels")?
+    let path = join(root, "$key.json")
+    let lock = acquire(join(root, "$key.start"), true)?
+    defer close_file(move lock)
+    let old = load(path)
+    if channel_valid(old) { return old }
+    let core = std.sys.Process.self_path() catch { _ => fail problem("Cannot resolve the current BloodHand core.") }
+    let token = random_id(32)?
+    let cfg = obj([("name", js(name)), ("spec", spec.clone()), ("marker", js(marker)), ("nonce", js(nonce)), ("token", js(token))])
+    let cmd = command(core, ["mcp-channel"], app.cwd, 0)
+    start_channel(cmd, cfg)?
+    let start = ticks()
+    while ticks() - start < 8000 {
+        let addr = load(path)
+        if addr.s("token") == token && channel_valid(addr) { return addr }
+        pause(25)
+    }
+    fail problem("MCP server did not start.")
+}
+
+priv fn mcp_remote(app: App, name: str, spec: J, payload: J, timeout: u64) -> J needs { Local } fails { Problem } {
+    if spec.flag("_acp", false) {
+        let dir = spec.s("dir")
+        let marker = load(acp_marker(dir))
+        if !held_lease(app.home, marker.s("lease")) { fail problem("Reconnect the ACP client to use this MCP server.") }
+        let key=channel_id(name,spec,marker.s("token"))
+        let root=safe_folder(app.home,"mcp-channels")?
+        let lock=acquire(join(root,"$key.rpc"),false) catch {_=>fail problem("This session MCP server is busy.")}
+        defer close_file(move lock)
+        let addr=channel_request(marker, "channel", obj([("id", js(leaf(dir))), ("server", js(name))]), 10000)?
+        let body=payload.clone()
+        body.put("epoch",jn(marker.n("epoch")))
+        return channel_request(addr,"rpc",body,timeout+5000)?
+    }
+    let root=safe_folder(app.home,"mcp-channels")?
+    let key=channel_id(name,spec,"")
+    let lock=acquire(join(root,"$key.rpc"),true)?
+    defer close_file(move lock)
+    let addr=mcp_channel(app, name, spec, "", "")?
+    channel_request(addr, "rpc", payload, timeout + 5000)?
+}
+
+priv fn channel_close(path: str, token: str) needs { std.sys.Fs } {
+    if load(path).s("token") == token { erase_file(path) }
+}
+
+priv fn session_rpc(app:App,mut client:Mcp,mut io:Option<std.sys.IoChild>,body:J,addr:J) -> J needs {Local} fails {Problem} {
+    if client.marker.is_empty() {return mcp_execute(app,mut client,mut io,body)?}
+    let busy="${addr.s("file")}.active"
+    write(busy,"running")?
+    defer erase_file(busy)
+    client.active=McpRequest {path:client.marker.clone(),token:client.nonce.clone(),epoch:body.n("epoch")}
+    defer {client.active=McpRequest {}}
+    if mcp_expired(client) {fail interrupted()}
+    let result=try mcp_execute(app,mut client,mut io,body)
+    if mcp_expired(client) {client.closed=true;fail interrupted()}
+    (move result)?
+}
+
+priv fn channel_handle(app: App, mut client: Mcp, mut io: Option<std.sys.IoChild>, fd: std.os.Fd, addr: J) -> bool needs { Local } {
+    let .Ok(request)=try read_request(fd) else { return false }
+    if request.verb != "POST" || request.headers.has("origin") || request.headers.s("authorization") != "Bearer ${addr.s("token")}" ||
+        !origin_ok("127.0.0.1:${addr.n("port")}",request) { return false }
+    if request.path == "/health" {
+        json_response(fd, "200 OK", obj([("ok",jb(true))])) ?? ()
+        return false
+    }
+    if request.path != "/rpc" { return false }
+    let result = session_rpc(app,mut client,mut io,parse(request.body),addr) catch { e => {
+        if client.version.is_empty() { client.closed = true }
+        obj([("error",js(if client.marker.is_empty() {e.message.clone()} else {"Session MCP request failed."}))])
+    } }
+    if client.closed { channel_close(addr.s("file"),addr.s("token")) }
+    json_response(fd,"200 OK",result) ?? ()
+    true
+}
+
+priv fn channel_alive(mut io: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    if move io.take() is .Some(child) {
+        defer restore_mcp_transport(mut io, move child)
+        return (child.try_wait() ?? .None).is_none()
+    }
+    true
+}
+
+priv fn mcp_serve(app: App) needs { Local } fails { Problem } {
+    let cfg = decode_object(read_all()?,"MCP configuration")?
+    let marker = cfg.s("marker")
+    let local = marker.is_empty()
+    let token = cfg.s("token")
+    let name = cfg.s("name")
+    let spec = cfg.get("spec")
+    let key = channel_id(name,spec,cfg.s("nonce"))
+    if !acp_name(name) || token.len() != 64 || !std.enc.is_lower_hex(token) { fail problem("Invalid channel.") }
+    let root = safe_folder(app.home,"mcp-channels")?
+    let guard = acquire(join(root,"$key.lock"),local)?
+    defer close_file(move guard)
+    let path = join(root,"$key.json")
+    let client = Mcp { name, spec, marker, nonce: cfg.s("nonce") }
+    if mcp_expired(client) { return }
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 32 }) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move socket)
+    let port = std.sys.Net.local_port(socket) catch { e => fail network(e) }
+    let addr = obj([("port",jn(port.to_u64())),("token",js(token)),("file",js(path))])
+    let poll = watch(socket,false)?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let io = mcp_transport(app,client)?
+    defer mcp_close(move io)
+    private_write(path,addr.json())?
+    defer channel_close(path,token)
+    let last = ticks()
+    while !client.closed && (!local || ticks() - last < 300000) {
+        if mcp_expired(client) || load(path).s("token")!=token { break }
+        if !local && !held_lease(app.home,load(client.marker).s("lease")) { break }
+        if !ready(mut poll,150)? {
+            if !channel_alive(mut io) { break }
+            continue
+        }
+        let fd = std.sys.Net.accept(socket) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail network(e)
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if channel_handle(app,mut client,mut io,fd,addr) { last = ticks() }
+    }
+}

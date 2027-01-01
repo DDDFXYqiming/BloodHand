@@ -1,0 +1,116 @@
+namespace bloodhand_web
+
+priv struct DownloadState {
+    priv pending:Map<u32,str>=Map.new()
+    priv frames:Vec<DownloadFrame>=[]
+}
+
+priv struct DownloadFrame {
+    priv id:u32
+    priv url:str
+    priv name:str
+}
+
+priv fn export_session_file(mut s:State,session_id:str,format:str,mut cmds:web.Cmds<u32>) {
+    if session_id.is_empty() || format!="md" && format!="html" {return}
+    let _=close_popup(mut s,true,mut cmds)
+    let body=obj([("download",bit(true)),("html",bit(format=="html"))])
+    let id=send_to(mut s,mut cmds,"export",body,session_id)
+    let _=s.downloads.pending.put(id,"bloodhand-$session_id.$format")
+}
+
+priv fn download_file(mut s:State,mut cmds:web.Cmds<u32>,path:str,area:str) {
+    if path.is_empty() || s.chosen.is_empty() {return}
+    let id=send(mut s,mut cmds,"download",obj([("path",val(path)),("area",val(area))]))
+    let _=s.downloads.pending.put(id,basename(path))
+}
+
+priv fn local_resource(url:str) -> bool {
+    url.len()==58 && url.starts_with("/resource/") && std.enc.is_lower_hex(url[10..])
+}
+
+priv fn request_picture(mut s:State,mut cmds:web.Cmds<u32>,url:str,name:str,copy:bool) {
+    if !local_resource(url) && !url.starts_with("data:image/") {
+        s.error=page_label(s,"图片已不可用，请重新打开。","This image is no longer available. Reopen it and try again.")
+        return
+    }
+    let op=if copy {"picture-copy"} else {"picture-save"}
+    let id=send(mut s,mut cmds,op,obj([("url",val(url)),("name",val(name)),("native",bit(s.window_bridge.enabled))]))
+    let _=s.downloads.pending.put(id,name.clone())
+}
+
+priv fn download_picture(mut s:State,mut cmds:web.Cmds<u32>,url:str,name:str) {
+    request_picture(mut s,mut cmds,url,first(basename(name),"image"),false)
+}
+
+priv fn copy_picture(mut s:State,mut cmds:web.Cmds<u32>,url:str) {
+    request_picture(mut s,mut cmds,url,"",true)
+}
+
+priv fn download_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    let .Some(expected)=s.downloads.pending.remove(id) else {return false}
+    if s.window_bridge.enabled && !data.s("image").is_empty() {
+        let name=data.s("filename")
+        let action=if expected.is_empty() {"picture-copy"} else {"picture-save"}
+        let request=web.FetchReq.new("POST","/__desktop/$action")
+        request.header("X-BloodHand-Window","1")
+        request.header("X-BloodHand-Filename",std.enc.base64_str(name,.Standard))
+        request.body=data.s("image")
+        s.seq+=1
+        let _=s.downloads.pending.put(s.seq,expected)
+        cmds.fetch(s.seq,request)
+        return true
+    }
+    if data.yes("saved") || data.yes("cancelled") {return true}
+    if !data.s("error").is_empty() {s.error=data.s("error");return true}
+    if expected.is_empty() {
+        if data.yes("copied") {
+            s.info=page_label(s,"图片已复制","Image copied")
+            cmds.timeout(3,1500)
+        } else {s.error=page_label(s,"无法访问剪贴板","Could not reach the clipboard")}
+        return true
+    }
+    let url=data.s("url")
+    let name=data.s("filename")
+    let fallback=(expected=="image" || handui.file_view(expected)=="image") && (name=="image.png" || name=="image.gif" || name=="image.webp" || name=="image.jpg")
+    if !local_resource(url) || name!=expected && !fallback {
+        s.error=page_label(s,"未收到有效的下载链接，请重试。","Invalid download link. Try again.")
+        return true
+    }
+    s.downloads.frames.push(DownloadFrame {id,url,name})
+    cmds.timeout(3000+id%1000,20000)
+    true
+}
+
+priv fn download_failure(mut s:State,id:u32,data:Value) -> bool {
+    let .Some(name)=s.downloads.pending.remove(id) else {return false}
+    let message=if name.is_empty() {page_label(s,"无法访问剪贴板","Could not reach the clipboard")}
+        else {page_label(s,"无法下载 $name，请重试。","Could not download $name. Try again.")}
+    s.error=first(data.s("error"),message)
+    true
+}
+
+priv fn drop_download(mut s:State,timer:u32) -> bool {
+    for i in 0..s.downloads.frames.len() {
+        if 3000+s.downloads.frames[i].id%1000!=timer {continue}
+        return s.downloads.frames.try_remove(i).is_some()
+    }
+    false
+}
+
+priv fn download_target(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.attr("hidden","")
+        v.attr("aria-hidden","true")
+        for item in s.downloads.frames {
+            v.custom("iframe") {v=>
+                v.key("download-${item.id}")
+                v.attr("hidden","")
+                v.attr("tabindex","-1")
+                v.attr("title",item.name)
+                v.attr("referrerpolicy","no-referrer")
+                v.attr("src",item.url)
+            }
+        }
+    }
+}

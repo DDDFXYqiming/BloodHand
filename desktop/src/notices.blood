@@ -1,0 +1,189 @@
+namespace bloodhand_desktop
+
+priv struct Notice {
+    priv expires:u64=0
+    priv id:str
+    priv title:str
+    priv body:str
+    priv posted:bool=false
+    priv good:bool=true
+    priv language:str=""
+    priv dark:bool=false
+}
+
+priv fn notify_on(settings: Data) -> bool {
+    settings.get("notify").raw.is_null() || settings.s("notify")=="system"
+}
+
+priv fn notice_title(value:str,columns:u64) -> str {
+    let title=first(value.trim(),"BloodHand").replace("\n"," ").replace("\r"," ").replace("\t"," ")
+    let end=0u64
+    let used=0u64
+    while end<title.len() {
+        let next=std.text.next_grapheme_bytes(title,end)
+        let width=ui.tokens.cluster_width_with(title,end,next,.Unicode)
+        if used+width>columns || used+width==columns && next<title.len() {return "${title[0..end]}…"}
+        used+=width
+        end=next
+    }
+    title
+}
+
+priv fn forget_notice(mut s: Model,id: str) {
+    let keep:Vec<Notice>=[]
+    for notice in s.notices { if notice.id!=id { keep.push(notice.clone()) } }
+    s.notices=move keep
+}
+
+priv fn notification_words(language:str) -> (str,str,str,str) {
+    match language {
+        "zh-CN"=>("回复已完成","刚刚","关闭","已停止")
+        "zh-TW"=>("回覆已完成","剛剛","關閉","已停止")
+        "fr"=>("Réponse prête","À l’instant","Fermer","Arrêté")
+        "de"=>("Antwort ist fertig","Gerade eben","Schließen","Angehalten")
+        "es"=>("Respuesta lista","Ahora","Cerrar","Detenido")
+        "ja"=>("返信が届きました","たった今","閉じる","停止しました")
+        "ko"=>("답변이 준비되었습니다","방금","닫기","중지됨")
+        "pt-BR"=>("Resposta pronta","Agora","Fechar","Interrompido")
+        "it"=>("Risposta pronta","Ora","Chiudi","Interrotto")
+        "ru"=>("Ответ готов","Только что","Закрыть","Остановлено")
+        "uk"=>("Відповідь готова","Щойно","Закрити","Зупинено")
+        "pl"=>("Odpowiedź gotowa","Teraz","Zamknij","Zatrzymano")
+        "tr"=>("Yanıt hazır","Şimdi","Kapat","Durduruldu")
+        "vi"=>("Đã có câu trả lời","Vừa xong","Đóng","Đã dừng")
+        "id"=>("Balasan siap","Baru saja","Tutup","Dihentikan")
+        _=>("Reply is ready","now","Dismiss","Stopped")
+    }
+}
+
+priv fn notice_language(s:Model) -> str {
+    let lang=s.state.get("settings").s("web_language")
+    if lang.is_empty() || lang=="zh" {"zh-CN"} else {lang}
+}
+
+priv fn completed_notice(mut s: Model,id: str,title: str,status: str) {
+    if !s.ready || id.is_empty() || s.focused && (s.chosen==id || s.web_host) { return }
+    if !s.focused { s.badge.count+=1 }
+    if !notify_on(s.state.get("settings")) { return }
+    let lang=notice_language(s)
+    let words=notification_words(lang)
+    let message=match status {
+        "failed" | "error" => match lang {"zh-CN"=>"任务失败，查看详情", "zh-TW"=>"工作失敗，查看詳情", _=>"Task failed"}
+        "interrupted" => words.3.clone()
+        _ => words.0.clone()
+    }
+    push_notice(mut s,Notice {id:id.clone(),title:notice_title(title,36),body:message,language:lang.clone(),dark:s.dark,good:successful(status)})
+}
+
+priv fn successful(status:str) -> bool {status=="done" || status=="replied" || status.is_empty()}
+
+priv fn push_notice(mut s:Model,move card:Notice) {
+    forget_notice(mut s,card.id)
+    let stack:Vec<Notice>=[move card]
+    for i in 0..std.num.min<u64>(2,s.notices.len()) {stack.push(s.notices[i].clone())}
+    s.notices=move stack
+}
+
+priv fn observe_sessions(mut s: Model,data: Data) {
+    if !notify_on(data.get("settings")) { s.notices.clear() }
+    if s.web_host || !s.ready || s.filter=="trash" || s.filter=="search" { return }
+    let before:Set<str>=Set.new()
+    for row in s.sessions { if row.yes("busy") { let _=before.insert(row.s("id")) } }
+    if before.is_empty() { return }
+    for row in data.get("sessions").entries() {
+        let id=row.s("id")
+        if id==s.chosen || row.yes("busy") || row.yes("archived") || !before.contains(id) { continue }
+        completed_notice(mut s,id,row.s("title"),row.s("status"))
+    }
+}
+
+@target(os:"windows")
+priv shareable extern service Attention {
+    fn own() -> u32 = "GetCurrentProcessId";
+    fn foreground() -> u64 = "GetForegroundWindow";
+    fn root(hwnd:u64,mode:u32) -> u64 = "GetAncestor";
+    fn monitor(point:u64,mode:u32) -> u64 = "MonitorFromPoint";
+    fn monitor_info(screen:u64,@ptr mut data:[i32]) -> i32 = "GetMonitorInfoW";
+    fn monitor_dpi(screen:u64,mode:u32,mut dx:u32,mut dy:u32) -> i32 = "GetDpiForMonitor";
+    fn bounds(hwnd:u64,@ptr mut rect:[i32]) -> i32 = "GetWindowRect";
+    fn find(parent:u64,after:u64,kind:u64,@ptr title:[u16]) -> u64 = "FindWindowExW";
+    fn owner(hwnd:u64,@ptr mut pid:[u32]) -> u32 = "GetWindowThreadProcessId";
+    fn flash(@ptr info:[u64]) -> i32 = "FlashWindowEx";
+    fn icon(instance:u64,w:i32,h:i32,planes:u8,depth:u8,@ptr mask:[u8],@ptr pixels:[u8]) -> u64 = "CreateIcon";
+    fn destroy(icon:u64) -> i32 = "DestroyIcon";
+    fn send(hwnd:u64,message:u32,arg:u64,param:u64) -> u64 = "SendMessageW";
+    fn beep(kind:u32) -> i32 = "MessageBeep";
+}
+
+priv fn alert_taskbar() needs {Attention} {
+    let handle=window_for_pid()
+    if handle==0 { return }
+    let flash_tray:u64=2
+    let repeats:u64=3
+    let info:[u64;4]=[32,handle,(repeats<<32)|flash_tray,0]
+    let _=Attention.flash(info)
+}
+
+priv fn deliver_notices(mut s: Model) needs { bloodhand_desktop.native_host.Host,Attention } {
+    update_badge(mut s.badge)
+    for notice in mut s.notices {
+        if notice.posted { continue }
+        notice.posted=true
+        if s.focused { continue }
+        if std.os.target() is .Windows { alert_taskbar(); let _=Attention.beep(64) }
+        else {
+            let note=bloodhand_desktop.native_host.Notification {title:notice.title.clone(),body:notice.body.clone(),identifier:.Some(notice.id.clone())}
+            bloodhand_desktop.native_host.notify(note) ?? ()
+        }
+    }
+    if std.os.target() is .MacOs {
+        if (bloodhand_desktop.native_host.poll_notification_click() ?? .None) is .Some(id) {
+            if !id.is_empty() { click(mut s,"open",id) }
+        }
+    }
+}
+
+priv fn focus_changed(mut s: Model,focused: bool) {
+    let changed=s.focused!=focused
+    s.focused=focused
+    if focused {
+        s.badge.count=0
+        if s.web_host {s.notices.clear()}
+    }
+    if !changed || s.web_host {return}
+    if !focused || !s.ready || s.chosen.is_empty() { return }
+    let id=s.chosen.clone()
+    forget_notice(mut s,id)
+    if !s.busy { activity_request(mut s,"complete","") }
+}
+
+priv fn desktop_in_front(hwnd:u64) -> bool needs {Attention,TraySys} {
+    if !(std.os.target() is .Windows) || hwnd==0 || TraySys.visible(hwnd)==0 || TraySys.minimized(hwnd)!=0 {return false}
+    let front=Attention.foreground()
+    front==hwnd || front!=0 && Attention.root(front,3)==hwnd
+}
+
+priv fn finish_from_view(mut s:Model,encoded:str) -> Data {
+    if encoded.is_empty() || encoded.len()>8192 || !s.web_host {return Data {}}
+    let raw=std.enc.base64_decode_vec(encoded,.Standard) ?? []
+    let data=decode(std.text.from_utf8(raw) ?? "")
+    let id=data.s("id")
+    if id.is_empty() || id.len()>160 || id.contains("..") || id.contains("/") || id.contains("\\") || id.contains("\0") {return Data {}}
+    let label=data.s("title")
+    if s.focused {
+        if data.yes("active") || !data.yes("notify") {return Data {}}
+        return object([("toast",flag(true)),("title",text(label)),("id",text(id))])
+    }
+    s.badge.count+=1
+    if !data.yes("notify") {return Data {}}
+    let lang=first(data.s("language"),notice_language(s))
+    let words=notification_words(lang)
+    let status=data.s("status")
+    let good=successful(status)
+    let summary=data.s("summary")
+    let body=if good {words.0.clone()} else if status=="interrupted" || summary=="Stopped" {words.3.clone()}
+        else {first(summary,if lang=="zh-CN" {"任务失败，查看详情"} else {"The turn failed."})}
+    let card=Notice {id,title:notice_title(label,32),body:notice_title(body,68),language:lang,dark:data.yes("dark"),good}
+    push_notice(mut s,move card)
+    Data {}
+}

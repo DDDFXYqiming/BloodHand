@@ -1,0 +1,68 @@
+namespace bloodhand
+
+priv fn terminal_result_line(event:J) -> str needs {std.sys.Fs} {
+    let dir=event.s("session")
+    let cfg=load(join(dir,"config.json"))
+    let meta=load(join(dir,".state/meta.json")).pick(["last_context_tokens","auth"])
+    meta.merge(event.get("usage"))
+    let model=first(event.s("model"),cfg.s("model"))
+    let effort=cfg.s("reasoning_effort")
+    let label=if effort.is_empty() {model.clone()} else {"$model · $effort"}
+    let summary="$label · ${terminal_usage_line(cfg,meta)} · ${event.s("status")} · session $dir"
+    safe_terminal_text(summary).replace("\r"," ").replace("\n"," ")
+}
+
+priv fn terminal_cost(meta:J,long:bool) -> str {
+    if meta.n("input_tokens")==0 || !meta.flag("cost_known",true) || !meta.get("cost_usd").raw.is_number() {return ""}
+    let amount="$$${decimal(meta.num("cost_usd"),2)}"
+    if meta.s("auth")!="chatgpt" {return " · $amount"}
+    if long {" · ≈$amount at API prices"} else {" · ≈$amount"}
+}
+
+priv fn terminal_tokens(meta:J) -> str {
+    let input=meta.n("input_tokens")
+    let cached=if input>0 {" (${usage_share(meta.n("cached_tokens"),input)} cached)"} else {""}
+    "in ${commas(input)}$cached · out ${commas(meta.n("output_tokens"))}${terminal_cost(meta,true)}"
+}
+
+priv fn terminal_usage(meta:J) -> str {
+    let calls=meta.n("model_calls")
+    let plural=if calls==1 {""} else {"s"}
+    let line="This session: $calls model call$plural · ${terminal_tokens(meta)}"
+    if meta.s("auth")=="chatgpt" {line.push("\nYour ChatGPT plan's usage: https://chatgpt.com/settings/usage")}
+    line
+}
+
+priv fn terminal_goodbye(c:Console) -> str {
+    let used=if c.usage.n("input_tokens")==0 {""} else {
+        " · ${compact_tokens(c.usage.n("input_tokens"))} in · ${compact_tokens(c.usage.n("output_tokens"))} out"
+    }
+    "Session saved$used${terminal_cost(c.usage,false)} · bloodhand -c resumes it here (or --resume ${leaf(c.dir)})"
+}
+
+priv fn terminal_status(c:Console) -> str needs {Local} fails {Problem} {
+    let meta=c.usage
+    let cfg=c.config
+    let status=public_status(c.app)?
+    let keys:Vec<str>=[]
+    if status.flag("chatgpt",false) {keys.push("ChatGPT")}
+    for key in status.get("environment_keys").list() {keys.push("${key.text()} in the environment")}
+    for key in status.get("saved_keys").list() {keys.push("${key.text()} saved")}
+    let account=plan_text(c.app,cfg,meta.s("auth"))
+    let used=meta.n("last_context_tokens")
+    let window=cfg.n("context_window")
+    let total=if window>0 {" of ${commas(window)} (${usage_share(used,window)})"} else {""}
+    let servers=live_names(session_servers(c.app,c.dir)?).len()
+    let skills=list_skills(c.app,c.app.cwd,cfg.flag("project_instructions",false) && trust(c.app,c.app.cwd)=="trusted").size()
+    let lines:Vec<str>=[
+        "Model          ${cfg.s("model")} · ${cfg.s("reasoning_effort")} · ${first(cfg.s("provider"),RESPONSES)}",
+        "Account        $account",
+        "Credentials    ${first(std.text.join(keys," · "),"none: /login")}",
+        "Context        ${commas(used)} tokens$total",
+        "This session   model calls ${meta.n("model_calls")} · tool calls ${meta.n("tool_calls")} · context edits ${meta.n("transcript_edits")}",
+        "Tokens         ${terminal_tokens(meta)}",
+        "Extras         ${html_count(servers,"MCP server")} (/mcp) · ${html_count(skills,"skill")} (/skills)",
+        "Session        ${c.dir}"
+    ]
+    safe_terminal_text(std.text.join(lines,"\n"))
+}

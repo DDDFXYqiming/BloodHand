@@ -1,0 +1,168 @@
+namespace bloodhand_web
+
+priv fn input_setting(cfg:Value,key:str,value:Value) -> Value {
+    let next=std.json.object()
+    if cfg.raw is .Object {keys,values} {
+        for i in 0..keys.len() {if keys.get(i)!=key {next.push(keys.get(i),values.get(i))}}
+    }
+    if !value.raw.is_null() {next.push(key,value.raw)}
+    Value {raw:next.finish()}
+}
+
+priv fn model_option(cfg:Value,key:str,value:Value) -> Value {
+    let model=cfg.s("model").trim()
+    if model.is_empty() || cfg.has(key) {return input_setting(cfg,key,value)}
+    let options=cfg.get("model_options")
+    let changed=input_setting(options.get(model),key,value)
+    let all=input_setting(options,model,if changed.raw.len()==0 {Value {}} else {changed})
+    input_setting(cfg,"model_options",if all.raw.len()==0 {Value {}} else {all})
+}
+
+priv fn edit_configuration(mut s:State,cfg:Value) {
+    s.form.edit("config",std.json.format_pretty(cfg.raw.encode()) ?? cfg.raw.encode())
+}
+
+priv fn cancel_lookup(mut s:State) {
+    if s.connections.lookup!=0 {let _=s.old_reads.insert(s.connections.lookup)}
+    s.connections.lookup=0
+    s.connections.snapshot=""
+}
+
+priv fn editing_connection(s:State) -> bool {
+    s.form.screen=="connections" && (s.form.mode=="add" || s.form.mode=="edit") && !s.form.waiting
+}
+
+priv fn lookup_limits(mut s:State,mut cmds:web.Cmds<u32>) {
+    cancel_lookup(mut s)
+    if !editing_connection(s) {return}
+    let text=s.form.field("config")
+    let cfg=parse(text)
+    let model=cfg.s("model").trim()
+    if model.is_empty() || s.connections.ignored.contains(model) || cfg.has("context_window") || cfg.has("max_output_tokens") {return}
+    let saved=cfg.get("model_options").get(model)
+    if saved.has("context_window") || saved.has("max_output_tokens") {return}
+    let live=s.connections.results.get(s.connections.source) ?? Value {}
+    let cached=live.get("metadata").get(model)
+    if cached.raw.is_object() {fill_limits(mut s,cfg,cached);return}
+    s.connections.snapshot=text
+    s.connections.lookup=send_to(mut s,mut cmds,"model-metadata",obj([("model",val(model))]),"")
+}
+
+priv fn limits_response(mut s:State,id:u32,data:Value) -> bool {
+    if id==0 || id!=s.connections.lookup {return false}
+    s.connections.lookup=0
+    let text=s.form.field("config")
+    let cfg=parse(text)
+    if !editing_connection(s) || text!=s.connections.snapshot || cfg.s("model").trim()!=data.s("model") {return true}
+    fill_limits(mut s,cfg,data.get("metadata"))
+    true
+}
+
+priv fn fill_limits(mut s:State,stored:Value,metadata:Value) {
+    let cfg=stored.clone()
+    let edited=false
+    for key in ["context_window","max_output_tokens"] {
+        let n=metadata.n(key)
+        if n==0 || n>100000000 {continue}
+        cfg=model_option(cfg,key,num(n))
+        edited=true
+    }
+    if edited {edit_configuration(mut s,cfg)}
+}
+
+priv fn connection_input(mut s:State,field:str,value:str,mut cmds:web.Cmds<u32>) {
+    if !editing_connection(s) {return}
+    let cfg=parse(s.form.field("config"))
+    if !cfg.raw.is_object() {return}
+    cancel_lookup(mut s)
+    let text=value.trim()
+    let next=if text.is_empty() {Value {}} else {val(text)}
+    if field=="request_extra" || field=="gateway" {
+        let parsed=parse(text)
+        if !text.is_empty() && !parsed.raw.is_object() {
+            s.form.edit(field,value)
+            let _=s.connections.invalid.insert(field.clone())
+            s.form.notice="请填写合法的 JSON 对象。"
+            return
+        }
+        let _=s.connections.invalid.remove(field)
+        cfg=input_setting(cfg,field,parsed)
+    } else if field=="context_window" || field=="max_output_tokens" {
+        let n=std.num.parse_u64(text) ?? 0
+        if !text.is_empty() && (n==0 || n>100000000) {s.form.notice="请输入 1 到 100000000 的整数。";return}
+        let _=s.connections.ignored.put(cfg.s("model"),true)
+        cfg=model_option(cfg,field,if text.is_empty() {Value {}} else {num(n)})
+    } else {cfg=input_setting(cfg,field,next)}
+    s.form.notice=""
+    edit_configuration(mut s,cfg)
+    if field=="model" {lookup_limits(mut s,mut cmds)}
+}
+
+priv fn configuration_fields(s:State,mut v:web.View<Msg>) {
+    let cfg=parse(s.form.field("config"))
+    if !cfg.raw.is_object() {return}
+    let options=cfg.get("model_options").get(cfg.s("model"))
+    let service=s.form.field("service-preset")
+    let show_address=service=="custom" || service=="ollama" || service=="lmstudio"
+    if show_address {endpoint_control(s,cfg,mut v)}
+    if !s.connections.source.is_empty() {
+        check_view(s,mut v,s.connections.source)
+        let live=s.connections.results.get(s.connections.source) ?? Value {}
+        if live.get("models").raw.len()>0 {
+            v.select {v=>
+                v.attr("aria-label",page_label(s,"可用模型","Available models"))
+                v.on_change(.Input("cfg-model"))
+                for model in live.get("models").texts() {
+                    v.option {v=>
+                        v.attr("value",model)
+                        if model==cfg.s("model") {v.attr("selected","")}
+                        v.text(model)
+                    }
+                }
+            }
+        }
+    }
+    for (key,title) in [("model",page_label(s,"默认模型","Default model")),("reasoning_effort",page_label(s,"推理强度","Reasoning effort")),("context_window",page_label(s,"上下文窗口","Context window")),("max_output_tokens",page_label(s,"最大输出令牌数","Max output tokens")),("service_tier",page_label(s,"处理档位","Processing tier"))] {
+        if key=="service_tier" && cfg.s("provider")!="openai-responses" {continue}
+        let value=if cfg.has(key) {cfg.get(key)} else if key=="service_tier" {Value {}} else {options.get(key)}
+        let text=if value.raw.is_null() {""} else {value.raw.as_str() ?? value.raw.encode()}
+        v.div {v=>
+            v.class("form-field")
+            small_text(mut v,"muted",title)
+            v.input {v=>
+                v.attr("aria-label",title)
+                v.value_prop(text)
+                v.on_input(.Input("cfg-$key"))
+            }
+        }
+        if key=="service_tier" {small_text(mut v,"muted",page_label(s,"未指定（跟随服务端） · ChatGPT 订阅支持情况尚未确认","Service default. ChatGPT subscription support is unconfirmed."))}
+    }
+    v.details {v=>
+        v.summary {v=>v.text(page_label(s,"接口与认证","Endpoint and authentication"))}
+        for (key,title) in [("provider",page_label(s,"服务协议","Protocol")),("api_base",page_label(s,"接口地址","Endpoint")),("auth",page_label(s,"认证方式","Authentication")),("api_key_env",page_label(s,"密钥环境变量","Key variable"))] {
+            if show_address && key=="api_base" || service=="custom" && (key=="provider" || key=="auth") {continue}
+            v.div {v=>
+                v.class("form-field")
+                small_text(mut v,"muted",title)
+                v.input {v=>
+                    v.attr("aria-label",title)
+                    v.value_prop(cfg.s(key))
+                    v.on_input(.Input("cfg-$key"))
+                }
+            }
+        }
+        for (key,title) in [("gateway",page_label(s,"网关设置 JSON","Gateway (JSON)")),("request_extra",page_label(s,"附加请求参数 JSON","Extra request parameters (JSON)"))] {
+            let text=if s.connections.invalid.contains(key) {s.form.field(key)} else if cfg.has(key) {cfg.get(key).raw.encode()} else {""}
+            v.div {v=>
+                v.class("form-field")
+                small_text(mut v,"muted",title)
+                v.textarea {v=>
+                    v.attr("aria-label",title)
+                    v.attr("rows","3")
+                    v.value_prop(text)
+                    v.on_input(.Input("cfg-$key"))
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,167 @@
+namespace bloodhand
+
+test "terminal completion inline menu offers skills only skips prose already mentioned and ignores code" {
+    let commands=parse(r#"{"deploy":{"kind":"skill"},"debug":{"kind":"skill"},"define":{"kind":"file"},"model":{"kind":"builtin"}}"#)
+    for (text,expected) in [("run /de","/debug /deploy"),("use /deploy then /de","/debug"),
+        ("run /mo",""),("/mo","/model"),("/deploy then /de","/debug"),("example `run /de",""),
+        ("example\n```sh\nrun /de",""),("`run /deploy` then /de","/debug /deploy"),("!echo /de",""),
+        ("run /plo","/deploy"),("run /DE","/debug /deploy"),("run /debug then /de","/deploy")] {
+        let matches=slash_choices(text,completion_start(text,text.len()),commands)
+        assert std.text.join(matches," ")==expected
+    }
+}
+
+test "terminal completion Enter inserts an inline skill without sending and submit includes its single instruction" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-skills")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let skill=join(app.home,"skills/deploy")
+        mkdir(skill)?
+        write(join(skill,"SKILL.md"),"---\nname: deploy\ndescription: ship it\n---\nSteps\n")?
+        let c=Console {app:app.clone(),overrides:J {},terminal:true}
+        let screen=sample_screen(90,23)
+        terminal_feed(mut c,mut screen,"Please /dep")?
+        assert completion_visible(c) && c.completion.items==["/deploy"]
+        console_view(mut screen,c,0)
+        terminal_feed(mut c,mut screen,"\r")?
+        assert c.draft=="Please /deploy " && c.pos==c.draft.len() && c.job.is_empty() && c.dir.is_empty()
+        terminal_feed(mut c,mut screen,"staging")?
+        let s=tool_session(app)?
+        submit(app,mut s,c.draft,[])?
+        let input=content_text(s.items[0].get("content"))
+        assert input.contains("Please /deploy staging") && input.split("Use the `deploy` skill").len()==2
+        assert s.meta.n("model_calls")==0
+    }
+}
+
+test "terminal completion selection and Escape keep text intact and rename waits for an argument" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-choice")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=Console {app,overrides:J {},terminal:true}
+        let screen=sample_screen(70,14)
+        terminal_feed(mut c,mut screen,"/re")?
+        assert completion_visible(c) && c.completion.items.len()>1
+        assert completion_key(mut c,terminal.KEY_DOWN,0)? && c.completion.index==1
+        assert completion_key(mut c,terminal.KEY_ESCAPE,0)? && !completion_visible(c)
+        assert c.draft=="/re" && c.last_esc==0
+        terminal_feed(mut c,mut screen,"name\r")?
+        assert c.draft=="/rename " && c.job.is_empty()
+        fill_draft(mut c,"")
+        terminal_feed(mut c,mut screen,"/quit\r")?
+        assert c.done && c.job.is_empty()
+    }
+}
+
+test "terminal completion repository files include tracked and untracked ranked by basename and ignore generated paths" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-search")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let _=git_fixture(app)?
+        mkdir(join(app.cwd,"src"))?
+        mkdir(join(app.cwd,"out"))?
+        mkdir(join(app.cwd,"node_modules/x"))?
+        write(join(app.cwd,".gitignore"),"out/\n")?
+        write(join(app.cwd,"src/main.py"),"")?
+        write(join(app.cwd,"src/domain.py"),"")?
+        write(join(app.cwd,"out/main.bin"),"")?
+        write(join(app.cwd,"node_modules/x/index.js"),"")?
+        let files=scan_names(app.cwd,true)
+        assert files.contains("src/main.py") && files.contains("src/domain.py") && !files.contains("out/main.bin")
+        assert !files.contains("node_modules/x/index.js")
+        for query in ["main","srcmn"] {
+            let options=search_names(app,obj([("q",js(query))]),true)?
+            assert options[0]=="src/main.py"
+        }
+        let c=Console {app,overrides:J {},terminal:true}
+        let screen=sample_screen(80,24)
+        terminal_feed(mut c,mut screen,"look at @mai")?
+        assert completion_visible(c) && c.completion.items[0]=="@src/main.py"
+        terminal_feed(mut c,mut screen,"\t")?
+        assert c.draft=="look at @src/main.py " && c.job.is_empty()
+    }
+}
+
+test "terminal completion ordinary directory scan ignores dependency cache and hidden folders and expires after fifteen seconds" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-scan")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for name in [".cache","node_modules/x","venv","dist","build","target","__pycache__"] {
+            let folder=join(app.cwd,name)
+            mkdir(folder)?
+            write(join(folder,"hidden.md"),"")?
+        }
+        write(join(app.cwd,"notes.md"),"a")?
+        let index=FileIndex {}
+        assert cached_file_choices(app,obj([]),mut index,500)?==["notes.md"]
+        write(join(app.cwd,"new.md"),"new")?
+        assert cached_file_choices(app,obj([]),mut index,15500)?==["notes.md"]
+        assert cached_file_choices(app,obj([]),mut index,15501)?==["new.md","notes.md"]
+    }
+}
+
+test "terminal completion extra folders change the cached roots without waiting or changing the working directory" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-folders")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let root=join(tmp.path(),"reference folder")
+        let nested=join(root,"examples")
+        mkdir(nested)?
+        mkdir(join(root,".hidden"))?
+        write(join(root,".hidden/secret.py"),"")?
+        write(join(nested,"sample.py"),"")?
+        write(join(root,"extra.txt"),"")?
+        write(join(root,"notes.md"),"")?
+        write(join(app.cwd,"notes.md"),"")?
+        let c=attachment_console(app)?
+        c.terminal=true
+        let work=real(c.app.cwd)
+        let req=obj([("id",js(leaf(c.dir))),("q",js("notes"))])
+        assert cached_file_choices(c.app,req,mut c.files,500)?==["notes.md"]
+        run_input(mut c,"/add-dir ../reference folder",false)?
+        run_input(mut c,"/add-dir $root",false)?
+        let notes=cached_file_choices(c.app,req,mut c.files,501)?
+        assert notes.len()==2 && notes[0]=="notes.md" && folded(notes[1])==folded(join(root,"notes.md"))
+        let sample=obj([("id",js(leaf(c.dir))),("q",js("sample"))])
+        let paths=cached_file_choices(c.app,sample,mut c.files,502)?
+        assert paths.len()==1 && folded(paths[0])==folded(real(join(nested,"sample.py")))
+        run_input(mut c,"/add-dir $nested",false)?
+        assert cached_file_choices(c.app,sample,mut c.files,503)?==paths
+        assert ranked_names(c.files.entries,"secret",true).is_empty()
+        assert ranked_names(c.files.entries,"examples",true).contains("${real(nested).replace("\\","/")}/")
+        assert !ranked_names(c.files.entries,"",true).contains("${real(tmp.path()).replace("\\","/")}/")
+        fill_draft(mut c,"@extra")
+        update_completion(mut c)
+        assert c.completion.items==["@${real(join(root,"extra.txt")).replace("\\","/")}"]
+        run_input(mut c,"/remove-dir $nested",false)?
+        run_input(mut c,"/remove-dir ../reference folder",false)?
+        update_completion(mut c)
+        assert !completion_visible(c) && c.job.is_empty() && real(c.app.cwd)==work
+        assert trust(c.app,root)!="trusted"
+    }
+}
+
+test "terminal completion removing a replaced path keeps its newly linked registered target" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-links")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let a=join(tmp.path(),"first")
+        let b=join(tmp.path(),"second")
+        for root in [a.clone(),b.clone()] {
+            mkdir(root)?
+            let _=search_dirs(app,obj([("action",js("add")),("path",js(root))]))?
+        }
+        assert remaining_roots([a.clone(),b.clone()],a,b)==[b.clone()]
+        std.sys.Fs.rename(a,join(tmp.path(),"moved"))?
+        if (try std.sys.Fs.symlink(b,a)).is_ok() {
+            let left=search_dirs(app,parse(r#"{"action":"remove","path":"../first"}"#))?
+            assert left.get("items")==strings([real(b)])
+        }
+    }
+}

@@ -1,0 +1,152 @@
+namespace bloodhand
+
+test "ACP tool status follows the final command exit and clips only the interface by Unicode characters" {
+    let result=obj([("name",js("bash"))])
+    result.put("result",js("printed [exit 0, 1.0s]\n[exit 1, 2.0s]"))
+    let failed=editor_tool_end(result)
+    assert !failed.1 && failed.0=="printed [exit 0, 1.0s]"
+    result.put("result",js("[exit 0, 1.0s]"))
+    let empty=editor_tool_end(result)
+    assert empty.1 && empty.0.is_empty()
+    let start="开".repeat(10000)
+    let end="尾".repeat(10000)
+    result.put("result",js("$start${"字".repeat(1001)}$end\n[exit 0, 1.0s]"))
+    let done=editor_tool_end(result)
+    assert done.1 && done.0=="$start\n… 1,001 characters …\n$end"
+    assert result.s("result").contains("字") && result.s("result").ends_with("[exit 0, 1.0s]")
+}
+
+priv fn editor_call(app:App,mut state:EditorSession,lines:std.sync.Channel<str>,raw:str) -> J needs {Local} fails {Problem} {
+    provide {EditorQueue(lines)} {acp_receive(app,mut state,raw)?}
+    let .Ok(payload)=lines.try_recv() else {fail problem("Missing ACP response.")}
+    let frame=parse(payload)
+    if frame.s("jsonrpc")!="2.0" {fail problem("Invalid ACP envelope.")}
+    frame
+}
+
+priv fn editor_params(app:App,servers:J) -> J {
+    obj([("cwd",js(app.cwd)),("mcpServers",servers.clone())])
+}
+
+priv fn editor_ready(app:App,mut state:EditorSession,lines:std.sync.Channel<str>) -> J needs {Local} fails {Problem} {
+    let body=rpc_message(jn(1),"initialize",obj([("protocolVersion",jn(1))]))
+    let hello=editor_call(app,mut state,lines,body.json())?
+    if hello.get("result").n("protocolVersion")!=1 || !state.initialized {fail problem("ACP handshake failed.")}
+    hello.get("result").get("agentCapabilities")
+}
+
+test "ACP initialize gates new sessions rejects invalid fields and never trusts a new project by default" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-editor-init")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let lines=std.sync.Channel.new<str>(8)
+        defer lines.release()
+        let state=EditorSession {lease:random_id(16)?,port:1}
+        defer acp_shutdown(mut state)
+        let req=rpc_message(jn(3),"session/new",editor_params(app,arr([]))).json()
+        assert editor_call(app,mut state,lines,req)?.get("error").get("code")==parse("-32600")
+        let caps=editor_ready(app,mut state,lines)?
+        assert caps.flag("loadSession",false) && caps.get("mcpCapabilities")==parse(r#"{"http":true,"sse":false}"#)
+        let unknown=editor_call(app,mut state,lines,r#"{"jsonrpc":"2.0","id":12,"method":"not/a/method"}"#)?
+        assert unknown.n("id")==12 && unknown.get("error").get("code")==parse("-32601")
+        for params in [parse(r#"{"cwd":".","mcpServers":[]}"#),editor_params(app,arr([obj([])]))] {
+            let bad=editor_call(app,mut state,lines,rpc_message(jn(2),"session/new",params).json())?
+            assert bad.get("error").get("code")==parse("-32602")
+        }
+        let created=editor_call(app,mut state,lines,req)?
+        let id=created.get("result").s("sessionId")
+        let dir=session_dir(app,id)?
+        assert !read_object(join(dir,"config.json"))?.flag("project_instructions",true)
+        assert state.clients.len()==1 && state.clients[0].id==id && lines.try_recv().is_err()
+    }
+}
+
+test "ACP bad frames invalid ids ignored notifications and duplicate request ids produce only the contracted replies" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-editor-frames")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let lines=std.sync.Channel.new<str>(8)
+        defer lines.release()
+        let state=EditorSession {}
+        for raw in ["{bad json}","[]",r#"{"jsonrpc":"2.0","id":true,"method":"initialize"}"#] {
+            let frame=editor_call(app,mut state,lines,raw)?
+            assert frame.has("id") && frame.get("id").raw.is_null()
+            assert frame.get("error").get("code")==parse(if raw.starts_with("{bad") {"-32700"} else {"-32600"})
+        }
+        let _=editor_ready(app,mut state,lines)?
+        provide {EditorQueue(lines)} {
+            acp_receive(app,mut state,r#"{"jsonrpc":"2.0","method":"unknown"}"#)?
+            acp_receive(app,mut state,r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"unknown"}}"#)?
+        }
+        assert lines.try_recv().is_err()
+        state.clients.push(Conversation {id:"here",dir:app.cwd.clone(),servers:J {},address:J {},running:"active",request:jn(2)})
+        let duplicate=editor_call(app,mut state,lines,rpc_message(jn(2),"session/new",obj([])).json())?
+        assert duplicate.get("id").raw.is_null() && duplicate.get("error").get("code")==parse("-32600")
+        let input=std.bytes.Bytes.new()
+        input.push_bytes(" ".repeat(16777216))
+        assert rpc_frames(mut input,16777216)?.is_empty()
+        input.push_bytes(" ")
+        let .Err(oversize)=try rpc_frames(mut input,16777216) else {fail problem("Accepted oversized JSON.")}
+        assert oversize.code=="-32600"
+    }
+}
+
+test "ACP rejects unsupported prompt blocks traversal missing credentials and a working directory mismatch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-editor-deny")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let lines=std.sync.Channel.new<str>(8)
+        defer lines.release()
+        let state=EditorSession {initialized:true,lease:random_id(16)?,port:1}
+        defer acp_shutdown(mut state)
+        let made=editor_call(app,mut state,lines,rpc_message(jn(1),"session/new",editor_params(app,arr([]))).json())?
+        let id=made.get("result").s("sessionId")
+        let dir=session_dir(app,id)?
+        for raw in ["[]",r#"[{"type":"audio","data":"AA==","mimeType":"audio/wav"}]"#,
+            r#"[{"type":"image","data":"not base64","mimeType":"image/png"}]"#,r#"[{"type":"text","text":1}]"#,r#"[{"type":"resource","resource":{}}]"#] {
+            let params=obj([("sessionId",js(id)),("prompt",parse(raw))])
+            let frame=editor_call(app,mut state,lines,rpc_message(jn(2),"session/prompt",params).json())?
+            assert frame.get("error").get("code")==parse("-32602")
+        }
+        for bad in ["../elsewhere","..","/tmp","not-found",id.clone()] {
+            let params=editor_params(app,arr([]))
+            params.put("sessionId",js(bad))
+            if bad==id {params.put("cwd",js(app.home))}
+            let frame=editor_call(app,mut state,lines,rpc_message(jn(3),"session/load",params).json())?
+            assert frame.get("error").get("code")==parse("-32602")
+        }
+        let cfg=read_object(join(dir,"config.json"))?
+        cfg.merge(parse(r#"{"provider":"openai-responses","auth":"api_key","api_key_env":"BLOODHAND_MISSING_EDITOR_CREDENTIAL","api_base":"https://api.openai.com/v1"}"#))
+        save(join(dir,"config.json"),cfg)?
+        let params=obj([("sessionId",js(id)),("prompt",parse(r#"[{"type":"text","text":"no credentials"}]"#))])
+        let failed=editor_call(app,mut state,lines,rpc_message(jn(4),"session/prompt",params).json())?
+        assert failed.get("error").get("code")==parse("-32000") && failed.get("error").s("message").contains("login")
+        assert timeline(dir).is_empty()
+    }
+}
+
+test "ACP retry notices separate repeated partial responses without forwarding service errors" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let lines=std.sync.Channel.new<str>(8)
+        defer lines.release()
+        let c=Conversation {id:"example",dir:".",servers:J {},address:J {}}
+        for event in ["retry","transport_fallback"] {
+            provide {EditorQueue(lines)} {
+                acp_event(mut c,parse(r#"{"type":"text","delta":"partial"}"#))?
+                acp_event(mut c,obj([("type",js(event)),("message",js("private-marker")),("error",js("private-marker"))]))?
+                acp_event(mut c,parse(r#"{"type":"text","delta":"replacement"}"#))?
+            }
+            let text=""
+            for _ in 0..3 {
+                let .Ok(value)=lines.try_recv() else {fail problem("Missing retry event.")}
+                let payload=parse(value).get("params")
+                assert payload.s("sessionId")=="example" && !value.contains("private-marker")
+                text.push(payload.get("update").get("content").s("text"))
+            }
+            assert text=="partial\n\n[Retrying the model request; partial output may repeat.]\n\nreplacement"
+        }
+    }
+}

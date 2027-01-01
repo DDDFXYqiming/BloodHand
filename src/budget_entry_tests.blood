@@ -1,0 +1,55 @@
+namespace bloodhand
+
+test "budget entry numeric strings and negative bounds never silently disable a configured limit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-limit-check")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        for value in [js("2"),jn(2),jf(2.8)] {
+            s.cfg.put("max_turns",value.clone())
+            check_budget(s,1)?
+            let .Err(stop)=try check_budget(s,2) else {fail problem("Missed turn limit")}
+            assert stop.code=="max_turns"
+        }
+        for value in [js("0"),js("-1"),jf(-1.0),jf(0.4)] {assert turns_allowed(value)?==0}
+        for value in [jn(0),J {},jb(false),js("")] {assert turns_allowed(value)?==1000000000}
+        s.cfg.put("max_turns",J {})
+        s.cfg.put("max_cost_usd",js("0.25"))
+        let rate=parse(r#"{"cached_input":0.001,"cache_write":0.01}"#)
+        let budget=cost_limit(s.cfg.get("max_cost_usd"))?
+        assert refresh_allowed(rate,10,0.0,budget,0.23)
+        assert !refresh_allowed(rate,10,0.0,budget,0.245)
+        s.meta.put("cost_known",jb(true))
+        s.meta.put("cost_usd",jf(0.24))
+        check_budget(s,1)?
+        s.meta.put("cost_usd",jf(0.25))
+        let .Err(stop)=try check_budget(s,1) else {fail problem("Missed cost limit")}
+        assert stop.code=="max_cost" && stop.message=="max_cost_usd=0.25 reached"
+    }
+}
+
+test "budget entry malformed saved limits stop before dispatch and record a single failure without restarting" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-limit-error")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for name in ["max_turns","max_cost_usd"] {
+            for value in [parse(r#"{"invalid":"private-detail"}"#),js("private-detail")] {
+                let dir=bounded_cli_session(app)?
+                let path=join(dir,"config.json")
+                let cfg=read_object(path)?
+                cfg.put(name,value.clone())
+                save(path,cfg)?
+                let status=execute(app,dir,J {},"first question",[],Output {},false,false)?
+                let meta=load(join(dir,".state/meta.json"))
+                let note=read(join(dir,".state/last_error.txt"))
+                assert status==1 && meta.s("status")=="error" && meta.n("crashes")==1
+                assert meta.n("model_calls")==0 && meta.n("turn")==0 && meta.n("restarts")==0
+                assert note.contains(if value.raw.is_str() {"ValueError"} else {"TypeError"})
+                assert note.contains(name) && !note.contains("private-detail")
+                assert meta.s("finish_summary").contains("last_error.txt")
+            }
+        }
+    }
+}

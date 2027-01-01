@@ -1,0 +1,133 @@
+namespace bloodhand_desktop
+
+priv fn message(s: Model, item: Data, i: u64, turn: u64, mut v: ui.View<Msg>, t: Theme) {
+    let text = item.s("text")
+    let kind = item.s("kind")
+    if kind == "tool_result" && i > 0 && s.timeline[i-1].s("kind") == "tool_call" { return }
+    if kind == "reasoning" && !(s.active.get("config").yes("show_thinking") || s.state.get("settings").yes("show_thinking")) { return }
+    let sender = kind == "user"
+    let box_style = if sender { fill(mut v, t.card, 14.0, 10.0, 10.0) } else { ui.StyleId.none() }
+    v.col("msg$i", ui.Box { w: .Fill, gap: 5.0, style: box_style }) { mut v =>
+        if s.find.open && s.find.index<s.find.hits.len() && s.find.hits[s.find.index]==i { v.text("match","当前匹配",t.strong) }
+        if sender || kind == "assistant" {
+            v.row("top", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                v.text("from", if sender { if item.yes("queued") { "你  ·  排队" } else { "你" } } else { "BloodHand" }, t.strong)
+                v.space()
+                if !s.busy && !s.sending && starts_turn(item) {
+                    act(mut v, "branch", "分支", "$turn", t.quiet)
+                    act(mut v, "rewind", "回退", "$turn", t.quiet)
+                }
+                act(mut v, "copy", "复制", text, t.quiet)
+            }
+            if sender {
+                v.text_box("text", text, .Fill, .Hug, t.body)
+                for path in item.get("images").entries() { draw_picture(s,mut v,t,picture_key(s.chosen,path.text(),0),false) }
+            } else { formatted_reply(s,text,item.n("turn"),mut v,t) }
+        } else if kind == "changes" {
+            let count = item.get("files").raw.len()
+            if count > 0 { act(mut v, "view_changes", "$count 个文件有变更", "$i", t.tab) }
+        } else if kind == "tool_call" || kind == "tool_result" || kind == "shared" || kind == "shell" || kind == "reasoning" {
+            let next = if i + 1 < s.timeline.len() && s.timeline[i + 1].s("kind") == "tool_result" { s.timeline[i + 1].s("text") } else { "" }
+            let name = if kind == "reasoning" { "思考摘要" } else if kind == "shared" { "已共享命令" } else { "›_" }
+            let label = short(first(item.s("description"),text).replace("\n", " "), 90)
+            wide(mut v, "detail", "$name    $label", "$text\n$next", t.tab)
+        } else if kind == "error" {
+            v.text_box("error", text, .Fill, .Hug, t.strong)
+            if !s.busy && i + 1 == s.timeline.len() && s.active.get("usage").s("status") == "error" {
+                act(mut v, "retry", "重试", "", t.tab)
+            }
+        } else {
+            v.text_box("note", first(text, if kind == "transcript_edit" { "上下文已更新" } else { kind.clone() }), .Fill, .Hug, t.light)
+        }
+    }
+}
+
+priv fn conversation(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let count = s.timeline.len()
+    if count == 0 && s.chosen.is_empty() {
+        v.rect("air", ui.Box { h: .Fixed(92.0) })
+        v.text("ready", if s.ready { "今天想做什么？" } else { "正在连接本机服务" }, t.title)
+        v.text_box("cwd", if s.standalone { "每个新会话使用独立的工作目录" } else { s.cwd.clone() }, .Fill, .Hug, t.light)
+        v.row("quick", ui.Box { gap: 8.0 }) { mut v =>
+            pill(mut v, "insert", "检查改动", "/review ", t.tab)
+            pill(mut v, "insert", "初始化项目", "/init ", t.tab)
+            pill(mut v, "popup", "命令与技能", "commands", t.tab)
+            if !s.standalone { pill(mut v,"popup",first(s.tree_name,"新工作树"),"tree",t.tab) }
+        }
+    }
+    let (start,end)=visible_turns(s)
+    if s.fetching_history {v.text("loading-history","正在加载更早消息…",t.light)}
+    else if start>0 || !s.older.is_empty() {act(mut v,"older","查看更早的消息","",t.tab)}
+    let turn: u64 = s.first_turn
+    for i in 0..end {
+        let entry = s.timeline[i]
+        if i >= start { message(s, entry, i, turn, mut v, t) }
+        if starts_turn(entry) { turn += 1 }
+    }
+    if s.view_offset > 0 { act(mut v, "newer", "查看较新的消息", "", t.tab) }
+    else {
+        if !s.thinking.is_empty() && (s.active.get("config").yes("show_thinking") || s.state.get("settings").yes("show_thinking")) {
+            v.text_box("thought", s.thinking, .Fill, .Hug, t.light)
+        }
+        if !s.live.is_empty() { formatted_reply(s,s.live,s.turn,mut v,t) }
+        if s.busy && !s.tool_output.is_empty() { v.text_box("tool-output",s.tool_output,.Fill,.Hug,t.mono) }
+    }
+}
+
+priv fn pending(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    if !s.questions.is_empty() {
+        let batch = s.questions[0]
+        let list = batch.get("questions").entries()
+        let box_style = fill(mut v, t.card, 12.0, 10.0, 8.0)
+        v.scroll("ask/${batch.s("id")}", ui.Box { w: .Fill, h: .Fixed(if list.len() > 1 { 258.0 } else { 172.0 }), gap: 6.0, style: box_style }) { mut v =>
+            for i in 0..list.len() {
+                let q = list[i]
+                let value = if s.answers.len() > i { s.answers[i].clone() } else { "" }
+                v.text_box("question$i", q.s("title"), .Fill, .Hug, t.body)
+                v.row("options$i", ui.Box { gap: 4.0 }) { mut v =>
+                    for option in q.get("options").entries() {
+                        let label = option.text()
+                        pill(mut v, "answer-$i", short(label, 56), label, if label == value { t.marked } else { t.tab })
+                    }
+                }
+                field(mut v, "answer-$i", "输入其他回答", value, t.editor, 36.0)
+            }
+            v.row("confirm", ui.Box { gap: 6.0 }) { mut v =>
+                v.space()
+                pill(mut v, "answer", "跳过", "skip", t.quiet)
+                act(mut v, "answer", "提交回答", "", t.primary)
+            }
+        }
+    }
+    for item in s.queue {
+        v.row("queue-${item.s("id")}", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            v.text_box("title",if item.raw.get_view("reply_group").is_some() {"问题回复"} else {short(item.s("text"),90)},.Fill,.Hug,t.light)
+            if item.yes("queued") {act(mut v, "steer", "插入", item.s("id"), t.tab)}
+            act(mut v, "remove", "撤回", item.s("id"), t.tab)
+        }
+    }
+    for i in 0..s.files.len() {
+        v.button_styled("file-$i","${short(handui.attachment_name(s.files[i]),75)}    ×",t.marked,.Click("remove-text","$i"))
+    }
+    for i in 0..s.images.len() {
+        let path = s.images[i]
+        let label = s.file_names.get(path) ?? filename(path)
+        v.button_styled("attachment-$i", "${short(label, 75)}    ×", t.marked, .Click("detach", path.clone()))
+    }
+}
+
+priv fn meter(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    if s.chosen.is_empty() { return }
+    let usage = s.active.get("usage")
+    let count = usage.n("last_context_tokens")
+    let max = s.active.get("config").n("context_window")
+    let cost = usage.get("cost_usd")
+    let elapsed = usage.get("elapsed_s").raw.as_f64() ?? 0.0
+    v.row("usage", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.text("tokens", "${usage.n("input_tokens")} 输入  ·  ${usage.n("output_tokens")} 输出", t.light)
+        if !cost.raw.is_null() { v.text("cost", "USD ${short(cost.raw.encode(), 9)}", t.light) }
+        v.space()
+        v.text("time", "${elapsed.to_u64()}s", t.light)
+        v.text("context", if max > 0 { "上下文 $count / $max" } else { "上下文 $count" }, t.light)
+    }
+}

@@ -1,0 +1,82 @@
+namespace bloodhand
+
+priv fn picker_heading(c:Console,width:u64) -> str {
+    if c.mode=="answer" {
+        let title=if c.answer_at>=c.replies.len() {"Review your answers"}
+            else {"Question ${c.answer_at+1}/${c.replies.len()} · ${c.question.get("questions").at(c.answer_at).s("title")}"}
+        return ui.tokens.fit(safe_terminal_text(title),width,.Right)
+    }
+    let completing=completion_visible(c)
+    let title=if completing {c.completion.title.clone()} else {safe_terminal_text(menu_header(c))}
+    let count=if completing {c.completion.items.len()} else {c.choices.len()}
+    let selected=if completing {c.completion.index} else {c.selected}
+    if c.mode=="model" && !c.picker.listing && c.picker.tab<c.picker.tabs.len() {
+        if !c.picker.query.is_empty() {return if count>0 {"搜索所有连接"} else {"搜索所有连接 · 没有匹配项"}}
+        if ui.tokens.str_width_with(title,.Unicode)>width && width>=14 {
+            let tab=c.picker.tab
+            let name=safe_terminal_text(c.picker.tabs[tab].name)
+            let suffix=" (${tab+1}/${c.picker.tabs.len()}) ›"
+            let used=ui.tokens.str_width_with(suffix,.Unicode)+2
+            if used<width {return "‹ ${ui.tokens.fit(name,width-used,.Right)}$suffix"}
+        }
+    }
+    let page_size=if completing {8u64} else {10u64}
+    if count>page_size {
+        let suffix="  ${selected+1}/$count"
+        if width>suffix.len() {return "${ui.tokens.fit(title,width-suffix.len(),.Right)}$suffix"}
+    }
+    ui.tokens.fit(title,width,.Right)
+}
+
+priv fn picker_label(c:Console,n:u64) -> (str,str) {
+    if !completion_visible(c) {return cut(safe_terminal_text(c.choices[n]),"    ")}
+    let value=safe_terminal_text(c.completion.items[n])
+    if value.starts_with("/") {
+        for entry in terminal_commands() {if value=="/${entry.name}" {return (value,entry.about.clone())}}
+    }
+    (value,"")
+}
+
+priv fn picker_lines(c:Console,width:u64,available:u64) -> Vec<TextRow> {
+    if c.mode=="answer" {return card_rows(c,width,available)}
+    let output:Vec<TextRow>=[]
+    let completing=completion_visible(c)
+    let count=if completing {c.completion.items.len()} else {c.choices.len()}
+    if count==0 || available==0 || width<4 {return output}
+    let selected=std.num.min<u64>(count-1,if completing {c.completion.index} else {c.selected})
+    let size=std.num.min<u64>(if completing {8} else {10},std.num.min<u64>(count,available))
+    let start=if selected>=size {selected-size+1} else {0u64}
+    let limit=width-2
+    let widest=0u64
+    let details=0u64
+    for n in start..(start+size) {
+        let (title,description)=picker_label(c,n)
+        widest=std.num.max<u64>(widest,ui.tokens.str_width_with(title,.Unicode))
+        details=std.num.max<u64>(details,ui.tokens.str_width_with(description,.Unicode))
+    }
+    let stacked=widest+14>limit || !completing && widest+details+2>limit
+    let top=0u64
+    let rows:Vec<TextRow>=[]
+    for n in start..(start+size) {
+        let (label,detail)=picker_label(c,n)
+        let active=selected==n
+        let style=if active {style_for("user",c.light)} else {style_for("text",c.light)}
+        if active && !completing {style.bg=style_for("band",c.light).fg}
+        let index=rows.len()
+        let show=!detail.is_empty() && !stacked
+        let pad=widest-ui.tokens.str_width_with(label,.Unicode)+2
+        let body=if show {"$label${" ".repeat(pad)}${ui.tokens.fit(detail,limit-widest-2,.Right)}"} else {label.clone()}
+        if completing {rows.push(TextRow {text:ui.tokens.fit(body,limit,.Right),style})}
+        else {
+            console_wrap(mut rows,body,limit,style)
+            if stacked && !detail.is_empty() && available>=size*2 {console_wrap(mut rows,detail,limit,style_for("meta",c.light))}
+        }
+        for i in index..rows.len() {
+            let prefix=if active && i==index {"❯ "} else {"  "}
+            rows[i].text="$prefix${rows[i].text}"
+        }
+        if active && rows.len()>available {top=std.num.min<u64>(index,rows.len()-available)}
+    }
+    for i in top..std.num.min<u64>(top+available,rows.len()) {output.push(rows[i].clone())}
+    output
+}

@@ -1,0 +1,37 @@
+namespace bloodhand
+
+test "a delayed draft cannot overwrite a newer edit or another session in the same port-independent database" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-drafts")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let empty = workbench_state(app,obj([]))?
+        assert empty.get("data").size() == 0 && empty.s("client").len() == 24
+        for raw in [r#"{"client":"a","seq":2,"patch":{"bloodhand.drafts":{"s1":{"text":"新","images":["chart.png"]}},"sidebar":"wide"}}"#,
+            r#"{"client":"b","seq":1,"patch":{"bloodhand.drafts":{"s2":{"text":"另一条"}}}}"#,
+            r#"{"client":"a","seq":1,"patch":{"bloodhand.drafts":{"s1":{"text":"stale"},"s3":"ok"},"sidebar":"stale"}}"#] {
+            let _ = workbench_state(app,parse(raw))?
+        }
+        let data = workbench_state(app,obj([]))?.get("data")
+        let drafts = parse(data.s("bloodhand.drafts"))
+        assert drafts.get("s1").s("text") == "新" && drafts.get("s1").get("images").at(0).text() == "chart.png"
+        assert drafts.get("s2").s("text") == "另一条" && drafts.s("s3") == "ok" && data.s("sidebar") == "wide"
+        let _ = workbench_state(app,parse(r#"{"client":"a","seq":3,"patch":{"bloodhand.drafts":{"s1":null},"sidebar":null}}"#))?
+        let final = workbench_state(app,obj([]))?.get("data")
+        assert !final.has("sidebar") && !parse(final.s("bloodhand.drafts")).has("s1")
+    }
+}
+
+test "rejecting one invalid workbench key rolls back both values and revision numbers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-draft-atomic")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        for raw in [r#"{"patch":{"theme":"a","forbidden":"bad"},"client":"c","seq":10}"#,r#"{"patch":{"theme":true}}"#,r#"{"patch":[]}"#,r#"{"seq":-1}"#] {
+            assert (try workbench_state(app,parse(raw))).is_err()
+        }
+        assert workbench_state(app,obj([]))?.get("data").size() == 0
+        let _ = workbench_state(app,parse(r#"{"patch":{"theme":"b"},"client":"c","seq":1}"#))?
+        assert workbench_state(app,obj([]))?.get("data").s("theme") == "b"
+    }
+}

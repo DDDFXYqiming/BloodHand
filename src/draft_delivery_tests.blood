@@ -1,0 +1,72 @@
+namespace bloodhand
+
+priv fn save_draft_patch(app:App,client:str,seq:u64,values:J) needs {Local} fails {Problem} {
+    let patch=obj([("bloodhand.drafts",values.clone())])
+    let _=workbench_state(app,obj([("client",js(client)),("seq",jn(seq)),("patch",patch)]))?
+}
+
+priv fn stored_drafts(app:App) -> J needs {Local} fails {Problem} {
+    parse(workbench_state(app,obj([]))?.get("data").s("bloodhand.drafts"))
+}
+
+test "draft delivery reopened database evicts the oldest text after an edit without dropping its attachment" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-draft-evict")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let values=obj([])
+        for i in 1..41 {values.put("chat-$i",js("old $i"))}
+        save_draft_patch(app,"tab",1,values)?
+        save_draft_patch(app,"tab",2,parse(r#"{"chat-1":"just edited"}"#))?
+        assert stored_drafts(app)?.keys()[39]=="chat-1"
+        save_draft_patch(app,"tab",3,parse(r#"{"chat-41":"latest"}"#))?
+        let after=stored_drafts(app)?
+        assert after.size()==40 && after.s("chat-1")=="just edited" && !after.has("chat-2") && after.s("chat-41")=="latest"
+        save_draft_patch(app,"tab",4,parse(r#"{"attached":{"text":"letter","files":["letter.docx"]}}"#))?
+        save_draft_patch(app,"tab",5,values)?
+        let kept=stored_drafts(app)?.get("attached")
+        assert kept.s("text").is_empty() && kept.get("files")==strings(["letter.docx"])
+    }
+}
+
+test "draft delivery acknowledgement preserves newer text and independently replaced attachments in another tab" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-draft-switch")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let pending=parse(r#"{"text":"first","delivery":"tab/1","files":["doc.txt"],"images":["shot.png"],"image_labels":["shot.png"]}"#)
+        let ack=obj([("acknowledge",pending.clone()),("replacement",J {})])
+        for replace in [true,false] {
+            let name=if replace {"replaced"} else {"original"}
+            save_draft_patch(app,"tab",1,obj([(name.clone(),pending.clone())]))?
+            let independent=pending.omit(["delivery"])
+            independent.put("text",js("independent follow-up"))
+            if replace {independent.put("files",strings(["new.txt"]))}
+            save_draft_patch(app,"other",1,obj([(name.clone(),independent)]))?
+            save_draft_patch(app,"tab",2,obj([(name.clone(),ack.clone())]))?
+            save_draft_patch(app,"tab",1,obj([(name.clone(),pending.clone())]))?
+            let row=stored_drafts(app)?.get(name)
+            assert row.s("text")=="independent follow-up" && row.get("images").size()==0
+            if replace {assert row.get("files")==strings(["new.txt"])} else {assert row.get("files").size()==0}
+        }
+        save_draft_patch(app,"tab",3,obj([("own",pending.clone())]))?
+        save_draft_patch(app,"tab",4,obj([("own",ack)]))?
+        assert !stored_drafts(app)?.has("own")
+    }
+}
+
+test "draft delivery order survives retry and accepted cleanup never supersedes a later outstanding sender" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-draft-order")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        save_draft_patch(app,"a",1,parse(r#"{"one":"A","two":"B","three":"C"}"#))?
+        save_draft_patch(app,"a",3,parse(r#"{"three":"third","one":"first"}"#))?
+        save_draft_patch(app,"a",2,parse(r#"{"three":null,"one":"stale"}"#))?
+        let saved=stored_drafts(app)?
+        assert saved.keys()==["two","three","one"] && saved.s("one")=="first" && saved.s("three")=="third"
+        let other=parse(r#"{"delivery":"other/1","text":"other","files":["a"]}"#)
+        let ack=parse(r#"{"acknowledge":{"delivery":"tab/1","text":"original","files":["a"]},"replacement":null}"#)
+        assert after_delivery(other,ack)==other
+    }
+}

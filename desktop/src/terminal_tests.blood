@@ -1,0 +1,135 @@
+namespace bloodhand_desktop
+
+priv fn finish_requests(mut s: Model, mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes) needs { Native } fails { Failure } {
+    let begin = std.sys.Clock.now()
+    while s.pending.is_some() || !s.requests.is_empty() {
+        let _ = pump(mut s,mut child,mut bytes)?
+        if !s.error.is_empty() || std.sys.Clock.now()-begin > 12000000000 { fail failed(first(s.error,"Controller request timed out")) }
+    }
+}
+
+priv fn probe_native_terminal(core: str, dir: str, home:str) needs { Native } fails { Failure } {
+    let child = connect_profile(core,dir,home)?
+    defer { child.close_stdin(); let _ = child.close_exit() ?? .Unknown }
+    let s = Model { cwd:dir.clone(),standalone:false }
+    let bytes = std.bytes.Bytes.new()
+    request(mut s,"state",object([("desktop",flag(true))]))
+    finish_requests(mut s,mut child,mut bytes)?
+    if s.client.is_empty() { fail failed("The selected core does not support persistent desktop drafts. Re-run the current BloodHand core first.") }
+    maintenance_action(mut s,"status")
+    finish_requests(mut s,mut child,mut bytes)?
+    assert !s.updates.s("version").is_empty() && !s.updates.yes("managed")
+    s.draft="保留草稿"
+    maintenance_action(mut s,"restart")
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.restart_requested
+    let next=connect_profile(core,dir,home)?
+    let previous=std.mem.replace(mut child,move next)
+    previous.close_stdin()
+    let _=previous.close_exit() ?? .Unknown
+    bytes.clear()
+    reconnected(mut s)
+    finish_requests(mut s,mut child,mut bytes)?
+    assert !s.reconnecting && s.draft=="保留草稿"
+    s.draft=""
+    s.menu=""
+    project(mut s,dir)
+    finish_requests(mut s,mut child,mut bytes)?
+    let host = ui.Window.headless(.Light)
+    let scene = ui.Scene.open<Msg>(1024,1120.0,760.0)
+    scene.prefer(.Instant)
+    let main = ui.key("app").child("main")
+    let panel = main.child("work")
+    scene.invalidate()
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    press_control(mut scene,mut s,mut host,main.child("title").child("tty"))
+    assert s.panel == "terminal"
+    finish_requests(mut s,mut child,mut bytes)?
+    if s.menu=="trust-choice" {
+        scene.invalidate()
+        let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+        press_control(mut scene,mut s,mut host,panel.child("trust/deny"))
+        finish_requests(mut s,mut child,mut bytes)?
+    }
+    assert s.shell.tabs.len() == 1 && !s.chosen.is_empty()
+    scene.invalidate()
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    press_control(mut scene,mut s,mut host,main.child("draft"))
+    scene.input_with(mut s,.Commit {text:"未发送的草稿"},paint_window,route)
+    scene.invalidate()
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    press_control(mut scene,mut s,mut host,panel.child("tty-input"))
+    scene.input_with(mut s,.Commit {text:"printf '%s%s\\n' desk- ok"},paint_window,route)
+    scene.invalidate()
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    scene.input_with(mut s,.Key {key:.Enter},paint_window,route)
+    scene.invalidate()
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    assert s.draft == "未发送的草稿" && !s.sending
+    let start = std.sys.Clock.now()
+    while !s.shell.frame.s("output").contains("desk-ok") {
+        poll(mut s)
+        finish_requests(mut s,mut child,mut bytes)?
+        if std.sys.Clock.now()-start > 8000000000 { fail failed("No terminal result: ${s.shell.frame.s("output")}") }
+        std.sys.Clock.sleep(std.time.millis(80))
+    }
+    scene.invalidate()
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    press_control(mut scene,mut s,mut host,panel.child("tabs").child("tty-close"))
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.panel.is_empty()
+    let key = s.chosen.clone()
+    let again = Model { chosen:key,ready:true }
+    let state = Model {}
+    request(mut state,"state",object([("desktop",flag(true))]))
+    finish_requests(mut state,mut child,mut bytes)?
+    saved_drafts(mut again,state.state.get("saved"))
+    assert again.draft == "未发送的草稿"
+    assert s.active.get("usage").n("model_calls") == 0
+    for mode in ["private","shared","stop"] {
+        s.draft=match mode {
+            "private" => "!! printf 'desk-private'"
+            "shared" => "! printf 'desk-shared'"
+            _ => "!! sleep 20"
+        }
+        submit(mut s,false)
+        finish_requests(mut s,mut child,mut bytes)?
+        assert !s.sending && !s.busy && !s.shell_job.is_empty()
+        if mode=="stop" { poll_command(mut s,true) }
+        let started=std.sys.Clock.now()
+        while !s.shell_job.is_empty() {
+            poll(mut s)
+            finish_requests(mut s,mut child,mut bytes)?
+            if std.sys.Clock.now()-started>8000000000 { fail failed("Command timed out") }
+            std.sys.Clock.sleep(std.time.millis(60))
+        }
+        let last=s.timeline[s.timeline.len()-1].s("text")
+        if mode=="stop" { assert last.contains("[stopped]") }
+        else { assert last.contains("desk-$mode") && last.contains("[exit 0]") }
+    }
+    request(mut s,"context",object([("file",text("transcript"))]))
+    s.panel="context"
+    s.key=""
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.display.contains("desk-shared") && !s.display.contains("desk-private")
+    request(mut s,"open",Data {})
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.active.get("usage").n("model_calls")==0 && !s.busy
+    std.sys.Stdio.eprintln("Native window scene -> control -> PTY -> desk-ok, separate composer, draft restored, zero model calls.")
+}
+
+test "native terminal accepts committed input separately from the conversation and restores the draft" {
+    provide { std.sys.Host, ui.WindowHost, bloodhand_desktop.native_host.DesktopSys, bloodhand_desktop.native_host.Host.Live } {
+        let core = std.sys.Env.var("BH_DESK_TTY_ENGINE") ?? ""
+        let cwd = std.sys.Env.var("BH_DESK_TEST_CWD") ?? ""
+        if !core.is_empty() && !cwd.is_empty() {
+            let isolated=std.r#test.TempDir.with_prefix("bh-desk-pty")?
+            defer isolated.close_quiet()
+            probe_native_terminal(core,cwd,isolated.path()) catch { e => { std.sys.Stdio.eprintln(e.reason); assert false } }
+        } else {
+            let s = Model { ready:true,chosen:"chat",draft:"typed" }
+            click(mut s,"tty","")
+            assert s.requests[0].name == "terminals" && !s.sending && s.draft == "typed"
+        }
+    }
+}

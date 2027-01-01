@@ -1,0 +1,49 @@
+namespace bloodhand
+
+priv struct TerminalStatus {
+    priv left:str
+    priv tail:str=""
+    priv meter:u64=0
+}
+
+priv fn layout_terminal_status(c:Console,width:u64) -> TerminalStatus {
+    let model=safe_terminal_text(first(c.config.s("model"),"未选择模型"))
+    let effort=safe_terminal_text(c.config.s("reasoning_effort"))
+    if !effort.is_empty() {model.push(" · $effort")}
+    let has_context=c.config.n("context_window")>0
+    let cost=""
+    if c.usage.get("cost_usd").raw.is_number() {
+        let estimate=if c.usage.s("auth")=="chatgpt" {"≈"} else {""}
+        cost="$estimate$$${decimal(c.usage.num("cost_usd"),2)}"
+    }
+    let hint=if c.job.is_empty() {"? for shortcuts"} else {"enter queues a message"}
+    let nominal=if has_context {meter_width(width,first(c.app.settings.s("context_bar"),"wide"))} else {0u64}
+    for step in 0..4 {
+        let left=if step<3 {"$model   $hint"} else {model.clone()}
+        let bar=if step==0 {nominal} else {0u64}
+        let right=if has_context && bar==0 {"${decimal(context_level(c)*100.0,0)}% context"} else {""}
+        if step<2 && !cost.is_empty() {
+            if bar>0 || !right.is_empty() {right.push("   ")}
+            right.push(cost)
+        }
+        let used=ui.tokens.str_width_with(left,.Unicode)+ui.tokens.str_width_with(right,.Unicode)+6+if bar>0 {13u64} else {0u64}
+        if used<=width && (bar==0 || width-used>=8) {
+            return TerminalStatus {left,tail:right,meter:std.num.min<u64>(bar,width-used)}
+        }
+    }
+    TerminalStatus {left:ui.tokens.fit(model,if width>=4 {width-4} else {1},.Right)}
+}
+
+priv fn draw_terminal_status(mut screen:terminal.Screen,c:Console,y:u64) {
+    let width=screen.cols.to_u64()
+    let status=layout_terminal_status(c,width)
+    let dim=style_for("dim",c.light)
+    let _=terminal.put_str(mut screen.grid,2,y,status.left,dim)
+    let end=width-2-ui.tokens.str_width_with(status.tail,.Unicode)
+    if !status.tail.is_empty() {let _=terminal.put_str(mut screen.grid,end,y,status.tail,dim)}
+    if status.meter>0 {
+        let x=end-status.meter-5
+        let _=terminal.put_str(mut screen.grid,x-8,y,"context ",dim)
+        meter_bar(mut screen,x,y,status.meter,context_level(c)*100.0,c.light,c.app.settings.s("context_bar")=="block")
+    }
+}

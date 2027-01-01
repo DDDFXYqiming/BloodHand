@@ -1,0 +1,164 @@
+namespace bloodhand_web
+
+priv fn side_fixture() -> State {
+    let s=State.open("local")
+    s.ready=true
+    s.chosen="a"
+    s.composer="草稿不动"
+    s.active=parse(r#"{"info":{"id":"a","title":"Current"}}"#)
+    s.state=parse(r#"{"sessions":[{"id":"a","title":"Current","updated":1},{"id":"b","title":"Other","updated":2},{"id":"c","title":"Running","busy":true},{"id":"d","title":"Archived","archived":true}]}"#)
+    s
+}
+
+test "sidebar session menu and export stay anchored to an unopened row and leave the current draft untouched" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","b",mut cmds)
+    let view=web.View.new<Msg>()
+    session_groups(s,mut view)
+    let buttons=view.render_html(.Static)
+    assert buttons.contains("session-row menu-open") && buttons.contains("session-more")
+    assert buttons.contains(side_session_id("b")) && sidebar_anchor(s)==trigger(s)
+    assert s.chosen=="a" && s.navigation.history==0 && s.menu=="sidebar-session"
+    click(mut s,"side-menu","b",mut cmds)
+    assert s.menu.is_empty()
+    let key=web.KeyEvent.parse("ContextMenu\tContextMenu\t0\t0\t0")
+    assert sidebar_key(mut s,"b",key,mut cmds)
+    click(mut s,"side-action","export",mut cmds)
+    assert s.side_session.exporting && s.menu=="sidebar-session"
+    let formats=menu_entries(s)
+    assert formats.len()==2 && formats[0].arg=="html" && formats[1].arg=="md"
+    click(mut s,"side-action","html",mut cmds)
+    assert s.last_work==0 && s.panel.is_empty() && s.downloads.pending.get(s.seq)?=="bloodhand-b.html"
+    assert s.chosen=="a" && s.composer=="草稿不动" && s.menu.is_empty()
+}
+
+test "sidebar session actions share keyboard navigation but resolve flags on the selected row" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","b",mut cmds)
+    let normal=menu_entries(s)
+    assert normal.len()==6 && normal[0].arg=="rename" && normal[2].arg=="unread"
+    for row in normal {assert row.action=="side-action"}
+    let view=web.View.new<Msg>()
+    sidebar_menu(s,mut view)
+    let popup=view.render_html(.Static)
+    assert popup.contains("session-item-5") && popup.contains("choice danger") && popup.contains("popup-separator")
+    let end=web.KeyEvent.parse("End\tEnd\t0\t0\t0")
+    let n=normal.len()
+    let _=menu_navigation(mut s,n,n,end,mut cmds)
+    assert s.menu=="sidebar-session"
+    assert menu_navigation(mut s,n-1,n,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.menu.is_empty() && s.chosen=="a"
+    click(mut s,"side-menu","c",mut cmds)
+    let running=menu_entries(s)
+    assert running.len()==5 && running[2].arg=="archive"
+    s.filter="archive"
+    click(mut s,"side-menu","d",mut cmds)
+    let archived=menu_entries(s)
+    assert archived.len()==4 && archived[1].arg=="unarchive" && archived[2].arg=="export" && archived[3].arg=="trash"
+    assert menu_navigation(mut s,1,4,web.KeyEvent.parse("Tab\tTab\t0\t0\t0"),mut cmds)
+    assert s.menu.is_empty() && s.chosen=="a"
+    s.menu="conversation"
+    let active=menu_entries(s)
+    assert active[0].action=="modal" && active[4].arg=="conversation-more"
+    s.menu="conversation-more"
+    let extras=menu_entries(s)
+    assert extras.len()==7 && extras[5].action=="export-session" && extras[6].arg=="md"
+}
+
+test "sidebar rename and pin target the row and rename cancellation cannot change the next title edit" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","b",mut cmds)
+    click(mut s,"side-action","rename",mut cmds)
+    assert s.input=="Other" && s.modal=="side-rename"
+    click(mut s,"dismiss","",mut cmds)
+    click(mut s,"side-rename","",mut cmds)
+    assert s.undo.request==0
+    click(mut s,"side-menu","b",mut cmds)
+    click(mut s,"side-action","rename",mut cmds)
+    s.input="  New name  "
+    assert global_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert s.undo.request!=0 && s.undo.session=="b" && s.undo.title=="New name" && s.modal.is_empty()
+    let rename=s.undo.request
+    accept(mut s,rename,parse("{}"),mut cmds)
+    assert title(s.active.get("info"))=="Current" && s.chosen=="a" && s.navigation.history==0
+    for session in ["b","a"] {
+        click(mut s,"side-menu",session,mut cmds)
+        click(mut s,"side-action","pin",mut cmds)
+        let req=s.undo.request
+        assert s.undo.session==session && s.undo.action=="pin" && req!=0
+        accept(mut s,req,parse("{}"),mut cmds)
+        assert s.active.get("info").yes("pinned")==(session=="a")
+    }
+    assert s.composer=="草稿不动"
+}
+
+test "sidebar archive, trash and undo never switch an unrelated session or swallow the original draft" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","c",mut cmds)
+    click(mut s,"side-action","trash",mut cmds)
+    assert s.modal.is_empty() && s.undo.request==0 && !s.error.is_empty()
+    for op in ["archive","trash"] {
+        click(mut s,"side-menu","b",mut cmds)
+        click(mut s,"side-action",op,mut cmds)
+        if op=="trash" {
+            assert s.modal=="confirm-trash" && s.target=="b" && trash_caption(s)=="Other"
+            assert s.undo.request==0
+            click(mut s,"trash-confirm","",mut cmds)
+        }
+        let req=s.undo.request
+        assert req!=0 && s.undo.session=="b" && s.undo.origin=="a"
+        accept(mut s,req,parse("{}"),mut cmds)
+        click(mut s,"session-undo","",mut cmds)
+        let undo=s.undo.request
+        assert undo>req && s.undo.session=="b"
+        accept(mut s,undo,parse("{}"),mut cmds)
+        assert s.chosen=="a" && s.last_open==0 && s.composer=="草稿不动" && !s.active.get("info").yes("archived")
+    }
+}
+
+test "sidebar protects a session that starts work after the trash confirmation appeared" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","b",mut cmds)
+    click(mut s,"side-action","trash",mut cmds)
+    s.state=parse(r#"{"sessions":[{"id":"b","title":"Other","busy":true}]}"#)
+    click(mut s,"trash-confirm","",mut cmds)
+    assert s.undo.request==0 && s.modal=="confirm-trash" && !s.error.is_empty()
+}
+
+test "sidebar deletion can only reopen the session that was active when removal finished" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","a",mut cmds)
+    click(mut s,"side-action","trash",mut cmds)
+    click(mut s,"trash-confirm","",mut cmds)
+    let req=s.undo.request
+    assert req!=0
+    click(mut s,"new","",mut cmds)
+    s.composer="新的草稿"
+    accept(mut s,req,parse("{}"),mut cmds)
+    click(mut s,"session-undo","",mut cmds)
+    let restore=s.undo.request
+    assert restore>req && !s.undo.reopen
+    accept(mut s,restore,parse("{}"),mut cmds)
+    assert s.chosen.is_empty() && s.composer=="新的草稿" && s.last_open==0
+}
+
+test "sidebar manual review only marks its own row and the trash list has no session action button" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"side-menu","b",mut cmds)
+    click(mut s,"side-action","unread",mut cmds)
+    let targets=s.input_flow.overview.get("body").get("review_targets")
+    assert targets.has("b") && !targets.has("a") && s.chosen=="a"
+    s.filter="trash"
+    let view=web.View.new<Msg>()
+    session_groups(s,mut view)
+    assert !view.render_html(.Static).contains("session-more")
+    click(mut s,"side-menu","b",mut cmds)
+    assert s.menu.is_empty()
+}

@@ -1,0 +1,87 @@
+namespace bloodhand_web
+
+priv const DRAFTS: str = "bloodhand.drafts"
+
+priv fn ui_load(mut s: State, mut cmds: web.Cmds<u32>) {
+    if s.ready && s.client.is_empty() && s.last_ui == 0 { s.last_ui = send(mut s,mut cmds,"ui_state",Value {}) }
+}
+
+priv fn mark_draft(mut s: State, key: str) {
+    for i in 0..s.dirty.len() {
+        if s.dirty[i]==key {let _=s.dirty.try_remove(i);break}
+    }
+    s.dirty.push(key.clone())
+}
+
+priv fn flush_drafts(mut s: State, mut cmds: web.Cmds<u32>) {
+    if s.dirty.is_empty() { return }
+    if s.client.is_empty() { ui_load(mut s,mut cmds); return }
+    let entries: Vec<(str,Value)> = []
+    let guards:Vec<(str,Value)>=[]
+    for key in s.dirty {
+        let value=draft_update(s,key)
+        if value.has("acknowledge") {guards.push((key.clone(),val(value.get("acknowledge").s("delivery"))))}
+        entries.push((key.clone(),value))
+    }
+    let patch = obj([(DRAFTS,obj(entries))])
+    let next = s.seq + 1
+    let data = obj([("patch",patch),("client",val(s.client)),("seq",num(next.to_u64()))])
+    let id = send(mut s,mut cmds,"ui_state",data)
+    for key in s.dirty {let _=s.sync_drafts.sent.put(key.clone(),id)}
+    if !guards.is_empty() {let _=s.saving_ack.put(id,obj(guards))}
+    let _ = s.saving_draft.put(id,std.mem.take(mut s.dirty))
+}
+
+priv fn draft_changed(mut s: State, mut cmds: web.Cmds<u32>, immediate: bool) {
+    s.input_flow.revision+=1
+    if !s.hint.text.is_empty() && (!s.files.is_empty() || !s.attachments.is_empty() || !s.failed_files.is_empty()) {drop_hint(mut s)}
+    let key = draft_key(s)
+    let previous=s.unsent.get(key) ?? Value {}
+    save_draft(mut s)
+    merge_dirty_draft(mut s,key,previous)
+    mark_draft(mut s,key)
+    if immediate { flush_drafts(mut s,mut cmds) }
+    else if !s.draft_timer { cmds.timeout(5,240); s.draft_timer = true }
+}
+
+priv fn ui_loaded(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
+    s.last_ui = 0
+    s.client = data.s("client")
+    restore_layout(mut s,data.get("data"))
+    if s.saving_star==0 {s.favorites=parse(data.get("data").s(FAVORITE_KEY))}
+    s.connections.legacy_favorites=parse(data.get("data").s("bloodhand.favoriteModels")).texts()
+    let values = parse(data.get("data").s(DRAFTS))
+    if values.raw is .Object { keys, values: rows } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if !s.dirty.contains(key) && !s.unsent.contains(key) {
+                let draft=Value {raw:rows.get(i).clone()}
+                remember_return(mut s,key,first(draft.s("returned_run"),draft.s("consumed_return")))
+                let _ = s.unsent.put(key.clone(), Value { raw:rows.get(i).clone() })
+            }
+        }
+    }
+    if s.composer.is_empty() && s.attachments.is_empty() && s.files.is_empty() { read_draft(mut s) }
+    flush_drafts(mut s,mut cmds)
+}
+
+priv fn draft_error(mut s: State, id: u32) -> bool {
+    if id == s.last_ui { s.last_ui = 0 }
+    let _=s.saving_ack.remove(id)
+    if s.saving_draft.remove(id) is .Some(keys) {
+        let newer=std.mem.take(mut s.dirty)
+        let failed=false
+        for key in keys {
+            if (s.sync_drafts.sent.get(key) ?? 0)!=id {continue}
+            failed=true
+            let _=s.sync_drafts.sent.remove(key)
+            if !newer.contains(key) {s.dirty.push(key.clone())}
+        }
+        for key in newer {s.dirty.push(key.clone())}
+        if !failed {return true}
+        s.prefs.flushing=false
+        s.error = "草稿仍在当前页面，暂时无法保存到本机"
+        return true
+    }
+    false
+}

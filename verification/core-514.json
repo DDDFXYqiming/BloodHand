@@ -1,0 +1,608 @@
+{
+  "tests/test_copilot.py::test_adapter_cancellation_kills_child": {
+    "state": "partial",
+    "source": "src/copilot_transport.blood",
+    "test": "src/copilot_boundary_tests.blood::Copilot a cancelled or expired request never writes a large history to an idle pipe",
+    "note": "sdk_check 在写入及接收前检查中断，sdk_exchange 遇错关闭进程，不完整帧直接 abort。离线测试验证取消后没有开始写入，未在取消后观测子进程退出。"
+  },
+  "tests/test_copilot.py::test_adapter_protocol_reuses_process_and_scrubs_byok_environment": {
+    "state": "partial",
+    "source": "src/sdk_lease.blood",
+    "test": "src/sdk_lease_tests.blood::Copilot lease requires live adapter, unchanged account and an unexpired idle deadline",
+    "note": "同一次 answer_loop 中，模型调用成功删除临时会话后可复用仍存活的 SDK 进程及 RPC 序号、残留缓冲。copilot_window_tests 另验 BYOK 变量过滤。未核对连续两次状态查询是否使用同一 PID，登录和发现仍单独启动。"
+  },
+  "tests/test_copilot.py::test_adapter_timeout_cancels_child_and_does_not_log_stderr": {
+    "state": "partial",
+    "source": "src/copilot_transport.blood",
+    "test": "src/copilot_boundary_tests.blood::Copilot a cancelled or expired request never writes a large history to an idle pipe",
+    "note": "SDK 子进程 stderr 接空设备。测试验证已过截止时间时请求立即报 stream_timeout 且不分配序号，未覆盖已发请求超时后实际退出和 stderr 隔离。"
+  },
+  "tests/test_copilot.py::test_authentication_change_restarts_existing_sdk_process": {
+    "state": "partial",
+    "source": "src/sdk_lease.blood",
+    "test": "src/sdk_lease_tests.blood::Copilot lease drops a cached adapter on remembered login change or logout",
+    "note": "切换已保存账号或登出改变身份指纹，下次获取拒绝复用并关闭旧进程。未连接上游 SDK 观测新 PID。"
+  },
+  "tests/test_copilot.py::test_cancellation_during_abort_cleanup_still_deletes_session": {
+    "state": "partial",
+    "source": "src/copilot_transport.blood",
+    "test": "src/copilot_boundary_tests.blood::Copilot a cancelled or expired request never writes a large history to an idle pipe",
+    "note": "sdk_close 清除回合取消状态，给 session.abort 和 session.delete 分配独立截止时间。若写到半帧则直接终止进程。测试只验证写入前取消，未注入清理中途取消并核对删除回执。"
+  },
+  "tests/test_copilot.py::test_desktop_shares_one_probe_budget_and_does_not_restart_for_hint": {
+    "state": "specific",
+    "source": "src/copilot_transport.blood",
+    "test": "",
+    "note": "直接查找官方可执行文件，无 Python 解释器候选或二次提示探测。"
+  },
+  "tests/test_copilot.py::test_idle_adapter_releases_native_runtime_memory": {
+    "state": "partial",
+    "source": "src/sdk_lease.blood",
+    "test": "src/sdk_lease_tests.blood::Copilot lease requires live adapter, unchanged account and an unexpired idle deadline",
+    "note": "租期为 60 秒，测试验证到期边界不可复用。下次获取时回收不可用进程，answer_loop 结束时也会关闭。尚无空闲定时回收及长工具执行期间的进程退出验证。"
+  },
+  "tests/test_copilot.py::test_missing_sdk_or_auth_has_actionable_error": {
+    "state": "partial",
+    "source": "src/copilot_transport.blood",
+    "test": "src/copilot_consent_tests.blood::Copilot consent is required before issuing any code and does not change settings on decline",
+    "note": "运行时缺失时提示设置 BLOODHAND_COPILOT 绝对路径，发现模型时未登录则提示 bloodhand login copilot。关联测试只覆盖保存凭据的明确同意，未逐项触发这两种错误。"
+  },
+  "tests/test_copilot.py::test_connection_and_model_discovery_use_copilot_not_http": {
+    "state": "partial",
+    "source": "src/copilot_auth.blood",
+    "test": "src/copilot_consent_tests.blood::Copilot account changes retain unrelated keys without copying tokens or replacing a saved default",
+    "note": "模型发现通过 SDK 的 auth.getStatus 和 models.list，账号仅保存白名单字段。terminal_surface_tests 另验证已登录时即便当前连接的模型列表为空也能选择已保存的 Copilot 模型。未实测远端发现。"
+  },
+  "tests/test_copilot.py::test_failed_login_does_not_change_default": {
+    "state": "covered",
+    "source": "src/copilot_auth.blood",
+    "test": "src/copilot_consent_tests.blood::Copilot consent is required before issuing any code and does not change settings on decline",
+    "note": "设备登录成功并确认已认证后才改默认连接。拒绝存储授权时验证原设置保留。"
+  },
+  "tests/test_copilot.py::test_copilot_transcripts_convert_to_other_providers": {
+    "state": "covered",
+    "source": "src/messages.blood",
+    "test": "src/copilot_conversion_tests.blood::Copilot editable messages round trip through Chat Responses and Anthropic and preserve Bash history",
+    "note": "用户文本在三种协议间双向转换，复查 Bash 调用和编辑后的结果。"
+  },
+  "tests/test_copilot.py::test_provider_real_freehand_loop_executes_bash_and_sees_edited_transcript": {
+    "state": "partial",
+    "source": "src/copilot.blood",
+    "test": "src/copilot_tests.blood::Copilot uses editable Chat messages with imported tool lifecycles and the unchanged prompt",
+    "note": "原提示和可编辑工具历史进入 SDK，真实 Bash 循环由同一核心执行。无 Copilot 账号，未跑供应商完整回合。"
+  },
+  "tests/test_hardening.py::test_an_interrupted_save_leaves_the_previous_session_files": {
+    "state": "covered",
+    "source": "src/host_io.blood",
+    "test": "src/host_io_tests.blood::host io a partial session title or messages write leaves the last complete version and no temporary sibling",
+    "note": "写入中途失败，标题和消息均保留上一版本且不留下半个文件。"
+  },
+  "tests/test_hardening.py::test_snapshots_batch_restore_and_md_js_nested_links": {
+    "state": "partial",
+    "source": "src/undo.blood",
+    "test": "web/src/media_tests.blood::markdown includes literal code, nested parenthesis destinations and inert unsupported schemes",
+    "note": "嵌套括号链接有本地解析断言，批量回退还有独立恢复测试。未组合运行原版的大目录和 JS。"
+  },
+  "tests/test_hardening.py::test_the_pages_markdown_reads_as_the_model_writes_it": {
+    "state": "partial",
+    "source": "web/src/inline.blood",
+    "test": "web/src/media_tests.blood::markdown includes literal code, nested parenthesis destinations and inert unsupported schemes",
+    "note": "WASM 按片段解析 Markdown 和嵌套目标，未穷尽原版参数化的所有行内写法。"
+  },
+  "tests/test_html_preview.py::test_assets_are_relative_bounded_and_do_not_serve_other_files": {
+    "state": "covered",
+    "source": "src/html_preview.blood",
+    "test": "src/html_preview.blood::web document access only allows public static assets below the approved parent",
+    "note": "资源必须位于已授权父目录，拒绝上溯、隐藏项及脚本类型之外的任意文件，读取上限 30 MB。"
+  },
+  "tests/test_html_preview.py::test_html_gets_an_isolated_origin_but_source_and_download_stay_data": {
+    "state": "partial",
+    "source": "src/html_preview.blood",
+    "test": "src/worktree_file_tests.blood::worktree files HTML grants PDF downloads and image paths are checked again after removal",
+    "note": "独立环回端口和无同源授权的 CSP，资源重新检查工作树权限。未对全部 HTTP 头逐个联测。"
+  },
+  "tests/test_html_preview.py::test_native_browser_and_editor_actions_are_explicit_and_type_checked": {
+    "state": "covered",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions distinguish browser editor and default applications without running a command",
+    "note": "服务端分别校验可浏览、可编辑、可打开类型及四个编辑器名。拒绝任意命令。"
+  },
+  "tests/test_html_preview.py::test_preview_service_starts_lazily_and_closes_with_app": {
+    "state": "covered",
+    "source": "src/server.blood",
+    "test": "src/document_listener_tests.blood::document service reserves a CSP address without opening the listener until a preview request",
+    "note": "预先确定隔离页面的端口，认证预览请求才开始监听，与主服务释放句柄。"
+  },
+  "tests/test_large_attachments.py::test_browser_large_image": {
+    "state": "partial",
+    "source": "src/attachments.blood",
+    "test": "src/attachment_tests.blood::oversized images are downsampled to budget and EXIF axes are respected",
+    "note": "原图超过模型上限时按方向和预算缩小。未在真实浏览器完成大图更换模型后的请求比对。"
+  },
+  "tests/test_large_attachments.py::test_small_attachment_does_not_overtake_large_one": {
+    "state": "partial",
+    "source": "src/uploads.blood",
+    "test": "src/uploads_tests.blood::upload a browser form preserves UTF8 binary bytes and boundary-like text in order",
+    "note": "按上传顺序保留表单附件，未用慢截图和小图并发检查浏览器最终顺序。"
+  },
+  "tests/test_local_action_boundaries.py::test_child_env_drops_relative_pythonpath_entries": {
+    "state": "specific",
+    "source": "src/worker.blood",
+    "test": "",
+    "note": "原生子命令不加载 Python 模块，没有启动辅助解释器时过滤 PYTHONPATH 的步骤。"
+  },
+  "tests/test_local_action_boundaries.py::test_helper_command_does_not_import_a_project_module_of_the_same_name": {
+    "state": "specific",
+    "source": "src/worker.blood",
+    "test": "",
+    "note": "后台任务调用自身可执行文件，无 -m 项目模块抢先导入路径。"
+  },
+  "tests/test_local_action_boundaries.py::test_junctions_behave_like_directory_links_during_undo_and_cleanup": {
+    "state": "covered",
+    "source": "src/disk.blood",
+    "test": "src/host_io_tests.blood::host io Windows junctions block nested restoration and unlink without touching the destination",
+    "note": "Windows 原生 junction 未被递归跟随，清理时保留目标文件。"
+  },
+  "tests/test_local_action_boundaries.py::test_plain_git_would_have_run_them": {
+    "state": "specific",
+    "source": "src/git_actions.blood",
+    "test": "src/git_tests.blood::Git reading a panel never runs clean filters or external diffs and marks unchecked paths",
+    "note": "上游用未加防护的 Git 证明恶意夹具有效。此处测试受保护的读取不会运行过滤器。"
+  },
+  "tests/test_managed_updates.py::test_background_install_requires_a_fresh_result_and_a_managed_install": {
+    "state": "covered",
+    "source": "src/updates.blood",
+    "test": "src/update_tests.blood::managed launcher preserves the previous running core and rolls back after a failed health check",
+    "note": "后台安装要求当前为受管副本且取到新签名清单，激活前重新检查设置及版本指针。"
+  },
+  "tests/test_managed_updates.py::test_disabled_installation_still_notifies": {
+    "state": "covered",
+    "source": "src/updates.blood",
+    "test": "src/update_check_tests.blood::daily update notification and explicit install are independent of background publication",
+    "note": "后台发布开关独立于新版本通知，禁用安装仍可读取较新版本。"
+  },
+  "tests/test_managed_updates.py::test_explicit_update_still_works_when_automatic_updates_are_off": {
+    "state": "covered",
+    "source": "src/updates.blood",
+    "test": "src/update_check_tests.blood::daily update notification and explicit install are independent of background publication",
+    "note": "显式更新不受自动检查和后台安装开关阻挡。"
+  },
+  "tests/test_managed_updates.py::test_installer_defaults_to_managed_updates": {
+    "state": "covered",
+    "source": "src/installation.blood",
+    "test": "src/update_tests.blood::managed launcher preserves the previous running core and rolls back after a failed health check",
+    "note": "受管清单保存当前和上一版本，默认允许更新，失败保留旧安装。"
+  },
+  "tests/test_model_metadata.py::test_bundle_is_shipped_as_package_data_and_contains_only_valid_metadata": {
+    "state": "partial",
+    "source": "src/catalog.blood",
+    "test": "src/model_metadata_tests.blood::metadata contract exact cache builtin windows bundle and explicit session values stay in order",
+    "note": "随包目录查找优先级和模型元数据限制已测，未对齐上游打包文件的逐行格式。"
+  },
+  "tests/test_model_metadata.py::test_generator_is_reproducible_offline_and_does_not_replace_snapshot_with_empty_catalog": {
+    "state": "partial",
+    "source": "src/catalog.blood",
+    "test": "src/catalog_runtime_tests.blood::catalog runtime a failed service list rename cannot change cached models prices or timestamps",
+    "note": "同步失败不得替换现有模型目录，尚缺对独立生成器两次离线输出逐字节比较。"
+  },
+  "tests/test_osutil.py::test_a_background_command_outlives_the_command_that_started_it": {
+    "state": "partial",
+    "source": "src/bash.blood",
+    "test": "src/personal_command_tests.blood::personal hook foreground completion never waits for a child background command",
+    "note": "正常退出的 Bash 调用 close_exit，超时或中断才调用 abort。现有后台存活用例覆盖个人钩子，sdk_lease_tests 验证的是超时终止，尚无正常 Bash 退出后后台任务仍能写文件的直接断言。"
+  },
+  "tests/test_osutil.py::test_a_command_line_keeps_the_backslashes_of_a_windows_path": {
+    "state": "partial",
+    "source": "src/terminal.blood",
+    "test": "src/host_boundary_tests.blood::Windows core environment and Bash command preserve system paths and quoting",
+    "note": "关联测试验证 Git Bash 脚本保留 Windows 反斜杠和空格。edit_transcript 仍按空格拆分带参数的编辑器命令，带引号且路径含空格的可执行文件尚未按上游用例验证。"
+  },
+  "tests/test_osutil.py::test_a_command_starts_in_the_directory_it_was_given_and_kill_tree_ends_what_it_started": {
+    "state": "covered",
+    "source": "src/bash.blood",
+    "test": "src/sdk_lease_tests.blood::Bash distinguishes an ordinary exit 124 from a timeout and terminates the background process group",
+    "note": "真实 run_bash 在指定工作目录启动后台子进程，确认标记文件写入，超时终止后等至原定写入时间之后仍无迟到文件。另断言主动 exit 124 不标记超时。线性子进程句柄消费一次，不重复调用 abort。"
+  },
+  "tests/test_osutil.py::test_no_git_bash_cannot_fall_back_to_cmd": {
+    "state": "covered",
+    "source": "src/personal_commands.blood",
+    "test": "src/host_boundary_tests.blood::Windows Bash probes exclude WSL and refuse missing shells before a task starts",
+    "note": "统一构造命令前先拒绝缺失 shell，pre_bash 阻止执行，非阻塞钩子忽略失败。"
+  },
+  "tests/test_osutil.py::test_the_core_environment_on_windows_keeps_what_programs_need_to_start": {
+    "state": "covered",
+    "source": "src/bash.blood",
+    "test": "src/host_boundary_tests.blood::Windows core environment and Bash command preserve system paths and quoting",
+    "note": "按平台保留 SystemRoot、ComSpec、用户目录等核心环境，排除额外密钥。"
+  },
+  "tests/test_osutil.py::test_windows_finds_git_bash_and_never_the_wsl_launcher": {
+    "state": "covered",
+    "source": "src/bash.blood",
+    "test": "src/host_boundary_tests.blood::Windows Bash probes exclude WSL and refuse missing shells before a task starts",
+    "note": "按指定路径、Git、常见安装目录、PATH 的顺序查找，过滤 System32、Sysnative 与 WindowsApps。"
+  },
+  "tests/test_osutil.py::test_windows_personal_status_uses_git_bash_and_no_console": {
+    "state": "covered",
+    "source": "src/personal_commands.blood",
+    "test": "src/host_boundary_tests.blood::Windows core environment and Bash command preserve system paths and quoting",
+    "note": "状态命令沿用 Git Bash -c 和环境参数，无系统 shell 拼接。"
+  },
+  "tests/test_osutil.py::test_without_git_bash_on_windows_the_tool_says_what_to_install": {
+    "state": "covered",
+    "source": "src/bash.blood",
+    "test": "src/host_boundary_tests.blood::Windows Bash probes exclude WSL and refuse missing shells before a task starts",
+    "note": "缺 Bash 返回安装指引与 BLOODHAND_BASH，未执行工具。"
+  },
+  "tests/test_osutil.py::test_a_file_that_is_not_there_is_said_at_once": {
+    "state": "covered",
+    "source": "src/host_io.blood",
+    "test": "src/host_io_tests.blood::host io a missing file fails at once but transient access denial retries without losing state",
+    "note": "不存在路径立即失败，应用数据内拒绝访问重试成功后取回原记录。"
+  },
+  "tests/test_osutil.py::test_a_lock_held_by_another_process_is_seen_and_waited_for": {
+    "state": "covered",
+    "source": "src/platform.blood",
+    "test": "src/host_io_tests.blood::host io a different BloodHand process owns its lease until shutdown and a blocking lock waits",
+    "note": "独立原生子进程持有控制器租约，阻塞获取直到退出。"
+  },
+  "tests/test_osutil.py::test_a_lock_is_held_between_handles_and_released": {
+    "state": "covered",
+    "source": "src/platform.blood",
+    "test": "src/host_io_tests.blood::host io exclusive ownership blocks all other handles while readers share and close releases the lock",
+    "note": "相同锁的句柄互斥，读者可同时访问，释放后重新取得写锁。"
+  },
+  "tests/test_osutil.py::test_a_state_file_is_read_while_another_thread_keeps_replacing_it": {
+    "state": "covered",
+    "source": "src/host_io.blood",
+    "test": "src/host_io_tests.blood::host io concurrent atomic replacements never decode as missing or partial session messages",
+    "note": "读线程持续解析会话消息，写线程原子替换，验证不会读取空白或残缺记录。"
+  },
+  "tests/test_osutil.py::test_files_read_as_bytes_keep_unix_line_endings": {
+    "state": "covered",
+    "source": "src/platform.blood",
+    "test": "src/host_boundary_tests.blood::state files preserve raw line endings and never treat a missing file as valid",
+    "note": "多次写入 UTF-8 及 LF，读回不引入 CR。"
+  },
+  "tests/test_osutil.py::test_replace_retries_while_windows_holds_the_destination": {
+    "state": "covered",
+    "source": "src/host_io.blood",
+    "test": "src/host_io_tests.blood::host io atomic publication retries the same staged file through two Windows sharing violations",
+    "note": "连续两次共享冲突后重试同一个暂存文件，成功只发布一次。"
+  },
+  "tests/test_osutil.py::test_the_session_lock_is_outside_the_session_on_windows_only": {
+    "state": "covered",
+    "source": "src/session.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle separate guards prevent deletion and trash while a background writer owns a session",
+    "note": "断言 Windows 锁路径位于会话目录外，其他平台置于会话状态目录。"
+  },
+  "tests/test_osutil.py::test_windows_checkpoint_and_turn_locks_allow_readers_but_block_removal": {
+    "state": "covered",
+    "source": "src/checkpoint_guard.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle separate guards prevent deletion and trash while a background writer owns a session",
+    "note": "独立持有回合锁或检查点锁，允许读取详情，CLI 删除与移入回收站均返回冲突。"
+  },
+  "tests/test_osutil.py::test_editor_command_on_windows_cannot_be_turned_into_a_shell_command": {
+    "state": "covered",
+    "source": "src/editors.blood",
+    "test": "src/editors.blood::editor targets use a fixed application with one path argument and reject unsafe script names",
+    "note": "Windows 脚本拒绝百分号、双引号及换行，目标路径独立作为参数。"
+  },
+  "tests/test_osutil.py::test_programs_installed_as_cmd_files_are_found_on_windows": {
+    "state": "partial",
+    "source": "src/editors.blood",
+    "test": "src/editors.blood::editor targets use a fixed application with one path argument and reject unsafe script names",
+    "note": "编辑器查找会显式尝试 cmd 与 bat。未遍历 npm 安装的全部命令行工具。"
+  },
+  "tests/test_packaging.py::test_runtime_and_desktop_versions_match_the_package": {
+    "state": "partial",
+    "source": "src/release.blood",
+    "test": "src/update_tests.blood::signed update data rejects wrong keys, platform mismatches, omissions and extra paths",
+    "note": "受管包校验清单与桌面资产，未自动核对每个 Blood 成员版本字段。"
+  },
+  "tests/test_runtime.py::test_runner_propagates_failure_without_restart": {
+    "state": "specific",
+    "source": "src/main.blood",
+    "test": "",
+    "note": "原生入口返回业务退出码，没有 Python runner 失败重启策略。"
+  },
+  "tests/test_runtime.py::test_versions_match": {
+    "state": "specific",
+    "source": "src/main.blood",
+    "test": "",
+    "note": "运行时直接编译进主程序，不复制另一套 Python runtime 包。"
+  },
+  "tests/test_saved_model_lists.py::test_picker_routes_discover_as_before_without_a_saved_list": {
+    "state": "covered",
+    "source": "src/api.blood",
+    "test": "src/discovery_contract_tests.blood::model discovery a keyless Chat picker lists without becoming ready and saved choices never replace a live check",
+    "note": "未存列表时走连接发现，已保存选择不伪造网络发现结果。"
+  },
+  "tests/test_server.py::test_a_message_carries_images_and_thinking_comes_back_with_the_history": {
+    "state": "partial",
+    "source": "src/history.blood",
+    "test": "src/history_pages_tests.blood::history pages retain the correct image references and keep rewound tools out of their replacement",
+    "note": "图片历史按回合重建，可重新取回。缺少一条同时断言流式思考和图像请求的浏览器联测。"
+  },
+  "tests/test_server.py::test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention": {
+    "state": "covered",
+    "source": "src/api.blood",
+    "test": "src/workspace_export_download_tests.blood::web resource session exports use authenticated grants with forced attachment and no private profile data",
+    "note": "浏览器单次导出已落盘，回收站按实际目标删除和还原。"
+  },
+  "tests/test_server.py::test_a_session_is_listed_under_its_first_line_while_its_first_turn_runs": {
+    "state": "partial",
+    "source": "src/api.blood",
+    "test": "src/sidebar_activity_tests.blood::sidebar activity uses the sent message time before and after completion while ignoring later tool writes",
+    "note": "运行中按首条输入填充空标题，活动时间按实际用户发言，未覆盖慢首轮真实页面。"
+  },
+  "tests/test_server.py::test_a_stopped_turn_read_back_ends_when_it_was_stopped": {
+    "state": "covered",
+    "source": "src/history.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle interrupted timeline marks unfinished tool stopped and keeps only one ending",
+    "note": "历史在 interrupt 时间戳结束，未完工具标记停止，后续 finish 不重复追加失败。"
+  },
+  "tests/test_server.py::test_a_new_session_is_listed_at_once_even_while_its_first_snapshot_is_slow": {
+    "state": "partial",
+    "source": "src/snapshot_jobs.blood",
+    "test": "src/rewind_scope_tests.blood::rewind scope a delayed checkpoint preserves earlier boundaries and cannot resurrect a withdrawn question",
+    "note": "会话先创建，首个工具前等待快照，尚未同时观测慢快照期间的列表回包。"
+  },
+  "tests/test_server.py::test_stopped_receipt_is_already_idle_and_can_rewind": {
+    "state": "covered",
+    "source": "src/worker.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle stop is independent of checkpointing and final receipt waits until idle",
+    "note": "中止结果保留读取偏移，直到完成标记落盘才交付，重读会话处于空闲。"
+  },
+  "tests/test_server.py::test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_moves_it": {
+    "state": "covered",
+    "source": "src/api.blood",
+    "test": "src/connection_contract_tests.blood::connection contract builtin actions reuse the saved service model and restore only its own options",
+    "note": "根据当前服务与端点计算所用连接，切换内置默认值保留该服务已选模型。"
+  },
+  "tests/test_server.py::test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt": {
+    "state": "partial",
+    "source": "src/server.blood",
+    "test": "src/web_access_tests.blood::web access the initial page consumes one connection grant and static files check Host independently",
+    "note": "Web 启动返回 JSON、页面和静态资产，连接用一次性 connect 票据，尚未联测 Ctrl+C 正常退出。"
+  },
+  "tests/test_server.py::test_an_image_the_model_shows_is_read_only_from_the_work_or_temp_folders": {
+    "state": "covered",
+    "source": "src/images.blood",
+    "test": "src/upstream_tests.blood::inline reply images survive path reuse, source removal and branching without leaking into file previews",
+    "note": "回复图片按工作目录、会话和临时目录边界读取，历史副本不随同名文件变化。"
+  },
+  "tests/test_server.py::test_cli_cannot_delete_a_web_session_with_a_pending_checkpoint": {
+    "state": "covered",
+    "source": "src/checkpoint_guard.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle queued writer before lock acquisition blocks deletion and retains ordered empty checkpoints",
+    "note": "检查点已排队且未取得写锁的间隙拒绝 CLI 删除。"
+  },
+  "tests/test_server.py::test_interrupt_does_not_wait_for_slow_snapshot_and_emits_stopping": {
+    "state": "covered",
+    "source": "src/worker.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle stop is independent of checkpointing and final receipt waits until idle",
+    "note": "持有检查点锁时仍能取消，连续取消仅发送一次 stopping。"
+  },
+  "tests/test_server.py::test_text_turns_finish_before_slow_checkpoint_and_preserve_undo_order": {
+    "state": "covered",
+    "source": "src/snapshot_jobs.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle queued writer before lock acquisition blocks deletion and retains ordered empty checkpoints",
+    "note": "两轮空工具历史先提交再补快照，核对消息与起止提交的顺序。"
+  },
+  "tests/test_server.py::test_web_delete_waits_for_its_own_checkpoint_lock_to_be_released": {
+    "state": "covered",
+    "source": "src/checkpoint_guard.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle web trash waits for its controller to finish and includes the final write",
+    "note": "并发持有本控制器检查点写锁，确认移入回收站时仍保留写锁释放前的最后一次写入。"
+  },
+  "tests/test_server.py::test_web_keeps_the_session_open_while_another_instance_finishes_a_checkpoint": {
+    "state": "covered",
+    "source": "src/checkpoint_guard.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle separate guards prevent deletion and trash while a background writer owns a session",
+    "note": "其他实例持有检查点锁时保留会话、追踪文件与未移入回收站状态。"
+  },
+  "tests/test_server.py::test_mcp_servers_are_added_asked_and_removed_from_the_page": {
+    "state": "partial",
+    "source": "src/workbench_admin.blood",
+    "test": "src/mcp_contract_tests.blood::MCP configuration add list and removal also drop the server login without changing unrelated settings",
+    "note": "管理接口使用已配置 MCP 连接，增加和移除清理登录记录，工具枚举未和真实浏览器合测。"
+  },
+  "tests/test_server.py::test_shift_enter_in_a_list_starts_the_next_item": {
+    "state": "covered",
+    "source": "web/src/list_continuation.blood",
+    "test": "web/src/list_continuation.blood::composer shift enter continues numeric and bullet markers or leaves the list",
+    "note": "逐一比对 Shift+Enter 数字、缩进、空项、行中和标记内输入，并补中文项目符号。"
+  },
+  "tests/test_server.py::test_the_page_comes_in_the_chosen_theme_before_any_script_runs": {
+    "state": "covered",
+    "source": "src/page_theme.blood",
+    "test": "src/page_theme_tests.blood::page theme is applied before WASM boot and follows saved changes across reloads",
+    "note": "首屏按最新保存偏好写入深浅主题，系统模式不写 data-theme。"
+  },
+  "tests/test_snapshot_repositories.py::test_an_unreadable_directory_aborts_the_plan_before_any_changes": {
+    "state": "partial",
+    "source": "src/undo.blood",
+    "test": "src/file_restore_tests.blood::file restoration refuses a new directory before touching any selected files and records no model note",
+    "note": "执行前检查所有路径并在不兼容时中止，未在无读权限的真实目录上重放。"
+  },
+  "tests/test_snapshots.py::test_checkout_batches_are_planned_before_removing_files": {
+    "state": "partial",
+    "source": "src/undo.blood",
+    "test": "src/snapshot_repositories_tests.blood::snapshot repositories preflight new and changed nested heads before undo with and without an outer repository",
+    "note": "计划和预检先于删除，嵌套仓库冲突保持现场。未在分批检出构造时注入失败。"
+  },
+  "tests/test_updates.py::test_a_damaged_state_file_counts_as_no_check": {
+    "state": "covered",
+    "source": "src/updates.blood",
+    "test": "src/update_check_tests.blood::daily update invalid state and failed checks allow one claimant until tomorrow",
+    "note": "损坏、标量和非数值时间戳降级为无检查，新检查可认领。"
+  },
+  "tests/test_updates.py::test_a_failed_check_is_silent_and_waits_for_the_next_day": {
+    "state": "covered",
+    "source": "src/updates.blood",
+    "test": "src/update_check_tests.blood::daily update invalid state and failed checks allow one claimant until tomorrow",
+    "note": "网络请求前先写检查时间，未取到结果时当日不再次触发。"
+  },
+  "tests/test_updates.py::test_a_headless_run_does_not_check": {
+    "state": "partial",
+    "source": "src/commands.blood",
+    "test": "src/update_check_tests.blood::daily update invalid state and failed checks allow one claimant until tomorrow",
+    "note": "启动检查仅在终端和桌面路径调用，未用真正受管副本核实无头启动不产生缓存。"
+  },
+  "tests/test_updates.py::test_a_newer_release_is_named_with_the_command_that_installs_it": {
+    "state": "covered",
+    "source": "src/updates.blood",
+    "test": "src/update_check_tests.blood::daily update notification and explicit install are independent of background publication",
+    "note": "仅新版本生成带 bloodhand update 命令的提示行。"
+  },
+  "tests/test_updates.py::test_a_slow_index_does_not_delay_the_start": {
+    "state": "partial",
+    "source": "src/updates.blood",
+    "test": "",
+    "note": "主进程分离启动检查器，不等待网络响应。未注入慢索引计时。"
+  },
+  "tests/test_updates.py::test_oversized_cached_version_does_not_interrupt_startup": {
+    "state": "covered",
+    "source": "src/release.blood",
+    "test": "src/update_check_tests.blood::daily update notification and explicit install are independent of background publication",
+    "note": "超长版本字段被长度门限拒绝，不产生通知或整数解析异常。"
+  },
+  "tests/test_updates.py::test_sessions_that_start_together_check_once": {
+    "state": "partial",
+    "source": "src/updates.blood",
+    "test": "src/update_check_tests.blood::daily update invalid state and failed checks allow one claimant until tomorrow",
+    "note": "跨进程锁内再读时间，连续认领已测，未并发启动两个真实安装。"
+  },
+  "tests/test_updates.py::test_the_terminal_shows_the_line_and_checks_at_start": {
+    "state": "partial",
+    "source": "src/terminal.blood",
+    "test": "src/update_check_tests.blood::daily update notification and explicit install are independent of background publication",
+    "note": "交互启动读取更新行，格式已验证，未在受管真实终端计数。"
+  },
+  "tests/test_updates.py::test_turned_off_there_is_no_check_and_no_line": {
+    "state": "covered",
+    "source": "src/updates.blood",
+    "test": "src/update_check_tests.blood::daily update invalid state and failed checks allow one claimant until tomorrow",
+    "note": "关闭检查时不认领缓存，也不返回通知。"
+  },
+  "tests/test_ux_matrix.py::test_trace_finds_headless_session_in_cwd_and_check_keeps_toplevel_flags": {
+    "state": "partial",
+    "source": "src/cli.blood",
+    "test": "src/trace_cli_tests.blood::trace cli lists outcomes verifies original bytes and rebuilds a specific request from an independent process",
+    "note": "按会话重建跟踪请求并校验原始字节。顶层 effort 有独立测试，缺少两者组合。"
+  },
+  "tests/test_ux_matrix.py::test_windows_with_git_bash_is_not_turned_away_and_acp_says_why_it_cannot_run": {
+    "state": "specific",
+    "source": "src/acp_wire.blood",
+    "test": "src/acp_channel_tests.blood::ACP HTTP cancels a blocked connection before cancellation returns and retires the channel",
+    "note": "原生 ACP 以 stdio 和 Blood 通道实现，不需要 Unix socket，保留 Windows 支持。"
+  },
+  "tests/test_ux_matrix.py::test_windows_without_git_bash_says_what_to_install_instead_of_starting": {
+    "state": "covered",
+    "source": "src/cli.blood",
+    "test": "src/host_boundary_tests.blood::Windows Bash probes exclude WSL and refuse missing shells before a task starts",
+    "note": "Windows 仅对会话和 check 做启动前检查，doctor、web 和版本命令可继续。"
+  },
+  "tests/test_workbench.py::test_a_folder_outside_any_repository_is_said_to_be_one_rather_than_a_failure": {
+    "state": "covered",
+    "source": "src/git_actions.blood",
+    "test": "src/git_session_tests.blood::workspace lifecycle non repository becomes a repository and the full local branch workflow stays explicit",
+    "note": "同一文件夹初始化前返回非仓库，初始化后读取当前分支。"
+  },
+  "tests/test_workbench.py::test_active_terminal_keeps_its_session_and_workspace": {
+    "state": "covered",
+    "source": "src/checkpoint_guard.blood",
+    "test": "src/workspace_lifecycle_tests.blood::workspace lifecycle live terminals retain their session and owned folder until exit",
+    "note": "终端活跃时禁止 CLI 删除、回收、移动和空闲退出，终端退出后恢复操作。"
+  },
+  "tests/test_workbench.py::test_app_inbox_keeps_outcomes_and_usage_is_local": {
+    "state": "partial",
+    "source": "src/stats.blood",
+    "test": "src/usage_report_tests.blood::cli parity local statistics use cumulative totals and de-duplicate Claude message ids",
+    "note": "用量取自本地记录，未针对同一错误回合同时断言应用收件箱结果与费用。"
+  },
+  "tests/test_workbench.py::test_editor_argv_and_busy_folder_writes": {
+    "state": "covered",
+    "source": "src/workspace_export.blood",
+    "test": "src/workspace_lifecycle_tests.blood::workspace lifecycle active folder blocks save as until owner releases the lock",
+    "note": "活动会话持锁时另存返回冲突，释放后写出文件。编辑器参数另由 file_actions_tests 核对。"
+  },
+  "tests/test_workbench.py::test_explicit_project_move_leaves_original_context_and_empty_folder": {
+    "state": "covered",
+    "source": "src/workspace_export.blood",
+    "test": "src/workspace_lifecycle_tests.blood::workspace lifecycle live terminals retain their session and owned folder until exit",
+    "note": "未确认不得移动。确认后原目录仍为空目录，会话上下文不改，目标保留完整文件。"
+  },
+  "tests/test_workbench.py::test_explorer_independent_of_replies_and_symlink_boundaries": {
+    "state": "covered",
+    "source": "src/worktree_files.blood",
+    "test": "src/worktree_file_tests.blood::worktree files keep local reads available without git and reject remote URLs and control bytes",
+    "note": "文件浏览只按会话的实际位置授权，拒绝远程 URI、控制字符和根目录逃逸。"
+  },
+  "tests/test_workbench.py::test_mcp_quotes_advanced_settings_and_skill_management": {
+    "state": "partial",
+    "source": "src/workbench_admin.blood",
+    "test": "client/src/mcp_fields_tests.blood::MCP command form preserves double quotes empty arguments and assigned values without a shell",
+    "note": "解析 MCP 命令与环境赋值并保留空参数，设置与技能管理尚缺连贯往返测试。"
+  },
+  "tests/test_workbench.py::test_missing_git_bash_leaves_conversation_idle": {
+    "state": "covered",
+    "source": "src/worker.blood",
+    "test": "src/host_boundary_tests.blood::Windows Bash probes exclude WSL and refuse missing shells before a task starts",
+    "note": "创建任务目录、问题、模型调用之前拒绝缺失的 Git Bash。"
+  },
+  "tests/test_workbench.py::test_windows_folder_and_editor_share_the_system_launcher": {
+    "state": "platform",
+    "source": "src/editors.blood",
+    "test": "src/file_actions_tests.blood::file actions distinguish browser editor and default applications without running a command",
+    "note": "Windows 通过系统文件管理器或受限脚本启动编辑器，已测参数，尚未启动用户编辑器。"
+  },
+  "tests/test_workbench.py::test_windows_mcp_paths_and_quoted_assignments": {
+    "state": "covered",
+    "source": "client/src/mcp_fields.blood",
+    "test": "client/src/mcp_fields_tests.blood::MCP command form preserves Windows backslashes Unicode paths and quoted assignments and rejects broken quotes",
+    "note": "Windows 反斜杠、引号空格、中文路径、空串及赋值保持原值，拒绝残缺引号。"
+  },
+  "tests/test_workbench.py::test_compaction_settings_defaults_validation_and_current_session": {
+    "state": "covered",
+    "source": "src/workbench_admin.blood",
+    "test": "web/src/settings_context_tests.blood::settings context separates global and current limits and honours pending turn settings",
+    "note": "在当前会话使用实际表单验证无效数值、修复、保存与重新打开。"
+  },
+  "tests/test_workbench.py::test_git_commit_branch_remote_configuration_and_history": {
+    "state": "covered",
+    "source": "src/git_actions.blood",
+    "test": "src/git_session_tests.blood::workspace lifecycle non repository becomes a repository and the full local branch workflow stays explicit",
+    "note": "真实临时仓库暂存、提交、查历史、建删分支与远端，并拒绝参数注入和未确认推送。"
+  },
+  "tests/test_workbench.py::test_pdf_is_data_only_with_size_and_magic_checks": {
+    "state": "covered",
+    "source": "src/resources.blood",
+    "test": "src/pdf_resource_tests.blood::PDF grants verify extension content and bounded size before issuing a ticket",
+    "note": "检查文件扩展名、30 MB 上限、PDF 文件头和沙箱响应，拒绝伪装文件。"
+  },
+  "tests/test_workbench.py::test_terminal_interaction_interrupt_and_owner_isolation": {
+    "state": "partial",
+    "source": "src/terminal_api.blood",
+    "test": "src/workspace_lifecycle_tests.blood::workspace lifecycle live terminals retain their session and owned folder until exit",
+    "note": "验证另一个会话无法列出、输入、读取、中断、关闭终端，PTY 交互另用桌面测试。"
+  },
+  "tests/test_worktree_files.py::test_external_file_can_only_be_revealed_by_its_explicit_path": {
+    "state": "covered",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions only permit revealing exact external paths and do not follow relative escapes",
+    "note": "外部路径必须为显式绝对路径，拒绝相对上溯、非本地域、空字节和非定位操作。"
+  },
+  "tests/test_worktree_files.py::test_external_reveal_only_uses_the_file_manager": {
+    "state": "covered",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions only permit revealing exact external paths and do not follow relative escapes",
+    "note": "外部文件仅通过固定系统文件管理器定位，不传给编辑器或打开程序。"
+  },
+  "tests/test_worktree_files.py::test_external_zip_menu_offers_only_reveal_and_copy": {
+    "state": "partial",
+    "source": "web/src/work_click.blood",
+    "test": "src/file_actions_tests.blood::file actions only permit revealing exact external paths and do not follow relative escapes",
+    "note": "外部文件仅返回定位与复制所需信息，未实机点击验证 ZIP 菜单。"
+  }
+}

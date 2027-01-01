@@ -1,0 +1,70 @@
+namespace bloodhand
+
+test "compaction preserves the fallback window when disabled" {
+    let cfg = parse(r#"{"context_window":100000,"compaction":{"threshold_tokens":300}}"#)
+    let settings = compaction_settings(cfg)?
+    assert !settings.flag("enabled", true) && settings.n("keep_recent_tokens") == 20000
+    assert compact_threshold(cfg, settings) == 83616
+}
+
+test "compaction per-model reserves override defaults" {
+    let cfg = parse(r#"{"provider":"p","model":"m","context_window":23000,"compaction":{"enabled":true,"threshold_tokens":22000,"model_overrides":{"p/m":{"reserve_tokens":2000}}}}"#)
+    assert compact_threshold(cfg, compaction_settings(cfg)?) == 21000
+}
+
+test "compaction validates budget types and unknown settings" {
+    for raw in [r#"{"enabled":1}"#, r#"{"enabled":"true"}"#, r#"{"reserve_tokens":-1}"#, r#"{"threshold_tokens":0}"#,
+        r#"{"model_overrides":{"m":{"keep_recent_tokens":1}}}"#, r#"{"unexpected":true}"#, r#"{"keep_recent_tokens":1.5}"#] {
+        assert (try validate_budgets(parse(raw), false)).is_err()
+    }
+}
+
+test "compaction never cuts an unpaired tool request in any protocol" {
+    let call = obj([("name", js("bash")), ("arguments", js("{}")), ("call_id", js("c"))])
+    for name in [CHAT, RESPONSES, CLAUDE] {
+        let items: Vec<J> = [user_message(name, "first", []), tool_item(name, call)]
+        assert compact_split(items, 0).is_none()
+        items.push(tool_result(name, "c", "some tool output"))
+        items.push(user_message(name, "second", []))
+        let .Some(split) = compact_split(items, 0) else { assert false; return }
+        assert split.cut == 3 && split.middle == 3
+        assert compact_split(items, 5000).is_none()
+    }
+}
+
+test "summary preserves prior checkpoint and splits within a long task" {
+    let items: Vec<J> = [user_message(RESPONSES, "${SUMMARY_START}earlier$SUMMARY_END", []),
+        user_message(RESPONSES, "current", []), assistant_message(RESPONSES, "next step")]
+    let .Some(split) = compact_split(items, 0) else { assert false; return }
+    assert split.prior == "earlier" && split.cut == 2 && split.middle == 1 && split.from == 1
+}
+
+test "estimates ignore signature strings and count each image once" {
+    assert characters("中🙂文") == 3
+    assert token_guess([parse(r#"{"type":"input_image","image_url":"data:abc"}"#)]) == 1200
+    assert token_guess([parse(r#"{"content":"猫","signature":"long","id":"skip"}"#)]) == 1
+    assert prefix_chars("a猫🙂d", 3) == "a猫🙂"
+}
+
+test "long tool output is truncated only for summary" {
+    let item = tool_result(RESPONSES, "k", "猫".repeat(2007))
+    let prompt = serial_context([item.clone()], RESPONSES)
+    assert prompt.contains("7 more characters truncated")
+    assert characters(item.s("output")) == 2007
+}
+
+test "rate limiting and context overflow stay separate" {
+    assert !overflow_error(invalid("http_429", "Rate limit: input token count exceeds quota"))
+    assert !overflow_error(invalid("http_413", "Too big"))
+    assert overflow_error(invalid("http_413","Copilot prompt token limit exceeded (205,000 > 200,000 tokens)."))
+    assert overflow_error(invalid("http_400", "Maximum context length reached"))
+    assert !overflow_error(invalid("http_400", "Invalid effort"))
+}
+
+test "compaction request cannot inject tools or override the token cap" {
+    let cfg = parse(r#"{"max_output_tokens":1000,"request_extra":{"temperature":0.3,"messages":[1],"tools":[2],"max_tokens":5}}"#)
+    let fresh = summary_cfg(cfg, 500)?
+    assert fresh.n("max_output_tokens") == 500
+    assert !fresh.get("request_extra").has("tools") && fresh.get("request_extra").num("temperature") == 0.3
+    assert (try summary_cfg(cfg, 240)).is_err()
+}

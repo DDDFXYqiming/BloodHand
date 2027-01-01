@@ -1,0 +1,654 @@
+namespace bloodhand_web
+
+priv fn edit_answer(mut s:State,index:u64,value:str,mut cmds:web.Cmds<u32>) {
+    if s.questions.is_empty() || index>=s.answers.len() {return}
+    s.answers[index]=value.clone()
+    let writing=handui.question_changed(s.answers)
+    if s.questions[0].yes("wait") || s.drafted_answer==writing {return}
+    s.drafted_answer=writing
+    let response=obj([("id",s.questions[0].get("id")),("draft",bit(writing))])
+    let _=send(mut s,mut cmds,"question-draft",obj([("response",response)]))
+}
+
+priv fn dismiss(mut s: State) {
+    if s.recovering { return }
+    if s.modal=="settings" {end_preferences(mut s)}
+    s.input_flow.press=DialogPointer {}
+    s.input_flow.search_press=""
+    s.input_flow.search_index=0
+    if s.last_review!=0 {let _=s.old_reads.insert(s.last_review)}
+    s.last_review = 0
+    s.menu = ""
+    s.modal = ""
+    s.error = ""
+    s.info = ""
+}
+
+priv fn current_patch(mut s: State, mut cmds: web.Cmds<u32>, key: str, value: Value) {
+    if s.chosen.is_empty() { return }
+    let patch = obj([(key.clone(), value.clone())])
+    s.last_action = send(mut s, mut cmds, "meta", obj([("patch", patch)]))
+    dismiss(mut s)
+}
+
+priv fn post_answer(mut s: State, mut cmds: web.Cmds<u32>, skip: bool) {
+    if s.questions.is_empty() || s.last_answer!=0 { return }
+    let active = s.questions[0]
+    let count = active.get("questions").raw.len()
+    if !skip && !answer_complete(s) { return }
+    let trimmed:Vec<str>=[]
+    if !skip {
+        let questions=active.get("questions").entries()
+        for i in 0..count {
+            let answer=s.answers[i]
+            let key=answer_key(s,i)
+            if !s.question_pages.custom.contains(key) && questions[i].get("options").texts().contains(answer) {trimmed.push(answer.clone())}
+            else {trimmed.push(answer.trim().clone())}
+        }
+    }
+    let answers = if skip { Value {} } else { strings(trimmed) }
+    let item = obj([("id", val(active.s("id"))), ("answers", answers)])
+    s.answering=active.s("id")
+    s.last_answer = send(mut s, mut cmds, "answer", obj([("response", item)]))
+}
+
+priv fn refresh_levels(mut s: State,mut cmds: web.Cmds<u32>) {
+    let values=obj([("model",val(s.model)),("connection_id",val(s.connection)),("reasoning_effort",val(s.effort))])
+    s.metadata_id=send(mut s,mut cmds,"model-metadata",values)
+}
+
+priv fn choose_model(mut s: State, mut cmds: web.Cmds<u32>, model: str, level: str) {
+    if model.trim().is_empty() { return }
+    if !s.chosen.is_empty() {
+        apply_settings(mut s,mut cmds,obj([("model",val(model.trim()))]))
+    } else {
+        s.model=model.trim()
+        s.effort=level.clone()
+        s.next_route=handui.NextRoute {connection:s.connection.clone(),model:s.model.clone(),effort:s.effort.clone(),levels:s.levels.clone()}
+        cmds.storage_set(NEXT_ROUTE,saved_route(s))
+        refresh_levels(mut s,mut cmds)
+    }
+    dismiss(mut s)
+}
+
+priv fn click(mut s: State, name: str, arg: str, mut cmds: web.Cmds<u32>) {
+    if signin_click(mut s,name,arg,mut cmds) {return}
+    if protect_editor(mut s,name,arg,mut cmds) {return}
+    if (s.menu=="folder-options" || s.menu=="git-options") && name!="menu" {let _=close_popup(mut s,true,mut cmds)}
+    if name=="add-project" {
+        s.menu=""
+        if s.window_bridge.enabled {window_request(mut s,"project",mut cmds)}
+        else {click(mut s,"modal","project",mut cmds);s.input=""}
+        return
+    }
+    if name=="close-alert" || name=="open-alert" {
+        s.alerts.toast=""
+        if name=="open-alert" {click(mut s,"open",arg,mut cmds)}
+        return
+    }
+    if name=="edit-title" {start_title(mut s,mut cmds);return}
+    if name=="toggle-code-wrap" {
+        if !s.wrap_changes.remove(arg) {let _=s.wrap_changes.insert(arg.clone())}
+        return
+    }
+    if name=="md-source" || name=="md-rendered" {
+        if name=="toggle-code-wrap" {
+        if !s.wrap_changes.remove(arg) {let _=s.wrap_changes.insert(arg.clone())}
+        return
+    }
+    if name=="md-source" {let _=s.markdown_sources.insert(arg.clone())}
+        else {let _=s.markdown_sources.remove(arg)}
+        if s.reading.open {refresh_matches(mut s,0)}
+        return
+    }
+    if name=="copy-record" {copy_record(mut s,arg,mut cmds);return}
+    if name=="copy-last" {
+        s.menu=""
+        for i in 0..s.records.len() {
+            let row=s.records[s.records.len()-1-i]
+            if row.s("kind")=="assistant" {
+                cmds.clipboard_write(row.s("text"))
+                s.info=page_label(s,"已复制","Copied")
+                cmds.timeout(3,1500)
+                return
+            }
+        }
+        s.error=page_label(s,"还没有可复制的回复","No reply to copy")
+        return
+    }
+    if (s.menu=="conversation" || s.menu=="conversation-more" || s.menu=="workspace" || s.menu=="git-menu") && name!="menu" {s.menu=""}
+    if name=="workspace-editor" {
+        let _=send(mut s,mut cmds,"editor",obj([("editor",val(s.prefs.editor)),("path",val("."))]))
+        return
+    }
+    if name=="desktop" {window_request(mut s,arg,mut cmds);return}
+    if name=="save-as" && s.window_bridge.enabled {
+        if s.window_bridge.request!=0 || s.file_op!=0 {s.error=page_label(s,"正在等候上一次操作完成，请稍后重试。","Wait for the previous operation to finish.");return}
+        if s.chosen.is_empty() || arg.is_empty() || !s.area.is_empty() {return}
+        s.export_source=if s.filename==arg {first(s.work.s("path"),arg)} else {arg.clone()}
+        s.export_type=name.clone()
+        window_request(mut s,"save",mut cmds)
+        return
+    }
+    if s.recovering { return }
+    if name=="quick-choose" {
+        let index=std.num.parse_u64(arg) ?? s.input_flow.quick.rows.len()
+        quick_run(mut s,index,mut cmds)
+        return
+    }
+    if s.modal=="search" && name=="dismiss" {quick_close(mut s,mut cmds);cmds.focus_sel("#composer");return}
+    if task_click(mut s,name,arg,mut cmds) {return}
+    if preference_click(mut s,name,arg,mut cmds) {return}
+    if project_click(mut s,name,arg,mut cmds) {return}
+    if question_click(mut s,name,arg,mut cmds) {return}
+    if git_panel_click(mut s,name,arg,mut cmds) {return}
+    if work_click(mut s,name,arg,mut cmds) {return}
+    if name=="close-layers" {close_layers(mut s,arg,mut cmds);return}
+    if s.modal=="suggestion-consent" && (name=="consent" || name=="dismiss") {
+        s.modal="settings"
+        if name=="consent" && arg=="allow" {s.last_config=send(mut s,mut cmds,"preferences",obj([("patch",obj([("next_question",bit(true))]))]))}
+        return
+    }
+    if name=="reload-panel" {
+        let page=s.panel.clone()
+        let path=s.filename.clone()
+        request_panel(mut s,mut cmds,page,path)
+        return
+    }
+    if name=="probe" {probe_connection(mut s,arg,mut cmds);return}
+    if name=="choices" {change_choices(mut s,arg,"",mut cmds);return}
+    if name=="choice-toggle" {change_choices(mut s,"toggle",arg,mut cmds);return}
+    if name=="expand-message" {s.input_flow.queue_item=if s.input_flow.queue_item==arg {""} else {arg.clone()};return}
+    if name=="star-model" {toggle_star(mut s,arg,mut cmds);return}
+    if source_menu_click(mut s,name,arg,mut cmds) {return}
+    if name=="model-source" {browse_models(mut s,arg,mut cmds);return}
+    if name=="pick-model" {
+        choose_row(mut s,arg,mut cmds)
+        return
+    }
+    if name=="mark" {
+        s.menu=""
+        let id=if arg=="unread" { s.chosen.clone() } else { "" }
+        activity_request(mut s,mut cmds,arg,id)
+        return
+    }
+    if history_click(mut s, name, arg, mut cmds) { return }
+    if name=="shell-stop" { stop_shell(mut s,mut cmds); return }
+    if name=="reference-dialog" {
+        if s.modal=="upload" {click(mut s,"dismiss","",mut cmds)}
+        click(mut s,"modal","attach-path",mut cmds)
+        return
+    }
+    if name=="reference-paths" || name=="reference-edit" {
+        let text=s.input.clone()
+        add_references(mut s,text,name=="reference-edit",mut cmds)
+        return
+    }
+    if name=="attach-path" || name=="insert-path" {
+        let path=first(arg,s.input.trim())
+        if path.contains("\r") || path.contains("\n") {s.error="请提供单个文件路径。";return}
+        add_references(mut s,path,name=="insert-path",mut cmds)
+        return
+    }
+    if name=="attach-text" {
+        if s.attaching!=0 { return }
+        let path=first(arg,s.input.trim())
+        if !handui.text_name(basename(path)) { s.error="请选择文本文件，其他文件可使用 @ 引用路径"; return }
+        let body=obj([("cwd",val(s.cwd)),("path",val(path)),("standalone",bit(s.standalone))])
+        s.attaching=send(mut s,mut cmds,"attach-text",body)
+        return
+    }
+    if name=="remove-failed" {
+        let index=std.num.parse_u64(arg) ?? s.failed_files.len()
+        if index>=s.failed_files.len() {return}
+        if (try s.failed_files.remove(index)).is_err() {s.error="无法移除附件，请重新打开对话。";return}
+        if s.failed_files.is_empty() && s.error.contains("移除或重新添加") {s.error=""}
+        draft_changed(mut s,mut cmds,true)
+        cmds.focus_sel("#composer")
+        return
+    }
+    if name=="remove-text" {
+        let index=std.num.parse_u64(arg) ?? s.files.len()
+        let keep:Vec<str>=[]
+        for i in 0..s.files.len() { if i!=index { keep.push(s.files[i].clone()) } }
+        s.files=keep
+        draft_changed(mut s,mut cmds,true)
+        cmds.focus_sel("#composer")
+        return
+    }
+    if name=="editor-picker" { s.target=arg.clone(); s.modal="editor"; return }
+    if name=="editor" || name=="open-folder" {
+        let _=send(mut s,mut cmds,name,obj([("editor",val(arg)),("path",val(s.target)),("area",val(s.area))]))
+        s.modal=""
+        return
+    }
+    if name=="project-label" { s.target=arg.clone(); s.input=""; s.modal="project-label"; return }
+    if name=="project-hide" || name=="project-rename" {
+        let op=if name=="project-hide" { "hide" } else { "rename" }
+        s.project_id=send(mut s,mut cmds,"project",obj([("action",val(op)),("path",val(arg)),("name",val(s.input))]))
+        return
+    }
+    if name=="suggested" { cmds.focus_sel("#composer"); return }
+    if name=="mention" { choose_candidate(mut s,arg,mut cmds); return }
+    if name.starts_with("form-") { form_clicked(mut s,name,arg,mut cmds); return }
+    if name=="area" { s.area=arg.clone(); request_panel(mut s,mut cmds,"files",""); return }
+    if name=="open-file" { request_panel(mut s,mut cmds,handui.file_view(arg),arg); return }
+    if name=="download" {
+        let area=s.area.clone()
+        download_file(mut s,mut cmds,arg,area)
+        return
+    }
+    if name=="save-as" || name=="promote" || name=="move-project" {
+        s.modal="destination"
+        s.export_type=name.clone()
+        s.export_source=if name=="save-as" && s.filename==arg {first(s.work.s("path"),arg)} else {arg.clone()}
+        s.input=""
+        return
+    }
+    if name=="destination" {
+        let moving=s.export_type=="move-project"
+        let req=obj([("path",val(s.export_source)),("destination",val(s.input)),("move",bit(moving)),("confirm",bit(moving))])
+        let op=if moving { "promote" } else { s.export_type.clone() }
+        s.file_op=send(mut s,mut cmds,op,req)
+        dismiss(mut s)
+        return
+    }
+    if name=="decide" {
+        if s.trust_id!=0 || s.modal!="trust-choice" {return}
+        let req=obj([("cwd",val(s.cwd)),("allow",bit(arg=="allow"))])
+        s.trust_id=send(mut s,mut cmds,"trust",req)
+        s.modal=""
+        return
+    }
+    if name=="tree-set" { s.tree_name=s.input.trim(); s.tree_base=s.extra.trim(); dismiss(mut s); return }
+    if name.starts_with("tty-") { terminal_action(mut s,name,arg,mut cmds); return }
+    if name=="dismiss" && s.modal=="upload" {
+        if !s.upload.key.is_empty() {
+            let body=obj([("key",val(s.upload.key))])
+            let _=send(mut s,mut cmds,"upload-cancel",body)
+        }
+        leave_upload(mut s)
+        dismiss(mut s)
+    }
+    else if name=="drop-upload" {
+        let index=std.num.parse_u64(arg) ?? s.attachments.len()
+        drop_photo(mut s,index)
+        draft_changed(mut s,mut cmds,true)
+        cmds.focus_sel("#composer")
+    }
+    else if name == "dismiss" { if s.modal=="trust-choice" {cancel_trust(mut s,mut cmds)}; dismiss(mut s) }
+    else if name == "new" { reset(mut s, mut cmds) }
+    else if name=="new-conversation" {open_folder(mut s,"@",mut cmds)}
+    else if name == "nav" {
+        let show=rail_hidden(s)
+        rail_show(mut s,show)
+        if rail_floating(s) {
+            cmds.focus_sel(if show {"#quick-search"} else {".topbar>.iconbtn"})
+        } else {
+            s.input_flow.hidden_rail=s.collapsed
+            let value=if s.collapsed {"hidden"} else {"shown"}
+            store_layout(mut s,"bloodhand.rail",value,mut cmds)
+        }
+    }
+    else if name == "menu" {
+        if (arg=="conversation" || arg=="conversation-more") && s.chosen.is_empty() {return}
+        if (arg=="workspace" || arg=="git-menu") && !has_workspace(s) {return}
+        let toggled=s.menu==arg || arg=="conversation" && s.menu=="conversation-more" || arg=="workspace" && s.menu=="git-menu"
+        s.menu = if toggled { "" } else { arg.clone() }
+        s.input = ""
+        s.input_flow.source_open=false
+        measure_popup(mut s,mut cmds)
+        if s.menu == "model" {let id=current_connection(s);browse_models(mut s,id,mut cmds)}
+        else if s.menu=="project" {project_picker_focus(mut s,mut cmds)}
+        else if !s.menu.is_empty() {cmds.focus_sel("#picker-popup")}
+    }
+    else if name == "modal" {
+        if arg=="search" {quick_open(mut s,mut cmds);return}
+        s.modal = arg.clone()
+        if arg=="upload" {s.menu="";begin_upload(mut s,mut cmds);return}
+        if arg=="tree" { s.input=s.tree_name.clone(); s.extra=s.tree_base.clone(); s.menu=""; return }
+        s.menu = ""
+        s.input = if arg == "rename" {shown_title(s)} else if arg == "project" { s.cwd.clone() } else { "" }
+        cmds.focus_sel("#dialog-field")
+    }
+    else if name == "auth" { s.token = s.token_input.trim(); s.error = ""; boot(mut s, mut cmds) }
+    else if name=="sidebar-page" { s.browse.enter(arg); refresh(mut s,mut cmds) }
+    else if name == "filter" {
+        s.browse=handui.Browse.new()
+        s.filter = if s.filter == arg { "" } else { arg.clone() }
+        s.query = ""
+        refresh(mut s, mut cmds)
+    }
+    else if name=="earlier" {previous_messages(mut s,mut cmds)}
+    else if name == "open" { browse_session(mut s,arg,mut cmds) }
+    else if name == "project" {
+        let path = first(arg, s.input.trim())
+        open_folder(mut s,path,mut cmds)
+    }
+    else if name == "attach" {
+        let path = first(arg, s.input.trim())
+        if !path.is_empty() && !s.attachments.contains(path) { s.attachments.push(path);fit_labels(mut s) }
+        dismiss(mut s)
+        cmds.focus_sel("#composer")
+    }
+    else if name == "detach" {
+        let i=s.attachments.len()
+        while i>0 {i-=1;if s.attachments[i]==arg {drop_photo(mut s,i)}}
+    }
+    else if name == "insert" { s.composer = arg.clone(); s.menu = ""; cmds.focus_sel("#composer") }
+    else if name == "choose" { let e = s.effort.clone(); let m = first(arg, s.input); choose_model(mut s, mut cmds, m, e) }
+    else if name == "level" {
+        if s.input_flow.activating!=0 || !s.input_flow.activated.is_empty() || !s.chosen.is_empty() && s.last_config!=0 {return}
+        let keep=s.menu=="model"
+        if s.chosen.is_empty() {let m=s.model.clone();choose_model(mut s,mut cmds,m,arg)}
+        else {apply_settings(mut s,mut cmds,obj([("reasoning_effort",val(arg))]));dismiss(mut s)}
+        if keep {s.menu="model";s.input_flow.source_open=false;cmds.focus_sel("#model-picker")}
+    }
+    else if name == "submit" { submit(mut s, mut cmds, false) }
+    else if name == "enqueue" { submit(mut s, mut cmds, true) }
+    else if name == "stop" {
+        if s.input_flow.stopping {return}
+        s.input_flow.stopping=true
+        s.last_action = send(mut s, mut cmds, "stop", Value {})
+        s.input_flow.stop_id=s.last_action
+    }
+    else if name == "retry" {
+        if s.busy || s.sending || s.last_submit!=0 || s.active.get("usage").s("status")!="error" {return}
+        s.input_flow.resubmitting=true
+        s.sending = true
+        s.pending_text = ""
+        s.pending_images = []
+        let body = obj([("turn", s.active.get("usage").get("turn"))])
+        s.last_submit = send(mut s, mut cmds, "retry", body)
+    }
+    else if name == "answer" { post_answer(mut s, mut cmds, arg == "skip") }
+    else if name.starts_with("option-") {
+        let n = std.num.parse_u64(name[7..name.len()]) ?? 0
+        edit_answer(mut s,n,arg,mut cmds)
+    }
+    else if name == "dequeue" || name == "steer" {
+        if s.input_flow.queue_action!=0 {return}
+        let data = obj([("key", val(arg)), ("action", val(if name == "steer" { "steer" } else { "remove" })),("restore",bit(name=="dequeue"))])
+        s.input_flow.queue_action = send(mut s, mut cmds, "change_queue", data)
+    }
+    else if name == "rename" {
+        let text = s.input.trim()
+        if !text.is_empty() { current_patch(mut s, mut cmds, "title", val(text)) }
+    }
+    else if name == "pin" {
+        let value = !s.active.get("info").yes("pinned")
+        current_patch(mut s, mut cmds, "pinned", bit(value))
+    }
+    else if name == "fork" {
+        s.last_action = send(mut s, mut cmds, name, Value {})
+        s.menu = ""
+        s.modal = ""
+    }
+    else if name == "trust" {
+        let data = obj([("cwd", val(s.cwd)), ("allow", bit(arg == "allow"))])
+        s.last_config = send(mut s, mut cmds, "trust", data)
+    }
+    else if name == "theme" { s.last_config = send(mut s, mut cmds, "preferences", obj([("patch", obj([("theme", val(arg))]))])) }
+    else if name == "toggle" {
+        let global=handui.global_option(arg)
+        let cfg = if global || s.chosen.is_empty() { s.state.get("config") } else { s.active.get("config") }
+        let enabled=handui.toggle_value(s.deferred.raw,cfg.raw,arg,s.chosen.is_empty())
+        if arg=="next_question" && !enabled {s.modal="suggestion-consent";return}
+        let patch=obj([(arg.clone(),bit(!enabled))])
+        if global {s.last_config=send(mut s,mut cmds,"preferences",obj([("patch",patch)]))}
+        else {apply_settings(mut s,mut cmds,patch)}
+    }
+    else if name == "close" {
+        let tasks=s.panel=="tasks" && !rail_hidden(s)
+        drop_read(mut s,mut cmds)
+        invalidate_form(mut s)
+        s.form.edit("key","")
+        s.panel=""
+        s.area=""
+        cmds.focus_sel(if tasks {"#inbox"} else {"#workbench-toggle"})
+    }
+    else if name=="picture" {let _=picture_input(mut s,arg,mut cmds)}
+    else if name=="reply-media" {s.pic=reply_group(s,arg);show_picture(mut s,mut cmds)}
+    else if name=="draft-picture" {
+        let index=std.num.parse_u64(arg) ?? s.attachments.len()
+        if index<s.attachments.len() {
+            s.pic=Picture {sources:s.attachments.clone(),labels:s.image_labels.clone(),index,return_to:"#draft-photo-$index"}
+            show_picture(mut s,mut cmds)
+        }
+    }
+    else if name=="past-picture" {
+        let pair=parse(arg)
+        let i=pair.n("i")
+        if i<s.records.len() {
+            let images=s.records[i].get("images").texts()
+            if pair.n("j")<images.len() {
+                s.pic=Picture {sources:images,index:pair.n("j")}
+                show_picture(mut s,mut cmds)
+            }
+        }
+    }
+    else if name == "panel" { s.area=""; s.modal=""; request_panel(mut s, mut cmds, arg, "") }
+    else if name == "files" || name == "file" || name == "image" || name == "context" || name == "browse" {
+        request_panel(mut s, mut cmds, name, arg)
+    }
+    else if name == "save" {
+        if s.panel=="context" && s.filename=="overview" {return}
+        let path=if s.panel=="file" {first(s.work.s("path"),s.filename)} else {s.filename.clone()}
+        let data = obj([("file", val(s.filename)), ("path", val(path)), ("hash", val(s.hash)), ("text", val(s.draft))])
+        s.sending_file = s.draft.clone()
+        let op = if s.panel == "file" { "write" } else { "save_context" }
+        s.last_save = send(mut s, mut cmds, op, data)
+    }
+    else if name == "copy" { cmds.clipboard_write(arg); s.info = page_label(s,"已复制","Copied"); cmds.timeout(3, 1500) }
+}
+
+pub fn on(mut s: State, move msg: Msg, event: web.Event, mut cmds: web.Cmds<u32>) -> bool {
+    if event.kind==web.EVENT_KEYDOWN && page_shortcut(web.KeyEvent.parse(event.value)) {cmds.stop_propagation()}
+    match msg {
+        .OpenMenuKey(action,arg)=>{
+            let key=web.KeyEvent.parse(event.value)
+            if !s.ready || s.recovering || s.auth || !s.modal.is_empty() {return false}
+            if !context_key(key) {return page_shortcut(key) && global_key(mut s,key,mut cmds)}
+            cmds.prevent_default()
+            cmds.stop_propagation()
+            let _=close_popup(mut s,false,mut cmds)
+            click(mut s,action,arg,mut cmds)
+            return true
+        }
+        .ContextMenu(action,arg)=>{
+            if event.kind!=CONTEXT_MENU || !s.ready || s.recovering || s.auth || !s.modal.is_empty() {return false}
+            cmds.prevent_default()
+            cmds.stop_propagation()
+            let _=close_popup(mut s,false,mut cmds)
+            click(mut s,action,arg,mut cmds)
+            return true
+        }
+        .CompositionKey => {
+            let was=s.input_flow.composing
+            s.input_flow.composing=web.KeyEvent.parse(event.value).composing
+            return was!=s.input_flow.composing
+        }
+        .SearchPress(id) => {
+            quick_press(mut s,id,mut cmds)
+            return false
+        }
+        .QuickHover(i) => {
+            if s.modal!="search" || i>=s.input_flow.quick.rows.len() || i==s.input_flow.search_index {return false}
+            s.input_flow.search_index=i
+            return true
+        }
+        .SideSearchKey=>return sidebar_search_key(mut s,web.KeyEvent.parse(event.value),mut cmds)
+        .LogScroll=>{
+            let changed=scrolled_log(mut s,web.ScrollEvent.parse(event.value),mut cmds)
+            if s.menu=="file" && (s.file_info.source=="file-more" || s.file_info.source=="link-context" || s.file_info.source=="image-context") {return close_popup(mut s,false,mut cmds)}
+            return changed
+        }
+        .LogWheel=>{s.reading.timeline.jump="";return false}
+        .RailHover(key)=>{s.reading.timeline.preview=key.clone();return true}
+        .RailKey(i)=>return rail_key(mut s,i,web.KeyEvent.parse(event.value),mut cmds)
+        .FindKey=>return find_key(mut s,web.KeyEvent.parse(event.value),mut cmds)
+        .BranchKey(i)=>return branch_key(mut s,i,web.KeyEvent.parse(event.value),mut cmds)
+        .SideKey(id)=>return sidebar_key(mut s,id,web.KeyEvent.parse(event.value),mut cmds)
+        .ProjectKey(path)=>return project_key(mut s,path,web.KeyEvent.parse(event.value),mut cmds)
+        .TitleBlur(id)=>return finish_title(mut s,id,true,mut cmds)
+        .TitleKey=>return title_key(mut s,web.KeyEvent.parse(event.value),mut cmds)
+        .ProjectRenameBlur(path)=>return project_rename_blur(mut s,path,mut cmds)
+        .ProjectEditKey=>return project_edit_key(mut s,web.KeyEvent.parse(event.value),mut cmds)
+        .ProjectPickKey=>return project_pick_key(mut s,web.KeyEvent.parse(event.value),mut cmds)
+        .ProjectHover(path)=>{
+            if s.menu!="project" || s.project_rail.highlighted==path {return false}
+            s.project_rail.highlighted=path.clone()
+            return true
+        }
+        .MenuKey(i,n)=>return menu_navigation(mut s,i,n,web.KeyEvent.parse(event.value),mut cmds)
+        .MenuBoundary(outside)=>return outside && close_popup(mut s,false,mut cmds)
+        .ModelKey=>{
+            let key=web.KeyEvent.parse(event.value)
+            if model_key(mut s,key,mut cmds) {cmds.prevent_default();return true}
+            return global_key(mut s,key,mut cmds)
+        }
+        .DocumentKey(i)=>return document_key(mut s,i,web.KeyEvent.parse(event.value),mut cmds)
+        .PanelKey(name)=>return resize_by_key(mut s,name,web.KeyEvent.parse(event.value),mut cmds)
+        .PanelPointer(name,kind)=>return resize_by_pointer(mut s,name,kind,web.PointerEvent.parse(event.value),mut cmds)
+        .Writing(active)=>{
+            s.writing_focus=active
+            if !active {s.input_flow.composing=false;s.continue_list=false}
+            return false
+        }
+        .DialogPointer(mode,layer) => return dialog_pointer(mut s,mode,layer,web.PointerEvent.parse(event.value),mut cmds)
+        .PicturePointer(mode) => {
+            let pt=web.PointerEvent.parse(event.value)
+            if (mode=="start" || mode=="blank") && pt.buttons & 2!=0 {
+                s.popup.pointer_x=pt.client_x
+                s.popup.pointer_y=pt.client_y
+                return false
+            }
+            if (mode=="start" || mode=="blank") && s.menu=="file" {
+                leave_picture_menu(mut s,mut cmds)
+                return true
+            }
+            let close=blank_press(mut s,mode,pt)
+            let action=gesture(mut s.pic.lens,if mode=="blank" {"start"} else {mode.clone()},pt)
+            if mode=="start" || mode=="blank" {cmds.pointer_capture_sel("#picture-stage",pt.pointer_id,true)}
+            else if mode!="move" {cmds.pointer_capture_sel("#picture-stage",pt.pointer_id,false)}
+            if close {return picture_input(mut s,"Escape",mut cmds)}
+            if !action.is_empty() {return picture_input(mut s,action,mut cmds)}
+            return mode!="move" || s.pic.lens.a.active
+        }
+        .PictureWheel => {
+            let wheel=web.WheelEvent.parse(event.value)
+            cmds.prevent_default()
+            if wheel.dy==0.0 {return false}
+            let x=s.pic.lens.cursor_x
+            let y=s.pic.lens.cursor_y
+            magnify(mut s.pic.lens,if wheel.dy<0.0 {1.25} else {0.8},x,y)
+            return true
+        }
+        .Input(key) => {
+            if key=="chat-title" {s.title_edit.text=event.value.clone();return false}
+            if key.starts_with("settings-") && preference_input(mut s,key,event.value,mut cmds) {return true}
+            if key=="log-query" {search_log(mut s,event.value,mut cmds);return true}
+            if key=="branch-query" {s.branches.query=event.value.clone();return true}
+            if key=="dev-address" && s.panel=="dev-preview" {
+                s.development.address=event.value.clone()
+                s.development.edited=true
+                s.development.issue=false
+                return true
+            }
+            if key=="file-filter" {s.documents.filter=event.value.clone();return true}
+            if key=="browse" { s.browse.search(event.value); refresh(mut s,mut cmds); return true }
+            if key=="project-inline" {s.project_rail.input=event.value.clone();return false}
+            if key=="filter-sessions" && s.filter=="search" {s.query=event.value.clone();refresh(mut s,mut cmds);return true}
+            if key=="model-query" {s.connections.query=event.value.clone();return true}
+                if key.starts_with("cfg-") {connection_input(mut s,key[4..].clone(),event.value,mut cmds);return true}
+            if key.starts_with("form-") {
+                if !s.form.waiting && s.form_id==0 {
+                    s.form.edit(key[5..].clone(),event.value)
+                    if key=="form-message" && s.form.screen=="status" && !s.chosen.is_empty() {
+                        let root=commit_key(s.form,s.chosen)
+                        if event.value.is_empty() {let _=s.commit_drafts.remove(root)}
+                        else {let _=s.commit_drafts.put(root,event.value.clone())}
+                    }
+                }
+                if key=="form-config" {cancel_lookup(mut s);return true}
+                if key=="form-branch-query" {return true}
+                return false
+            }
+            if key == "tty" {
+                terminal_write(mut s,mut cmds,event.value)
+                s.term.revision += 1
+                cmds.focus_sel("#tty-in")
+                return true
+            }
+            if key == "composer" {
+                clear_recall(mut s.sent)
+                s.composer=if s.continue_list {list_input(s.composer,event.value)} else {event.value.clone()}
+                s.continue_list=false
+                s.menu = ""
+                draft_changed(mut s,mut cmds,false)
+                find_candidates(mut s,mut cmds)
+            }
+            if key == "input" {
+                s.input = event.value.clone()
+                if s.menu=="model" {search_models(mut s,mut cmds)}
+                if s.menu=="project" {project_picker_filter(mut s,mut cmds)}
+                if s.modal=="search" {quick_input(mut s,mut cmds)}
+            }
+            if key == "extra" { s.extra = event.value.clone() }
+            if key == "auth" { s.token_input = event.value.clone() }
+            if key == "editor" { s.draft = event.value.clone(); return false }
+        }
+        .QuestionKey=>return question_key(mut s,web.KeyEvent.parse(event.value),mut cmds)
+        .Answer(index) => {
+            if s.last_answer!=0 || s.questions.is_empty() || index>=s.answers.len() {return false}
+            let key=answer_key(s,index)
+            let _=s.question_pages.custom.insert(key)
+            edit_answer(mut s,index,event.value,mut cmds)
+        }
+        .TerminalKey => { return tty_key(mut s,web.KeyEvent.parse(event.value),mut cmds) }
+        .GlobalKey => { return global_key(mut s,web.KeyEvent.parse(event.value),mut cmds) }
+        .Key => {
+            let key = web.KeyEvent.parse(event.value)
+            s.input_flow.composing=key.composing
+            if s.window_bridge.enabled && !key.composing && !key.repeat && s.modal.is_empty() &&
+                ((key.mods==web.MOD_CTRL || key.mods==web.MOD_META) && std.text.lower(key.key)=="v" || key.mods==web.MOD_SHIFT && key.key=="Insert") {
+                window_request(mut s,"paste",mut cmds)
+                return false
+            }
+            s.continue_list=key.key=="Enter" && !key.composing && !key.repeat && key.mods==web.MOD_SHIFT
+            if key.composing {return false}
+            if !key.composing && key.mods==0 && candidate_key(mut s,key.key,mut cmds) { cmds.prevent_default(); return true }
+            if !key.composing && key.mods==0 && (key.key=="Tab" || key.key=="ArrowRight") && can_suggest(s) && !s.hint.text.is_empty() {
+                cmds.prevent_default()
+                take_hint(mut s,mut cmds)
+                return true
+            }
+            if global_key(mut s,key,mut cmds) { return true }
+            if sent_key(mut s,key,mut cmds) {cmds.prevent_default();return true}
+            if key.key=="Escape" && !key.composing && can_suggest(s) && !s.hint.text.is_empty() {
+                s.hint.text=""
+                s.hint.status="dismissed"
+                return true
+            }
+            if key.key == "Escape" { dismiss(mut s); return true }
+            if key.key != "Enter" || key.composing || key.repeat || (key.mods & web.MOD_SHIFT) != 0 { return false }
+            cmds.prevent_default()
+            submit(mut s, mut cmds, (key.mods & (web.MOD_CTRL | web.MOD_META)) != 0)
+        }
+        .Click(name, arg) => {
+            if name=="stop" && arg=="composer" {
+                cmds.focus_sel("#composer")
+                if s.input_flow.stop_guard!=0 || !s.busy {return false}
+            }
+            if name=="reference-paths" && (web.ClickEvent.parse(event.value).mods & web.MOD_SHIFT)!=0 {
+                click(mut s,"reference-edit","",mut cmds)
+                return true
+            }
+            click(mut s, name, arg, mut cmds)
+            if name == "attach" || name == "detach" || name == "insert" { draft_changed(mut s,mut cmds,true) }
+        }
+    }
+    if s.hint.status=="pending" && !can_suggest(s) { request_hint(mut s,mut cmds,true) }
+    if s.hint.status=="waiting" && can_suggest(s) { cmds.timeout(7,250) }
+    true
+}

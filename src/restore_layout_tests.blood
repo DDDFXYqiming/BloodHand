@@ -1,0 +1,128 @@
+namespace bloodhand
+
+test "restore layout replaces an agent folder with the original file after checking every descendant" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-folder")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,"foo")
+        write(path,"original")?
+        let start=snapshot_begin(store,"turn","")?
+        erase_file(path)
+        mkdir(join(path,"child"))?
+        write(join(path,"a.txt"),"agent")?
+        write(join(path,"child/b.txt"),"also agent")?
+        let _=snapshot_finish(store,start,true)?
+        let preview=undo_files(store,obj([("preview",jb(true))]))?
+        assert !preview.flag("conflict",true) && !preview.flag("blocked",true) && preview.get("files").size()==3
+        let _=undo_files(store,preview.pick(["hash"]))?
+        assert read(path)=="original"
+    }
+}
+
+test "restore layout protects unrelated files and ignored replacements even when forced and restores after they move" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for (name,ignore) in [("foo/notes.txt",""),("foo/build.log","*.log\n"),("foo","foo\n")] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-in-the-way")?
+            defer tmp.close_quiet()
+            let store=example_store(tmp.path())?
+            let path=join(store.cwd,"foo")
+            write(path,"original")?
+            let start=snapshot_begin(store,"delete","")?
+            erase_file(path)
+            let _=snapshot_finish(store,start,true)?
+            if !ignore.is_empty() {write(join(store.cwd,".gitignore"),ignore)?}
+            let other=join(store.cwd,name)
+            mkdir(parent(other))?
+            write(other,"mine")?
+            for force in [false,true] {
+                let .Err(err)=try undo_files(store,obj([("force",jb(force))])) else {assert false;return}
+                assert err.code=="blocked" && err.message.contains("Move it somewhere else")
+                assert read(other)=="mine" && !recovery_record(store.dir,"").has("before") && snapshot_entries(store)?.len()==1
+            }
+            let aside=join(store.cwd,"aside")
+            std.sys.Fs.rename(path,aside)?
+            let _=undo_files(store,J {})?
+            assert read(path)=="original" && read(join(store.cwd,name.replace("foo","aside")))=="mine"
+        }
+    }
+}
+
+test "restore layout preserves empty directories until force is explicitly requested" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-empty")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,"foo")
+        write(path,"original")?
+        let start=snapshot_begin(store,"delete","")?
+        erase_file(path)
+        let _=snapshot_finish(store,start,true)?
+        mkdir(path)?
+        let .Err(err)=try undo_files(store,J {}) else {assert false;return}
+        assert err.code=="conflict" && directory(path)
+        let _=undo_files(store,obj([("force",jb(true))]))?
+        assert read(path)=="original"
+    }
+}
+
+test "restore layout terminal never offers to overwrite a folder containing personal work" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-user-folder")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let path=join(app.cwd,"foo")
+        write(path,"original")?
+        let start=snapshot_begin(store,"delete","")?
+        erase_file(path)
+        let _=snapshot_finish(store,start,true)?
+        mkdir(path)?
+        write(join(path,"notes.txt"),"mine")?
+        let c=Console {app:app.clone(),dir:dir.clone(),overrides:J {}}
+        accept_line(mut c,"/undo")
+        assert c.mode.is_empty() && c.info.contains("foo is in the way") && c.info.contains("Move it somewhere else")
+        assert read(join(path,"notes.txt"))=="mine" && snapshot_entries(store)?.len()==1
+    }
+}
+
+test "restore layout counts content changes without hiding a pure line ending edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-crlf")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,"notes.txt")
+        write(path,"old\r\nunchanged\r\n")?
+        let start=snapshot_begin(store,"edit","")?
+        write(path,"new\nunchanged\n")?
+        let first=snapshot_diff(store,start,snapshot_capture(store,"diff")?.s("commit"))?
+        let row=first.get("files").at(0)
+        assert row.s("status")=="M" && row.n("added")==1 && row.n("deleted")==1
+        assert first.s("patch").contains(" unchanged\n") && !first.s("patch").contains("-unchanged")
+        write(path,"old\nunchanged\n")?
+        let end=snapshot_finish(store,start,true)?
+        let second=snapshot_diff(store,start,end)?
+        assert second.get("files").at(0).s("path")=="notes.txt" && second.s("patch").contains("-unchanged")
+        let _=undo_files(store,J {})?
+        assert read(path)=="old\r\nunchanged\r\n"
+    }
+}
+
+test "restore layout supports folder to file swaps without touching files outside the plan" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-swap")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,"foo")
+        mkdir(path)?
+        write(join(path,"a.txt"),"before")?
+        let start=snapshot_begin(store,"replace","")?
+        erase_file(join(path,"a.txt"))
+        std.sys.Fs.remove(path)?
+        write(path,"new file")?
+        let _=snapshot_finish(store,start,true)?
+        let _=undo_files(store,J {})?
+        assert read(join(path,"a.txt"))=="before"
+    }
+}

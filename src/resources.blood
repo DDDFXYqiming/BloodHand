@@ -1,0 +1,118 @@
+namespace bloodhand
+
+priv const RESOURCE_LIFETIME:u64=1800000
+
+priv fn renew_resources(mut web:WebService,body:J,at:u64) -> J needs {std.sys.Random} fails {Problem} {
+    let session=body.s("id")
+    let held=body.get("held")
+    if session.is_empty() || !held.raw.is_array() || held.size()>4096 {fail problem("Invalid asset renewal.")}
+    let replaced=obj([])
+    for item in held.list() {
+        let url=item.text()
+        if !url.starts_with("/resource/") || url.len()!=58 {continue}
+        let old=without(url,"/resource/")
+        let .Ok(record)=try web.media.get(old) else {continue}
+        if record.s("id")!=session {continue}
+        let next=record.clone()
+        next.put("expires",jn(at+RESOURCE_LIFETIME))
+        if record.n("expires")>at {
+            let _=web.media.put(old.clone(),move next)
+        } else {
+            let key=random_id(24)?
+            for entry in mut web.issued {if entry==old {entry=key.clone();break}}
+            let _=web.media.remove(old)
+            let _=web.media.put(key.clone(),move next)
+            replaced.put(url,js("/resource/$key"))
+        }
+    }
+    obj([("id",js(session)),("replaced",replaced),("expires_in",jn(RESOURCE_LIFETIME/1000))])
+}
+
+priv fn resource_bytes(app: App, request: J) -> std.bytes.Bytes needs { Local } fails { Problem } {
+    let dir = session_dir(app,request.s("id"))?
+    if request.s("op")=="export" {
+        let data=std.bytes.Bytes.new()
+        data.push_str(export_conversation(dir,request.flag("html",false)))
+        return data
+    }
+    let root = if request.s("area") == "session" { dir.clone() } else { read_object(join(dir,"config.json"))?.s("workdir") }
+    let target = request.s("path")
+    if target.is_empty() || target.len() > 16384 { fail problem("Choose a file.") }
+    if request.s("op") == "image" {
+        if std.text.lower(target).ends_with(".svg") && request.n("reply")==0 {
+            let doc=text_file(readable_file(root,target,request.s("area")=="session")?,4000000)?
+            let size=svg.probe_svg_viewport(doc,960,0) catch { _ => fail problem("Invalid SVG preview.") }
+            let picture=svg.render(doc,if size.height>1600 { 0 } else { 960 },if size.height>1600 { 1600 } else { 0 }) catch { _ => fail problem("Invalid SVG preview.") }
+            let png=image.png_encode(image.Image { w:picture.width.to_u32(),h:picture.height.to_u32(),pixels:move picture.pixels }) catch { _ => fail problem("Could not render SVG.") }
+            let bytes=std.bytes.Bytes.new()
+            bytes.push_bytes(png.view_of())
+            return bytes
+        }
+        return image_bytes(dir,root,target,request.n("reply"))?
+    }
+    let path = readable_file(root,target,request.s("area")=="session")?
+    let pdf = request.s("op") == "pdf"
+    let max: u64 = if pdf { 30000000 } else { 100000000 }
+    if pdf && !std.text.lower(path).ends_with(".pdf") {fail invalid("unsupported_file","Not a PDF.")}
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len>max {fail invalid("preview_size","File is too large.")}
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,max) catch { _ => fail problem("Cannot read this file within the download limit.") }
+    if pdf && (data.len() < 5 || !data.view_range(0,5).eq(b"%PDF-")) { fail invalid("unsupported_file","This is not a PDF.") }
+    data
+}
+
+priv fn web_resource(mut web: WebService, app: App, request: J) -> J needs { Local } fails { Problem } {
+    let record = request.pick(["id","op","area","path","reply"])
+    if request.s("op")=="export" {
+        let sid=request.s("id")
+        let html=request.flag("html",false)
+        let ext=if html {"html"} else {"md"}
+        record=obj([("op",js("export")),("id",js(sid)),("html",jb(html)),("path",js("bloodhand-$sid.$ext"))])
+    }
+    let bytes = resource_bytes(app,record)?
+    let filename=leaf(record.s("path"))
+    let key = random_id(24)?
+    record.put("hash",js(fingerprint(bytes.view_of())))
+    record.put("expires",jn(ticks()+RESOURCE_LIFETIME))
+    if web.issued.len() >= 4096 {
+        let _ = web.media.remove(web.issued[0])
+        web.issued = web.issued.slice(1,web.issued.len())
+    }
+    web.issued.push(key.clone())
+    let _ = web.media.put(key.clone(),record)
+    obj([("url",js("/resource/$key")),("filename",js(filename)),("bytes",jn(bytes.len())),("expires_in",jn(RESOURCE_LIFETIME/1000))])
+}
+
+priv fn serve_resource(web: WebService, app: App, fd: std.os.Fd, key: str) needs { Local } fails { Problem } {
+    for item in web.pictures {
+        if item.key!=key || item.expires<=ticks() {continue}
+        let name=percent(item.name).replace("+","%20")
+        raw_response(fd,"200 OK","application/octet-stream",item.bytes.view_of(),"Content-Disposition: attachment; filename*=UTF-8''$name\r\n")?
+        return
+    }
+    let .Ok(request) = try web.media.get(key) else {
+        forbidden_request(fd)?
+        return
+    }
+    if request.n("expires")<=ticks() {forbidden_request(fd)?;return}
+    let bytes = resource_bytes(app,request) catch { _ => {
+        raw_response(fd,"404 Not Found","text/plain",b"File not available.","")?
+        return
+    } }
+    if fingerprint(bytes.view_of()) != request.s("hash") {
+        raw_response(fd,"409 Conflict","text/plain",b"File changed. Refresh and retry.","")?
+        return
+    }
+    let name = percent(leaf(request.s("path"))).replace("+","%20")
+    if request.s("op") == "download" || request.s("op")=="export" {
+        raw_response(fd,"200 OK","application/octet-stream",bytes.view_of(),"Content-Disposition: attachment; filename*=UTF-8''$name\r\n")?
+    } else if request.s("op") == "pdf" {
+        let header="HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: ${bytes.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n"
+        header.push("Content-Disposition: inline; filename*=UTF-8''$name\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
+        header.push("X-Frame-Options: SAMEORIGIN\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'self'; object-src 'self'; base-uri 'none'; form-action 'none'\r\n\r\n")
+        transmit(fd,header,bytes.view_of(),Output {},10000)?
+    } else {
+        let kind = image_mime(bytes.view_of())
+        if kind.is_empty() { fail problem("Unknown image type.") }
+        raw_response(fd,"200 OK",kind,bytes.view_of(),"")?
+    }
+}

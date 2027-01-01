@@ -1,0 +1,192 @@
+namespace handui
+
+priv fn syntax_match(code:str,lang:str,kind:str,text:str) -> bool {
+    let restored=""
+    let matched=false
+    for token in highlight(code,lang) {
+        restored.push(token.label)
+        if token.kind==kind && token.label==text {matched=true}
+    }
+    restored==code && matched
+}
+
+test "language python 1 preserves the exact source and finds its own token" {
+    assert syntax_match("def answer(x):\n  return \"yes\" # note","python","k","def")
+}
+
+test "language py 2 preserves the exact source and finds its own token" {
+    assert syntax_match("print(\"# not a comment\")","py","s","\"# not a comment\"")
+}
+
+test "language python3 3 preserves the exact source and finds its own token" {
+    assert syntax_match("x = f\"hello {name}\"","python3","s","f\"hello {name}\"")
+}
+
+test "language python 4 preserves the exact source and finds its own token" {
+    assert syntax_match("x = \"\"\"first\n# second\"\"\"","python","s","\"\"\"first\n# second\"\"\"")
+}
+
+test "language javascript 5 preserves the exact source and finds its own token" {
+    assert syntax_match("const f = `hi\n$${name}`; // note","javascript","k","const")
+}
+
+test "language js 6 preserves the exact source and finds its own token" {
+    assert syntax_match("console.log(\"hello\")","js","f","log")
+}
+
+test "language ts 7 preserves the exact source and finds its own token" {
+    assert syntax_match("interface Item { value: number }","ts","k","interface")
+}
+
+test "language typescript 8 preserves the exact source and finds its own token" {
+    assert syntax_match("const x: number = 1","typescript","k","number")
+}
+
+test "language bash 9 preserves the exact source and finds its own token" {
+    assert syntax_match("if true; then echo \"$$HOME\"; fi # done","bash","k","then")
+}
+
+test "language sh 10 preserves the exact source and finds its own token" {
+    assert syntax_match("echo $$HOME","sh","a","$$HOME")
+}
+
+test "language C++ 11 preserves the exact source and finds its own token" {
+    assert syntax_match("#include <vector>\nnamespace demo {}","C++","k","namespace")
+}
+
+test "language c 12 preserves the exact source and finds its own token" {
+    assert syntax_match("int main() { return 0xFF; }","c","n","0xFF")
+}
+
+test "language c# 13 preserves the exact source and finds its own token" {
+    assert syntax_match("public async Task Run() {}","c#","k","public")
+}
+
+test "language java 14 preserves the exact source and finds its own token" {
+    assert syntax_match("import java.util.List;","java","k","import")
+}
+
+test "language go 15 preserves the exact source and finds its own token" {
+    assert syntax_match("func main() { defer close(ch) }","go","k","defer")
+}
+
+test "language rust 16 preserves the exact source and finds its own token" {
+    assert syntax_match("pub fn main() { let x = 1; }","rust","k","pub")
+}
+
+test "language ruby 17 preserves the exact source and finds its own token" {
+    assert syntax_match("def hello\n  puts \"hi\"\nend","ruby","k","end")
+}
+
+test "language swift 18 preserves the exact source and finds its own token" {
+    assert syntax_match("guard let name = value else { return }","swift","k","guard")
+}
+
+test "language kotlin 19 preserves the exact source and finds its own token" {
+    assert syntax_match("suspend fun work() {}","kotlin","k","suspend")
+}
+
+test "language sql 20 preserves the exact source and finds its own token" {
+    assert syntax_match("SELECT * FROM users -- comment","sql","k","SELECT")
+}
+
+test "language lua 21 preserves the exact source and finds its own token" {
+    assert syntax_match("--[[multi\nline]]\nlocal x = 1","lua","c","--[[multi\nline]]")
+}
+
+test "language r 22 preserves the exact source and finds its own token" {
+    assert syntax_match("if (TRUE) print(1)","r","k","TRUE")
+}
+
+test "language php 23 preserves the exact source and finds its own token" {
+    assert syntax_match("<?php echo $$value; ?>","php","a","$$value")
+}
+
+test "language json 24 preserves the exact source and finds its own token" {
+    assert syntax_match("{\"name\": \"text\", \"enabled\": true}","json","a","\"name\"")
+}
+
+test "language jsonc 25 preserves the exact source and finds its own token" {
+    assert syntax_match("{// comment\n\"value\": 1}","jsonc","c","// comment")
+}
+
+test "language yaml 26 preserves the exact source and finds its own token" {
+    assert syntax_match("name: \"demo\"\nenabled: true # note","yaml","a","name")
+}
+
+test "language toml 27 preserves the exact source and finds its own token" {
+    assert syntax_match("[project]\nname = \"demo\"","toml","a","[project]")
+}
+
+test "language ini 28 preserves the exact source and finds its own token" {
+    assert syntax_match("[server]\nport = 80","ini","a","port")
+}
+
+test "language css 29 preserves the exact source and finds its own token" {
+    assert syntax_match(".card { color: #aabbcc; }","css","a","color")
+}
+
+test "language html 30 preserves the exact source and finds its own token" {
+    assert syntax_match("<div class=\"card\">Text</div>","html","k","<div")
+}
+
+test "language xml 31 preserves the exact source and finds its own token" {
+    assert syntax_match("<node key=\"value\"/>","xml","a","key")
+}
+
+test "language dockerfile 32 preserves the exact source and finds its own token" {
+    assert syntax_match("FROM python:3\nRUN echo ok","dockerfile","k","FROM")
+}
+
+test "language make 33 preserves the exact source and finds its own token" {
+    assert syntax_match("include settings.mk\nall:\n\techo $$(VALUE)","make","a","$$(VALUE)")
+}
+
+test "language latex 34 preserves the exact source and finds its own token" {
+    assert syntax_match("\\section{Related Work}\\label{sec:related}","latex","k","\\section")
+}
+
+test "language tex 35 preserves the exact source and finds its own token" {
+    assert syntax_match("\\label{sec:related}","tex","a","sec:related")
+}
+
+test "language latex 36 preserves the exact source and finds its own token" {
+    assert syntax_match("Cost is 50\\% % actual comment","latex","c","% actual comment")
+}
+
+test "language bibtex 37 preserves the exact source and finds its own token" {
+    assert syntax_match("@article{key,\n title = {Title},\n year = 2026\n}","bibtex","a","title")
+}
+
+test "language keywords and comments are isolated and prose in TeX stays plain" {
+    let line="def function const True true"
+    assert syntax_match(line,"python",""," function const ") && syntax_match(line,"python","k","True")
+    assert syntax_match(line,"js","","def ") && syntax_match(line,"js","t","True") && syntax_match(line,"js","k","true")
+    for pair in [("sql","a // b # c"),("python","a // b"),("js","\"// text\""),("python","\"# text\"")] {
+        for t in highlight(pair.1,pair.0) {assert t.kind!="c"}
+    }
+    let prose="Since SWE-agent's interface and its class of models are not new, return to prior work."
+    assert syntax_match(prose,"latex","",prose)
+}
+
+test "language plain and unknown labels never turn HTML into markup" {
+    for lang in ["","plain","text","markdown","console","diff","unknown","__proto__"] {
+        let sample="<script>alert(\"x\")</script>"
+        assert syntax_match(sample,lang,"",sample)
+    }
+}
+
+test "language large or unfinished blocks stay literal and long markup words terminate" {
+    let large="x ".repeat(31000)
+    assert syntax_match(large,"python","",large)
+    let long="x".repeat(59000)
+    assert syntax_match(long,"html","",long)
+    assert syntax_match("const x = \"<img onerror=alert(1)>","js","s","\"<img onerror=alert(1)>")
+}
+
+test "language file and patch names use the same table" {
+    for pair in [("a.tex","latex"),("refs.bib","bibtex"),("a.JSON","json"),("a.cpp","cpp"),("a.xml","xml"),("a.tsx","ts")] {
+        assert file_language(pair.0)==pair.1
+    }
+    assert syntax_match(r#"+\section{Related Work}"#,file_language("b/paper.tex"),"k",r#"\section"#)
+}

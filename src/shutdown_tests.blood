@@ -1,0 +1,133 @@
+namespace bloodhand
+
+test "complete quit confirms the exact web terminals protects new work and stops the real daemon" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-quit-web")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"model_catalog_url":null}"#))?
+        app.owner=random_id(16)?
+        let lock=acquire(join(safe_folder(app.home,"locks")?,"${app.owner}.controller"),false)?
+        defer close_file(move lock)
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=background_trial(app,"quit-web","30")?
+        defer {let _=try web_client(app,parse(r#"{"op":"shutdown"}"#))}
+        let check=parse(r#"{"action":"prepare-quit","web_host":true}"#)
+        let quit=parse(r#"{"action":"quit","web_host":true,"only_if_idle":true}"#)
+        assert desktop_maintenance(app,check)?.get("terminals").size()==0
+        let open=obj([("op",js("terminal")),("action",js("start")),("id",js(leaf(dir)))])
+        let first=web_client(app,open)?
+        let before=desktop_maintenance(app,check)?.get("terminals")
+        assert before.size()==1 && before.list()[0].s("id")==first.s("id")
+        let .Err(busy)=try desktop_maintenance(app,quit) else {fail problem("Unconfirmed quit")}
+        assert busy.code=="busy" && !busy.message.contains("409")
+        quit.put("close_terminals",before)
+        let _=web_client(app,open)?
+        assert (try desktop_maintenance(app,quit)).is_err()
+        let both=desktop_maintenance(app,check)?.get("terminals")
+        assert both.size()==2
+        quit.put("close_terminals",both)
+        let job=boundary_job(app,dir)?
+        let blocked=try desktop_maintenance(app,quit)
+        write(join(job,"complete"),"0")?
+        assert blocked.is_err() && desktop_maintenance(app,check)?.get("terminals").size()==2
+        assert desktop_maintenance(app,quit)?.flag("quit",false)
+        assert server_retired(app,3000) && terminal_entries(app).is_empty()
+    }
+}
+
+test "complete quit checks live terminals again after the draft flush and a confirmed restart may close the terminal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-quit")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.owner=random_id(16)?
+        let guard=acquire(join(safe_folder(app.home,"locks")?,"${app.owner}.controller"),false)?
+        defer close_file(move guard)
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        assert desktop_maintenance(app,parse(r#"{"action":"prepare-quit"}"#))?.flag("ok",false)
+        let term=random_id(16)?
+        let path=join(safe_folder(app.home,"terminals")?,"$term.json")
+        let record=obj([("id",js(term)),("controller",js(app.owner)),("cwd",js(app.cwd))])
+        save(path,record)?
+        let op=parse(r#"{"action":"quit","only_if_idle":true}"#)
+        let .Err(e)=try desktop_maintenance(app,op) else {fail problem("Ignored an active terminal")}
+        assert e.code=="busy"
+        let request=r#"{"op":"shutdown","only_if_idle":true}"#
+        let h=local_headers("POST",web.host,"api",web_post_headers(web,web.token),request.len())?
+        assert web_packet(listener,mut web,mut app,h,request)?.status==409 && !web.stop
+        record.put("exit",jn(0))
+        save(path,record)?
+        assert desktop_maintenance(app,op)?.flag("quit",false)
+        save(path,record.omit(["exit"]))?
+        let force=r#"{"op":"shutdown"}"#
+        let headers=local_headers("POST",web.host,"api",web_post_headers(web,web.token),force.len())?
+        assert web_packet(listener,mut web,mut app,headers,force)?.status==200 && web.stop
+    }
+}
+
+test "complete quit never stops pending running or locked sessions in any project" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-quit-sessions")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=new_session(app,"",true,true,J {})?
+        let job=boundary_job(app,dir)?
+        assert !can_shutdown(app,false) && !can_shutdown(app,true)
+        write(join(job,"complete"),"0")?
+        assert can_shutdown(app,true)
+        let lock=session_lock(dir)?
+        let allowed=can_shutdown(app,false)
+        close_file(move lock)
+        assert !allowed && can_shutdown(app,true)
+        write(join(run_folder(app,leaf(dir)),"shell"),random_id(12)?)?
+        let started=shell_path(app,leaf(dir))
+        assert !started.is_empty()
+        mkdir(started)?
+        save(join(started,"run.json"),obj([("start",jf(now()))]))?
+        assert !can_shutdown(app,true)
+    }
+}
+
+test "activity answers counts conversations and questions independently for pinned idle and grouped sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-activity-answer")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let active=new_session(app,app.cwd,true,true,J {})?
+        let draft=new_session(app,app.cwd,true,true,J {})?
+        let old=new_session(app,app.cwd,true,true,J {})?
+        let other=new_session(app,app.cwd,true,true,J {})?
+        for folder in [active.clone(),draft.clone(),other.clone(),old.clone()] {
+            save(join(folder,"messages.json"),arr([obj([("text",js(leaf(folder))),("time",jf(now()))])]))?
+        }
+        update_session_info(active,parse(r#"{"pinned":true}"#))?
+        update_session_info(old,parse(r#"{"archived":true}"#))?
+        let two=parse(r#"{"single-request":{"questions":[{"title":"Format?"},{"title":"File name?"}]}}"#)
+        let one=parse(r#"{"next":{"questions":[{"title":"Where?"}]}}"#)
+        let busy=boundary_job(app,active)?
+        save(join(busy,"questions.json"),two)?
+        for folder in [draft.clone(),old.clone()] {
+            let done=boundary_job(app,folder)?
+            save(join(done,"questions.json"),one)?
+            write(join(done,"complete"),"0")?
+        }
+        let state=ui_state(app,parse(r#"{"track":true}"#))?
+        assert state.get("activity").n("answers")==2 && state.get("activity").n("running")==1
+        assert handui.activity_first(state.raw)=="answers" && handui.is_activity("answers")
+        let browse=handui.Browse.new()
+        browse.group="folded"
+        let pending=handui.navigation(state.raw,"answers",leaf(other),app.cwd,browse)
+        assert pending.len()==2
+        for row in pending {
+            if row.key==leaf(active) {assert row.pinned && row.busy && row.questions==2}
+            else {assert row.key==leaf(draft) && !row.busy && row.questions==1}
+        }
+        assert handui.navigation(state.raw,"running",leaf(other),app.cwd,browse).len()==1
+        assert question_count(parse(r#"{"a":{"questions":[{},{}]},"b":{"questions":[{}]},"c":null}"#))==3
+    }
+}

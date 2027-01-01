@@ -1,0 +1,85 @@
+namespace bloodhand
+
+priv struct SdkLease {
+    priv enabled:bool=false
+    priv handle:u64=0
+    priv seq:u64=0
+    priv pending:std.bytes.Bytes=std.bytes.Bytes.new()
+    priv until:u64=0
+    priv identity:str=""
+}
+
+priv fn sdk_key(app:App) -> str needs {std.sys.Fs,std.sys.Env} {
+    let identity=(auth_store(app) ?? J {}).get(COPILOT).json()
+    fingerprint(std.text.join([app.home.clone(),copilot_runtime(),identity,env("GH_TOKEN"),env("GITHUB_TOKEN"),env("COPILOT_GITHUB_TOKEN"),env("GH_HOST")],"\n"))
+}
+
+priv fn can_reuse_sdk(lease:SdkLease,key:str,now:u64) -> bool {
+    lease.enabled && lease.handle!=0 && lease.identity==key && now<lease.until
+}
+
+priv fn sdk_expire(mut lease:SdkLease) needs {Local} {
+    if lease.handle==0 {return}
+    let handle=std.mem.replace(mut lease.handle,0)
+    if std.hot.try_box_into_inner<std.sys.IoChild>(handle) is .Some(child) {
+        let c=CopilotClient {seq:lease.seq,bytes:std.mem.replace(mut lease.pending,std.bytes.Bytes.new()),deadline:0}
+        sdk_close(mut c,move child)
+    }
+}
+
+priv fn sdk_idle(mut lease:SdkLease,at:u64) needs {Local} {
+    if lease.handle!=0 && at>=lease.until {sdk_expire(mut lease)}
+}
+
+priv fn sdk_acquire(app:App,mut c:CopilotClient,mut lease:SdkLease,key:str) -> std.sys.IoChild needs {Local} fails {Problem} {
+    if can_reuse_sdk(lease,key,ticks()) {
+        let handle=std.mem.replace(mut lease.handle,0)
+        if std.hot.try_box_into_inner<std.sys.IoChild>(handle) is .Some(child) {
+            if (try child.wait_within(0)) is .Ok(.None) {
+                c.seq=lease.seq
+                c.bytes=std.mem.replace(mut lease.pending,std.bytes.Bytes.new())
+                return move child
+            }
+            child.abort()
+        }
+    }
+    sdk_expire(mut lease)
+    let child=copilot_open(app)?
+    errdefer child.abort()
+    sdk_connect(mut c,mut child)?
+    move child
+}
+
+priv fn sdk_exchange(app:App,cfg:J,body:J,out:Output,mut lease:SdkLease) -> Answer needs {Local} fails {Problem} {
+    validate_endpoint(cfg,true)?
+    if stopped(out) {fail interrupted()}
+    let events=sdk_history(body.get("items"))?
+    let timeout=or_num(cfg.n("stream_idle_timeout_ms"),600000)
+    let c=CopilotClient {deadline:ticks()+timeout,out:out.clone(),idle_ms:timeout}
+    let key=sdk_key(app)
+    let child=sdk_acquire(app,mut c,mut lease,key)?
+    let result=try sdk_exchange_turn(mut c,mut child,body,out,move events)
+    if result.is_err() || !lease.enabled || c.partial {
+        sdk_close(mut c,move child)
+        return (move result)?
+    }
+    c.idle_ms=0
+    c.out=Output {}
+    c.deadline=ticks()+1800
+    if (try sdk_request(mut c,mut child,"session.delete",obj([]))).is_err() {
+        sdk_close(mut c,move child)
+        return (move result)?
+    }
+    c.session=""
+    match std.hot.try_box_new(move child) {
+        .Ok(handle)=>{
+            lease.handle=handle
+            lease.seq=c.seq
+            lease.pending=std.mem.replace(mut c.bytes,std.bytes.Bytes.new())
+            lease.until=ticks()+60000
+            lease.identity=key
+        }
+        .Err(fallback)=>sdk_close(mut c,move fallback)
+    }
+    (move result)?
+}

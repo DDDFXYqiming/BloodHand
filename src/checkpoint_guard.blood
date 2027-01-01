@@ -1,0 +1,38 @@
+namespace bloodhand
+
+priv fn checkpoint_queued(dir:str,job:str) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    if job.len()!=24 || !std.enc.is_lower_hex(job) {return false}
+    let request=join(dir,".state/checkpoints/$job/request.json")
+    if !file(request) {return false}
+    let created=load(request).num("created")
+    created>0.0 && now()-created<120.0
+}
+
+priv fn wait_checkpoint(dir:str,job:str) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let until=ticks()+120000
+    while checkpoint_queued(dir,job) {
+        if ticks()>=until {fail invalid("session_busy","A file checkpoint is still being saved.")}
+        pause(15)
+    }
+}
+
+priv fn lock_for_removal(app:App,dir:str,allow_own:bool) -> std.os.Fd needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let id=leaf(dir)
+    for item in terminal_entries(app) {
+        if item.s("owner")==id && item.get("exit").raw.is_null() {
+            fail invalid("session_busy","Close the terminal before removing this session.")
+        }
+    }
+    if job_busy(current_run(app,id)) || job_busy(shell_path(app,id)) {fail invalid("session_busy","A task is still running in this session.")}
+    let latest=load(join(dir,".state/latest-checkpoint.json"))
+    let same=allow_own && !app.owner.is_empty() && latest.s("controller")==app.owner
+    let message="A file checkpoint or deletion is in progress. Try again shortly."
+    if same {wait_checkpoint(dir,latest.s("job"))?}
+    let gate=guard_session(dir,true,same) catch {e=>{
+        if e.code=="session_busy" {fail invalid("session_busy",message)}
+        fail e.clone()
+    }}
+    errdefer close_file(move gate)
+    if checkpoint_queued(dir,latest.s("job")) {fail invalid("session_busy",message)}
+    move gate
+}

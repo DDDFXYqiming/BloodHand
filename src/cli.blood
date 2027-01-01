@@ -1,0 +1,218 @@
+namespace bloodhand
+
+priv struct Options {
+    priv verb: str = ""
+    priv args: Vec<str> = []
+    priv prompt: str = ""
+    priv images: Vec<str> = []
+    priv headless: bool = false
+    priv json: bool = false
+    priv latest: bool = false
+    priv resume: bool = false
+    priv id: str = ""
+    priv branch: bool = false
+    priv cwd: str = ""
+    priv overrides: J = J {}
+}
+
+priv fn options(args: [str]) -> Options fails { Problem } {
+    let opt = Options { overrides: obj([]) }
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if !opt.verb.is_empty() { opt.args.push(arg.clone()); continue }
+        if member(["--help", "-h"], arg) { opt.verb = "help"; continue }
+        if arg == "--version" { opt.verb = "version"; continue }
+        if arg=="cache-refresh" || arg=="document-worker" || arg=="catalog-worker" || arg=="models-worker" { opt.verb=arg.clone(); continue }
+        if member(["-c", "--continue"], arg) { opt.latest = true; continue }
+        if member(["--fork", "--fork-session"], arg) { opt.branch = true; continue }
+        if arg == "--resume" {
+            opt.resume = true
+            if i < args.len && !args[i].starts_with("-") { opt.id = args[i].clone(); i += 1 }
+            continue
+        }
+        if arg == "--json" { opt.json = true; continue }
+        if arg == "--image" {
+            if i >= args.len { fail problem("Expected a local path after --image") }
+            opt.images.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if member(["-p", "--print", "--provider", "--model", "--effort", "--api-base", "--api-key-env", "--connection", "--cwd"], arg) {
+            if i >= args.len { fail problem("Expected a value after $arg") }
+            let value = args[i]
+            i += 1
+            if arg == "--cwd" { opt.cwd = value.clone(); continue }
+            if arg == "-p" || arg == "--print" {
+                opt.headless = true
+                opt.prompt = value.clone()
+                continue
+            }
+            let key = without(arg, "--").replace("-", "_")
+            if key == "effort" {
+                if !member(["none", "low", "medium", "high", "xhigh", "max", "persistent"], value) { fail problem("Invalid reasoning effort.") }
+                key = "reasoning_effort"
+            }
+            if key == "connection" { key = "connection_id" }
+            opt.overrides.put(key, js(value))
+            continue
+        }
+        if arg.starts_with("-") { fail problem("bloodhand: error: unrecognized argument: $arg") }
+        if member(["web", "worker", "signin-worker", "shell-worker", "title-worker", "suggestion-worker", "snapshot-worker", "snapshot-maintenance", "snapshot-warm", "stdio-relay", "mcp-channel", "terminal-child", "control", "trace", "sessions", "import", "stats", "gc", "status", "models",
+            "skills", "doctor", "check", "version", "help", "setup", "login", "logout", "mcp", "acp", "install", "update", "rollback", "desktop", "connections", "upstream"], arg) {
+            opt.verb = arg.clone()
+        } else if !opt.headless && opt.prompt.is_empty() { opt.prompt = arg.clone() }
+        else { fail problem("Give a single task.") }
+    }
+    if opt.latest && opt.resume { fail problem("Choose --continue or --resume.") }
+    if opt.branch && !(opt.latest || opt.resume) { fail problem("Use --fork with --continue or --resume.") }
+    opt
+}
+
+priv fn app_help() -> str {
+    """
+    BloodHand
+
+    bloodhand [--model NAME] [--effort LEVEL] [--provider API]
+              [--api-base URL] [--api-key-env NAME] [-p TASK] [--json]
+              [-c | --resume [ID]] [--fork] [--cwd DIR]
+
+    -p, --print TASK       Run one turn, or read the task from stdin with -p -
+    -c, --continue         Continue the latest session in this directory
+    --resume ID            Resume a session by its unique prefix
+    --json                 Emit line-delimited events instead of the final answer
+    --effort LEVEL         none, low, medium, high, xhigh, max, persistent
+    --image FILE           Include a local image with the task
+    --cwd DIR              Use this directory as the project
+
+    web                    Start the local web client (--json for the address, --background to launch or reuse)
+    desktop                Open the Web client in a desktop window (--native for the legacy UI)
+    acp                    Serve ACP v1 over standard input and output
+    mcp                    Manage servers or list and call tools from Bash
+    login [SERVICE]        Sign in with ChatGPT or save a provider key from stdin
+    logout [SERVICE]       Sign out or forget the chosen API key
+    connections            List, save, activate or delete saved connections
+    sessions               List sessions, export, import or continue a branch
+    trace ID --verify      Rebuild all requests in the session
+    models                 List models for the current connection
+    models --sync          Refresh model metadata and prices from the catalog
+    check [SERVICE]        Run a live provider and Bash round trip
+    setup magpie           Use local DeepSeek-V4.1 Flash with high reasoning
+    skills                 List available skills
+    status                 Show sign-in and connection status
+    doctor                 Check the local runtime
+    stats                  Summarize recent usage
+    gc --dry-run           Preview obsolete data
+    import PROFILE         Import selected data from another profile
+    install                Verify and install a signed release under a new prefix
+    update [--check]       Check or update a managed installation
+    rollback               Activate the previous verified version
+    upstream check         Compare the isolated source checkout and checked inventory
+    """
+}
+
+priv fn check_run_options(app:App,opt:Options) needs {std.sys.Fs} fails {Problem} {
+    let args=opt.overrides
+    if args.s("provider")==CHAT && (args.s("api_base").is_empty() || args.s("model").is_empty()) {
+        fail invalid("invalid_request","--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).")
+    }
+    if !opt.resume && !opt.latest && args.has("reasoning_effort") {
+        let probe=new_config(app,app.cwd,false,args.omit(["reasoning_effort"]))?
+        check_effort(app,probe,args.s("reasoning_effort"),true)?
+    }
+}
+
+priv fn entry(args: [str], os: str) -> u8 needs { Interactive, pty.PtySys } fails { Problem } {
+    if launch_active(args)? is .Some(result) { return result }
+    let opt = options(args)?
+    if opt.verb == "version" { line("bloodhand $VERSION"); return 0 }
+    if opt.verb == "help" { line(app_help()); return 0 }
+    if windows() && member(["","check"],opt.verb) {bash_required(opt.verb,find_bash())?}
+    if opt.verb == "stdio-relay" { return read_relay(arg_at(opt.args,0)=="ack") }
+    let app = open_mode(member(["desktop","web","control","doctor","worker","snapshot-worker"],opt.verb))?
+    protect_profile(app.home)
+    app.release = os.clone()
+    app.auto_catalog=true
+    if !opt.cwd.is_empty() {
+        let work = real(opt.cwd)
+        if work.is_empty() || !directory(work) { fail problem("Unknown working directory: ${opt.cwd}") }
+        app.cwd = work
+    }
+    if opt.verb == "setup" {
+        if arg_at(opt.args, 0) != "magpie" { fail problem("Usage: bloodhand setup magpie") }
+        setup_magpie(app)?
+        return 0
+    }
+    if opt.verb=="catalog-worker" { catalog_worker(app)?;return 0 }
+    if opt.verb=="models-worker" { model_list_worker(app,arg_at(opt.args,0))?;return 0 }
+    if member(["","control","web","acp","models","check","worker"],opt.verb) {let _=refresh_directory(mut app)}
+    if opt.verb=="control" || opt.verb=="web" { sync_catalog_later(app) }
+    if opt.verb == "control" { return command_stream(app)? }
+    if opt.verb=="document-worker" { return document_worker(app)? }
+    if opt.verb=="cache-refresh" { line(refresh_worker(app)?.json()); return 0 }
+    if opt.verb == "install" { install_cli(app,opt.args)?; return 0 }
+    if opt.verb == "upstream" { upstream_cli(app,opt.args)?; return 0 }
+    if member(["update","rollback"],opt.verb) { update_cli(app,opt.args,opt.verb == "rollback" || member(opt.args,"--rollback"))?; return 0 }
+    if opt.verb=="check" { return diagnostic_run(app,opt)? }
+    if opt.verb == "desktop" { return open_desktop(app, opt.args)? }
+    if opt.verb == "acp" { acp_run(app, opt.overrides)?; return 0 }
+    if opt.verb == "connections" { connection_cli(app,opt.args)?; return 0 }
+    if opt.verb == "login" || opt.verb == "logout" { return authentication_cli(app,opt.verb,opt.args)? }
+    if opt.verb == "mcp" { return mcp_cli(app, opt.args)? }
+    if opt.verb == "mcp-channel" { mcp_serve(app)?; return 0 }
+    if opt.verb == "terminal-child" { integrated_terminal(app)?; return 0 }
+    if opt.verb == "web" { serve(app, opt.args)?; return 0 }
+    if opt.verb=="signin-worker" {signin_worker(app)?;return 0}
+    if opt.verb == "worker" { return worker(app, arg_at(opt.args, 0), arg_at(opt.args, 1))? }
+    if opt.verb=="shell-worker" { return shell_worker(app,arg_at(opt.args,0),arg_at(opt.args,1))? }
+    if opt.verb=="suggestion-worker" { return prediction_worker(app,arg_at(opt.args,0),arg_at(opt.args,1))? }
+    if opt.verb=="title-worker" {return title_worker(app,arg_at(opt.args,0))?}
+    if opt.verb == "snapshot-worker" { snapshot_worker(app, arg_at(opt.args, 0), arg_at(opt.args, 1))?; return 0 }
+    if opt.verb=="snapshot-maintenance" {sweep_snapshots(app);return 0}
+    if opt.verb=="snapshot-warm" {warm_snapshot(app,arg_at(opt.args,0))?;return 0}
+    if opt.verb == "trace" { inspect_trace(app, opt.args)?; return 0 }
+    if opt.verb == "sessions" { list_history(app, opt.args)?; return 0 }
+    if opt.verb == "import" { line(migrate_profile(app,opt.args)?.pretty()); return 0 }
+    if opt.verb == "stats" {
+        cli_stats(app,opt)?
+        return 0
+    }
+    if opt.verb == "gc" { garbage(app, opt.args)?; return 0 }
+    if opt.verb == "status" { line(public_status(app)?.pretty()); return 0 }
+    if opt.verb == "models" {
+        if member(opt.args,"--sync") {
+            let count=sync_catalog(app,flag_value(opt.args,"--catalog-url"))?
+            if opt.json || member(opt.args,"--json") { line(obj([("synced",jn(count))]).json()) }
+            else if count==0 { line("Catalog sync is disabled or returned no entries.") }
+            else { line("Synced $count model entries into ${join(app.home,"models.json")}.") }
+            return 0
+        }
+        let overrides=opt.overrides.clone()
+        let provider=flag_value(opt.args,"--provider")
+        if !provider.is_empty() { overrides.put("provider",js(provider)) }
+        let cfg=new_config(app,app.cwd,false,overrides)?
+        let models=picker_models(app,cfg,member(opt.args,"--refresh"),false) catch {e=>{
+            fail Problem {status:1,code:e.code.clone(),message:e.message.clone()}
+        }}
+        if opt.json || member(opt.args, "--json") { line(models.json()) }
+        else { for name in models.get("models").list() {
+            let label=models.get("display_names").s(name.text())
+            line(safe_terminal_text(if label.is_empty() || label==name.text() {name.text()} else {"${name.text()}  ($label)"}))
+        } }
+        return 0
+    }
+    if opt.verb == "skills" {
+        line(skill_listing(app,app.cwd,trust(app,app.cwd)=="trusted"))
+        return 0
+    }
+    if opt.verb == "doctor" {
+        let data=runtime_doctor(app)
+        line(data.pretty())
+        return if data.flag("ok",false) {0} else {1}
+    }
+    if !opt.verb.is_empty() { fail problem("Unknown command: ${opt.verb}") }
+    check_run_options(app,opt)?
+    if !opt.headless { return interactive_main(app, opt)? }
+    print_task(app,opt)?
+}

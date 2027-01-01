@@ -1,0 +1,284 @@
+namespace bloodhand
+
+priv fn attachment_console(app:App) -> Console needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,false,J {})?
+    Console {dir,app:app.clone(),config:read_object(join(dir,"config.json"))?,overrides:J {}}
+}
+
+priv fn sample_attachment(path:str) needs {std.sys.Fs} fails {Problem} {
+    let png=std.enc.base64_decode_vec(TINY_PNG,.Standard) catch {_=>fail problem("Attachment fixture.")}
+    std.sys.Fs.write_atomic(path,png) catch {_=>fail problem("Cannot write the image fixture.")}
+}
+
+test "terminal images quoted escaped and mixed separators identify one real file and report invalid files only" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-images")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=attachment_console(app)?
+        mkdir(join(app.cwd,"pics"))?
+        let first_path=join(app.cwd,"Screen Shot.png")
+        let second=join(app.cwd,"pics/a.jpg")
+        sample_attachment(first_path)?
+        sample_attachment(second)?
+        write(join(app.cwd,"fake.png"),"<html>not an image</html>")?
+        let text="compare ${app.cwd}/Screen\\ Shot.png with 'pics/a.jpg', and \"$first_path\" again; also fake.png and missing.png."
+        let selected=console_images(c,text)?
+        assert selected.urls.len()==2 && selected.problems.len()==1
+        assert selected.labels[0].contains("Screen Shot.png") && selected.labels[1].contains("a.jpg")
+        assert selected.problems[0].contains("fake.png was not attached (not a valid image)")
+        assert transform_url(c.dir,c.config,selected.urls[0],true)?=="data:image/png;base64,$TINY_PNG"
+        assert attachment_size(40)=="40 bytes" && attachment_size(1024)=="1 KB" && attachment_size(1048576)=="1.0 MB"
+    }
+}
+
+test "terminal images macOS screenshot aliases preserve the narrow no break space and exact names take priority" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-screen")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=attachment_console(app)?
+        let first="Screenshot 2026-11-03 at 11.27.37\u{202f}AM.png"
+        let second="Screenshot 2026-11-03 at 11.27.50\u{202f}AM.png"
+        sample_attachment(join(app.cwd,first))?
+        sample_attachment(join(app.cwd,second))?
+        let a="Screenshot\\ 2026-11-03\\ at\\ 11.27.37\u{202f}AM.png"
+        let b="Screenshot\\ 2026-11-03\\ at\\ 11.27.50\\ AM.png"
+        let selected=console_images(c,"$a $b \n对齐一下")?
+        assert selected.labels.len()==2 && selected.labels[0].contains(first) && selected.labels[1].contains(second)
+        assert selected.problems.is_empty() && pasted_image_path(a,app.cwd)==real(join(app.cwd,first))
+        let plain=second.replace("\u{202f}"," ")
+        sample_attachment(join(app.cwd,plain))?
+        assert pasted_image_path(b,app.cwd)==real(join(app.cwd,plain))
+        assert screenshot_alias("不存在.png").is_empty()
+    }
+}
+
+test "terminal images ordinary quoted relative and home paths work for whole pastes and inside text" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-home")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.cwd,"Screen Shot.png")
+        sample_attachment(path)?
+        let patch=std.sys.EnvPatch.new().set("HOME",app.cwd)?.set("USERPROFILE",app.cwd)?
+        provide {std.sys.Env.Overlay(move patch)} {
+            for raw in ["Screen\\ Shot.png","'Screen Shot.png'","\"Screen Shot.png\"","./Screen\\ Shot.png","~/Screen\\ Shot.png"] {
+                assert pasted_image_path(raw,app.cwd)==real(path)
+                let candidates=image_candidates("look at $raw?")
+                assert candidates.len()==1 && image_file(candidates[0],app.cwd)==real(path)
+            }
+        }
+    }
+}
+
+test "terminal images native Windows resolves Explorer absolute relative drive and Git Bash forms" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-native")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        mkdir(join(app.cwd,"Pictures"))?
+        let file=join(app.cwd,"Pictures/shot.png")
+        sample_attachment(file)?
+        for quote in ["","\"","'"] {
+            let raw="$quote$file$quote"
+            let names=image_candidates("what is in $raw?")
+            assert names.len()==1 && image_file(names[0],app.cwd)==real(file)
+            assert pasted_image_path(raw,app.cwd)==real(file)
+        }
+        if windows() {
+            assert pasted_image_path("Pictures\\shot.png",app.cwd)==real(file)
+            let mixed="/${file[0..1]}${file[2..].clone().replace("\\","/")}"
+            assert pasted_image_path(mixed,app.cwd)==real(file)
+        }
+    }
+}
+
+test "terminal images attached files reach Responses unchanged and a paste survives removal of its original" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-model")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=attachment_console(app)?
+        let file=join(app.cwd,"shot.png")
+        sample_attachment(file)?
+        let text="what is in shot.png?"
+        let selected=console_images(c,text)?
+        assert selected.urls.len()==1 && selected.labels[0].contains("shot.png · ")
+        paste_input(mut c,"\"$file\"")
+        assert c.draft=="[Image #1] " && expand_pastes(c,c.draft,false)==c.draft
+        erase_file(file)
+        let paste=console_images(c,"[Image #1] compare [Image #1]")?
+        assert paste.urls==selected.urls && paste.problems.is_empty()
+        let s=open_session(c.dir,true,Output {})?
+        submit(app,mut s,text,selected.urls)?
+        let wire=parse(request_with_images(c.dir,s.cfg,"",s.items,arr([]),"",false))
+        let parts=wire.get("input").at(0).get("content")
+        assert parts.at(0).s("text").ends_with(text) && parts.at(1).s("type")=="input_image"
+        assert parts.at(1).s("image_url")=="data:image/png;base64,$TINY_PNG" && !wire.json().contains(BLOB)
+        c.config.put("image_max_bytes",jn(1))
+        let shrunk=console_images(c,c.draft)?
+        assert shrunk.urls.is_empty() && shrunk.problems[0].contains("was not attached (too large)")
+    }
+}
+
+test "terminal images scanner keeps dotted extensions quotes apostrophes and escaped delimiters in input order" {
+    let raw="it's 'a.png', see 'Screen Shot.png.jpg', \"a.png (copy).png\", \"draft ~no_such_user_54321.png final.png\", ~no_such_user_54321.png, foo\\.png, one.png,\\\"two.jpg\", and chart.png.jpg. \"bar.png\n\""
+    let found=image_candidates(raw)
+    let names:Vec<str>=[]
+    for name in found {names.push(name.raw.clone())}
+    assert names==["a.png","Screen Shot.png.jpg","a.png (copy).png","draft ~no_such_user_54321.png final.png","~no_such_user_54321.png","one.png","two.jpg","chart.png.jpg","bar.png"]
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-dots")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=attachment_console(app)?
+        let files=["a.png","Screen Shot.png.jpg","a.png (copy).png","one.png","two.jpg","chart.png.jpg","bar.png"]
+        for name in files {sample_attachment(join(app.cwd,name))?}
+        sample_attachment(join(app.cwd,"foo.png"))?
+        let selected=console_images(c,raw)?
+        assert selected.problems.is_empty() && selected.urls.len()==files.len()
+        for i in 0..files.len() {assert selected.labels[i].contains("${files[i]} · ")}
+        let escaped=console_images(c,"foo\\\\ bar.png")?
+        assert escaped.urls.is_empty() && escaped.problems.is_empty()
+    }
+    assert image_candidates("牛.png?")[0].raw=="牛.png"
+    assert image_candidates("look a.JpEg and b.GIF or c.WeBp.").len()==3
+}
+
+test "terminal images scanner large unbroken input and backslash parity never absorb the following filename" {
+    provide {std.sys.Host} {
+        let start=ticks()
+        let x="x".repeat(25000)
+        assert image_candidates(x).is_empty()
+        for input in [x.clone(), "$x${".png".repeat(200)}","$x${".png'".repeat(200)}","\\'".repeat(25000),"\\\\\\.pngx".repeat(3000),"\\".repeat(25000),"\\ ".repeat(10000)] {
+            let text="$input\nshot.png"
+            let names=image_candidates(text)
+            assert !names.is_empty() && names[names.len()-1].raw=="shot.png"
+        }
+        let result=image_candidates("\\\\\\.png,".repeat(2500))
+        assert result.len()==2500
+        for item in result {assert item.raw=="\\\\.png" && item.shell}
+        assert ticks()-start<2000
+    }
+}
+
+test "terminal images distinguish rooted Windows drive and UNC names from ordinary and relative paths" {
+    for raw in ["C:\\Pictures\\shot.png","D:/Pictures/屏幕 截图.png","\\\\wsl$$\\Ubuntu\\home\\me\\shot.png",
+        "\\\\wsl.localhost\\Ubuntu\\home\\me\\shot.png","\\\\server\\share\\shot.png","//server/share/shot.png","C:\\Pictures\\$$draft\\(old)\\shot.png"] {
+        assert windows_image_root(raw)
+        for quote in ["","\"","'"] {
+            if quote.is_empty() && raw.contains(" ") {continue}
+            let names=image_candidates("look at $quote$raw$quote?")
+            assert names.len()==1 && names[0].raw==raw && names[0].shell==quote.is_empty()
+        }
+    }
+    for raw in ["missing.png","/missing/shot.png","~/missing.png","C:shot.png","relative\\shot.png","\\\\.png"] {
+        assert !windows_image_root(raw)
+    }
+}
+
+test "terminal images only accept successful absolute translator output naming a regular file" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-convert")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.cwd,"screen shot.png")
+        sample_attachment(path)?
+        for raw in ["","screen shot.png",app.cwd.clone(),"$path\n$path",join(app.cwd,"missing.png")] {
+            assert translated_image(raw,true,app.cwd).is_empty()
+        }
+        assert translated_image(path,false,app.cwd).is_empty()
+        assert translated_image("$path\r\n",true,app.cwd)==real(path)
+    }
+}
+
+test "terminal images literal POSIX filenames win over shell unescaping when available" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        assert shell_image_name("Screen\\ Shot.png")=="Screen Shot.png"
+        assert shell_image_name("中\\ 文.png")=="中 文.png"
+        if !windows() {
+            let tmp=std.r#test.TempDir.with_prefix("bh-input-literal")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            for raw in ["literal\\name.png","Screen\\ Shot.png","C:\\Pictures\\shot.png"] {
+                let literal=join(app.cwd,raw)
+                sample_attachment(literal)?
+                sample_attachment(join(app.cwd,shell_image_name(raw)))?
+                for quote in ["","'","\""] {
+                    assert pasted_image_path("$quote$raw$quote",app.cwd)==real(literal)
+                }
+            }
+        }
+    }
+}
+
+test "terminal images eight attachment cap counts canonical files and preserves all earlier valid choices" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-cap")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=attachment_console(app)?
+        let text="a0.png ./a0.png "
+        for i in 0..9 {
+            sample_attachment(join(app.cwd,"a$i.png"))?
+            text.push("a$i.png ")
+        }
+        let picked=console_images(c,text)?
+        assert picked.urls.len()==8 && picked.labels.len()==8 && picked.problems==["Only 8 images can be attached per message."]
+        assert picked.labels[7].contains("a7.png")
+    }
+}
+
+test "terminal images native WSL conversion preserves UNC names spaces validation and Responses bytes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-input-wsl")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=attachment_console(app)?
+        if !(std.os.target() is .Linux) {
+            assert pasted_image_path(join(tmp.path(),"missing.png"),app.cwd).is_empty()
+            return
+        }
+        let converter=std.sys.which("wslpath",.BinaryOnly) ?? ""
+        if converter.is_empty() {return}
+        let root=first(env("BLOODHAND_WSL_FIXTURE"),tmp.path())
+        if !absolute(root) || !directory(root) {fail problem("Missing WSL fixture root.")}
+        let workspace=std.r#test.TempDir.with_prefix("bh-unc")?
+        defer workspace.close_quiet()
+        let run=join(root,"bh-${random_id(8)?}")
+        mkdir(run)?
+        defer {remove_tree(root,run) ?? ()}
+        for folder in [run.clone(),workspace.path().clone()] {
+            for name in ["shot.png","屏幕 截图.png"] {
+                let path=join(folder,name)
+                sample_attachment(path)?
+                let result=capture(converter,["-w",path.clone()],app.cwd,2)?
+                let spelling=result.stdout.trim()
+                assert result.status is .Code(0) && windows_image_root(spelling)
+                for quote in ["","'","\""] {
+                    let quoted="$quote$spelling$quote"
+                    assert pasted_image_path(quoted,app.cwd)==real(path)
+                    if quote.is_empty() && name.contains(" ") {continue}
+                    let text="what is in $quoted? '$path'"
+                    let picked=console_images(c,text)?
+                    assert picked.urls.len()==1 && picked.problems.is_empty()
+                    let request=request_with_images(c.dir,c.config,"",[user_message(RESPONSES,text,picked.urls)],arr([]),"sid",false)
+                    let parts=parse(request).get("input").at(0).get("content")
+                    assert parts.at(0).s("text")==text && parts.at(1).s("type")=="input_image"
+                    assert parts.at(1).s("image_url")=="data:image/png;base64,$TINY_PNG"
+                }
+                let text="\"$spelling\""
+                c.config.put("image_max_bytes",jn(1))
+                let large=console_images(c,text)?
+                assert large.urls.is_empty() && large.problems.len()==1 && large.problems[0].contains("too large")
+                c.config.put("image_max_bytes",jn(4000000))
+                write(path,"not an image")?
+                let bad=console_images(c,text)?
+                assert bad.urls.is_empty() && bad.problems.len()==1 && bad.problems[0].contains("not a valid image")
+                erase_file(path)
+                assert pasted_image_path(text,app.cwd).is_empty()
+            }
+        }
+    }
+}

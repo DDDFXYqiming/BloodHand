@@ -1,0 +1,33 @@
+namespace bloodhand
+
+test "PDF grants verify extension content and bounded size before issuing a ticket" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pdf-data")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let id=leaf(new_session(app,app.cwd,true,true,J {})?)
+        let req=obj([("op",js("pdf")),("id",js(id))])
+        for pair in [("page.html","%PDF-1.0"),("page.pdf","<html>")] {
+            write(join(app.cwd,pair.0),pair.1)?
+            req.put("path",js(pair.0))
+            let .Err(e)=try resource_bytes(app,req) else {assert false;return}
+            assert request_status(e.code)=="415 Unsupported Media Type"
+        }
+        let path=join(app.cwd,"page.pdf")
+        write(path,"%PDF-1.4\n")?
+        assert resource_bytes(app,req)?.len()==9
+        assert request_status("preview_size")=="413 Payload Too Large"
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let grant=web_resource(mut web,app,req)?
+        let route=without(grant.s("url"),"/")
+        let get=local_headers("GET",web.host,route,obj([("Sec-Fetch-Site",js("same-origin"))]),0)?
+        let pdf=web_packet(listener,mut web,mut app,get,"")?
+        assert pdf.status==200 && pdf.body=="%PDF-1.4\n" && pdf.headers.s("content-type")=="application/pdf"
+        assert pdf.headers.s("x-frame-options")=="SAMEORIGIN" && pdf.headers.s("cross-origin-resource-policy")=="same-origin"
+        assert pdf.headers.s("content-security-policy").contains("frame-ancestors 'self'") && pdf.headers.s("x-content-type-options")=="nosniff"
+        let other=local_headers("GET",web.host,route,obj([("Sec-Fetch-Site",js("cross-site"))]),0)?
+        assert web_packet(listener,mut web,mut app,other,"")?.status==403
+    }
+}

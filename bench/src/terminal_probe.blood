@@ -1,0 +1,108 @@
+namespace trials
+
+priv fn probe_line(mut child: std.sys.IoChild, raw: str) -> std.json.Value needs { Host } fails { Fault } {
+    child.write_all("$raw\n") catch { _ => fail bad("Controller is unavailable.") }
+    let bytes = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < 25000000000 {
+        let got = child.read_stdout_within(mut bytes,200000000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => continue
+            _ => fail bad("Controller stream failed.")
+        }
+        if got == 0 { fail bad("Controller stream ended.") }
+        if bytes.view_of()[bytes.len()-1] == '\n' {
+            let reply = parse(bytes.into_str_lossy().trim())
+            if !reply.is_object() { fail bad("Malformed controller reply") }
+            return reply
+        }
+    }
+    fail bad("Controller timed out.")
+}
+
+@derive(Copy)
+priv struct TerminalTarget {
+    priv session:view str
+    priv terminal:view str
+}
+
+priv fn tty_call(mut child:std.sys.IoChild,target:TerminalTarget,action:str,extra:str) -> std.json.Value needs { Host } fails { Fault } {
+    let sid=target.session
+    let term=target.terminal
+    let req = "{\"op\":\"terminal\",\"action\":\"$action\",\"id\":\"$sid\",\"terminal_id\":\"$term\"$extra}"
+    let reply = probe_line(mut child,req)?
+    if reply.get_view("error").is_some() { fail bad("Terminal $action failed: ${field(reply,"error")}") }
+    reply
+}
+
+priv fn tty_watch(mut child: std.sys.IoChild, sid: str, term: str, text: str) -> std.json.Value needs { Host } fails { Fault } {
+    let start = std.sys.Clock.now()
+    let last = ""
+    while std.sys.Clock.now()-start < 10000000000 {
+        let frame = tty_call(mut child,TerminalTarget {session:sid,terminal:term},"read","")?
+        last = field(frame,"output")
+        if last.contains(text) { return frame }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail bad("Expected $text in terminal. Last snapshot $last")
+}
+
+priv fn tty_type(mut child: std.sys.IoChild, sid: str, term: str, text: str) needs { Host } fails { Fault } {
+    let _ = tty_call(mut child,TerminalTarget {session:sid,terminal:term},"input",",\"text\":${std.json.encode(text)}")?
+}
+
+priv fn terminal_probe(root: str) needs { Host } fails { Fault } {
+    let box = launch_trial(root)?
+    let cmd = process(false,box.home,box.work,["control"])?
+    let vars = cmd.env ?? []
+    vars.push("SHELL=${env("BLOODHAND_BASH")}")
+    vars.push("HISTFILE=/dev/null")
+    cmd.env = .Some(vars)
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = std.os.target() is .Windows
+    let child = std.sys.spawn_io(cmd,options) catch { e => fail bad(e.kind.message()) }
+    defer { child.close_stdin(); let _ = child.close_exit() ?? .Unknown }
+    let first = tty_call(mut child,TerminalTarget {session:"",terminal:""},"start",r#","name":"first""#)?
+    let a = field(first,"id")
+    let sid = field(first,"owner")
+    if sid.is_empty() || a.is_empty() { fail bad("Controller did not create a terminal and session.") }
+    let second = tty_call(mut child,TerminalTarget {session:sid,terminal:""},"start",r#","name":"second""#)?
+    let b = field(second,"id")
+    if b == a || b.is_empty() { fail bad("Terminal ID collision.") }
+    let denied = probe_line(mut child,"{\"op\":\"terminal\",\"id\":\"unknown\",\"action\":\"input\",\"terminal_id\":\"$a\",\"text\":\"blocked\"}")?
+    if field(denied,"error").is_empty() { fail bad("Cross-session write was accepted.") }
+    tty_type(mut child,sid,a,"printf '%s%s\\n' 'term-A-' 'ok' > a.txt; cat a.txt\r")?
+    tty_type(mut child,sid,b,"printf '%s%s\\n' 'term-B-' 'ok' > b.txt; cat b.txt\r")?
+    let x = tty_watch(mut child,sid,a,"term-A-ok")?
+    let y = tty_watch(mut child,sid,b,"term-B-ok")?
+    if field(x,"output").contains("term-B-ok") || field(y,"output").contains("term-A-ok") { fail bad("Interleaved terminals.") }
+    if read(join(box.work,"a.txt")).trim() != "term-A-ok" || read(join(box.work,"b.txt")).trim() != "term-B-ok" {
+        fail bad("Wrong working directory.")
+    }
+    let _ = tty_call(mut child,TerminalTarget {session:sid,terminal:a},"resize",r#","rows":20,"cols":82"#)?
+    let snapshot = tty_call(mut child,TerminalTarget {session:sid,terminal:a},"read","")?
+    if num(snapshot,"cols") != 82 || num(snapshot,"rows") != 20 { fail bad("Resize was ignored.") }
+    tty_type(mut child,sid,a,"PS1='returned-''ready '; printf '%s%s\\n' 'foreground-' 'started'; sleep 20; echo did-not-stop > sleep.txt\r")?
+    let _=tty_watch(mut child,sid,a,"foreground-started")?
+    std.sys.Clock.sleep(std.time.millis(500))
+    let _=tty_call(mut child,TerminalTarget {session:sid,terminal:a},"interrupt","")?
+    let _=tty_watch(mut child,sid,a,"returned-ready")?
+    tty_type(mut child,sid,a,"printf '%s%s\\n' 'interrupt-' 'ok'\r")?
+    let _ = tty_watch(mut child,sid,a,"interrupt-ok")?
+    let _ = tty_call(mut child,TerminalTarget {session:sid,terminal:a},"close","")?
+    tty_type(mut child,sid,b,"printf '%s%s\\n' 'second-' 'alive'\r")?
+    let _ = tty_watch(mut child,sid,b,"second-alive")?
+    tty_type(mut child,sid,b,"exit 7\r")?
+    let status: u64 = 0
+    for _ in 0..50u64 {
+        let view_data = tty_call(mut child,TerminalTarget {session:sid,terminal:b},"read","")?
+        status = num(view_data,"exit")
+        if status == 7 { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if status != 7 { fail bad("Shell exit not delivered.") }
+    let _ = tty_call(mut child,TerminalTarget {session:sid,terminal:b},"close","")?
+    let session = join(box.home,"sessions/$sid")
+    if read(join(session,"transcript.json")).contains("term-") || (std.sys.Fs.exists(join(box.work,"sleep.txt")) ?? false) ||
+        num(parse(read(join(session,".state/meta.json"))),"model_calls") != 0 { fail bad("Terminal interaction leaked to agent or interruption failed.") }
+    print_line("Two isolated PTYs, CWD, cross-session denial, output, resize, interrupt, close, exit 7. Zero model calls.")
+}

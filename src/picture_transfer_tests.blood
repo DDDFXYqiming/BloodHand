@@ -1,0 +1,89 @@
+namespace bloodhand
+
+test "picture actions preserve embedded data and reject invalid types, filenames and URLs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-picture-inline")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let body=obj([("op",js("picture-save")),("url",js("data:image/png;base64,$TINY_PNG")),("name",js("中文 图.png"))])
+        let head=local_headers("POST",web.host,"api",web_post_headers(web,web.token),body.json().len())?
+        let response=web_packet(listener,mut web,mut app,head,body.json())?
+        let data=parse(response.body)
+        assert response.status==200 && data.s("filename")=="中文 图.png" && data.s("url").starts_with("/resource/")
+        assert web.pictures[0].bytes.view_of().eq(std.enc.base64_decode_vec(TINY_PNG,.Standard)?)
+        let get=local_headers("GET",web.host,without(data.s("url"),"/"),obj([]),0)?
+        assert web_packet(listener,mut web,mut app,get,"")?.headers.s("content-disposition").contains("%20")
+        web.pictures[0].expires=0
+        assert web_packet(listener,mut web,mut app,get,"")?.status==403
+        body.put("op",js("picture-copy"))
+        assert picture_transfer(mut web,app,body)?.s("image")==TINY_PNG
+        body.put("url",js("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="))
+        let png=std.enc.base64_decode_vec(picture_transfer(mut web,app,body)?.s("image"),.Standard)?
+        assert image_mime(png)=="image/png" && image.decode(png,image.Caps {})?.w==1
+        for raw in ["data:image/jpeg;base64,$TINY_PNG","data:image/png;base64,eA==","data:image/png;base64,***","https://example.com/a.png","/resource/invalid"] {
+            body.put("url",js(raw))
+            assert (try picture_transfer(mut web,app,body)).is_err()
+        }
+        assert picture_filename("../bad.png","image/png")=="image.png" && picture_filename("bad.cmd","image/jpeg")=="image.jpg"
+    }
+}
+
+test "picture actions bind the current session and original image bytes and refuse changed expired or nonimage grants" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-picture-transfer")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let other=new_session(app,app.cwd,true,true,J {})?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let path=join(app.cwd,"art.png")
+        std.sys.Fs.write_atomic(path,std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?)?
+        let item=obj([("op",js("image")),("id",js(leaf(dir))),("path",js("art.png"))])
+        let url=web_resource(mut web,app,item)?.s("url")
+        let body=obj([("op",js("picture-save")),("id",js(leaf(dir))),("url",js(url)),("native",jb(true)),("name",js("art.png"))])
+        for action in ["picture-save","picture-copy"] {
+            body.put("op",js(action))
+            assert picture_transfer(mut web,app,body)?.s("image")==PHOTO_PNG
+            body.put("id",js(leaf(other)))
+            assert (try picture_transfer(mut web,app,body)).is_err()
+            body.put("id",js(leaf(dir)))
+            item.put("op",js("download"))
+            body.put("url",js(web_resource(mut web,app,item)?.s("url")))
+            assert (try picture_transfer(mut web,app,body)).is_err()
+            body.put("url",js(url))
+        }
+        std.sys.Fs.write_atomic(path,std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        assert (try picture_transfer(mut web,app,body)).is_err()
+        std.sys.Fs.write_atomic(path,std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?)?
+        let key=without(url,"/resource/")
+        let expired=web.media.get(key)?
+        expired.put("expires",jn(ticks()))
+        let _=web.media.put(key,expired)
+        assert (try picture_transfer(mut web,app,body)).is_err()
+    }
+}
+
+test "draft export offers only draft fields under a short lived fixed filename" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-draft-export")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let body=parse(r#"{"op":"draft-export","id":"unrelated","text":"中文草稿","files":[{"name":"note.txt","text":"hello"}],"images":[],"path":"ignore.json"}"#)
+        let head=local_headers("POST",web.host,"api",web_post_headers(web,web.token),body.json().len())?
+        let data=parse(web_packet(listener,mut web,mut app,head,body.json())?.body)
+        assert data.s("filename")=="bloodhand-draft.json" && data.s("url").starts_with("/resource/")
+        let get=local_headers("GET",web.host,without(data.s("url"),"/"),obj([]),0)?
+        let file=parse(web_packet(listener,mut web,mut app,get,"")?.body)
+        assert file.s("text")=="中文草稿" && file.get("files").list()[0].s("text")=="hello" && !file.has("path") && !file.has("id")
+        web.pictures[0].expires=0
+        assert web_packet(listener,mut web,mut app,get,"")?.status==403
+    }
+}

@@ -1,0 +1,50 @@
+namespace bloodhand
+
+priv fn stats_connection(id:str) -> str {
+    if id.is_empty() || !simple_name(id) || id.contains(":") || id.contains("?") {return "current"}
+    id.clone()
+}
+
+priv fn stats_auth(mode:str) -> str {
+    if member(["chatgpt","copilot","api_key"],mode) {mode.clone()} else {""}
+}
+
+priv fn usage_delta(mut total:J,event:J) {
+    for key in ["input_tokens","cached_tokens","cache_write_tokens","output_tokens","reasoning_tokens"] {
+        total.bump(key,event.n(key))
+    }
+    total.bump("model_calls",1)
+    let cost=total.num("cost_usd")+event.num("cost_usd")
+    total.put("cost_usd",jf(cost))
+    if event.get("cost_usd").raw.as_f64().is_none() {total.bump("unpriced",1)}
+}
+
+priv fn stats_add(mut report:J,event:J,model:str) {
+    let total=report.get("totals")
+    let groups=report.get("models")
+    let group=groups.get(model)
+    usage_delta(mut total,event)
+    usage_delta(mut group,event)
+    groups.put(model,move group)
+    report.put("totals",move total)
+    report.put("models",move groups)
+}
+
+priv fn stats_rows(mut report:J,mut services:J,log:str,config:J,since:f64) {
+    for row in std.text.lines_views(log) {
+        let event=parse(row)
+        if event.s("kind")!="model_call" || event.num("ts")<since {continue}
+        let model=first(event.s("request_model"),event.s("model"))
+        let connection=stats_connection(first(event.s("connection_id"),config.s("connection_id")))
+        let auth=stats_auth(first(event.s("auth"),config.s("auth")))
+        let plan=auth=="chatgpt" || auth=="copilot"
+        let scope=if plan {"$connection/plan"} else {connection.clone()}
+        let service=services.get(scope)
+        stats_add(mut report,event,model)
+        stats_add(mut service,event,model)
+        service.put("id",js(connection))
+        service.put("plan",jb(plan))
+        services.put(scope,move service)
+    }
+}
+

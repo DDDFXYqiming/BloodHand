@@ -1,0 +1,137 @@
+namespace bloodhand
+
+priv fn git_path_action(repo: Repo, body: J) -> str needs { Local } fails { Problem } {
+    let paths = body.get("paths")
+    if !paths.raw.is_array() || paths.size() == 0 { fail problem("Select at least one file.") }
+    let args: Vec<str> = match body.s("action") {
+        "stage" => ["add","--"]
+        "unstage" => if repo_try(repo,["rev-parse","--verify","HEAD"]).is_empty() { ["rm","--cached","--"] } else { ["restore","--staged","--"] }
+        _ => ["restore","--worktree","--"]
+    }
+    let rows=if body.s("action")=="unstage" {repo_rows(repo)?} else {[]}
+    let selected=Set.new<str>()
+    for path in paths.list() {
+        let name=git_entry(repo,path.text())?
+        if selected.insert(name.clone()) {args.push(name.clone())}
+        for row in rows {
+            if row.s("index")!="R" || row.s("path")!=name || row.s("from").is_empty() {continue}
+            let previous=git_entry(repo,row.s("from"))?
+            if selected.insert(previous.clone()) {args.push(previous)}
+        }
+    }
+    repo_write(repo,args)?
+}
+
+priv fn repo_commit(repo: Repo, text: str, all: bool) -> str needs { Local } fails { Problem } {
+    if text.trim().is_empty() || text.contains("\0") { fail problem("Write a commit message.") }
+    if all { let _ = repo_write(repo,["add","--all"])? }
+    repo_write(repo,["commit","-m",prefix_chars(text,10000)])?
+}
+
+priv fn git_action(app: App, repo: Repo, cwd: str, body: J) -> J needs { Local } fails { Problem } {
+    let op = body.s("action")
+    if member(["discard","commit-push","create-pr","push-auto","merge-back","remote-add","remote-remove","branch-delete",
+        "fetch","pull","push","worktree-remove"],op) && !body.flag("confirm",false) {
+        fail invalid("needs_confirmation","Confirm this Git operation.")
+    }
+    let lock = repo_lock(app,repo)?
+    defer close_file(move lock)
+    idle_folder(app,cwd,false)?
+    if folded(repo.root) != folded(cwd) { idle_folder(app,repo.root,false)? }
+    let branch = body.s("branch")
+    if member(["branch-delete","switch","branch","merge"],op) { require_branch(repo,branch)? }
+    let output = match op {
+        "stage" | "unstage" | "discard" => git_path_action(repo,body)?
+        "commit" | "commit-all" => repo_commit(repo,body.s("message"),op=="commit-all")?
+        "commit-push" => {
+            let result = repo_commit(repo,body.s("message"),true)?
+            result.push(repo_push(repo,body)?)
+            result
+        }
+        "push-auto" | "push" => repo_push(repo,body)?
+        "fetch" => repo_write(repo,["fetch"])?
+        "pull" => repo_write(repo,["pull","--ff-only"])?
+        "remote-add" | "remote-remove" => change_remote(repo,body)?
+        "branch-delete" => repo_write(repo,["branch","--delete","--",branch])?
+        "switch" => repo_write(repo,["switch",branch])?
+        "branch" => repo_write(repo,["switch","-c",branch])?
+        "merge" => repo_write(repo,["merge","--no-edit",branch])?
+        "stash" => repo_write(repo,["stash","push","-u"])?
+        "stash-pop" => repo_write(repo,["stash","pop"])?
+        "worktree-add" => return add_worktree(app,repo,branch,body.s("base"),false)?
+        "worktree-remove" => remove_worktree(app,repo,body.s("path"))?
+        "merge-back" => return merge_back(app,repo)?
+        "create-pr" => {
+            let commit = if body.s("message").trim().is_empty() { "" } else { repo_commit(repo,body.s("message"),true)? }
+            let data = create_pr(app,repo,body)?
+            data.put("commit",js(commit))
+            return data
+        }
+        _ => fail problem("Unknown Git operation.")
+    }
+    obj([("output",js(output))])
+}
+
+priv fn git_new_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let st = std.sys.Fs.lstat(path) catch { _ => fail problem("That path no longer exists.") }
+    if !(st.kind is .File) {
+        let target = std.sys.Fs.read_link(path) catch { _ => fail problem("Choose a file.") }
+        return "+$target"
+    }
+    if st.len > 1000000 { fail problem("This file is too large to show as a diff.") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,1000000) catch { _ => fail problem("Cannot read that path.") }
+    let .Ok(text)=try bytes.into_str() else { return "Binary file. Open the file preview instead." }
+    let result = ""
+    for line in text.lines() {
+        if !result.is_empty() { result.push("\n") }
+        result.push("+$line")
+    }
+    result
+}
+
+priv fn git_difference(repo: Repo, data: J) -> J needs { Local } fails { Problem } {
+    let safe = protected_read(repo)?
+    let raw = data.s("path")
+    let op = data.s("op")
+    let path = if raw.is_empty() { "." } else { git_entry(repo,raw)? }
+    let patch = ""
+    if op == "git-commit" {
+        let id = data.s("commit")
+        if id.len() < 4 || id.len() > 64 || !std.enc.is_lower_hex(std.text.lower(id)) { fail problem("Invalid commit ID.") }
+        patch = repo_read(safe,["show","--no-ext-diff","--no-textconv","--no-color",id,"--"])?
+    } else if data.flag("untracked",false) || data.s("untracked") == "1" {
+        patch = git_new_file(join(repo.root,path))?
+    } else {
+        let args: Vec<str> = ["diff","--no-ext-diff","--no-textconv","--no-color","--ignore-submodules=dirty"]
+        if op == "diff" && !repo_try(repo,["rev-parse","--verify","HEAD"]).is_empty() { args.push("HEAD") }
+        if data.flag("staged",false) || data.s("staged") == "1" { args.push("--cached") }
+        args.push("--")
+        args.push(path.clone())
+        patch = repo_read(safe,args)?
+    }
+    let cut = std.text.char_count(patch)>400000
+    let text = if cut { prefix_chars(patch,400000) } else { patch.clone() }
+    obj([("path",js(path)),("patch",js(text)),("text",js(text)),("cut",jb(cut)),("truncated",jb(cut)),("repository",jb(true))])
+}
+
+priv fn workspace_git(app: App, cwd: str, body: J) -> J needs { Local } fails { Problem } {
+    let op = body.s("op")
+    let repo = repository(cwd) catch { e => {
+        if e.code == "no_repo" && body.s("action").is_empty() { return obj([("repo",jb(false)),("repository",jb(false)),("text",js(""))]) }
+        fail e
+    } }
+    if op == "git" && !body.s("action").is_empty() { return git_action(app,repo,cwd,body)? }
+    if op == "git" || op == "git-summary" || op == "status" {
+        let result = git_overview(app,repo,op!="git-summary",op=="git-summary" && body.flag("pr",true) && body.s("pr")!="0")?
+        if op == "status" {
+            let text = "## ${result.s("branch")}\n"
+            for row in result.get("files").list() { text.push("${row.s("index")}${row.s("worktree")} ${row.s("path")}\n") }
+            result.put("text",js(text))
+        }
+        return result
+    }
+    if op == "branches" {
+        return obj([("repository",jb(true)),("text",js(repo_read(repo,["branch","--list","--format=%(refname:short)"])?))])
+    }
+    git_difference(repo,body)?
+}

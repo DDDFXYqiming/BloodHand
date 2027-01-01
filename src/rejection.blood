@@ -1,0 +1,86 @@
+namespace bloodhand
+
+priv fn diagnostic_word(c:u8) -> bool {word_char(c) || c=='_' || c>=128}
+
+priv fn contains_token(text:str,token:str) -> bool {
+    let pos=0u64
+    while pos<text.len() {
+        let at=text.find_from(token,pos) ?? text.len()
+        if at==text.len() {break}
+        pos=at+token.len()
+        if (at==0 || !diagnostic_word(text.byte(at-1))) && (pos==text.len() || !diagnostic_word(text.byte(pos))) {return true}
+    }
+    false
+}
+
+priv fn input_location(text:str) -> bool {
+    for prefix in ["input","messages"] {
+        let pos=0u64
+        while pos<text.len() {
+            let at=text.find_from(prefix,pos) ?? text.len()
+            if at==text.len() {break}
+            pos=at+prefix.len()
+            if at!=0 && diagnostic_word(text.byte(at-1)) || pos+1>=text.len() {continue}
+            let bracket=text.byte(pos)=='['
+            if !bracket && text.byte(pos)!='.' {continue}
+            let start=pos+1
+            let end=start
+            while end<text.len() && text.byte(end)>='0' && text.byte(end)<='9' {end+=1}
+            if end==start {continue}
+            if bracket {
+                if end>=text.len() || text.byte(end)!=']' {continue}
+                end+=1
+            }
+            if text[end..].starts_with(".content") {end+=8}
+            if end==text.len() || text.byte(end)==':' || text.byte(end)<=32 {return true}
+        }
+    }
+    false
+}
+
+priv fn rejects_edit(err:Problem) -> bool {
+    if err.code=="http_400" {return true}
+    let text=std.text.lower(err.message)
+    if err.code=="http_422" {
+        if !input_location(text) {return false}
+        for reason in ["missing field","invalid type","unknown variant","unknown field"] {
+            if contains_token(text,reason) {return true}
+        }
+        return false
+    }
+    !err.code.starts_with("http_") && member(["invalid_request_error","validation_error"],first(err.remote,err.code)) &&
+        (text.contains("no tool call found for function call output") || unpaired_rejection(text))
+}
+
+priv fn image_input_error(err:Problem) -> bool {
+    let text=std.text.lower(err.message.trim())
+    let code=first(err.remote,err.code)
+    if code=="invalid_request_error" {
+        let short=untrail(untrail(text,"."),"!")
+        if short=="could not process image" || short=="could not process the image" {return true}
+    }
+    if text.contains("input_image image_url normalization error") || contains_token(text,"invalid image") {return true}
+    for source in [code.clone(),text.clone()] {
+        if contains_token(source,"invalid_image") {return true}
+        let at=source.find("invalid_image_") ?? source.len()
+        if at<source.len() && (at==0 || !diagnostic_word(source.byte(at-1))) {
+            let i=at+14
+            while i<source.len() && source.byte(i)>='a' && source.byte(i)<='z' {i+=1}
+            if i>at+14 && (i==source.len() || !diagnostic_word(source.byte(i))) {return true}
+        }
+    }
+    if contains_token(text,"image data") {
+        let rest=cut(text,"image data").1
+        for reason in ["invalid","valid image","decode"] {if contains_token(rest,reason) {return true}}
+    }
+    false
+}
+
+priv fn rejects_images(err:Problem) -> bool {
+    if err.code.starts_with("http_") {
+        if !member(["http_400","http_422"],err.code) {return false}
+        let detail=std.text.lower(err.message)
+        for hint in ["image","vision","multimodal"] {if contains_token(detail,hint) {return true}}
+    }
+    image_input_error(err)
+}

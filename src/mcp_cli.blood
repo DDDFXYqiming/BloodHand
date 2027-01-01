@@ -1,0 +1,134 @@
+namespace bloodhand
+
+priv fn mcp_options(args: [str]) -> J fails { Problem } {
+    let argv: Vec<str> = []
+    let headers = obj([])
+    let environment = obj([])
+    let url = ""
+    let persistent = false
+    let after = false
+    let i: u64 = 2
+    while i < args.len {
+        let item = args[i]
+        i += 1
+        if after { argv.push(item.clone()); continue }
+        if item == "--" { after = true; continue }
+        if item == "--persistent" { persistent = true; continue }
+        if !member(["--url","--header","--env"], item) {
+            if item.starts_with("-") { fail problem("Unknown MCP option: $item") }
+            argv.push(item.clone())
+            continue
+        }
+        if i >= args.len { fail problem("Missing value for $item") }
+        let data = args[i]
+        i += 1
+        if item == "--url" { url = data.clone(); continue }
+        let (key,value) = cut(data,"=")
+        if key.is_empty() || !data.contains("=") { fail problem("Expected a NAME=VALUE pair.") }
+        if item == "--env" { environment.put(key,js(value)) }
+        else {
+            if !header_name(key) || !safe_header(value) { fail problem("Invalid server header.") }
+            headers.put(key,js(value))
+        }
+    }
+    if url.is_empty() == argv.is_empty() { fail problem("Give either --url URL or, after --, the server command.") }
+    if !url.is_empty() {
+        if !mcp_url(url) { fail problem("Invalid MCP endpoint.") }
+        let spec = obj([("url",js(url))])
+        if headers.size() > 0 { spec.put("headers",headers) }
+        return spec
+    }
+    let spec = obj([("command",js(argv[0])),("args",strings(argv[1..argv.len()]))])
+    if environment.size() > 0 { spec.put("env",environment) }
+    if persistent { spec.put("persistent",jb(true)) }
+    spec
+}
+
+priv fn mcp_description(spec: J) -> str {
+    if spec.flag("_acp",false) || spec.flag("_acp_removed",false) { return "ACP session server" }
+    if !spec.s("url").is_empty() { return spec.s("url") }
+    let values: Vec<str> = [spec.s("command")]
+    for arg in spec.get("args").list() { values.push(arg.text()) }
+    std.text.join(values," ")
+}
+
+priv fn mcp_cli(app: App, args: [str]) -> u8 needs { Local } fails { Problem } {
+    let action = first(arg_at(args,0),"list")
+    let name = arg_at(args,1)
+    let known = if member(["list","tools","call"],action) { session_servers(app,env("BLOODHAND_SESSION"))? } else { configured_servers(app) }
+    if action == "list" {
+        for key in known.keys() {
+            let spec = known.get(key)
+            let suffix = if spec.flag("persistent",false) { " (persistent)" } else { "" }
+            if !spec.s("url").is_empty() && !mcp_credentials(app,key,spec.s("url")).raw.is_null() { suffix.push(" (signed in)") }
+            line("$key  ${mcp_description(spec)}$suffix")
+        }
+        if known.size() == 0 { line("No MCP servers. Add one with `bloodhand mcp add NAME -- COMMAND [ARGS...]` or `bloodhand mcp add NAME --url URL`.") }
+        return 0
+    }
+    if !acp_name(name) { fail problem("A server's name is letters, digits, `_`, `.` and `-`.") }
+    let raw = app.settings.get("mcp_servers")
+    if action == "add" {
+        let spec = mcp_options(args)?
+        raw.put(name,spec.clone())
+        update_settings(app,obj([("mcp_servers",raw)]))?
+        line("Added $name: ${mcp_description(spec)}\nNew sessions are told about it; `bloodhand mcp tools $name` checks that it answers.")
+        return 0
+    }
+    if action == "remove" {
+        if !raw.has(name) { warn("No MCP server is called $name."); return 1 }
+        update_settings(app,obj([("mcp_servers",raw.omit([name.clone()]))]))?
+        let _ = mcp_forget(app,name)?
+        line("Removed $name.")
+        return 0
+    }
+    if action == "logout" { line(if mcp_forget(app,name)? { "Signed out of $name." } else { "Not signed in to $name." }); return 0 }
+    if !known.has(name) { fail problem("No MCP server is called $name.") }
+    let spec = known.get(name)
+    let seconds = std.num.parse_f64(first(flag_value(args,"--timeout"),if action == "login" { "300" } else { "120" })) ?? 0.0
+    if !(seconds > 0.0 && seconds <= 3600.0) { fail problem("Specify a timeout between 0 and 3600 seconds.") }
+    let timeout = std.num.max<u64>(1,(seconds * 1000.0).to_u64())
+    if action == "login" {
+        if spec.s("url").is_empty() { fail problem("$name is not reached over HTTP.") }
+        for key in spec.get("headers").keys() {
+            if std.text.lower(key) == "authorization" { fail problem("$name already uses an Authorization header in config.json.") }
+        }
+        let port = std.num.parse_u64(first(flag_value(args,"--port"),"0")) ?? 65536
+        let saved = mcp_login(app,name,spec,"",port,timeout,!member(args,"--no-browser"))?
+        line("Signed in to $name${if saved.flag("refreshable",false) { "; it is renewed by itself" } else { "; sign in again when it stops working" }}.")
+        return 0
+    }
+    if !member(["call","tools"],action) { fail problem("Usage: bloodhand mcp list|add|remove|login|logout|tools|call") }
+    let tool = arg_at(args,2)
+    if tool.starts_with("--") { tool = "" }
+    let payload = obj([("op",js(action)),("timeout_ms",jn(timeout))])
+    if action == "call" {
+        if tool.is_empty() { fail problem("Specify a tool to call.") }
+        let value = arg_at(args,3)
+        let arguments = if value == "-" { read_all()? } else if value.is_empty() || value.starts_with("--") { "{}" } else { value.clone() }
+        payload.put("tool",js(tool))
+        payload.put("arguments",decode_object(arguments,"The arguments")?)
+    }
+    let data = mcp_local(app,name,spec,payload) catch { e => { warn("$name: ${e.message}"); return 1 } }
+    if action == "call" {
+        let result = data.get("result")
+        line(mcp_text(app,result))
+        return if result.flag("isError",false) { 1 } else { 0 }
+    }
+    let tools = data.get("tools")
+    if member(args,"--json") { line(mcp_pretty(tools)); return 0 }
+    let names: Vec<str> = []
+    for item in tools.list() {
+        let key = item.s("name")
+        let text = item.s("description").trim()
+        if !tool.is_empty() && key == tool {
+            line("$tool\n$text\n\nInput schema:\n${mcp_pretty(item.get("inputSchema"))}")
+            return 0
+        }
+        if tool.is_empty() { line("$key  ${prefix_chars(cut(text,"\n").0,160)}") }
+        names.push(key)
+    }
+    if !tool.is_empty() { warn("$name has no tool $tool; it has: ${std.text.join(names,", ")}."); return 1 }
+    if names.is_empty() { line("$name offers no tools.") }
+    0
+}

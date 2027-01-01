@@ -1,0 +1,200 @@
+namespace bloodhand_web
+
+priv struct ActivityDrawer {
+    priv filter:str=""
+    priv receipt:u32=0
+    priv first_load:bool=false
+    priv clock:u64=0
+    priv ticking:bool=false
+    priv stops:Map<u32,str>=Map.new()
+    priv stopping:Set<str>=Set.new()
+}
+
+priv fn answer_count(s:State) -> u64 {
+    let n=0u64
+    for group in s.questions {n+=group.get("questions").raw.len()}
+    n
+}
+
+priv fn task_questions(s:State,row:Value) -> u64 {
+    if row.s("id")==s.chosen {answer_count(s)} else {row.n("question_count")}
+}
+
+priv fn task_busy(s:State,row:Value) -> bool {
+    if row.s("id")==s.chosen {s.busy} else {row.yes("busy")}
+}
+
+priv fn task_matches(s:State,row:Value,key:str) -> bool {
+    if row.yes("archived") || row.s("id").is_empty() {return false}
+    match key {
+        "all"=>true
+        "answers"=>task_questions(s,row)>0
+        "running"=>task_busy(s,row)
+        "unread"=>!task_busy(s,row) && row.yes("unread")
+        "failed"=>!task_busy(s,row) && row.yes("unread") && row.yes("failed")
+        _=>false
+    }
+}
+
+priv fn task_count(s:State,key:str) -> u64 {
+    if key=="running" {return live_count(s)}
+    let total=s.state.get("activity").n(key)
+    if s.chosen.is_empty() {return total}
+    for row in s.sessions {
+        if row.s("id")!=s.chosen || row.yes("archived") {continue}
+        let before=if key=="answers" {row.n("question_count")>0} else {row.yes(key)}
+        let current=task_matches(s,row,key)
+        if before==current {return total}
+        if current {return total+1}
+        if total>0 {return total-1}
+        return 0
+    }
+    if key=="answers" && !s.questions.is_empty() {total+1} else {total}
+}
+
+priv fn task_default(s:State) -> str {
+    if task_count(s,"answers")>0 {return "answers"}
+    if task_count(s,"running")==0 && task_count(s,"unread")>0 {"unread"} else {"running"}
+}
+
+priv fn task_tab(s:State) -> str {
+    let tab=s.activity.filter
+    if tab.is_empty() || tab=="answers" && task_count(s,"answers")==0 {return task_default(s)}
+    tab.clone()
+}
+
+priv fn activity_loaded(mut s:State) {
+    if s.panel!="tasks" {return}
+    if s.activity.first_load || s.activity.filter=="answers" {s.activity.filter=task_default(s)}
+    s.activity.first_load=false
+    s.activity.clock=0
+}
+
+priv fn open_activity(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.filter=="trash" || s.filter=="search" || handui.is_activity(s.filter) {s.filter="";s.query=""}
+    s.activity.filter=task_default(s)
+    s.activity.first_load=true
+    s.activity.clock=0
+    if !s.activity.ticking {s.activity.ticking=true;cmds.timeout(43,1000)}
+    refresh(mut s,mut cmds)
+    cmds.focus_sel("#activity-tabs button[aria-current=true]")
+}
+
+priv fn task_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="forget-receipt" {s.receipts=Value {};return true}
+    if name=="activity" || name=="settings-tab" && arg=="tasks" {
+        if s.modal=="settings" {dismiss(mut s)}
+        if s.panel=="tasks" && name=="activity" {click(mut s,"close","",mut cmds)}
+        else {click(mut s,"panel","tasks",mut cmds)}
+        return true
+    }
+    if s.panel!="tasks" {return false}
+    if name=="open-task" {
+        if arg==s.chosen {click(mut s,"close","",mut cmds)}
+        click(mut s,"open",arg,mut cmds)
+        return true
+    }
+    if name=="review-task" || name=="mark" || name=="stop-task" {s.activity.first_load=false}
+    if name=="activity-tab" {
+        if !handui.is_activity(arg) || arg=="answers" && task_count(s,"answers")==0 {return true}
+        s.activity.first_load=false
+        s.activity.filter=arg.clone()
+        refresh(mut s,mut cmds)
+        return true
+    }
+    if name=="review-task" {
+        if !arg.is_empty() && task_matches(s,side_record(s,arg),"unread") {activity_request(mut s,mut cmds,"review",arg)}
+        return true
+    }
+    if name=="stop-task" {
+        if arg.is_empty() || !task_matches(s,side_record(s,arg),"running") {return true}
+        if arg==s.chosen {click(mut s,"stop","",mut cmds)}
+        else if s.activity.stopping.insert(arg.clone()) {
+            let id=send_to(mut s,mut cmds,"stop",Value {},arg)
+            let _=s.activity.stops.put(id,arg.clone())
+        }
+        return true
+    }
+    false
+}
+
+priv fn task_stop_returned(mut s:State,id:u32) -> bool {
+    let .Some(target)=s.activity.stops.remove(id) else {return false}
+    let _=s.activity.stopping.remove(target)
+    true
+}
+
+priv fn task_clock(seconds:u64) -> str {
+    if seconds<60 {return "${seconds}s"}
+    let sec=seconds%60
+    let min=seconds/60%60
+    let suffix=if sec<10 {"0$sec"} else {"$sec"}
+    if seconds<3600 {return "$min:$suffix"}
+    let middle=if min<10 {"0$min"} else {"$min"}
+    "${seconds/3600}:$middle:$suffix"
+}
+
+priv fn task_status(s:State,row:Value) -> str {
+    if task_busy(s,row) {
+        if row.s("id")==s.chosen {
+            if !s.tool.is_empty() {return s.tool.clone()}
+            if !s.live.is_empty() {return page_label(s,"正在写作","Writing")}
+            if s.input_flow.stopping {return page_label(s,"正在停止…","Stopping…")}
+        }
+        if !row.s("doing").is_empty() {return row.s("doing")}
+        return match row.s("phase") {
+            "writing"=>page_label(s,"正在写作","Writing")
+            "retrying"=>page_label(s,"正在重试…","Retrying…")
+            "compacting"=>page_label(s,"正在压缩上下文…","Compacting the context…")
+            "working"=>page_label(s,"正在工作","Working")
+            "" if row.s("id")!=s.chosen=>page_label(s,"在另一个窗口中运行","Working in another window")
+            _=>page_label(s,"正在思考","Thinking")
+        }
+    }
+    let status=match row.s("status") {
+        "error" | "failed"=>page_label(s,"失败","Failed")
+        "interrupted"=>page_label(s,"已中断","Interrupted")
+        "idle" | ""=>page_label(s,"空闲","Idle")
+        "replied" | "done" | "completed" | "running"=>page_label(s,"已完成","Done")
+        _=>row.s("status").replace("_"," ")
+    }
+    if !row.s("summary").is_empty() {return "$status: ${row.s("summary")}"}
+    status
+}
+
+priv fn task_subtitle(s:State,row:Value,progress:bool) -> str {
+    let parts:Vec<str>=[]
+    let project=if row.s("project").is_empty() {page_label(s,"对话","Conversation")} else {first(row.s("project_name"),basename(row.s("project")))}
+    parts.push(project)
+    let branch=row.get("worktree").s("branch")
+    if !branch.is_empty() {parts.push(branch)}
+    let model=first(row.s("model"),if row.s("id")==s.chosen {s.model.clone()} else {""})
+    if !model.is_empty() {parts.push(pretty_model(model))}
+    if progress {
+        let steps=row.n("model_calls")
+        let tools=row.n("tool_calls")
+        if steps>0 {parts.push(page_label(s,"$steps 步",if steps==1 {"1 step"} else {"$steps steps"}))}
+        if tools>0 {parts.push(page_label(s,"$tools 条命令",if tools==1 {"1 command"} else {"$tools commands"}))}
+    }
+    std.text.join(parts," · ")
+}
+
+priv fn review_receipt(mut s:State,activity:Value,mut cmds:web.Cmds<u32>) {
+    if !activity.has("undo") {return}
+    s.receipts=activity.get("undo")
+    if s.receipts.raw.len()==0 {return}
+    s.seq+=1
+    s.activity.receipt=900+s.seq%100
+    cmds.timeout(s.activity.receipt,5000)
+}
+
+priv fn review_toast(s:State,mut v:web.View<Msg>) {
+    let n=s.receipts.raw.len()
+    v.div {v=>
+        v.class("toast reviewed")
+        v.role("status")
+        v.text(if n==1 {page_label(s,"已标为已查看","Marked as reviewed")} else {page_label(s,"已将 $n 个标为已查看","$n marked as reviewed")})
+        button(mut v,"undo-action",binding("mark","undo"),"",page_label(s,"撤销","Undo"))
+        action(mut v,binding("forget-receipt",""),"close",page_label(s,"关闭","Dismiss"))
+    }
+}

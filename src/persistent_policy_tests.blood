@@ -1,0 +1,143 @@
+namespace bloodhand
+
+priv fn clock_options() -> J {
+    parse(r#"{"provider":"openai-responses","model":"gpt-6.3-astra","reasoning_effort":"persistent","auth":"auto"}"#)
+}
+
+priv fn clock_events() -> Vec<J> {
+    parse(r#"[{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-08T14:00:00Z","reason":"activated"},{"type":"current_time_reminder","id":"ctr_1","current_time":"2026-12-07T14:00:00Z"},{"type":"clock_call","id":"cc_1","call_id":"clock_1"},{"type":"clock_call_output","id":"cco_1","call_id":"clock_1","output":"2026-12-07T14:20:00Z"}]"#).list()
+}
+
+test "persistent policy CLI terminal and picker expose the clock only on the supported direct API route" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-clock-picker")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=clock_options()
+        let args=options(["--model","gpt-6.3-astra","--effort","persistent","-p","verify"])?
+        check_run_options(app,args)?
+        assert model_efforts(app,cfg).contains("persistent")
+        for changes in [r#"{"auth":"chatgpt"}"#,r#"{"provider":"openai-chat"}"#,r#"{"model":"gpt-6.2-astra"}"#,
+            r#"{"api_base":"https://gateway.example/v1"}"#,r#"{"gateway":{"api_base":"https://api.openai.com/v1"}}"#] {
+            let other=cfg.clone()
+            other.merge(parse(changes))
+            assert !model_efforts(app,other).contains("persistent")
+            let .Err(e)=try run_credential(app,other,false) else {assert false;return}
+            assert e.message.contains("Persistent")
+        }
+        let dir=new_session(app,app.cwd,true,false,options(["--model","gpt-6.3-astra"])?.overrides)?
+        let c=setup_console(app,options(["--resume",leaf(dir)])?,true)?
+        assert slash_command(mut c,"effort","persistent")?
+        assert c.config.s("reasoning_effort")=="persistent" && c.usage.n("model_calls")==0
+        assert load(join(dir,"config.json")).s("reasoning_effort")=="persistent"
+        store_auth(app,parse(r#"{"active":"a","accounts":{"a":{"plan_usage":true,"refresh_token":"local-only"}}}"#))?
+        assert !model_efforts(app,cfg).contains("persistent") && (try check_run_options(app,args)).is_err()
+        cfg.put("auth",js("api_key"))
+        assert model_efforts(app,cfg).contains("persistent")
+    }
+}
+
+test "persistent policy saved choice cannot silently switch billing or downgrade when authentication changes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-clock-signin")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=clock_options()
+        store_auth(app,parse(r#"{"active":"a","accounts":{"a":{"plan_usage":true,"refresh_token":"local-only"}}}"#))?
+        let cfg=new_config(app,app.cwd,true,J {})?
+        assert cfg.s("reasoning_effort")=="persistent" && !model_efforts(app,cfg).contains("persistent")
+        let .Err(e)=try run_credential(app,cfg,false) else {assert false;return}
+        assert e.message.contains("Persistent") && !e.message.contains("local-only")
+        apply_model(app,mut cfg,"gpt-6.2-astra")
+        assert cfg.s("reasoning_effort")=="high"
+    }
+}
+
+test "persistent policy native clock entries phases and Bash pairs survive HTTP and WebSocket encoding and session restart" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-clock-wire")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,false,false,clock_options())?
+        let s=open_session(dir,false,Output {turn:1})?
+        let tools=model_tools(app,RESPONSES,false,false)
+        let prompt=model_prompt(app,dir,s.cfg,false)?
+        let timing=clock_events()
+        s.items.push(user_message(RESPONSES,"Verify",[]))
+        s.items.push(parse(r#"{"type":"reasoning","id":"old","encrypted_content":"enc0"}"#))
+        for item in timing {s.items.push(item.clone())}
+        let note=assistant_message(RESPONSES,"Checking")
+        note.put("phase",js("commentary"))
+        s.items.push(note)
+        let call=tool_input("bash",r#"{"command":"printf done"}"#)
+        call.put("type",js("function_call"))
+        s.items.push(call.clone())
+        run_call(app,mut s,call,1)?
+        checkpoint(mut s)?
+        let active=open_session(dir,false,Output {})?
+        let body=responses_request(active.cfg,prompt,active.items,tools,"",false)
+        for frame in [parse(body),parse(ws_request(body)?)] {
+            assert frame.s("instructions")==prompt && !frame.flag("store",true)
+            assert frame.get("tools").size()==2 && frame.get("tools").at(1).s("type")=="clock"
+            assert frame.get("reasoning")==parse(r#"{"experimental":{"persistent":{"deadline":"24h"}}}"#)
+            let rows=frame.get("input")
+            assert rows.at(1).s("encrypted_content")=="enc0"
+            for i in 0..timing.len() {assert rows.at(i+2)==timing[i]}
+            assert rows.at(6).s("phase")=="commentary" && rows.at(7).s("call_id")==rows.at(8).s("call_id")
+            assert frame.json().split("reasoning_deadline").len()==2
+        }
+        active.cfg.put("reasoning_effort",js("high"))
+        let ordinary=parse(responses_request(active.cfg,prompt,active.items,tools,"",false))
+        assert ordinary.get("tools")==tools && ordinary.get("reasoning").s("effort")=="high"
+        for item in timing {assert !ordinary.get("input").list().contains(item)}
+        assert last_clock(active.items)==timing[0] && read(join(dir,"transcript.json")).contains("reasoning_deadline")
+    }
+}
+
+test "persistent policy compaction carries only the last cutoff and a summary never requests its own clock" {
+    let cfg=clock_options()
+    let deadline=clock_events()[0].clone()
+    let history=[user_message(RESPONSES,"early",[]),deadline.clone(),parse(r#"{"type":"reasoning","encrypted_content":"stale"}"#),
+        user_message(RESPONSES,"tail",[])]
+    for cut in [1u64,3u64] {
+        let items=continuation_items(history,cut,RESPONSES,true,"checkpoint")
+        let task=parse(responses_request(cfg,"p",items,arr([]),"",false))
+        assert task.get("input").at(1)==deadline && task.get("input").json().split("reasoning_deadline").len()==2
+        assert task.get("tools").at(0).s("type")=="clock" && !task.json().contains("stale")
+    }
+    let summary=parse(responses_request(summary_cfg(cfg,4096)?,"summary",[],arr([]),"",false))
+    assert summary.get("tools").size()==0 && !summary.has("reasoning")
+}
+
+test "persistent policy stale missing or expired timing cannot trigger tools or another retry" {
+    let cfg=clock_options()
+    let deadline=clock_events()[0].clone()
+    let empty=parse(r#"{"type":"reasoning_deadline","deadline":0}"#)
+    assert last_clock([deadline.clone(),empty])==deadline
+    let answer=Answer {calls:[tool_input("bash","{}")]}
+    let .Err(missing)=try next_clock(J {},answer) else {assert false;return}
+    assert missing.message.contains("No Persistent deadline")
+    let .Err(expired)=try next_clock(deadline,Answer {reason:"reasoning_deadline_exceeded",incomplete:true}) else {assert false;return}
+    assert expired.message.contains("expired")
+    for code in ["http_400","stream_failure"] {
+        let retries=RetryState {}
+        let err=Problem {code:code.clone(),message:"reasoning.persistent",remote:"reasoning_deadline_exceeded"}
+        assert next_retry(mut retries,cfg,err,1.0).is_none() && retries.waited==0
+    }
+}
+
+test "persistent policy a new task replays final phase while adopting its own latest deadline" {
+    let cfg=clock_options()
+    let prior=clock_events()[0].clone()
+    let fresh=prior.clone()
+    fresh.put("deadline",js("2026-12-09T14:00:00Z"))
+    fresh.put("id",js("rd_2"))
+    let first=assistant_message(RESPONSES,"One")
+    first.put("phase",js("final_answer"))
+    let rows:Vec<J>=[prior.clone(),first,user_message(RESPONSES,"Second task",[])]
+    let body=parse(responses_request(cfg,"p",rows,arr([]),"",false))
+    assert body.get("input").at(1).s("phase")=="final_answer"
+    let next=next_clock(J {},Answer {items:[fresh.clone()]})?
+    rows.push(next)
+    assert rows[0]==prior && last_clock(rows)==fresh
+}

@@ -1,0 +1,90 @@
+namespace bloodhand_web
+
+priv fn export_draft(mut s:State,mut cmds:web.Cmds<u32>) {
+    let files=std.buf.new<std.json.Value>()
+    for file in s.files {files.push(std.json.Value.parse(file) ?? .Null)}
+    let body=obj([("text",val(s.composer)),("files",Value {raw:.List(files)}),("images",strings(s.attachments))])
+    let id=send_to(mut s,mut cmds,"draft-export",body,"")
+    let _=s.downloads.pending.put(id,"bloodhand-draft.json")
+}
+
+priv fn health_copy(data:Value) -> str {
+    let fields:Vec<(str,Value)>=[]
+    for key in ["version","pid","started","busy","git","disk_free","ui_bytes","terminals","config_ok"] {
+        if data.has(key) {fields.push((key.clone(),data.get(key)))}
+    }
+    let summary=obj(fields).raw.encode()
+    std.json.format_pretty(summary) ?? summary
+}
+
+priv fn location_card(s:State,mut v:web.View<Msg>,home:str,file:str,title:str) {
+    let sep=if home.contains("\\") {"\\"} else {"/"}
+    let path=if home.ends_with(sep) {"$home$file"} else {"$home$sep$file"}
+    v.div {v=>
+        v.class("card local-path")
+        settings_label(mut v,title,path)
+        if file=="config.json" {button(mut v,"soft",binding("open-settings",""),"",page_label(s,"打开文件","Open file"))}
+        button(mut v,"soft",binding("copy",path),"",page_label(s,"复制路径","Copy path"))
+    }
+}
+
+priv fn service_row(mut v:web.View<Msg>,name:str,value:str) {
+    v.div {v=>
+        v.class("card")
+        settings_label(mut v,name,"")
+        small_text(mut v,"muted",value)
+    }
+}
+
+priv fn about_settings(s:State,mut v:web.View<Msg>) {
+    let data=s.prefs.page
+    let home=data.s("home")
+    if !home.is_empty() {
+        settings_section(mut v,page_label(s,"文件位置","File locations"),"")
+        v.div {v=>
+            v.class("settings-cards")
+            location_card(s,mut v,home,"config.json",page_label(s,"设置","Settings"))
+            location_card(s,mut v,home,"sessions",page_label(s,"会话","Conversations"))
+        }
+        small_text(mut v,"section-note",page_label(s,"终端里是同样的会话。bloodhand -c 继续最近的一个，bloodhand --resume 选择一个。","The same conversations in a terminal. bloodhand -c continues the last one, bloodhand --resume lets you choose."))
+    }
+    settings_section(mut v,page_label(s,"本机服务","Local service"),"")
+    v.div {v=>
+        v.class("settings-cards")
+        let status=if data.yes("busy") {page_label(s,"运行中","Working")} else {page_label(s,"正常 · 空闲","Healthy · idle")}
+        service_row(mut v,page_label(s,"状态","Status"),status)
+        service_row(mut v,page_label(s,"进程","Process"),"PID ${data.n("pid")}")
+        service_row(mut v,"Git",if data.yes("git") {page_label(s,"可用","Available")} else {page_label(s,"不可用","Not available")})
+        if !data.get("disk_free").raw.is_null() {
+            let free=data.n("disk_free")
+            let units=(free/1048576)*100/1024
+            let fraction=units%100
+            let label=if fraction<10 {"0$fraction"} else {"$fraction"}
+            service_row(mut v,page_label(s,"存储","Storage"),page_label(s,"剩余 ${units/100}.$label GiB","${units/100}.$label GiB available"))
+        }
+        service_row(mut v,page_label(s,"终端","Terminals"),"${data.n("terminals")}")
+        service_row(mut v,page_label(s,"界面数据","Interface storage"),"${data.n("ui_bytes")/1024} KB")
+        if data.has("config_ok") && !data.yes("config_ok") {
+            v.div {v=>
+                v.class("card")
+                settings_label(mut v,page_label(s,"配置错误","Configuration error"),data.s("config_error"))
+                button(mut v,"soft warn",binding("form-repair-config",""),"",page_label(s,"备份并重置配置","Back up and reset settings"))
+            }
+        }
+    }
+    settings_section(mut v,page_label(s,"故障排除","Troubleshooting"),"")
+    v.div {v=>
+        v.class("settings-cards")
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"诊断信息","Diagnostics"),page_label(s,"用于报告问题的服务状态，不含文件和密钥。","The service's state for a bug report, without your files or keys"))
+            button(mut v,"soft",binding("copy",health_copy(data)),"",page_label(s,"复制诊断信息","Copy diagnostics"))
+        }
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"消息输入框","The message box"),page_label(s,"输入时自动保存草稿。","What you are writing is saved as you type"))
+            button(mut v,"soft",binding("flush-drafts",""),"",page_label(s,"保存草稿","Flush drafts"))
+            button(mut v,"soft export-draft",binding("export-draft",""),"",page_label(s,"导出当前草稿","Export current draft"))
+        }
+    }
+}

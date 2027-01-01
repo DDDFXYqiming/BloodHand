@@ -1,0 +1,120 @@
+namespace trials
+
+@derive(std.Json)
+priv struct Comparison {
+    priv task:str
+    priv checked_bytes:u64
+    priv before:Timings
+    priv after:Timings
+    priv median_gain_pct:f64
+    priv controller_cpu_before_us:Option<u64>=.None
+    priv controller_cpu_after_us:Option<u64>=.None
+}
+
+priv fn measure_controller(mut child:std.sys.IoChild,raw:str) -> (i64,str) needs { Host } fails { Fault } {
+    let t=std.sys.Clock.now()
+    child.write_all("$raw\n") catch { _ => fail bad("Control channel unavailable") }
+    let bytes=std.bytes.Bytes.new()
+    while std.sys.Clock.now()-t<30000000000 {
+        let got=child.read_stdout_within(mut bytes,500000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            e=>fail bad(e.kind.message())
+        }
+        if got==0 { break }
+        if bytes.view_of()[bytes.len()-1]=='\n' {
+            let elapsed=((std.sys.Clock.now()-t)/1000).to_i64()
+            return (elapsed,bytes.into_str_lossy())
+        }
+    }
+    fail bad("Controller response timed out")
+}
+
+priv fn startup_measure(exe:str,box:Sandbox) -> (i64,str) needs { Host } fails { Fault } {
+    let cmd=launch_binary(exe,false,box.home,box.work,["sessions","--all","--limit","30"])?
+    let t=std.sys.Clock.now()
+    let output=std.sys.Process.run_status(cmd) catch { e=>fail bad(e.kind.message()) }
+    let elapsed=((std.sys.Clock.now()-t)/1000).to_i64()
+    if !(output.status is .Code(0)) || !check_list(output.stdout) { fail bad("Invalid list output") }
+    (elapsed,output.stdout.clone())
+}
+
+priv fn fixture_history(box:Sandbox) needs { Host } fails { Fault } {
+    thousands(box.home,box.work)?
+    let dir=join(box.home,"sessions/20261112-184211-100001")
+    write(join(dir,"config.json"),ROUTE)?
+    make(join(dir,"log"))?
+    let journal=""
+    for i in 0..600u64 {
+        journal.push("{\"kind\":\"user\",\"turn\":$i,\"text\":\"Task number $i\"}\n")
+        journal.push("{\"kind\":\"assistant\",\"turn\":$i,\"text\":\"检查会话 $i，输出已保存在工作目录中。\"}\n")
+    }
+    write(join(dir,"log/journal.jsonl"),journal)?
+}
+
+priv fn compare_versions(path:str,n:u64,dest:str) needs { Host,ProcessMemory } fails { Fault } {
+    if n<3 || n>51 { fail bad("Choose 3–51 samples.") }
+    let box=launch_trial(path)?
+    fixture_history(box)?
+    let before=env("BH_BEFORE")
+    let after=env("BH_CANDIDATE")
+    let options=std.sys.SpawnOptions.piped()
+    options.detached=std.os.target() is .Windows
+    let first=launch_binary(before,false,box.home,box.work,["control"])?
+    let second=launch_binary(after,false,box.home,box.work,["control"])?
+    let old=std.sys.spawn_io(first,options) catch { e=>fail bad(e.kind.message()) }
+    defer old.abort()
+    let current=std.sys.spawn_io(second,options) catch { e=>fail bad(e.kind.message()) }
+    defer current.abort()
+    let reports:Vec<Comparison>=[]
+    for (task,wire) in [
+        ("sessions-1000",""),
+        ("workspace-1000",r#"{"op":"state","track":true}"#),
+        ("open-1200",r#"{"op":"open","id":"20261112-184211-100001"}"#),
+        ("sidebar-1000","{\"op\":\"sidebar\",\"kind\":\"sessions\",\"path\":${std.json.encode(box.work)},\"q\":\"task\"}")
+    ] {
+        let left:Vec<i64>=[]
+        let right:Vec<i64>=[]
+        let checked:u64=0
+        let cpu_before=0u64
+        let cpu_after=0u64
+        for i in 0..n+1 {
+            if i==1 && !wire.is_empty() {
+                cpu_before=process_cpu(old.pid())?
+                cpu_after=process_cpu(current.pid())?
+            }
+            let baseline=""
+            for j in 0..2u64 {
+                let original=(i+j)%2==0
+                let (elapsed,raw)=if wire.is_empty() && original { startup_measure(before,box)? }
+                    else if wire.is_empty() { startup_measure(after,box)? }
+                    else if original { measure_controller(mut old,wire)? } else { measure_controller(mut current,wire)? }
+                if !wire.is_empty() {
+                    let payload=parse(raw)
+                    if !payload.is_object() || payload.get_view("error").is_some() { fail bad("$task returned an error: ${field(payload,"error")}") }
+                    let key=if task=="workspace-1000" { "sessions" } else if task=="open-1200" { "messages" } else { "rows" }
+                    let want:u64=if key=="sessions" {1000} else if key=="messages" {1200} else {60}
+                    let count=(payload.get(key) ?? .Null).len()
+                    if count!=want { fail bad("Missing rows for $task, expected $want and received $count, before=$original") }
+                }
+                if j==0 { baseline=raw.clone() }
+                else if baseline!=raw { fail bad("$task returned different bytes for sample $i") }
+                checked+=raw.len()
+                if i>0 {
+                    if original { left.push(elapsed) } else { right.push(elapsed) }
+                }
+            }
+        }
+        let a=timings(task,"before",left)
+        let b=timings(task,"after",right)
+        let gain=(1.0-b.median_us/a.median_us)*100.0
+        print_line("$task: ${a.median_us} us -> ${b.median_us} us; identical bytes")
+        let item=Comparison {task:task.clone(),checked_bytes:checked,before:a,after:b,median_gain_pct:gain}
+        if !wire.is_empty() && std.os.target() is .Windows {
+            item.controller_cpu_before_us=.Some(process_cpu(old.pid())?-cpu_before)
+            item.controller_cpu_after_us=.Some(process_cpu(current.pid())?-cpu_after)
+        }
+        reports.push(move item)
+    }
+    let body=std.json.encode(reports)
+    write(dest,std.json.format_pretty(body) ?? body)?
+}

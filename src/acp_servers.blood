@@ -1,0 +1,206 @@
+namespace bloodhand
+
+priv fn acp_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { continue }
+        if i == 0 || c != '.' && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { continue }
+        if c < 33 || c > 126 || !"!#$%&'*+-.^_`|~".contains(name[i..i + 1]) { return false }
+    }
+    true
+}
+
+priv fn mcp_url(url: str) -> bool {
+    if !safe_header(url) || url.contains("#") || url.contains(" ") || !valid_base(cut(url, "?").0) { return false }
+    if (try std.url.parse(url)).is_err() { return false }
+    let host = cut(cut(cut(url, "://").1, "/").0, "?").0
+    let port = if host.starts_with("[") { cut(host, "]:").1 } else { cut(host, ":").1 }
+    if host.starts_with(":") || host.ends_with(":") || host.starts_with("[]") { return false }
+    if port.is_empty() { return true }
+    let n = std.num.parse_u64(port) ?? 0
+    n > 0 && n <= 65535
+}
+
+priv fn acp_servers(items: J, cwd: str, known: J) -> J fails { Problem } {
+    let invalid = bad_params("Invalid session or MCP configuration.")
+    if !items.raw.is_array() || items.size() > 64 { fail invalid }
+    let result = obj([])
+    for item in items.list() {
+        let name = item.s("name")
+        if !acp_name(name) || result.has(name) || known.has(name) { fail invalid.clone() }
+        let kind = if item.has("type") { item.s("type") } else { "stdio" }
+        let http = kind == "http"
+        let field = if http { "headers" } else { "env" }
+        let pairs = item.get(field)
+        if !pairs.raw.is_array() { fail invalid.clone() }
+        let values = obj([])
+        for pair in pairs.list() {
+            let key = pair.s("name")
+            let value = pair.s("value")
+            if key.is_empty() || values.has(key) || !pair.get("value").raw.is_str() || key.contains("\0") || value.contains("\0") {
+                fail invalid.clone()
+            }
+            if http && (!header_name(key) || value.contains("\n") || value.contains("\r")) || !http && key.contains("=") { fail invalid.clone() }
+            values.put(key, js(value))
+        }
+        let spec = obj([("_literal", jb(true)), (field, values)])
+        if http {
+            if !mcp_url(item.s("url")) { fail invalid.clone() }
+            spec.put("url", item.get("url"))
+        } else if kind == "stdio" {
+            if item.s("command").is_empty() || item.s("command").contains("\0") || !item.get("args").raw.is_array() { fail invalid.clone() }
+            for arg in item.get("args").list() { if !arg.raw.is_str() || arg.text().contains("\0") { fail invalid.clone() } }
+            spec.put("command", item.get("command"))
+            spec.put("args", item.get("args"))
+            spec.put("cwd", js(cwd))
+        } else { fail invalid.clone() }
+        result.put(name, move spec)
+    }
+    result
+}
+
+priv fn acp_marker(dir: str) -> str { join(dir, ".state/acp-mcp.json") }
+
+priv fn broken_binding() -> Problem {
+    invalid("mcp_binding","The session MCP binding is unreadable; reconnect the ACP client.")
+}
+
+priv fn acp_record(path:str) -> J needs {std.sys.Fs} fails {Problem} {
+    let st=std.sys.Fs.lstat(path) catch {
+        std.sys.IoError {kind:.NotFound,..}=>return J {}
+        _=>fail broken_binding()
+    }
+    if !(st.kind is .File) {fail broken_binding()}
+    decode_object(required(path) ?? "","session MCP binding") catch {_=>fail broken_binding()}
+}
+
+priv fn acp_names(data:J, key:str) -> Vec<str> fails {Problem} {
+    if !data.has(key) {return []}
+    let list=data.get(key)
+    if !list.raw.is_array() {fail broken_binding()}
+    let names:Vec<str>=[]
+    for item in list.list() {
+        if !acp_name(item.text()) {fail broken_binding()}
+        if !names.contains(item.text()) {names.push(item.text())}
+    }
+    names
+}
+
+priv fn binding_data(dir:str, stored:J, reconnect:bool) -> J needs {std.sys.Fs} fails {Problem} {
+    let current=acp_record(acp_marker(dir))?
+    let old=acp_names(stored,"acp_mcp_names")?
+    if current.raw.is_null() {
+        if !stored.has("acp_mcp_names") {return J {}}
+        if !reconnect {fail broken_binding()}
+        return obj([("removed",strings(old))])
+    }
+    if !current.has("names") || current.n("port")==0 || current.n("port")>65535 ||
+        current.s("token").len()!=64 || !std.enc.is_lower_hex(current.s("token")) ||
+        current.s("lease").len()!=32 || !std.enc.is_lower_hex(current.s("lease")) {fail broken_binding()}
+    let active=acp_names(current,"names")?
+    for name in acp_names(current,"removed")? {if !old.contains(name) {old.push(name.clone())}}
+    let retired:Vec<str>=[]
+    for name in old {if !active.contains(name) {retired.push(name.clone())}}
+    current.put("removed",strings(retired))
+    current
+}
+
+priv fn session_servers(app: App, dir: str) -> J needs { std.sys.Fs } fails {Problem} {
+    let servers = configured_servers(app)
+    if dir.is_empty() { return servers }
+    let current=binding_data(dir,acp_record(join(dir,"session.json"))?,false)?
+    for name in current.get("removed").list() {
+        servers.put(name.text(), obj([("_acp_removed", jb(true))]))
+    }
+    for name in current.get("names").list() {
+        servers.put(name.text(), obj([("_acp", jb(true)), ("dir", js(dir))]))
+    }
+    servers
+}
+
+priv fn live_names(servers: J) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in servers.keys() {
+        if !servers.get(name).flag("_acp_removed", false) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn mcp_note(names: [str]) -> str needs { std.sys.Process } {
+    let exe = first(std.sys.Process.self_path() ?? "", "bloodhand").replace("\\", "/").replace("'", "'\\''")
+    let command_name = "'$exe' mcp"
+    let content = "<mcp_servers>\nMCP servers the person has set up, reached from bash: `$command_name tools <server>` lists a server's tools, `$command_name tools <server> <tool>` shows one with its input schema, and `$command_name call <server> <tool> '<JSON arguments>'` calls it."
+    for name in names { content.push("\n- $name") }
+    content.push("\n</mcp_servers>")
+    content
+}
+
+priv fn save_acp_binding(dir: str, specs: J, address: J) needs { Local } fails { Problem } {
+    let current = acp_record(join(dir,"session.json"))?
+    if !current.raw.is_object() {fail broken_binding()}
+    let earlier=binding_data(dir,current,true)?
+    let all = specs.keys()
+    let retired:Vec<str>=[]
+    for key in ["names","removed"] {
+        for old in earlier.get(key).list() {
+            if !all.contains(old.text()) {all.push(old.text());retired.push(old.text())}
+        }
+    }
+    all.sort()
+    retired.sort()
+    current.put("acp_mcp_names", strings(all))
+    save(join(dir, "session.json"), current)?
+    let data = address.clone()
+    data.put("names", strings(specs.keys()))
+    data.put("removed",strings(retired))
+    private_write(acp_marker(dir), data.json())?
+}
+
+priv fn cancel_session_servers(c:Conversation) needs {Local} {
+    if c.servers.size()==0 {return}
+    let marker=acp_marker(c.dir)
+    let binding=load(marker)
+    let token=c.address.s("token")
+    if token.is_empty() || binding.s("token")!=token {return}
+    binding.bump("epoch",1)
+    if (try private_write(marker,binding.json())).is_err() {channel_close(marker,token)}
+    let folder=join(parent(parent(c.dir)),"mcp-channels")
+    let until=ticks()+3000
+    for name in c.servers.keys() {
+        let key=channel_id(name,c.servers.get(name),token)
+        let path=join(folder,"$key.json")
+        while file("$path.active") && ticks()<until {pause(10)}
+    }
+}
+
+priv fn acp_connect(app: App, state: EditorSession, socket: std.os.Fd) needs { Local } fails { Problem } {
+    let fd = std.sys.Net.accept(socket) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        e => fail network(e)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let .Ok(req)=try read_request(fd) else { return }
+    if req.verb != "POST" || req.path != "/channel" || req.headers.has("origin") || !origin_ok("127.0.0.1:${state.port}", req) { return }
+    let payload = parse(req.body)
+    let name = payload.s("server")
+    let at = acp_position(state, payload.s("id"))
+    if at == state.clients.len() { return }
+    let c = state.clients[at]
+    if !acp_name(name) || req.headers.s("authorization") != "Bearer ${c.address.s("token")}" || !c.servers.has(name) { return }
+    if !c.running.is_empty() && c.cancelled {
+        json_response(fd,"200 OK",obj([("error",js("Session MCP request cancelled."))])) ?? ()
+        return
+    }
+    let channel = mcp_channel(app, name, c.servers.get(name), acp_marker(c.dir), c.address.s("token")) catch { e => obj([("error", js("The ACP MCP server could not start.")),("code",js(e.code))]) }
+    json_response(fd, "200 OK", channel) ?? ()
+}

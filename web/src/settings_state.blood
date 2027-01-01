@@ -1,0 +1,265 @@
+namespace bloodhand_web
+
+priv struct Preferences {
+    priv signin:SignIn=SignIn {}
+    priv restart:str=""
+    priv runtime:RunOptions=RunOptions {}
+    priv compact:CompactionDraft=CompactionDraft {}
+    priv parent:str=""
+    priv tab:str="defaults"
+    priv source:str=""
+    priv service:str=""
+    priv load:u32=0
+    priv page:Value=Value {}
+    priv previous:handui.Form=handui.Form {}
+    priv uses_form:bool=false
+    priv editor:str="code"
+    priv system_dark:bool=false
+    priv open_connection:str=""
+    priv profile:ProfileDraft=ProfileDraft {}
+    priv usage:SettingsUsage=SettingsUsage {}
+    priv quota:SettingsQuota=SettingsQuota {}
+    priv keys:Value=Value {}
+    priv recording:str=""
+    priv flushing:bool=false
+    priv inspected:str=""
+    priv replacement:str=""
+    priv issue:str=""
+}
+
+priv fn preference_source(tab:str) -> str {
+    match tab {
+        "account"=>"connections"
+        "mcp"=>"servers"
+        "usage"=>"usage"
+        "trash"=>"trash-list"
+        "about"=>"health"
+        "skills" | "workspaces" | "search-dirs" | "advanced" | "limits" | "tasks"=>tab.clone()
+        _=>""
+    }
+}
+
+priv fn end_preferences(mut s:State) {
+    if s.upload.skill {leave_upload(mut s)}
+    s.prefs.inspected=""
+    s.prefs.replacement=""
+    close_signin(mut s)
+    s.prefs.restart=""
+    s.prefs.parent=""
+    s.prefs.compact=CompactionDraft {}
+    if s.prefs.runtime.request!=0 {let _=s.old_reads.insert(s.prefs.runtime.request)}
+    s.prefs.runtime=RunOptions {}
+    if s.prefs.load!=0 {let _=s.old_reads.insert(s.prefs.load)}
+    for id in [s.prefs.quota.read,s.prefs.quota.install] {if id!=0 {let _=s.old_reads.insert(id)}}
+    s.prefs.quota=SettingsQuota {}
+    if s.prefs.uses_form {
+        for id in [s.form_id,s.connections.lookup] {if id!=0 {let _=s.old_reads.insert(id)}}
+        s.form_id=0
+        s.form_op=""
+        s.connections.lookup=0
+        s.connections.source=""
+        s.connections.snapshot=""
+        s.connections.query=""
+        s.connections.invalid=Set.new()
+        s.input_flow.form_key=""
+        s.form=std.mem.replace(mut s.prefs.previous,handui.Form {})
+        s.prefs.uses_form=false
+    }
+    s.prefs.load=0
+    s.prefs.page=Value {}
+    s.prefs.source=""
+    s.prefs.service=""
+    s.prefs.open_connection=""
+    if s.prefs.profile.reload!=0 {let _=s.old_reads.insert(s.prefs.profile.reload)}
+    s.prefs.profile=ProfileDraft {}
+    s.prefs.usage=SettingsUsage {}
+    s.prefs.issue=""
+    s.prefs.recording=""
+    s.prefs.tab="defaults"
+}
+
+priv fn start_preferences(mut s:State,tab:str,mut cmds:web.Cmds<u32>) {
+    let name=tab.clone()
+    let parent=if name=="advanced" && s.modal=="settings" && (s.prefs.tab=="defaults" || s.prefs.tab=="advanced" && s.prefs.parent=="defaults") {"defaults"} else {preference_parent(name)}
+    let source=preference_source(name)
+    if !s.prefs.uses_form && s.form_id!=0 && !source.is_empty() {
+        s.error="正在保存，完成后可切换设置页面。"
+        return
+    }
+    end_preferences(mut s)
+    s.modal="settings"
+    s.menu=""
+    s.error=""
+    s.prefs.tab=name
+    s.prefs.parent=parent
+    if s.prefs.tab=="context" {s.prefs.compact=compaction_draft(s,!s.chosen.is_empty())}
+    if !source.is_empty() {
+        s.prefs.source=source.clone()
+        if source!="usage" {
+            s.prefs.previous=std.mem.replace(mut s.form,handui.Form {})
+            s.prefs.uses_form=true
+        }
+        let request=if source=="usage" {obj([("period",val(s.prefs.usage.period))])}
+            else {obj([("cwd",val(s.cwd)),("standalone",bit(s.standalone))])}
+        if source=="usage" {request_quota(mut s,false,mut cmds)}
+        s.prefs.load=send(mut s,mut cmds,source,request)
+    }
+    cmds.focus_sel(".bh-settings .settings-page")
+}
+
+priv fn received_preferences(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if profile_response(mut s,id,data,mut cmds) {return true}
+    if quota_reply(mut s,id,data,mut cmds) {return true}
+    if compaction_reply(mut s,id,data) {return true}
+    if runtime_reply(mut s,id,data) {return true}
+    if id==0 || id!=s.prefs.load {return false}
+    s.prefs.load=0
+    if s.modal!="settings" {return true}
+    if data.raw.is_null() || !data.s("error").is_empty() {
+        s.prefs.issue=first(data.s("error"),"暂时无法读取设置，请重试。")
+        return true
+    }
+    s.prefs.page=data.clone()
+    if s.prefs.source=="usage" {
+        s.prefs.usage=settings_usage_summary(data,"week",data.s("current_service"))
+        return true
+    }
+    if s.prefs.uses_form {s.form=handui.panel(s.prefs.source,data.raw)}
+    if s.prefs.source=="connections" {
+        let ready=false
+        for item in data.get("items").entries() {
+            if item.get("credential").yes("ready") {ready=true}
+            else if item.s("id")==data.s("active") {s.prefs.open_connection=item.s("id")}
+        }
+        if !ready && s.prefs.service.is_empty() && !data.get("presets").entries().is_empty() {s.prefs.service="pick"}
+    }
+    if s.prefs.source=="connections" && !s.prefs.service.is_empty() {
+        let _=s.form.act("add","")
+        let _=s.form.act("templates","")
+        let presets=data.get("presets").entries()
+        for i in 0..presets.len() {
+            if presets[i].s("id")!=s.prefs.service {continue}
+            if s.prefs.service=="chatgpt" || s.prefs.service=="copilot" {let service=s.prefs.service.clone();begin_signin(mut s,service,false,true,mut cmds)}
+            else {let _=s.form.act("preset","$i")}
+            break
+        }
+        s.prefs.service=""
+    }
+    true
+}
+
+priv fn preference_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if restart_click(mut s,name,arg,mut cmds) {return true}
+    if name=="modal" && arg=="settings" {
+        let tab=if s.state.has("ready") && !s.state.yes("ready") {"account"} else {"defaults"}
+        start_preferences(mut s,tab,mut cmds)
+        return true
+    }
+    if name=="settings-density" && s.modal=="settings" {return locale_input(mut s,name,arg,mut cmds)}
+    if name=="settings-tab" {start_preferences(mut s,arg,mut cmds);return true}
+    if name=="settings-service" {start_preferences(mut s,"account",mut cmds);s.prefs.service=arg.clone();return true}
+    if s.modal!="settings" {return false}
+    if tool_settings_click(mut s,name,arg,mut cmds) {return true}
+    if name=="export-draft" && s.prefs.tab=="about" {export_draft(mut s,mut cmds);return true}
+    if name=="flush-drafts" && s.prefs.tab=="about" {
+        s.prefs.flushing=true
+        draft_changed(mut s,mut cmds,true)
+        return true
+    }
+    if s.prefs.tab=="usage" && quota_click(mut s,name,arg,mut cmds) {return true}
+    if s.prefs.tab=="usage" && name=="usage-focus" {
+        s.prefs.usage.focus=arg.clone()
+        return true
+    }
+    if name=="locale-retry" {let code=locale_code(s);load_language(mut s,code,mut cmds);return true}
+    if runtime_click(mut s,name,mut cmds) {return true}
+    if compaction_click(mut s,name,mut cmds) {return true}
+    if name=="settings-retry" {let tab=s.prefs.tab.clone();start_preferences(mut s,tab,mut cmds);return true}
+    if profile_click(mut s,name,arg,mut cmds) {return true}
+    if name=="settings-period" && s.prefs.tab=="usage" {
+        if arg=="week" || arg=="month" || arg=="year" {
+            s.prefs.usage=settings_usage_summary(s.prefs.page,arg,s.prefs.usage.service)
+        }
+        return true
+    }
+    if name=="prefs-key" {s.prefs.recording=arg.clone();s.prefs.issue="";cmds.focus_sel(".bh-settings .settings-page");return true}
+    if name=="prefs-keys-reset" {
+        s.prefs.recording=""
+        s.prefs.issue=""
+        s.prefs.keys=Value {}
+        cmds.storage_set("bloodhand.shortcuts","")
+        return true
+    }
+    if name=="prefs-toggle" && arg=="notify" {
+        let enabled=notification_enabled(s)
+        let values=obj([("notify",if !enabled {val("system")} else if s.window_bridge.enabled {val("bell")} else {Value {}})])
+        s.last_config=send(mut s,mut cmds,"preferences",obj([("patch",values)]))
+        return true
+    }
+    if name=="form-select" {
+        let panel=s.panel.clone()
+        form_clicked(mut s,name,arg,mut cmds)
+        s.panel=panel
+        end_preferences(mut s)
+        s.modal=""
+        return true
+    }
+    if name=="form-project" || name=="form-open" {
+        form_clicked(mut s,name,arg,mut cmds)
+        end_preferences(mut s)
+        s.modal=""
+        return true
+    }
+    false
+}
+
+priv fn preference_input(mut s:State,key:str,value:str,mut cmds:web.Cmds<u32>) -> bool {
+    if locale_input(mut s,key,value,mut cmds) {return true}
+    if compaction_input(mut s,key,value) {return true}
+    if profile_input(mut s,key,value,mut cmds) {return true}
+    if key=="settings-usage-service" && s.prefs.tab=="usage" {
+        s.prefs.quota.confirm=""
+        s.prefs.usage=settings_usage_summary(s.prefs.page,s.prefs.usage.period,value)
+        return true
+    }
+    if key.starts_with("settings-run-") && s.prefs.runtime.loaded && !s.prefs.runtime.saving {
+        let _=s.prefs.runtime.inputs.put(key[13..].clone(),value.clone())
+        s.prefs.runtime.issue=""
+        s.prefs.runtime.saved=false
+        return true
+    }
+    if key=="settings-tab" {start_preferences(mut s,value,mut cmds);return true}
+    if key=="settings-editor" {
+        s.prefs.editor=value.clone()
+        cmds.storage_set("bloodhand.editor",value)
+        return true
+    }
+    if key=="settings-font" {
+        let size=std.num.parse_u64(value) ?? 0
+        if size>=12 && size<=22 {
+            let patch=obj([("font_size",num(size))])
+            s.last_config=send(mut s,mut cmds,"preferences",obj([("patch",patch)]))
+        }
+        return true
+    }
+    false
+}
+
+priv fn preferred_dark(s:State) -> bool {
+    let theme=s.state.get("settings").s("theme")
+    theme=="dark" || theme!="light" && s.prefs.system_dark
+}
+
+priv fn preference_size(s:State) -> u64 {
+    let n=s.state.get("settings").n("font_size")
+    if n>=12 && n<=22 {n} else {14}
+}
+
+priv fn preferred_editor_name(s:State) -> str {
+    match s.prefs.editor {"cursor"=>"Cursor","zed"=>"Zed","windsurf"=>"Windsurf",_=>"VS Code"}
+}
+
+priv fn notification_enabled(s:State) -> bool {
+    let values=s.state.get("settings")
+    values.s("notify")=="system" || s.window_bridge.enabled && values.get("notify").raw.is_null()
+}

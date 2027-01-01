@@ -1,0 +1,47 @@
+namespace bloodhand_web
+
+test "diff pairs deletions and additions while keeping wrapped file focus and folds on live refresh" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="active"
+    s.panel="changes"
+    let data=parse(r#"{"files":[{"path":"one.py"},{"path":"two.py"}],"patch":"diff --git a/one.py b/one.py\n--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-one\n+two\ndiff --git a/two.py b/two.py\n--- a/two.py\n+++ b/two.py\n@@ -1,3 +1,2 @@\n-old1\n-old2\n+new1\n same"}"#)
+    s.work=data.clone()
+    click(mut s,"diff-fold","one.py",mut cmds)
+    click(mut s,"diff-mode","split",mut cmds)
+    click(mut s,"diff-wrap","",mut cmds)
+    click(mut s,"diff-focus","1",mut cmds)
+    assert s.diff_ui.split && s.diff_ui.wrap && s.diff_ui.folded.contains("one.py")
+    refresh_changes(mut s,mut cmds)
+    assert s.work==data && s.last_work!=0
+    let request=s.last_work
+    accept(mut s,request,data,mut cmds)
+    let v=web.View.new<Msg>()
+    change_panel(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("diff wrap") && html.contains("d-del") && html.contains("d-add")
+    assert html.split("d-pair").len()==4 && html.split("d-file").len()==3
+    assert html.contains("old1") && !html.contains("-one") && s.diff_ui.focus=="two.py"
+    assert s.diff_ui.folded.contains("one.py")
+    let refs:Vec<str>=[]
+    for binding in v.bindings {if binding.msg is .Click(name,path) && name=="insert-path" {refs.push(path.clone())}}
+    assert refs==["two.py:1","two.py:1","two.py:2","two.py:3","two.py:2"]
+}
+
+test "diff quick command refreshes once and stale changes cannot replace a historical turn" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="active"
+    s.panel="changes"
+    s.shell_job="a"
+    shell_response(mut s,parse(r#"{"done":true,"job":"a","command":"pwd"}"#),mut cmds)
+    let request=s.last_work
+    assert request!=0 && !s.diff_ui.pending
+    view_changes(mut s,mut cmds,parse(r#"{"commit":"abc","to":"def"}"#),false)
+    let history=s.last_work
+    assert history!=request && s.past && s.old_reads.contains(request)
+    accept(mut s,request,parse(r#"{"label":"stale"}"#),mut cmds)
+    accept(mut s,history,parse(r#"{"label":"historical"}"#),mut cmds)
+    refresh_changes(mut s,mut cmds)
+    assert s.last_work==0 && s.work.s("label")=="historical"
+}

@@ -1,0 +1,9 @@
+namespace bloodhand_desktop
+
+test "external drops only cover the visible client for a mouse press originating outside it" {
+    assert !start_file_drag(1,true,false,22,15,640,480)
+    assert !start_file_drag(1,false,true,-10,24,640,480)
+    assert !start_file_drag(0,true,false,-10,24,0,0)
+    assert start_file_drag(0,true,false,-10,24,640,480)
+    assert start_file_drag(0,true,false,640,300,640,480)
+}

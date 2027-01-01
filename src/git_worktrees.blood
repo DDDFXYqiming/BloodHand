@@ -1,0 +1,132 @@
+namespace bloodhand
+
+priv fn idle_folder(app: App, cwd: str, removing: bool) needs { Local } fails { Problem } {
+    if removing && terminal_exists(app,cwd) { fail invalid("busy","Close terminals in this working folder before moving or removing it.") }
+    let root = join(app.home,"sessions")
+    for id in session_ids(root) {
+        let dir = join(root,id)
+        let folder = load(join(dir,"session.json")).s("cwd")
+        if !same_directory(folder,cwd) && (!removing || !inside(cwd,folder)) { continue }
+        if removing { fail invalid("busy","Move active conversations to Trash before removing their worktree.") }
+        if job_busy(current_run(app,id)) || job_busy(shell_path(app,id)) { fail invalid("busy","A session is working in this folder.") }
+        let lock = session_lock(dir) catch { _ => fail invalid("busy","A session is working in this folder.") }
+        close_file(move lock)
+    }
+}
+
+priv fn tree_folder(name: str) -> str {
+    let folder = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 128 && b < 192 { continue }
+        if b < 128 && git_word(name[i..i+1].clone(),false) { folder.push(name[i..i+1].clone()) } else { folder.push("-") }
+    }
+    if folder == "." || folder == ".." || folder.is_empty() { "repository" } else { folder }
+}
+
+priv fn repo_lock(app: App, repo: Repo) -> std.os.Fd needs { Local } fails { Problem } {
+    let common = repo_read(repo,["rev-parse","--path-format=absolute","--git-common-dir"])?.trim()
+    let dir = safe_folder(app.home,"locks")?
+    let key = fingerprint(folded(real(common)))
+    acquire(join(dir,"git-$key.lock"),false)?
+}
+
+priv fn add_worktree(app: App, repo: Repo, name: str, base: str, linked: bool) -> J needs { Local } fails { Problem } {
+    let branch = name.trim()
+    if std.text.char_count(branch) > 200 { fail problem("Invalid branch name.") }
+    require_branch(repo,branch)?
+    if !repo_try(repo,["show-ref","--verify","refs/heads/$branch"]).is_empty() {
+        fail invalid("conflict","A branch named $branch already exists. Choose another name.")
+    }
+    if !base.is_empty() {
+        if base.starts_with("-") || base.contains("\0") { fail problem("Invalid base branch.") }
+        let _ = repo_read(repo,["rev-parse","--verify","--quiet","--end-of-options","$base^{commit}"])?
+    }
+    let folder = safe_folder(app.home,"worktrees")?
+    if linked { folder = safe_folder(folder,tree_folder(leaf(repo.root)))? }
+    let target = join(folder,"${head(tree_folder(branch),60)}-${random_id(5)?}")
+    let args: Vec<str> = ["worktree","add","-b",branch.clone(),target.clone()]
+    if !base.is_empty() { args.push(base.clone()) }
+    let output = repo_write(repo,args)?
+    obj([("output",js(output)),("path",js(real(target)))])
+}
+
+priv fn remove_worktree(app: App, repo: Repo, raw: str) -> str needs { Local } fails { Problem } {
+    let target = real(raw)
+    if raw.is_empty() || target.is_empty() || !absolute(raw) || same_directory(target,repo.root) { fail problem("Select another worktree.") }
+    let registered = false
+    let trees = repo_trees(repo)?
+    for i in 1..trees.len() {
+        let tree = trees[i]
+        if !tree.has("bare") && !tree.has("prunable") && same_directory(real(tree.s("worktree")),target) { registered = true }
+    }
+    if !registered { fail problem("Unknown worktree.") }
+    idle_folder(app,target,true)?
+    repo_write(repo,["worktree","remove","--",target])?
+}
+
+priv fn merge_back(app: App, repo: Repo) -> J needs { Local } fails { Problem } {
+    let trees = repo_trees(repo)?
+    if trees.is_empty() { fail problem("No worktree.") }
+    let main = repository(trees[0].s("worktree"))?
+    if same_directory(main.root,repo.root) { fail problem("This conversation is not in a linked worktree.") }
+    let branch = repo_try(repo,["branch","--show-current"])
+    require_branch(repo,branch)?
+    let into = repo_try(main,["branch","--show-current"])
+    if into.is_empty() || into == branch { fail invalid("conflict","Choose another branch in the main folder.") }
+    idle_folder(app,main.root,false)?
+    for folder in [repo.clone(),main.clone()] {
+        if !repo_read(protected_read(folder)?,["status","--porcelain=v1","--untracked-files=no"])?.is_empty() ||
+            !repo_try(folder,["rev-parse","--verify","MERGE_HEAD"]).is_empty() {
+            fail invalid("conflict","Commit or stash uncommitted changes in ${folder.root} before merging.")
+        }
+    }
+    let output = repo_write(main,["merge","--no-ff","--no-edit",branch.clone()]) catch { e => {
+        if !repo_try(main,["rev-parse","--verify","MERGE_HEAD"]).is_empty() {
+            let _ = repo_write(main,["merge","--abort"])?
+        }
+        fail invalid("conflict","Could not merge into $into. Merge in a terminal to resolve it.\n\n${e.message}")
+    } }
+    obj([("output",js(output)),("into",js(into)),("main",js(main.root)),("branch",js(branch))])
+}
+
+priv fn create_workspace_session(app: App, body: J) -> str needs { Local } fails { Problem } {
+    let cwd = if body.flag("standalone",false) { "" } else { first(body.s("cwd"),app.cwd) }
+    let overrides = body.get("overrides").pick(["model","provider","reasoning_effort","connection_id"])
+    sync_catalog_later(app)
+    let tree = body.get("worktree")
+    if !cwd.is_empty() {
+        if !directory(cwd) { fail problem("Choose an existing project.") }
+        if trust(app,cwd).is_empty() { fail invalid("needs_trust","Do you trust the files in this folder?") }
+    }
+    if cwd.is_empty() || tree.raw.is_null() {
+        let created=new_session(app,cwd,true,true,overrides)?
+        if !cwd.is_empty() {reopen_project(app,real(cwd))?}
+        return created
+    }
+    let repo = repository(cwd)?
+    let guard = repo_lock(app,repo)?
+    defer close_file(move guard)
+    let project = real(cwd)
+    let added = add_worktree(app,repo,tree.s("branch"),tree.s("base"),true)?
+    let dir = new_session(app,added.s("path"),true,true,overrides)?
+    let info = read_object(join(dir,"session.json"))?
+    let config = read_object(join(dir,"config.json"))?
+    info.put("project",js(project))
+    info.put("worktree",obj([("branch",js(tree.s("branch").trim())),("base",js(tree.s("base")))]))
+    config.put("project_instructions",jb(trust(app,project)=="trusted"))
+    save(join(dir,"session.json"),info)?
+    save(join(dir,"config.json"),config)?
+    reopen_project(app,project)?
+    if controller_alive(app.home,app.owner) {
+        for item in app.settings.get("project_scripts").get(project).list() {
+            if !item.flag("setup",false) { continue }
+            if (try create_terminal(app,dir,item.pick(["name","command"]))) is .Err(e) {
+                info.put("setup_error",js(e.message))
+                save(join(dir,"session.json"),info)?
+                break
+            }
+        }
+    }
+    dir
+}

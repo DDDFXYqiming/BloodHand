@@ -1,0 +1,78 @@
+namespace bloodhand
+
+test "model discovery errors agree across CLI settings and session without exposing third party text or changing saved settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {return}
+        for provider in [CLAUDE,CHAT] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-discovery-status")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+            defer std.sys.Net.close_quiet(move listener)
+            let cid=discovery_fixture(mut app,std.sys.Net.local_port(listener)?,provider)?
+            let id=leaf(new_session(app,app.cwd,true,true,J {})?)
+            let path=if provider==CLAUDE {"/v1/models?limit=1000"} else {"/v1/models"}
+            let before=read(join(app.home,"config.json"))
+            let body=parse(r#"{"error":{"message":"service-private-marker"}}"#)
+            for (code,category) in [("401","unauthorized"),("404","unsupported"),("405","unsupported")] {
+                let status="$code service-private-marker"
+                let expected=discovery_failure(invalid("http_$code","service-private-marker"))
+                assert expected.code=="discovery_$category" && request_status(expected.code)=="502 Bad Gateway"
+                for query in [obj([("op",js("connection-models")),("id",js(cid))]),parse(r#"{"op":"models"}"#),obj([("op",js("models")),("id",js(id))]),J {}] {
+                    let result=discovery_probe(app,exe,query,listener,path,status,body)?
+                    assert !result.stdout.contains("service-private-marker") && !result.stderr.contains("service-private-marker")
+                    if query.has("op") {
+                        let failed=parse(result.stdout)
+                        assert failed.s("code")==expected.code && failed.s("error")==expected.message
+                    } else {
+                        assert result.status is .Code(1) && result.stderr.trim()==expected.message && result.stdout.is_empty()
+                    }
+                }
+            }
+            assert read(join(app.home,"config.json"))==before
+        }
+    }
+}
+
+test "model discovery a single page of Messages metadata closes without following the cursor and the CLI times out once" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {return}
+        for provider in [CLAUDE,CHAT] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-discovery-short")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+            defer std.sys.Net.close_quiet(move listener)
+            let _=discovery_fixture(mut app,std.sys.Net.local_port(listener)?,provider)?
+            let path=if provider==CLAUDE {"/v1/models?limit=1000"} else {"/v1/models"}
+            let reply=parse(r#"{"data":[{"id":"first","display_name":"First"}],"has_more":true,"last_id":"cursor"}"#)
+            let listed=discovery_probe(app,exe,J {},listener,path,"200 OK",reply)?
+            assert listed.status is .Code(0) && listed.stdout.trim()=="first  (First)"
+            let timeout=discovery_probe(app,exe,J {},listener,path,"",J {})?
+            assert timeout.status is .Code(1) && timeout.stdout.is_empty()
+            assert timeout.stderr.trim()=="Connection check timed out. Try again later."
+        }
+    }
+}
+
+test "model discovery offline credential guidance survives all pickers and a failed terminal menu releases the composer" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-discovery-locked")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=parse(r#"{"provider":"anthropic","model":"x","auth":"api_key","api_key_env":"BH_UNSET_DISCOVERY_TEST_146B"}"#)
+        let cid=named_profile(mut app,"Private",cfg,"",true)?
+        let id=leaf(new_session(app,app.cwd,true,true,J {})?)
+        let c=Console {app:app.clone(),overrides:J {},config:new_config(app,app.cwd,true,J {})?}
+        assert slash_command(mut c,"model","")? && c.mode.is_empty() && c.choices.is_empty()
+        assert c.info.contains("bloodhand login anthropic") && c.info.contains(cfg.s("api_key_env"))
+        for query in [obj([("op",js("connection-models")),("id",js(cid))]),parse(r#"{"op":"models"}"#),obj([("op",js("models")),("id",js(id))])] {
+            let .Err(e)=try api(app,query) else {fail problem("Missing credential accepted.")}
+            assert e.code=="discovery_credentials" && e.message==c.info
+        }
+        let .Err(unknown)=try api(app,parse(r#"{"op":"models","connection_id":"missing"}"#)) else {fail problem("Unknown settings accepted.")}
+        assert request_status(unknown.code)=="404 Not Found" && unknown.message=="Connection not found."
+    }
+}

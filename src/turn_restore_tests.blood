@@ -1,0 +1,143 @@
+namespace bloodhand
+
+test "turn restore two successive undo operations consume the newest entry first and stop on empty" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-0")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,"a")
+        write(path,"v1")?
+        for version in ["v2","v3"] {
+            let key=snapshot_begin(store,version,"")?
+            write(path,version)?
+            let _=snapshot_finish(store,key,true)?
+        }
+        for version in ["v2","v1"] {
+            let _=undo_files(store,J {})?
+            assert read(path)==version
+        }
+        assert (try undo_files(store,J {})).is_err() && read(path)=="v1"
+    }
+}
+
+test "turn restore keeps edits between turns and after the last turn with accurate line counts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-1")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let a=join(store.cwd,"a")
+        let b=join(store.cwd,"b")
+        let text="one\n2\n3\n4\nfive\n6\n7\neight\n9\n"
+        write(a,text)?
+        write(b,"base\n")?
+        let key=snapshot_begin(store,"first","")?
+        write(a,text.replace("one","agent"))?
+        let _=snapshot_finish(store,key,true)?
+        write(a,read(a).replace("eight","mine 8"))?
+        let second=snapshot_begin(store,"second","")?
+        write(b,"new\n")?
+        let _=snapshot_finish(store,second,true)?
+        write(a,read(a).replace("five","mine 5"))?
+        let query=obj([("commit",js(key)),("preview",jb(true))])
+        let preview=undo_files(store,query)?
+        let info=preview.get("files").at(0)
+        assert info.s("path")=="a" && info.flag("kept",false) && !info.flag("conflict",false)
+        assert info.n("added")==1 && info.n("deleted")==1
+        assert !preview.get("files").at(1).flag("kept",true)
+        let _=undo_files(store,obj([("commit",js(key)),("hash",preview.get("hash"))]))?
+        assert read(a)==text.replace("eight","mine 8").replace("five","mine 5") && read(b)=="base\n"
+        assert snapshot_entries(store)?.is_empty() && !file(join(store.dir,".state/undo-backup.json"))
+    }
+}
+
+test "turn restore treats wildcard pathspecs as literal names and leaves the matching neighbor alone" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-2")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,if windows() {"[b].txt"} else {"*.txt"})
+        let b=join(store.cwd,"b.txt")
+        write(path,"base")?
+        write(b,"other")?
+        let key=snapshot_begin(store,"literal","")?
+        write(path,"turn")?
+        let _=snapshot_finish(store,key,true)?
+        write(b,"private")?
+        let _=undo_files(store,obj([("commit",js(key))]))?
+        assert read(b)=="private" && read(path)=="base"
+    }
+}
+
+test "turn restore same line edits require confirmation and only overwritten user content is recoverable" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-3")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let a=join(store.cwd,"a")
+        let b=join(store.cwd,"b")
+        let c=join(store.cwd,"c")
+        for path in [a.clone(),b.clone(),c.clone()] {write(path,"base\n")?}
+        let key=snapshot_begin(store,"one","")?
+        write(a,"agent\n")?
+        let _=snapshot_finish(store,key,true)?
+        write(a,"personal\n")?
+        write(c,"untouched\n")?
+        let second=snapshot_begin(store,"two","")?
+        write(b,"second\n")?
+        let _=snapshot_finish(store,second,true)?
+        let body=obj([("commit",js(key))])
+        assert (try undo_files(store,body)).is_err()
+        assert snapshot_entries(store)?.len()==2 && read(a)=="personal\n" && read(b)=="second\n"
+        body.put("force",jb(true))
+        let applied=undo_files(store,body)?
+        assert applied.get("overwritten").size()==1 && applied.get("overwritten").at(0).text()=="a"
+        assert read(a)=="base\n" && read(b)=="base\n" && read(c)=="untouched\n"
+        let _=restore_selection(store,obj([("op",js("recover")),("recovery",applied.get("recovery"))]))?
+        assert read(a)=="personal\n" && read(b)=="base\n" && read(c)=="untouched\n"
+    }
+}
+
+test "turn restore binary changes and later edits to new files prevent any changes until confirmed" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-4")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let a=join(store.cwd,"pic.bin")
+        let b=join(store.cwd,"new.txt")
+        write(a,"\0one")?
+        let key=snapshot_begin(store,"binary","")?
+        write(a,"\0two")?
+        write(b,"agent\n")?
+        let _=snapshot_finish(store,key,true)?
+        write(a,"\0three")?
+        write(b,"agent\nmine\n")?
+        let preview=undo_files(store,obj([("preview",jb(true))]))?
+        assert preview.get("files").size()==2
+        for item in preview.get("files").list() {assert item.flag("conflict",false)}
+        assert (try undo_files(store,J {})).is_err()
+        assert read(a)=="\0three" && read(b)=="agent\nmine\n"
+        let result=undo_files(store,obj([("force",jb(true))]))?
+        assert result.get("overwritten").size()==2
+        assert read(a)=="\0one" && !exists(b)
+    }
+}
+
+test "turn restore leaves a manually reverted path untouched and does not manufacture a conflict" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-restore-5")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let a=join(store.cwd,"notes")
+        write(a,"base")?
+        let key=snapshot_begin(store,"note","")?
+        write(a,"edited")?
+        let _=snapshot_finish(store,key,true)?
+        write(a,"base")?
+        let stat=std.sys.Fs.stat(a)?
+        for preview in [true,false] {
+            let result=undo_files(store,obj([("commit",js(key)),("preview",jb(preview))]))?
+            assert result.get("files").size()==0 && !result.flag("conflict",true)
+        }
+        assert read(a)=="base" && std.sys.Fs.stat(a)?.file_id()==stat.file_id()
+    }
+}

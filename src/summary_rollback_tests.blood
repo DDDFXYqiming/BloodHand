@@ -1,0 +1,154 @@
+namespace bloodhand
+
+test "summary rollback a second overflow keeps the compressed transcript and terminates without a new charge" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-overflow")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        s.cfg.put("compaction",parse(r#"{"enabled":false,"keep_recent_tokens":0}"#))
+        for (code,description) in [("http_400","maximum context length exceeded"),("http_400","prompt is too long"),
+            ("http_400","input token count exceeds the maximum"),("http_400","exceeds the available context size"),
+            ("http_413","Copilot prompt token limit exceeded (205,000 > 200,000 tokens)."),("http_413","context_length_exceeded")] {
+            assert overflow_error(invalid(code,description))
+        }
+        let .Some(plan)=compaction_plan(s,"main",arr([]),true)? else {assert false;return}
+        assert plan.reason=="overflow" && plan.fallback && apply_summary(mut s,plan,"main",arr([]),"checkpoint")?
+        let before=read(join(s.dir,"transcript.json"))
+        let .Err(err)=try recover_failure(app,mut s,"main",arr([]),invalid("http_400","prompt is too long")) else {assert false;return}
+        assert err.code=="context_full" && s.meta.n("model_calls")==0
+        assert content_text(s.items[0].get("content")).starts_with(SUMMARY_START) && read(join(s.dir,"transcript.json"))==before
+        assert entries(join(s.dir,"log/outputs")).len()==1 && !s.meta.has("rejected_compaction")
+    }
+}
+
+test "summary rollback rate limits unfinished calls and single messages cannot launch a summary" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-no-split")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        let .Err(limited)=try recover_failure(app,mut s,"main",arr([]),invalid("http_429","rate limit: input token count exceeds the maximum")) else {assert false;return}
+        assert limited.code=="http_429"
+        let call=tool_input("bash",r#"{"command":"long task"}"#)
+        call.put("type",js("function_call"))
+        s.items.push(call)
+        assert compaction_plan(s,"main",arr([]),true)?.is_none()
+        s.items=[user_message(RESPONSES,"x".repeat(10000),[])]
+        let .Err(full)=try recover_failure(app,mut s,"main",arr([]),invalid("http_400","prompt is too long")) else {assert false;return}
+        assert full.code=="context_full" && entries(join(s.dir,"log/outputs")).is_empty()
+    }
+}
+
+test "summary rollback invalid output and a nonshrinking replacement leave current settings history cache and counts intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-bad-summary")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        s.context_estimate=4500
+        s.meta.put("last_context_tokens",jn(5000))
+        let before=arr(s.items)
+        let cfg=s.cfg.clone()
+        let plan=ready_summary(s)?
+        let invalid:Vec<Answer>=[Answer {},Answer {text:"value",incomplete:true},Answer {text:"value",refusal:obj([("type",js("refusal"))])},
+            Answer {text:"value",reason:"refusal"},Answer {text:"value",calls:[tool_input("bash","{}")]},
+            Answer {text:"value",items:[parse(r#"{"content":[{"type":"refusal"}]}"#)]}]
+        for value in invalid {assert (try summary_text(value)).is_err()}
+        assert !apply_summary(mut s,plan,"main",arr([]),"x".repeat(32000))?
+        assert arr(s.items)==before && load(join(s.dir,"transcript.json")).get("items")==before && s.cfg==cfg
+        assert s.meta.n("last_context_tokens")==5000 && s.context_estimate==4500 && s.trace.request_ends==[1u64,2]
+        assert !s.meta.has("summary_archive") && entries(join(s.dir,"log/outputs")).is_empty()
+    }
+}
+
+test "summary rollback failed repair preserves images and suppresses only the same paid prefix and deployment" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-model")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        s.cfg.put("compaction",parse(r#"{"enabled":true,"threshold_tokens":1000,"keep_recent_tokens":200}"#))
+        save(join(s.dir,"config.json"),s.cfg)?
+        s.items[2]=user_message(RESPONSES,"recent request",["data:image/png;base64,$TINY_PNG"])
+        checkpoint(mut s)?
+        let original=arr(s.items)
+        let plan=ready_summary(s)?
+        assert apply_summary(mut s,plan,"main",arr([]),"checkpoint")?
+        assert recover_rejection(mut s,invalid("http_400","Invalid image"))?
+        assert !has_images(s.items[1])
+        assert (try recover_rejection(mut s,invalid("http_400","messages.1.content: invalid type"))).is_err()
+        let resumed=open_session(s.dir,true,Output {})?
+        assert arr(resumed.items)==original && has_images(resumed.items[2]) && resumed.meta.s("rejected_compaction")==plan.key
+        resumed.items.push(user_message(RESPONSES,"try again",[]))
+        assert compaction_plan(resumed,"main",arr([]),false)?.is_none()
+        resumed.cfg.put("model",js("different"))
+        assert compaction_plan(resumed,"main",arr([]),false)?.is_some()
+        accept_context(mut resumed)
+        assert !resumed.meta.has("rejected_compaction")
+    }
+}
+
+test "summary rollback accepted progress releases the previous archive and permits a different summary" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-progress")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        let first=ready_summary(s)?
+        assert apply_summary(mut s,first,"main",arr([]),"progress")?
+        assert compaction_plan(s,"main",arr([]),true)?.is_none()
+        accept_context(mut s)
+        assert !s.meta.has("summary_archive") && !s.pending && s.tail.is_empty()
+        s.items.push(assistant_message(RESPONSES,"additional work ".repeat(600)))
+        s.items.push(user_message(RESPONSES,"next request",[]))
+        checkpoint(mut s)?
+        let next=ready_summary(s)?
+        assert next.key!=first.key && next.split.prior=="progress"
+        let .Some(part)=summary_part(s,app.catalog.get("summary"),next.split,false)? else {assert false;return}
+        assert part.input[0].json().contains("<previous-summary>") && !part.input[0].json().contains("next request")
+        assert apply_summary(mut s,next,"main",arr([]),"new progress")?
+        assert entries(join(s.dir,"log/outputs")).len()==2
+    }
+}
+
+priv fn check_repaired_tail(app:App,provider:str) needs {Local} fails {Problem} {
+    let s=summary_session(app,provider)?
+    let image=provider==RESPONSES
+    if image {s.items[2]=user_message(provider,"recent request",["data:image/png;base64,$TINY_PNG"])}
+    else {
+        s.items[2]=user_message(provider,"recent request ".repeat(100),[])
+        s.items.push(parse(r#"{"role":"assistant","content":"recent progress","reasoning_content":"stale"}"#))
+        s.cfg.put("compaction",parse(r#"{"enabled":true,"threshold_tokens":1000,"keep_recent_tokens":200}"#))
+    }
+    checkpoint(mut s)?
+    let original=arr(s.items)
+    let plan=ready_summary(s)?
+    assert apply_summary(mut s,plan,"main",arr([]),"saved")?
+    let archive=join(s.dir,"log/outputs/${s.meta.s("summary_archive")}")
+    assert recover_rejection(mut s,invalid("http_400",if image {"Invalid image"} else {"Invalid reasoning signature"}))?
+    assert s.meta.has("summary_archive")
+    accept_context(mut s)
+    for n in 1..3 {s.items.push(user_message(provider,"follow up $n",[]));checkpoint(mut s)?}
+    let saved=read(join(s.dir,"transcript.json"))
+    assert !saved.contains("input_image") && !saved.contains("reasoning_content")
+    assert saved.contains("recent request") && saved.contains("follow up 2")
+    assert load(archive).get("items")==original && entries(join(s.dir,"log/outputs")).len()==1
+}
+
+test "summary rollback repaired native tail is retained for three messages and only the archive holds the old image" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let rounds=std.num.min<u64>(100,or_num(std.num.parse_u64(env("BLOODHAND_SUMMARY_ROUNDS")) ?? 1,1))
+        for run in 0..rounds {
+            let tmp=std.r#test.TempDir.with_prefix("bh-summary-repair")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            for provider in [RESPONSES,CHAT] {
+                check_repaired_tail(app,provider) catch {e=>{
+                    warn("Summary rollback ($provider, run ${run+1}): ${e.code} ${e.message}")
+                    fail e.clone()
+                }}
+            }
+        }
+    }
+}

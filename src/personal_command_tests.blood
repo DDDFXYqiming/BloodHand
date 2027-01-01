@@ -1,0 +1,121 @@
+namespace bloodhand
+
+priv fn hook_config(app:App,name:str,script:str,timeout:u64) needs {Local} fails {Problem} {
+    let spec=obj([("command",js(script)),("timeout_s",jn(timeout))])
+    save(join(app.home,"config.json"),obj([("hooks",obj([(name.clone(),spec)]))]))?
+}
+
+test "personal hook blocks only matching Bash calls and passes the actual command cwd and status to observers" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-hook-log")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let event=join(app.cwd,"after.json")
+        let pre="if grep -q forbidden; then echo blocked by policy >&2; exit 2; fi"
+        let hooks=obj([("pre_bash",strings([pre])),("post_bash",strings(["cat >> after.json; exit 2"]))])
+        save(join(app.home,"config.json"),obj([("hooks",hooks)]))?
+        run_call(app,mut s,tool_input("bash",r#"{"command":"echo forbidden > blocked.txt"}"#),1)?
+        assert s.items[0].s("output").contains("blocked by hook: blocked by policy")
+        assert !file(event) && !file(join(app.cwd,"blocked.txt"))
+        run_call(app,mut s,tool_input("bash",r#"{"command":"echo allowed"}"#),2)?
+        assert s.items[1].s("output").starts_with("allowed\n[exit 0")
+        let record=read_object(event)?
+        assert record.s("event")=="post_bash" && record.s("command")=="echo allowed" && record.s("session")==leaf(s.dir)
+        assert same_directory(record.s("cwd"),app.cwd) && record.n("exit_code")==0 && record.has("duration_s")
+        assert entries(join(app.home,".commands")).is_empty()
+    }
+}
+
+test "personal hook denial prefers stderr then stdout then exit status with a Unicode character limit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-hook-reason")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        for (script,reason) in [("echo refused on stdout; exit 1","refused on stdout"),
+            ("echo ignored; echo reason >&2; exit 2","reason"),("exit 7","hook exited with status 7"),
+            ("echo ${"文".repeat(1010)}; exit 1","文".repeat(1000))] {
+            hook_config(app,"pre_bash",script,5)?
+            assert hook(app,dir,app.cwd,"pre_bash",J {})==reason
+        }
+        assert entries(join(app.home,".commands")).is_empty()
+    }
+}
+
+test "personal hook may exit without reading a large input and expires at its configured deadline" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-hook-input")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        hook_config(app,"pre_bash","exit 0",5)?
+        let big=obj([("command",js("x".repeat(1000000)))])
+        let start=ticks()
+        assert hook(app,dir,app.cwd,"pre_bash",big).is_empty()
+        assert ticks()-start<3000
+        hook_config(app,"pre_bash","sleep 3",1)?
+        let text=hook(app,dir,app.cwd,"pre_bash",J {})
+        assert text=="hook timed out after 1s"
+        assert entries(join(app.home,".commands")).is_empty()
+    }
+}
+
+test "personal hook foreground completion never waits for a child background command" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-hook-background")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        for event in ["pre_bash","post_turn"] {
+            hook_config(app,event,"(sleep 4; echo finished > $event-finished) & echo ready > $event-ready",6)?
+            let start=ticks()
+            assert hook(app,dir,app.cwd,event,J {}).is_empty()
+            assert ticks()-start<3000 && file(join(app.cwd,"$event-ready")) && !file(join(app.cwd,"$event-finished"))
+        }
+        let until=ticks()+6000
+        while !file(join(app.cwd,"post_turn-finished")) && ticks()<until {pause(40)}
+        for event in ["pre_bash","post_turn"] {assert read(join(app.cwd,"$event-finished")).trim()=="finished"}
+    }
+}
+
+test "personal hook terminal opening refresh switching and exit delimit sessions once" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-hook-lifecycle")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let first=new_session(app,app.cwd,true,false,J {})?
+        let second=new_session(app,app.cwd,true,false,J {})?
+        let hooks=obj([("on_session_start",js("cat >> log.jsonl")),("on_session_end",js("cat >> log.jsonl"))])
+        save(join(app.home,"config.json"),obj([("hooks",hooks)]))?
+        let c=Console {app,overrides:J {}}
+        resume_console(mut c,first)?
+        resume_console(mut c,first)?
+        resume_console(mut c,second)?
+        end_console_hooks(c)
+        let log=read(join(c.app.cwd,"log.jsonl")).trim().lines()
+        assert log.len()==4
+        let session_ids=[leaf(first),leaf(second)]
+        for i in 0..4 {
+            let event=parse(log[i])
+            assert event.s("event")==if i%2==0 {"on_session_start"} else {"on_session_end"}
+            assert event.s("session")==session_ids[i/2]
+            assert event.size()==3
+        }
+    }
+}
+
+test "personal hook invalid Bash timeouts never reach the observer or the shelled command" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-hook-timeout")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        hook_config(app,"pre_bash","echo bad > got-called",5)?
+        for value in ["0","-5","999999"] {
+            run_call(app,mut s,tool_input("bash","{\"command\":\"echo hi > ran\",\"timeout_s\":$value}"),1)?
+            assert s.items[s.items.len()-1].s("output").contains("between 1 and 86400")
+        }
+        assert !file(join(app.cwd,"got-called")) && !file(join(app.cwd,"ran")) && s.meta.n("bash_calls")==0
+    }
+}

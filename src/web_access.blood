@@ -1,0 +1,31 @@
+namespace bloodhand
+
+priv fn authorized_headers(req:Request,host:str,token:str) -> bool {
+    if !origin_ok(host,req) {return false}
+    if req.verb=="GET" {
+        if req.path.starts_with("/api/model-icons/") && req.path.ends_with(".svg") {return true}
+        return req.path!="/api" && !req.path.starts_with("/api/")
+    }
+    if req.verb!="POST" {return false}
+    if req.path.starts_with("/upload/") {return req.headers.s("origin")=="http://$host"}
+    if req.path!="/api" || token.is_empty() {return false}
+    let mime=cut(req.headers.s("content-type"),";").0.trim()
+    mime=="application/json" && std.crypto.ct_eq(req.headers.s("authorization"),"Bearer $token")
+}
+
+priv fn forbidden_request(fd:std.os.Fd) needs {Local} fails {Problem} {
+    json_response(fd,"403 Forbidden",obj([("error",js("This request did not come from BloodHand's own page.")),("code",js("forbidden"))]))?
+}
+
+priv fn discard_body(fd:std.os.Fd,mut poll:std.sys.Poller,count:u64) needs {Local} {
+    let remaining=std.num.min<u64>(count,65536)
+    let deadline=ticks()+250
+    let bytes=std.bytes.Bytes.new()
+    while remaining>0 {
+        let now=ticks()
+        if now>=deadline || !(ready(mut poll,deadline-now) ?? false) {break}
+        let n=std.sys.Net.recv_upto(fd,mut bytes,remaining) catch {std.sys.IoError {kind:.WouldBlock,..}=>continue,std.sys.IoError {..}=>break}
+        if n==0 {break}
+        remaining-=n
+    }
+}

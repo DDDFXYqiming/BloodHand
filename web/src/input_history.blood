@@ -1,0 +1,74 @@
+namespace bloodhand_web
+
+priv struct SentHistory {
+    priv recent:Vec<str>=[]
+    priv draft:str=""
+    priv position:u64=0
+    priv up:u64=0
+    priv waiting:bool=false
+}
+
+priv fn clear_recall(mut h:SentHistory) {
+    h.draft=""
+    h.position=0
+    h.up=0
+    h.waiting=false
+}
+
+priv fn remember_sent(mut s:State,text:str,mut cmds:web.Cmds<u32>) {
+    if text.is_empty() || text.len()>65536 {return}
+    let items:Vec<str>=[text.clone()]
+    let size=text.len()
+    for item in s.sent.recent {
+        if items.len()>=100 || size+item.len()>512000 {break}
+        if items.contains(item) {continue}
+        items.push(item.clone())
+        size+=item.len()
+    }
+    s.sent.recent=items
+    clear_recall(mut s.sent)
+    cmds.storage_set("bloodhand.sent",strings(s.sent.recent).raw.encode())
+}
+
+priv fn recall_sent(mut s:State,older:bool,mut cmds:web.Cmds<u32>) -> bool {
+    let rows:Vec<str>=[]
+    let n=s.records.len()
+    while n>0 {
+        n-=1
+        let item=s.records[n]
+        if !handui.user_boundary(item.raw) {continue}
+        let text=first(item.s("draft_text"),item.s("text"))
+        if !text.is_empty() && !rows.contains(text) {rows.push(text)}
+    }
+    if older && s.sent.position>=rows.len() && !s.older.is_empty() {
+        previous_messages(mut s,mut cmds)
+        s.sent.waiting=s.earlier_request!=0
+        if s.sent.waiting {return true}
+    }
+    for text in s.sent.recent {if !rows.contains(text) {rows.push(text.clone())}}
+    if older {
+        if s.sent.position>=rows.len() {return s.sent.position!=0}
+        if s.sent.position==0 {s.sent.draft=s.composer.clone()}
+        s.sent.position+=1
+    } else if s.sent.position>0 {s.sent.position-=1}
+    else {return false}
+    if s.sent.position>rows.len() {s.sent.position=0}
+    s.sent.up=0
+    s.composer=if s.sent.position==0 {s.sent.draft.clone()} else {rows[s.sent.position-1].clone()}
+    draft_changed(mut s,mut cmds,false)
+    true
+}
+
+priv fn sent_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.mods!=0 || key.composing || !s.menu.is_empty() || !s.modal.is_empty() {return false}
+    s.sent.waiting=false
+    if key.key=="ArrowUp" {
+        let lines=s.composer.split("\n").len()
+        let gap=if s.composer.is_empty() {0u64} else if s.sent.position==0 {lines} else {lines-1}
+        if s.sent.up<gap {s.sent.up+=1;return false}
+        return recall_sent(mut s,true,mut cmds)
+    }
+    s.sent.up=0
+    if key.key=="ArrowDown" {return recall_sent(mut s,false,mut cmds)}
+    false
+}

@@ -1,0 +1,48 @@
+namespace bloodhand
+
+test "Copilot lease drops a cached adapter on remembered login change or logout" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-lease-login")?
+        defer temp.close_quiet()
+        let app=sample_app()
+        app.home=temp.path()
+        let initial=sdk_key(app)
+        remember_copilot(app,obj([("isAuthenticated",jb(true)),("login",js("alice"))]))?
+        let key=sdk_key(app)
+        assert key!=initial && key==sdk_key(app)
+        let lease=SdkLease {enabled:true,handle:1,until:61000,identity:key}
+        remember_copilot(app,obj([("isAuthenticated",jb(true)),("login",js("bob"))]))?
+        assert !can_reuse_sdk(lease,sdk_key(app),1000)
+        remember_copilot(app,obj([]))?
+        assert sdk_key(app)==initial
+    }
+}
+
+test "Copilot lease requires live adapter, unchanged account and an unexpired idle deadline" {
+    let lease=SdkLease {enabled:true,handle:1,until:61000,identity:"first"}
+    assert can_reuse_sdk(lease,"first",60999)
+    assert !can_reuse_sdk(lease,"first",61000)
+    assert !can_reuse_sdk(lease,"second",60000)
+    lease.enabled=false
+    assert !can_reuse_sdk(lease,"first",2000)
+}
+
+test "Bash distinguishes an ordinary exit 124 from a timeout and terminates the background process group" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-bash-group")?
+        defer temp.close_quiet()
+        let cwd=temp.path()
+        create_layout(cwd)?
+        let lease=SdkLease {}
+        let cache=CacheRefresh {}
+        let cfg=obj([("workdir",js(cwd))])
+        let normal=run_bash(sample_app(),cfg,cwd,obj([("command",js("exit 124"))]),1,Output {turn:1},mut cache,J {},mut lease)?
+        assert !normal.killed && normal.code==124
+        let args=obj([("command",js("(printf ready > started; sleep 4; printf stale > stale) & wait")),("timeout_s",jn(3))])
+        let timed=run_bash(sample_app(),cfg,cwd,args,2,Output {turn:1},mut cache,J {},mut lease)?
+        assert timed.code==124 && timed.killed && timed.result.contains("killed after 3s")
+        assert read(join(cwd,"started"))=="ready"
+        pause(4250)
+        assert !exists(join(cwd,"stale"))
+    }
+}

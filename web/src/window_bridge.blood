@@ -1,0 +1,137 @@
+namespace bloodhand_web
+
+priv struct WindowBridge {
+    priv thumbnails:Map<str,str>=Map.new()
+    priv drop_id:u32=0
+    priv dragging:bool=false
+    priv drop_draft:str=""
+    priv enabled:bool=false
+    priv stale:bool=false
+    priv request:u32=0
+    priv action:str=""
+    priv draft:str=""
+    priv status:Value=Value {}
+    priv notice:str=""
+    priv confirm:bool=false
+}
+
+priv fn window_request(mut s:State,action:str,mut cmds:web.Cmds<u32>) {
+    if !s.window_bridge.enabled || s.window_bridge.request!=0 {return}
+    if action=="confirm-install" {s.window_bridge.confirm=true;return}
+    if action=="cancel-install" {s.window_bridge.confirm=false;return}
+    if action=="install-update" && !s.window_bridge.confirm {return}
+    if action=="restart" || action=="quit" {
+        let reason=if s.busy || s.sending || s.last_submit!=0 || !s.shell_job.is_empty() {page_label(s,"有任务正在运行，请先等待任务结束。","Wait for the running task to finish.")}
+            else if editing_document(s) && (s.last_save!=0 || s.draft!=s.work.s("text")) {page_label(s,"还有未保存的编辑，请先保存或放弃修改。","Save or discard your unsaved edits first.")}
+            else {""}
+        if !reason.is_empty() {
+            s.window_bridge.notice=reason.clone()
+            if s.modal!="settings" || s.prefs.tab!="about" {s.error=reason}
+            return
+        }
+        if !s.dirty.is_empty() {flush_drafts(mut s,mut cmds);s.window_bridge.notice="正在保存草稿，请稍后重试。";return}
+    }
+    s.window_bridge.confirm=false
+    s.seq+=1
+    s.window_bridge.request=s.seq
+    s.window_bridge.action=action.clone()
+    s.window_bridge.draft=draft_key(s)
+    let req=web.FetchReq.new("POST","/__desktop/$action")
+    req.header("X-BloodHand-Window","1")
+    if action=="restart" && !s.chosen.is_empty() {req.header("X-BloodHand-Session",s.chosen)}
+    if action=="save" && !s.export_source.is_empty() {
+        let name=basename(s.export_source)
+        if !name.is_empty() && name.len()<=768 {req.header("X-BloodHand-Filename",std.enc.base64_str(name,.Standard))}
+    }
+    req.body="{}"
+    cmds.fetch(s.seq,req)
+}
+
+priv fn receive_files(mut s:State,mut cmds:web.Cmds<u32>) {
+    if !s.window_bridge.enabled || s.window_bridge.drop_id!=0 || s.hidden {return}
+    s.seq+=1
+    s.window_bridge.drop_id=s.seq
+    let req=web.FetchReq.new("POST","/__desktop/file-drop")
+    req.header("X-BloodHand-Window","1")
+    req.body="{}"
+    cmds.fetch(s.seq,req)
+}
+
+priv fn window_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id!=0 && id==s.window_bridge.drop_id {
+        s.window_bridge.drop_id=0
+        let active=data.yes("dragging")
+        let valid=(!s.window_bridge.dragging || s.window_bridge.drop_draft==draft_key(s)) && s.modal.is_empty() && !s.hidden
+        if active && !s.window_bridge.dragging {s.window_bridge.drop_draft=draft_key(s)}
+        s.window_bridge.dragging=active
+        let files=data.get("files")
+        if valid && files.has("items") {desktop_files(mut s,files,data.yes("editable"),mut cmds)}
+        if valid && !files.s("error").is_empty() {s.error=files.s("error")}
+        if !data.yes("disabled") {cmds.timeout(72,if data.raw.is_object() {10} else {1500})}
+        return true
+    }
+    if id==0 || id!=s.window_bridge.request {return false}
+    s.window_bridge.request=0
+    let action=std.mem.replace(mut s.window_bridge.action,"")
+    if action=="ready" && data.yes("ok") {
+        receive_files(mut s,mut cmds)
+        s.window_bridge.stale=data.yes("stale")
+    }
+    if data.has("updates") {s.window_bridge.status=data.get("updates")}
+    if action=="ready" && !data.s("target").is_empty() {
+        select_session(mut s,mut cmds,data.s("target"))
+        return true
+    }
+    if data.yes("pending") {cmds.timeout(71,450)}
+    else if action=="ready" && data.yes("ok") && data.yes("idle") && switch_service_when_idle(mut s,mut cmds) {return true}
+    let issue=if !data.raw.is_object() {"桌面服务没有响应，请重新打开窗口。"} else {data.s("error")}
+    if !issue.is_empty() {
+        s.window_bridge.notice=issue.clone()
+        s.error=issue
+        return true
+    }
+    if !data.s("info").is_empty() || action!="ready" {s.window_bridge.notice=data.s("info")}
+    if draft_key(s)!=s.window_bridge.draft {return true}
+    let path=data.s("path")
+    if action=="project" && !path.is_empty() {open_folder(mut s,path,mut cmds)}
+    if action=="save" && !path.is_empty() {
+        s.input=path.clone()
+        click(mut s,"destination","",mut cmds)
+    }
+    if action=="files" || action=="paste" || action=="paths" {desktop_files(mut s,data,action=="paths",mut cmds)}
+    true
+}
+
+priv fn window_preferences(s:State,mut v:web.View<Msg>) {
+    let status=s.window_bridge.status
+    settings_section(mut v,page_label(s,"桌面与更新","Desktop and updates"),page_label(s,"本机服务与网页共用同一份会话。","The desktop app and browser use the same conversations."))
+    if status.yes("managed") {
+        button(mut v,"choice",binding("desktop","check-update"),"","检查更新")
+        let automatic=status.yes("automatic")
+        settings_switch(mut v,"自动安装更新",automatic,"desktop",if automatic {"auto-off"} else {"auto-on"})
+        if status.yes("available") {
+            if s.window_bridge.confirm {
+                button(mut v,"choice",binding("desktop","install-update"),"","确认安装 ${status.s("latest")}")
+                button(mut v,"choice",binding("desktop","cancel-install"),"","取消")
+            } else {button(mut v,"choice",binding("desktop","confirm-install"),"","安装更新…")}
+        }
+    } else if status.raw.is_object() {small_text(mut v,"path",page_label(s,"开发目录运行中。签名更新只适用于托管安装。","Development build. Signed updates are available for managed installations."))}
+    v.div {v=>
+        v.class("card")
+        settings_label(mut v,page_label(s,"重启本地服务","Restart the service"),page_label(s,"运行中的任务会阻止重启。本地终端将关闭，会话和已保存的草稿将保留。","Running turns stop a restart. Terminals close; conversations and drafts are kept."))
+        restart_entry(s,"about",mut v)
+    }
+    button(mut v,"choice",binding("desktop","quit"),"",page_label(s,"完全退出 BloodHand","Quit BloodHand completely"))
+    if s.window_bridge.request!=0 {small_text(mut v,"path","正在处理…")}
+    if !s.window_bridge.notice.is_empty() {small_text(mut v,"path",s.window_bridge.notice)}
+}
+
+priv fn switch_service_when_idle(mut s:State,mut cmds:web.Cmds<u32>) -> bool {
+    if !s.window_bridge.stale || !s.window_bridge.enabled || !s.ready || s.auth || s.hidden || s.busy || s.sending || s.recovering ||
+        s.last_submit!=0 || s.last_open!=0 || s.last_save!=0 || s.attaching!=0 || s.navigation.history!=0 || s.navigation.initial ||
+        !s.modal.is_empty() || !s.shell_job.is_empty() || s.term.creating!=0 || !s.term.tabs.is_empty() ||
+        editing_document(s) && s.draft!=s.work.s("text") || !s.saving_draft.is_empty() {return false}
+    if !s.dirty.is_empty() {flush_drafts(mut s,mut cmds);return false}
+    window_request(mut s,"restart",mut cmds)
+    s.window_bridge.action=="restart"
+}

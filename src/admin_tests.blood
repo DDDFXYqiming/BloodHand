@@ -1,0 +1,116 @@
+namespace bloodhand
+
+test "workbench administration protects standalone files shared by the trash" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-storage")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,"",true,true,J {})?
+        let cwd=load(join(dir,"session.json")).s("cwd")
+        write(join(cwd,"data"),"abc")?
+        let id=leaf(dir)
+        move_session(app,id,false)?
+        let info=api(app,obj([("op",js("workspaces"))]))?.get("items").at(0)
+        assert info.n("bytes")==3 && info.n("files")==1
+        assert info.get("owners").at(0).flag("trash",false)
+        let req=obj([("op",js("cleanup")),("id",js(id)),("confirm",js(id))])
+        assert (try api(app,req)) is .Err(_)
+        assert read(join(cwd,"data"))=="abc"
+        req.put("op",js("purge"))
+        req.put("confirm",js("other"))
+        assert (try api(app,req)) is .Err(_)
+        req.put("confirm",js(id))
+        let _=api(app,req)?
+        assert directory(cwd)
+        req.put("op",js("cleanup"))
+        let _=api(app,req)?
+        assert !directory(cwd)
+    }
+}
+
+test "workbench administration can only reset an invalid file after confirmation and backs it up" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-settings")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"config.json")
+        write(path,"{bad")?
+        load_preferences(mut app)
+        assert !local_health(app).flag("config_ok",true)
+        assert (try repair_config(app,J {})) is .Err(_)
+        let confirm=obj([("confirm",jb(true))])
+        let backup=repair_config(app,confirm)?
+        assert read(backup.s("backup"))=="{bad"
+        assert (try repair_config(app,confirm)) is .Err(_)
+        load_preferences(mut app)
+        assert local_health(app).flag("config_ok",false)
+    }
+}
+
+test "workbench administration validates advanced options before changing settings" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-settings")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let settings=advanced_settings(app,J {})?
+        let change=obj([("hash",settings.get("hash")),("values",obj([("bash_timeout_s",jn(45))]))])
+        assert advanced_settings(app,change)?.get("values").n("bash_timeout_s")==45
+        assert (try advanced_settings(app,change)) is .Err(_)
+        for data in [r#"{"unknown":true}"#,r#"{"api_base":"http://external.test"}"#,r#"{"api_base":"https://user:pass@example.test"}"#,
+            r#"{"api_key_env":"INVALID KEY"}"#,r#"{"request_max_retries":101}"#,r#"{"gateway":{"api_base":"https://host","accounts":{"model":42}}}"#,
+            r#"{"model_options":{"m":{"image_max_bytes":123}}}"#,r#"{"stream_idle_timeout_ms":0}"#] {
+            assert (try validate_options(parse(data),false)) is .Err(_)
+        }
+        assert advanced_settings(app,J {})?.get("values").n("bash_timeout_s")==45
+    }
+}
+
+test "workbench administration requires an explicit trust decision without creating a session first" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let request=obj([("op",js("new")),("cwd",js(app.cwd))])
+        let .Err(err)=try api(app,request) else { assert false; return }
+        assert err.code=="needs_trust" && session_ids(join(app.home,"sessions")).is_empty()
+        set_trust(app,app.cwd,false)?
+        load_preferences(mut app)
+        let first=api(app,request)?
+        assert !first.get("config").flag("project_instructions",true)
+        set_trust(app,app.cwd,true)?
+        load_preferences(mut app)
+        assert api(app,request)?.get("config").flag("project_instructions",false)
+        let cfg=load(join(session_dir(app,first.get("info").s("id"))?,"config.json"))
+        assert !cfg.flag("project_instructions",true)
+    }
+}
+
+test "workbench administration refuses stale scripts and multiline commands" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-scripts")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let current=project_scripts(app,J {})?
+        let body=obj([("hash",current.get("hash")),("items",parse(r#"[{"name":"a","command":"echo ok","setup":true}]"#))])
+        assert project_scripts(app,body)?.get("items").at(0).flag("setup",false)
+        assert (try project_scripts(app,body)) is .Err(_)
+        assert (try script_list(parse(r#"[{"name":"a","command":"echo ok\nexit"}]"#))) is .Err(_)
+    }
+}
+
+test "workbench administration application icon and desktop resource match the source mark" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let assets=resources()?
+        let art=release_read(join(assets,"mark.svg"))?
+        let bytes=windows_icon(art.view_of())?
+        assert bytes.view_of().eq(release_read(join(assets,"bloodhand.ico"))?.view_of())
+        assert bytes.view_of().eq(release_read(join(parent(assets),"desktop/bloodhand.ico"))?.view_of())
+        assert std.bytes.load_u16_le(bytes.view_of(),4)==10
+        for i in 0..10u64 {
+            let at=6+i*16
+            let size=std.bytes.load_u32_le(bytes.view_of(),at+8).to_u64()
+            let offset=std.bytes.load_u32_le(bytes.view_of(),at+12).to_u64()
+            assert complete_image(bytes.view_range(offset,offset+size))
+        }
+    }
+}

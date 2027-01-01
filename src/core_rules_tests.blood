@@ -1,0 +1,98 @@
+namespace bloodhand
+
+test "core rules terminal context overflow preserves configured capacity and last request without retries" {
+    let s=Session {dir:"",cfg:obj([]),info:J {},meta:obj([("last_context_tokens",jn(24128))])}
+    for (window,expected) in [(272000u64," of 272,000"),(32768u64," of 32,768"),(0u64,"")] {
+        s.cfg.put("context_window",jn(window))
+        let report=context_full(s)
+        assert report.code=="context_full"
+        assert report.message=="the context no longer fits the model's window$expected tokens (last request: 24,128 tokens before this turn)"
+    }
+    let detail="The session's transcript exceeded the model's context size."
+    let raw=obj([("error",obj([("code",js("500")),("type",js("server_error")),("message",js(detail))]))])
+    for err in [invalid("http_400","Your input exceeds the context window of this model."),invalid("http_500",detail),stream_error(raw)] {
+        let retries=RetryState {}
+        assert overflow_error(err) && next_retry(mut retries,s.cfg,err,1.0).is_none()
+        assert retries.waited==0 && retries.requests==0 && retries.streams==0
+    }
+}
+
+test "core rules task prompts name the real transcript and expose only Bash unless questions are permitted" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-real-prompt")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,false,false,J {})?
+        let cfg=obj([("provider",js(RESPONSES))])
+        let prompt=model_prompt(app,dir,cfg,false)?
+        let path=join(dir,"transcript.json")
+        assert !prompt.contains("{transcript_path}") && !prompt.contains("{image_part}")
+        assert prompt.contains("Your editable context is stored in $path.")
+        assert prompt.contains("To view an image, add it as an input_image part to $path; you will see it on the next turn.")
+        assert prompt.contains("Tool: bash.") && !prompt.contains("finish") && prompt.contains("When the task is done, reply without calling a tool")
+        for (interactive,questions) in [(false,false),(false,true),(true,false),(true,true)] {
+            let tools=model_tools(app,RESPONSES,interactive,questions)
+            assert tools.at(0).s("name")=="bash" && !tools.json().contains("setsid")
+            assert tools.size()==if interactive && questions {2u64} else {1u64}
+            if interactive && questions {assert tools.at(1).s("name")=="request_user_input"}
+        }
+    }
+}
+
+test "core rules obsolete tools return an error to the call id and never execute a command" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let temp=std.r#test.TempDir.with_prefix("bh-obsolete")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for name in ["view_image","finish"] {
+            let s=tool_session(app)?
+            run_call(app,mut s,tool_input(name,"{}"),1)?
+            assert s.items.len()==1 && s.items[0].s("output")=="unknown tool $name"
+            assert s.items[0].s("call_id")=="first" && s.meta.n("bash_calls")==0
+        }
+    }
+}
+
+test "core rules incomplete Claude calls return a paired diagnostic and never enter Bash" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let temp=std.r#test.TempDir.with_prefix("bh-cutoff")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        s.cfg.put("provider",js(CLAUDE))
+        let raw=parse(r#"{"stop_reason":"max_tokens","content":[{"type":"tool_use","name":"bash","id":"first","input":{"command":"touch should-not-exist"}}]}"#)
+        let answer=digest(CLAUDE,raw,true)?
+        assert answer.incomplete && answer.calls.len()==1
+        run_call(app,mut s,answer.calls[0],1)?
+        assert s.meta.n("bash_calls")==0 && !file(join(app.cwd,"should-not-exist"))
+        let result=s.items[0].get("content").at(0)
+        assert result.s("tool_use_id")=="first" && result.s("content").contains("cut off") && result.s("content").contains("not run")
+    }
+}
+
+test "core rules output truncation preserves both edges and points to the complete file" {
+    for (a,b) in [("a","b"),("图","🐈")] {
+        let data="${a.repeat(100)}${b.repeat(100)}"
+        let text=truncate_middle(data,50,"/x/out.txt")
+        assert text.starts_with(a.repeat(25)) && text.ends_with(b.repeat(25))
+        assert text.contains("150 chars truncated; full output: /x/out.txt")
+    }
+    assert truncate_middle("short",50,"")=="short"
+}
+
+test "core rules rejected thinking never affects an explicit effort error and is pruned once on invalid signature" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-signature")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        s.cfg.put("provider",js(CLAUDE))
+        s.cfg.put("reasoning_effort",js("high"))
+        s.items=[parse(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"old","signature":"old signature"},{"type":"text","text":"accepted"}]}"#)]
+        assert !recover_rejection(mut s,invalid("http_400","reasoning_effort not supported"))?
+        assert s.cfg.s("reasoning_effort")=="high" && arr(s.items).json().contains("old signature")
+        let err=invalid("http_400","Invalid signature in thinking block")
+        assert recover_rejection(mut s,err)? && !recover_rejection(mut s,err)?
+        assert !arr(s.items).json().contains("old signature") && content_text(s.items[0].get("content"))=="accepted"
+        assert read(join(s.dir,"log/journal.jsonl")).split("reasoning_strip").len()==2
+    }
+}

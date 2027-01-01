@@ -1,0 +1,31 @@
+namespace bloodhand_web
+
+test "resource renewal uses an active page and replaces expired media gallery and document links only in the same session" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.ready=true
+    let _=s.media.put("one/1/a","/resource/a")
+    let _=s.media.put("one/2/b","/resource/b")
+    s.pic.sources=["/resource/a","/resource/b","unavailable"]
+    s.pic.url="/resource/a"
+    s.work=parse(r#"{"url":"/resource/pdf","filename":"preview.pdf","bytes":310}"#)
+    s.hidden=true
+    renew_media(mut s,mut cmds)
+    assert s.renewing==0
+    s.hidden=false
+    renew_media(mut s,mut cmds)
+    let seq=s.seq
+    assert s.renewing==seq && seq>0
+    renew_media(mut s,mut cmds)
+    assert s.seq==seq
+    let swap=parse(r#"{"/resource/a":"/resource/fresh","/resource/pdf":"/resource/document"}"#)
+    assert !refreshed_media(mut s,obj([("id",val("another")),("replaced",swap.clone())]))
+    assert s.pic.url=="/resource/a"
+    assert refreshed_media(mut s,obj([("id",val("one")),("replaced",swap)]))
+    assert s.pic.url=="/resource/fresh" && s.pic.sources[0]==s.pic.url
+    assert s.media.get("one/1/a")?==s.pic.url && s.media.get("one/2/b")?=="/resource/b"
+    assert s.work.s("url")=="/resource/document" && s.work.n("bytes")==310 && s.work.s("filename")=="preview.pdf"
+    select_session(mut s,mut cmds,"two")
+    assert s.renewing==0 && s.media.is_empty() && s.old_reads.contains(seq)
+}

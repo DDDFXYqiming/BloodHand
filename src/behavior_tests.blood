@@ -1,0 +1,246 @@
+namespace bloodhand
+
+test "reader keeps visible Unicode text, escaped markup and block boundaries" {
+    let body=reader_text("<head><title>private</title></head><h1>金额 &amp; 地区</h1><p>东  48<br>西 27</p><p>&lt;ok&gt;</p>")
+    assert body=="金额 & 地区\n\n东 48\n西 27\n\n<ok>"
+}
+
+test "reader skips active elements, comments and external resource attributes" {
+    let raw=r#"<div title="x > y">Visible</div><!-- private --><script>fetch('https://example.invalid')</script><iframe src="remote">private</iframe><style>body{}</style><img src="private">"#
+    assert reader_text(raw)=="Visible"
+    assert reader_text("start<script>hidden")=="start"
+    assert reader_text("first<!--hidden")=="first"
+}
+
+test "reader preserves whitespace in preformatted blocks and plain comparison signs" {
+    assert reader_text("<pre>a  b\n   c</pre>")=="a  b\n   c"
+    assert reader_text("5 < 6 &gt; 4")=="5 < 6 > 4"
+    assert reader_text("<ul><li>East</li><li>West</li></ul>")=="• East\n• West"
+}
+
+test "a local preview rejects traversal and incompatible extensions before parsing" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-doc-local")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        write(join(tmp.path(),"away.html"),"secret")?
+        write(join(app.cwd,"text.txt"),"secret")?
+        write(join(app.cwd,"bad.pdf"),"not a PDF")?
+        for path in ["../away.html","text.txt","bad.pdf"] {
+            assert (try desktop_document(app,obj([("id",js(leaf(dir))),("path",js(path))]))).is_err()
+        }
+    }
+}
+
+test "duplicate queued messages are withdrawn by id and preserve the remaining image" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-withdraw")?
+        defer tmp.close_quiet()
+        let queue=parse(r#"[{"id":"one","text":"same","images":["first.png"],"queued":true},{"id":"two","text":"same","images":["second.png"],"queued":true}]"#)
+        save(inbox_file(tmp.path()),queue)?
+        let remaining=change_queue(tmp.path(),"one","remove",J {})?
+        assert remaining.size()==1 && remaining.at(0)==queue.at(1)
+        assert (try change_queue(tmp.path(),"one","remove",J {})).is_err()
+        assert load(inbox_file(tmp.path()))==remaining
+        assert change_queue(tmp.path(),"two","remove",J {})?.size()==0
+    }
+}
+
+test "a finishing turn cannot consume another followup" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-finish")?
+        defer tmp.close_quiet()
+        write(join(tmp.path(),"finishing"),"")?
+        assert (try queue_message(tmp.path(),obj([("text",js("late"))]))).is_err()
+        assert inbox(tmp.path()).is_empty()
+    }
+}
+
+test "a corrupt session entry does not hide another project" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-bad-meta")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let healthy=new_session(app,app.cwd,true,true,J {})?
+        let broken=new_session(app,app.cwd,true,true,J {})?
+        for dir in [healthy.clone(),broken.clone()] { write(join(dir,"messages.json"),r#"[{"text":"Hello","time":1}]"#)? }
+        for bad in ["null","[]","42","\"broken\""] {
+            write(join(broken,"session.json"),bad)?
+            let rows=overview(app,false,"")
+            assert rows.len()==1 && rows[0].s("id")==leaf(healthy)
+        }
+    }
+}
+
+test "a saved conversation with broken runtime metadata still has a title and its messages" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-old-meta")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let saved=new_session(app,app.cwd,true,true,J {})?
+        update_session_info(saved,obj([("title",js("Saved"))]))?
+        write(join(saved,"messages.json"),r#"[{"time":1,"text":"Hello"}]"#)?
+        for bad in ["null","[]","42","\"broken\""] {
+            write(join(saved,".state/meta.json"),bad)?
+            let row=summary_entry(saved)
+            assert row.s("title")=="Saved" && row.flag("has_messages",false)
+        }
+    }
+}
+
+test "bare-list forks normalize the copy and preserve the source byte for byte" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-bare-fork")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let src=new_session(app,app.cwd,true,true,J {})?
+        let raw=r#"[{"role":"user","content":"hello from a bare list"}]"#
+        write(join(src,"transcript.json"),raw)?
+        assert first_user_text(src)=="hello from a bare list"
+        let branch=fork_session(app,src)?
+        assert load(join(branch,"transcript.json")).get("items")==parse(raw)
+        assert read(join(branch,".state/transcript.last_good.json"))==read(join(branch,"transcript.json"))
+        assert read(join(src,"transcript.json"))==raw
+    }
+}
+
+test "invalid items stay out of a fork without rewriting the original" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-fork-invalid")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let src=new_session(app,app.cwd,true,true,J {})?
+        for raw in ["null","{",r#"{"items":5}"#,r#"{"items":[1]}"#,r#"[{"role":"user","content":123}]"#] {
+            write(join(src,"transcript.json"),raw)?
+            let branch=fork_session(app,src)?
+            let items=load(join(branch,"transcript.json")).get("items")
+            assert items.raw.is_array() && items.size()==if raw.starts_with("[") { 1 } else { 0 }
+            assert read(join(src,"transcript.json"))==raw
+        }
+    }
+}
+
+test "non-string title parts and context-only prompts never become the title" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-title-parts")?
+        defer tmp.close_quiet()
+        for bad in ["null","42","false","[]","{}"] {
+            let data="[{\"role\":\"user\",\"content\":[{\"text\":\"<context>demo</context> Hello \"},{\"text\":$bad},{\"text\":\"world\\nNext\"}]}]"
+            write(join(tmp.path(),"transcript.json"),data)?
+            assert first_user_text(tmp.path())=="Hello world"
+            assert read(join(tmp.path(),"transcript.json"))==data
+        }
+        write(join(tmp.path(),"transcript.json"),r#"[{"role":"user","content":"<context>only</context>\n"}]"#)?
+        assert first_user_text(tmp.path()).is_empty()
+    }
+}
+
+test "interactive descriptions and questions do not leak back into headless tool schemas" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-tools")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for provider in [RESPONSES,CHAT,CLAUDE] {
+            let before=model_tools(app,provider,false,false)
+            let live=model_tools(app,provider,true,true)
+            let after=model_tools(app,provider,false,true)
+            assert before.size()==1 && before==after && live.size()==2
+            let schema=if provider==CHAT { live.at(0).get("function").get("parameters") }
+                else if provider==CLAUDE { live.at(0).get("input_schema") } else { live.at(0).get("parameters") }
+            assert schema.get("required")==strings(["command","description"])
+        }
+    }
+}
+
+test "SSE comments and heartbeat events do not extend the allowed wait for a reply" {
+    provide { std.sys.Host } {
+        let offset:u64=0
+        let scan:u64=0
+        let events=": comment\n\nevent: ping\ndata: {\"type\":\"ping\"}\r\n\r\ndata: { \"type\" : \"keepalive\", \"sequence_number\":1 }\n\nretry: 5\n"
+        assert !stream_lines(Output {},events,mut offset,mut scan)
+        events.push("data: {\"type\":\"response.created\"}\n")
+        assert stream_lines(Output {},events,mut offset,mut scan)
+        events.push("data: [DONE]\n")
+        assert stream_lines(Output {},events,mut offset,mut scan)
+        assert !stream_limit(300000,1199999) && stream_limit(300000,1200000)
+    }
+}
+
+test "fragmented UTF-8 stream lines are delivered once across multiple reads" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stream")?
+        defer tmp.close_quiet()
+        let output=Output {path:join(tmp.path(),"events.jsonl")}
+        let offset:u64=0
+        let scan:u64=0
+        let data:[u8]="data: {\"type\":\"response.output_text.delta\",\"delta\":\"东区\"}\n"
+        for i in 0..data.len { assert !stream_lines(output,data[0..i],mut offset,mut scan) }
+        assert stream_lines(output,data,mut offset,mut scan)
+        assert !stream_lines(output,data,mut offset,mut scan)
+        assert parse(read(output.path).trim()).s("delta")=="东区"
+    }
+}
+
+test "moving nested history rows keeps array and object order including nulls" {
+    let rows:Vec<J>=[parse(r#"{"z":["🐦",null,{"n":3}],"a":true}"#),J {},js("second")]
+    let expected=arr(rows).json()
+    let data=obj([("head",jn(2)),("items",J {}),("tail",js("end"))])
+    data.put("items",take_rows(move rows))
+    assert data.json()=="{\"head\":2,\"items\":$expected,\"tail\":\"end\"}"
+}
+
+test "paged search counts beyond the visible range without losing pinned matches" {
+    let rows:Vec<J>=[]
+    for i in 0..180u64 {
+        rows.push(obj([("id",jn(i)),("title",js(if i%2==0 {"needle"} else {"none"})),("pinned",jb(i==178)),("interactive",jb(true))]))
+    }
+    let query=parse(r#"{"kind":"conversations","q":"needle","offset":"58","pages":"999"}"#)
+    let response=list_page(query,J {},rows)?
+    assert response.n("matches")==90 && response.n("total")==180 && response.n("pages")==2
+    assert response.get("rows").size()==32 && response.get("rows").at(0).n("id")==114
+    query.put("offset",js("18446744073709551615"))
+    let page=list_page(query,J {},rows)?
+    assert page.n("offset")==90 && page.get("rows").size()==0
+}
+
+test "workspace observes both existing locks and run directory changes on every refresh" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-index")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let id=leaf(dir)
+        write(join(dir,"messages.json"),r#"[{"time":10}]"#)?
+        let idle=ui_state(app,J {})?.get("sessions").at(0)
+        assert idle.s("id")==id && !idle.flag("busy",true)
+        let lock=session_lock(dir)?
+        let held=try ui_state(app,J {})
+        close_file(move lock)
+        assert held?.get("sessions").at(0).flag("busy",false)
+        let job=join(run_folder(app,id),"next")
+        mkdir(job)?
+        write(join(run_folder(app,id),"current"),"next")?
+        save(join(job,"run.json"),obj([("start",jf(now()))]))?
+        write(join(job,"questions.json"),"[1,2]")?
+        let active=ui_state(app,J {})?.get("sessions").at(0)
+        assert active.flag("busy",false) && active.n("question_count")==2
+        write(join(job,"complete"),"done")?
+        assert !ui_state(app,J {})?.get("sessions").at(0).flag("busy",true)
+    }
+}
+
+test "reading time updates preserve absent sessions and independent attachments" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-seen")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let _=workbench_state(app,parse(r#"{"patch":{"bloodhand.seen":{"other":12,"unread":-1,"current":10},"bloodhand.drafts":{"unread":{"files":["a"]}}}}"#))?
+        let rows=parse(r#"[{"id":"unread","updated":11},{"id":"current","updated":20},{"id":"new","updated":1}]"#).list()
+        let report=review_sessions(app,mut rows,parse(r#"{"id":"current","reading":true}"#))?
+        assert report.n("unread")==1 && rows[0].flag("drafted",false) && !rows[2].flag("drafted",true)
+        let saved=parse(workbench_state(app,J {})?.get("data").s("bloodhand.seen"))
+        assert saved.num("unread")== -1.0 && saved.num("other")==12.0 && saved.num("current")==20.0 && saved.num("new")==1.0
+        assert review_sessions(app,mut rows,J {})?.n("unread")==1
+    }
+}

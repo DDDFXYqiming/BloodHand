@@ -1,0 +1,40 @@
+namespace bloodhand
+
+test "large tool logs read the exact byte boundaries and retain the complete file on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-log")?
+        defer tmp.close_quiet()
+        let log = join(tmp.path(), "log.txt")
+        let data = "a".repeat(2000000)
+        write(log, "$data$data")?
+        assert tool_log(log)?.len() == 4000000
+        write(log, "${data}omit this$data")?
+        let read = tool_log(log)?
+        assert read == "$data\n…[9 bytes omitted here; full output: $log]…\n$data"
+        assert std.sys.Fs.stat(log)?.len == 4000009
+    }
+}
+
+test "odd truncation lengths give the extra scalar to the suffix" {
+    assert truncate_middle("东京😀中文ok", 3, "") == "东\n…[4 chars truncated]…\nok"
+    assert truncate_middle("🙂条目", 1, "a") == "\n…[2 chars truncated; full output: a]…\n目"
+    assert strip_linefeeds("a\n\n\n") == "a"
+    assert strip_linefeeds("a \n") == "a "
+}
+
+test "shell policy honors excludes and case-insensitive patterns" {
+    let policy = obj([("ignore_default_excludes", jb(false)), ("exclude", strings(["Foo?*"]))])
+    assert !inherit_env("my_token", policy)
+    assert !inherit_env("FooZ", policy)
+    assert inherit_env("PATH", policy)
+    assert inherit_env("MY_KEY", J {})
+    assert !inherit_env("HOME", obj([("inherit", js("none"))]))
+}
+
+test "tool truncation keeps complete characters" {
+    assert truncate_middle("一二三四五六", 4, "").starts_with("一二\n…[2 chars")
+    assert truncate_middle("一二三四五六", 4, "").ends_with("五六")
+    assert truncate_middle("中文", 2, "") == "中文"
+    assert decimal(0.27, 1) == "0.3"
+    assert commas(1250000) == "1,250,000"
+}

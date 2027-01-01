@@ -1,0 +1,140 @@
+namespace bloodhand
+
+priv struct Conversation {
+    priv id: str
+    priv dir: str
+    priv servers: J
+    priv address: J
+    priv refresh: str = ""
+    priv request: J = J {}
+    priv running: str = ""
+    priv cursor: u64 = 0
+    priv cancelled: bool = false
+    priv status: str = ""
+    priv unsent: bool = false
+    priv tool: str = ""
+    priv command: str = ""
+    priv output: str = ""
+}
+
+priv fn acp_update(c: Conversation, data: J) needs { EditorWire } fails { Problem } {
+    rpc_line(rpc_message(J {}, "session/update", obj([("sessionId", js(c.id)), ("update", data.clone())])))?
+}
+
+priv fn acp_chunk(c: Conversation, kind: str, text: str) needs { EditorWire } fails { Problem } {
+    if text.is_empty() { return }
+    let block = obj([("type", js("text")), ("text", js(text))])
+    acp_update(c, obj([("sessionUpdate", js(kind)), ("content", block)]))?
+}
+
+priv fn acp_start_tool(mut c: Conversation, name: str, args: J) needs { Local, EditorWire } fails { Problem } {
+    c.tool = random_id(16)?
+    c.command=args.s("command")
+    c.output = ""
+    let kind = if name == "bash" { "execute" } else { "other" }
+    acp_update(c, obj([("sessionUpdate", js("tool_call")), ("toolCallId", js(c.tool)), ("title", js(first(args.s("description"), name))),
+        ("kind", js(kind)), ("status", js("in_progress")), ("rawInput", args.clone())]))?
+}
+
+priv fn acp_tool(c: Conversation, text: str, status: str) needs { EditorWire } fails { Problem } {
+    if c.tool.is_empty() { return }
+    let content = obj([("type", js("content")), ("content", obj([("type", js("text")), ("text", js(text))]))])
+    acp_update(c, obj([("sessionUpdate", js("tool_call_update")), ("toolCallId", js(c.tool)),
+        ("status", js(status)), ("content", arr([content]))]))?
+}
+
+priv fn editor_tool_end(e:J) -> (str,bool) {
+    if e.has("output") {return (interface_clip(e.s("output")),e.flag("ok",!e.s("status").is_empty()))}
+    let raw=e.s("result")
+    if e.s("name")!="bash" {return (interface_clip(raw),e.flag("ok",true))}
+    let (body,ok,_)=bash_parts(raw)
+    (interface_clip(body),ok)
+}
+
+priv fn acp_event(mut c: Conversation, e: J) needs { Local, EditorWire } fails { Problem } {
+    match e.s("type") {
+        "text" => acp_chunk(c, "agent_message_chunk", e.s("delta"))?
+        "reasoning" => acp_chunk(c, "agent_thought_chunk", e.s("delta"))?
+        "retry" | "transport_fallback" => acp_chunk(c, "agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")?
+        "tool_start" => acp_start_tool(mut c, first(e.s("name"), "tool"), e.get("args"))?
+        "tool_output" => {
+            if c.tool.is_empty() {return}
+            c.output = prefix_chars("${c.output}${e.s("delta")}", 20000)
+            acp_tool(c, c.output, "in_progress")?
+        }
+        "tool_end" => {
+            let (text,success)=editor_tool_end(e)
+            acp_tool(c, text, if success { "completed" } else { "failed" })?
+            c.tool = ""
+        }
+        "result" | "turn_end" => {
+            c.status = e.s("status")
+            c.unsent = c.status == "error" && (e.flag("not_sent", false) || e.s("error_code") == "session_busy")
+            if !member(["replied", "interrupted", "error"], c.status) { acp_chunk(c, "agent_message_chunk", e.s("summary"))? }
+        }
+        _ => ()
+    }
+}
+
+priv fn acp_replay(mut c: Conversation) needs { Local, EditorWire } fails { Problem } {
+    for item in timeline(c.dir) {
+        match item.s("kind") {
+            "user" | "assistant" | "reasoning" => {
+                let kind = match item.s("kind") { "user" => "user_message_chunk", "assistant" => "agent_message_chunk", _ => "agent_thought_chunk" }
+                acp_chunk(c, kind, item.s("text"))?
+                for image in item.get("images").list() {
+                    let url = transform_url(c.dir, J {}, image.text(), true) ?? ""
+                    if !url.starts_with("data:image/") { continue }
+                    let (mime, data) = cut(without(url, "data:"), ";base64,")
+                    let content = obj([("type", js("image")), ("mimeType", js(mime)), ("data", js(data))])
+                    acp_update(c, obj([("sessionUpdate", js("user_message_chunk")), ("content", content)]))?
+                }
+            }
+            "tool_call" => {
+                acp_start_tool(mut c, first(item.s("tool"), "tool"), parse(item.s("args")))?
+                if !item.flag("done",false) {acp_tool(c,"","failed")?;c.tool=""}
+            }
+            "tool_result" => {
+                let name=leaf(item.s("output"))
+                let log=if simple_name(name) {tool_log(join(c.dir,"log/outputs/$name")) ?? ""} else {""}
+                let text=interface_clip(strip_linefeeds(without(log,"$ ${c.command}\n")))
+                acp_tool(c, text, if item.get("exit_code")==jn(0) && !item.flag("killed", false) { "completed" } else { "failed" })?
+                c.tool = ""
+            }
+            "question"=>{
+                acp_start_tool(mut c,"request_user_input",item.get("args"))?
+                acp_tool(c,item.s("output"),if item.s("status").is_empty() {"failed"} else {"completed"})?
+                c.tool=""
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn acp_outcome(c: Conversation) -> J {
+    if c.unsent {
+        return rpc_failed(c.request, rpc_error(-32000, "Session is running in another BloodHand process; the prompt was not sent."))
+    }
+    let stop = if c.cancelled { "cancelled" } else { match c.status {
+        "replied" | "done" => "end_turn"
+        "interrupted" => "cancelled"
+        "stopped_refusal" => "refusal"
+        "stopped_max_turns" => "max_turn_requests"
+        "context_full" => "max_tokens"
+        _ => return rpc_failed(c.request, rpc_error(-32603, "The BloodHand turn failed or reached a usage limit."))
+    } }
+    rpc_reply(c.request, obj([("stopReason", js(stop))]))
+}
+
+priv fn acp_progress(mut c: Conversation) needs { Local, EditorWire } fails { Problem } {
+    if c.running.is_empty() { return }
+    let batch = event_batch(c.running, c.cursor)
+    c.cursor = batch.n("next")
+    for event in batch.get("events").list() { acp_event(mut c, event)? }
+    if batch.flag("done", false) {
+        if !c.tool.is_empty() { acp_tool(c, c.output, "failed")?; c.tool = "" }
+        rpc_line(acp_outcome(c))?
+        c.running = ""
+        c.output = ""
+    }
+}

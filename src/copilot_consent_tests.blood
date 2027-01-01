@@ -1,0 +1,96 @@
+namespace bloodhand
+
+test "Copilot consent is required before issuing any code and does not change settings on decline" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-0")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let settings=join(app.home,"config.json")
+        save(settings,obj([("provider",js(CLAUDE))]))?
+        let saved=read(settings)
+        for reply in ["","n","No","1","yesterday"] {assert (try sdk_consent(true,reply)).is_err()}
+        for reply in ["Y","  yes  "] {sdk_consent(true,reply)?}
+        let .Err(err)=try sdk_consent(false,"y") else {assert false;return}
+        assert err.message.contains("--allow-plaintext") && sdk_storage_notice(app).contains(join(app.home,"copilot-sdk"))
+        assert read(settings)==saved && !exists(join(app.home,"copilot-sdk"))
+        sdk_permit(app,["--allow-plaintext"])?
+    }
+}
+
+test "Copilot device step only transmits the storage decision once with explicit prior consent" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-1")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let ask=parse(r#"{"kind":"completed","result":{"status":"needs-plaintext-consent"}}"#)
+        let done=parse(r#"{"kind":"completed","result":{"status":"completed"}}"#)
+        let wait=parse(r#"{"kind":"awaiting"}"#)
+        assert sdk_step(app,wait,true,false)?.size()==0
+        let result=sdk_step(app,ask,true,false)?
+        assert result.size()==1 && result.flag("allowPlaintext",false)
+        assert (try sdk_step(app,ask,true,true)).is_err()
+        let .Err(e)=try sdk_step(app,ask,false,false) else {assert false;return}
+        assert e.message.contains("keychain turned off") && e.message.contains(join(app.home,"copilot-sdk"))
+        assert sdk_step(app,done,true,true)?.flag("done",false) && !sdk_step(app,done,true,false)?.has("allowPlaintext")
+    }
+}
+
+test "Copilot device login never chooses an account and never repeats private details in errors" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-2")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for (kind,status,phrase) in [("error","","failed or expired"),("completed","declined","declined"),("completed","needs-account-selection","several GitHub accounts"),("input-required","","cannot answer")] {
+            let item=obj([("kind",js(kind)),("result",obj([("status",js(status))]))])
+            let .Err(e)=try sdk_step(app,item,true,false) else {assert false;return}
+            assert e.message.contains(phrase)
+        }
+        let error=obj([("message",js("Device code expired private detail"))])
+        for advancing in [true,false] {
+            let e=sdk_request_failure(error,advancing)
+            assert e.message.contains("device code expired")==advancing
+            assert !e.message.contains("private detail")
+        }
+        assert !sdk_request_failure(parse(r#"{"message":"other private detail"}"#),true).message.contains("private detail")
+    }
+}
+
+test "Copilot verification only exposes the official device URL and code" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-3")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let item=parse(r#"{"kind":"device-code","verificationUri":"https://github.com/login/device/","userCode":"ABCD-EFGH","flowId":"opaque","token":"private"}"#)
+        let prompt=sdk_step(app,item,true,false)?
+        assert prompt.size()==2 && prompt.s("url")=="https://github.com/login/device" && prompt.s("code")=="ABCD-EFGH"
+        for url in ["http://github.com/login/device","https://github.com.evil.invalid/login/device","https://github.com/login/device?data=test"] {
+            item.put("verificationUri",js(url))
+            assert (try sdk_step(app,item,true,false)).is_err()
+        }
+        item.put("verificationUri",prompt.get("url"))
+        item.put("userCode",js("device\ntext"))
+        assert (try sdk_step(app,item,true,false)).is_err()
+    }
+}
+
+test "Copilot account changes retain unrelated keys without copying tokens or replacing a saved default" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-4")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let settings=join(app.home,"config.json")
+        save(settings,obj([("provider",js(COPILOT))]))?
+        let status=parse(r#"{"isAuthenticated":true,"login":"local-test","authType":"device","token":"private","refresh_token":"never"}"#)
+        remember_copilot(app,status)?
+        let data=auth_store(app)?
+        assert data.get(COPILOT).size()==3 && data.get(COPILOT).s("login")=="local-test"
+        assert !data.json().contains("private") && !data.json().contains("never") && has_signin(app,data)
+        let cfg=obj([("provider",js(COPILOT)),("auth",js("auto"))])
+        assert connection_credential(cfg,data).flag("ready",false)
+        set_key(app,"TEST_SERVICE_KEY","value")?
+        assert load(settings).s("provider")==COPILOT && auth_store(app)?.has(COPILOT)
+        remember_copilot(app,obj([("isAuthenticated",jb(false))]))?
+        let after=auth_store(app)?
+        assert !after.has(COPILOT) && after.get("api_keys").s("TEST_SERVICE_KEY")=="value"
+    }
+}

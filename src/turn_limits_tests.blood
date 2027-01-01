@@ -1,0 +1,127 @@
+namespace bloodhand
+
+test "turn limits error repair consumes an attempt without billing a successful call and resets on resubmission" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-attempt")?
+        defer temp.close_quiet()
+        let s=edited_for_recovery(temporary_app(temp.path())?,parse(r#"{"role":"tool","content":"bad"}"#))?
+        s.cfg.put("max_turns",jn(1))
+        let from=s.meta.n("turn")
+        check_budget(s,0)?
+        start_attempt(mut s)
+        assert s.out.turn==from+1 && s.meta.n("turn")==s.out.turn
+        assert recover_rejection(mut s,invalid("http_422","messages[2]: missing field `tool_call_id`"))?
+        assert s.meta.n("model_calls")==0
+        let .Err(stop)=try check_budget(s,s.meta.n("turn")-from) else {fail problem("lost the failed attempt")}
+        assert stop.code=="max_turns" && stop.message=="max_turns=1 reached"
+        let after=open_session(s.dir,true,Output {})?
+        assert after.meta.n("turn")==from+1 && after.meta.n("model_calls")==0
+        after.cfg.put("max_turns",jn(1))
+        check_budget(after,0)?
+        start_attempt(mut after)
+        assert after.out.turn==from+2
+    }
+}
+
+test "turn limits usage checkpoint excludes user text delivered in flight and costs use the exact configured cap" {
+    let s=Session {dir:"",cfg:parse(r#"{"provider":"openai-responses","model":"a","max_cost_usd":1.5}"#),
+        info:J {},meta:obj([]),items:[user_message(RESPONSES,"first",[])]}
+    let tools=arr([])
+    assert usage_checkpoint(s,"system",tools).raw.is_null()
+    s.cfg.put("compaction",obj([("enabled",jb(true))]))
+    let before=usage_checkpoint(s,"system",tools)
+    s.items.push(user_message(RESPONSES,"late",[]))
+    s.meta.put("last_context_tokens",jn(4567))
+    record_checkpoint(mut s,move before)
+    assert s.meta.get("compaction_usage").n("count")==1
+    assert context_size(s,"system",tools)==4567+token_guess(s.items[1..2])
+    s.meta.put("cost_usd",jf(1.5))
+    let .Err(full)=try check_budget(s,0) else {fail problem("cost limit ignored")}
+    assert full.code=="max_cost" && full.message=="max_cost_usd=1.5 reached"
+    s.meta.put("cost_known",jb(false))
+    let .Err(unknown)=try check_budget(s,0) else {fail problem("unknown costs ignored")}
+    assert unknown.code=="max_cost" && unknown.message.starts_with("Cannot enforce max_cost_usd=1.5: past spending is unknown.")
+}
+
+test "turn limits headless stop outcomes stay distinct from failures and interactive queue guards" {
+    for status in ["stopped_max_turns","stopped_max_cost","stopped_refusal","context_full"] {
+        assert run_exit(status,false)==0 && run_exit(status,true)==1
+    }
+    for interactive in [false,true] {
+        assert run_exit("error",interactive)==1 && run_exit("stopped_usage_limit",interactive)==1
+        assert run_exit("interrupted",interactive)==130 && run_exit("replied",interactive)==0
+    }
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-headless-finish")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,false,false,J {})?
+        let s=open_session(dir,false,Output {})?
+        finish(mut s,"done","first")?
+        assert s.meta.s("status")=="done" && s.meta.s("finish_summary")=="first"
+        finish(mut s,"replied","followup")?
+        let after=open_session(dir,false,Output {})?
+        assert after.meta.s("status")=="idle" && after.meta.get("finish_summary").raw.is_null()
+    }
+}
+
+priv fn limited_capture(app:App,root:str,reopen:bool) needs {Local} fails {Problem} {
+    let profile=join(root,"fix-git/reference/profile")
+    let ids=session_ids(join(profile,"sessions"))
+    assert ids.len()==1
+    let tape=captured_loop(profile,ids[0])?
+    let steps=tape.requests.len()
+    let original=tape.dir.clone()
+    let source=read_object(join(original,"config.json"))?
+    let dir=new_session(app,app.cwd,false,false,J {})?
+    let s=open_session(dir,false,Output {})?
+    s.cfg=source.pick(["model","provider","reasoning_effort","context_window","status_line","tool_output_max_chars","keep_reasoning_items","pricing_per_token"])
+    if !s.cfg.get("pricing_per_token").raw.is_object() {s.cfg.put("pricing_per_token",app.catalog.get("pricing").get(base_model(s.cfg.s("model"))))}
+    s.cfg.put("max_turns",jn(2))
+    s.cfg.put("workdir",js(app.cwd))
+    save(join(dir,"config.json"),s.cfg)?
+    s.meta.put("session_id",tape.requests[0].get("prompt_cache_key"))
+    s.items=tape.requests[0].get("input").list()
+    checkpoint(mut s)?
+    let summary=""
+    let stops=0u64
+    provide {RecordedLoop(move tape)} {
+        loop {
+            let before=s.meta.n("turn")
+            let reply=try answer_loop(app,mut s)
+            if reply is .Ok(text) {summary=text.clone();break}
+            let .Err(err)=reply else {fail problem("no error")}
+            if err.code!="max_turns" {fail err.clone()}
+            assert err.message=="max_turns=2 reached" && s.meta.n("turn")==before+2 && s.meta.n("model_calls")==before+2
+            stops+=1
+            assert stops<steps
+            finish(mut s,"stopped_max_turns",err.message)?
+            if reopen {s=open_session(dir,false,Output {})?}
+            assert s.meta.s("status")=="stopped_max_turns"
+        }
+    }
+    assert stops==(steps-1)/2 && s.meta.n("turn")==steps
+    let expected=read_object(join(original,".state/meta.json"))?
+    assert summary==expected.s("finish_summary") && s.meta.n("bash_calls")==expected.n("bash_calls")
+    same_item(read_object(join(original,"transcript.json"))?.get("items"),arr(s.items),"limited run")?
+}
+
+test "turn limits split the real FreeHand fix git trace across submissions and process restarts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=env("BLOODHAND_LOOP_TRIAL")
+        if !root.is_empty() {
+            let temp=std.r#test.TempDir.with_prefix("bh-resume-limit")?
+            defer temp.close_quiet()
+            let app=temporary_app(temp.path())?
+            for reopen in [false,true] {
+                limited_capture(app,root,reopen) catch {e=>{
+                    std.sys.Stdio.eprintln("reopen=$reopen ${e.message}")
+                    fail e.clone()
+                }}
+            }
+        }
+        let s=Session {dir:"",cfg:obj([("max_turns",jn(2))]),meta:obj([("turn",jn(47))]),info:J {}}
+        check_budget(s,1)?
+        assert (try check_budget(s,2)).is_err()
+    }
+}

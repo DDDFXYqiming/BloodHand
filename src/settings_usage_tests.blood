@@ -1,0 +1,49 @@
+namespace bloodhand
+
+priv layer UsageEastEight:std.sys.Clock {
+    fn now() -> u64 {0}
+    fn wall() -> std.time.Timestamp {std.time.Timestamp {ns:0}}
+    fn sleep(_d:std.time.Duration) {()}
+    fn zone_offset(_t:std.time.Timestamp) -> i64 fails {std.sys.IoError} {28800}
+}
+
+test "calendar usage follows local midnight through leap day and year rollover" {
+    provide {UsageEastEight} {
+        let now=std.time.parse_rfc3339("2024-03-01T00:30:00+08:00")?
+        let date=std.time.local(now)?.date
+        let epoch=now.ns.to_f64()/1000000000.0
+        let month=settings_period(date,epoch,"month")
+        let week=settings_period(date,epoch,"week")
+        let year=settings_period(date,epoch,"year")
+        assert month.num("from")==epoch-1800.0 && month.num("stop")==month.num("earlier")+1800.0
+        assert month.num("from")-month.num("earlier")==29.0*86400.0 && month.get("bars").size()==1
+        assert week.num("stop")==week.num("from") && week.num("from")-week.num("earlier")==7.0*86400.0
+        assert week.get("bars").size()==7 && week.get("bars").at(5).s("label")=="02-29"
+        assert year.get("bars").size()==12 && year.get("bars").at(2).num("start")==month.num("from")
+        assert year.get("bars").at(11).s("label")=="2024-12"
+        let jan=std.time.parse_rfc3339("2025-01-01T00:00:00+08:00")?
+        let first=settings_period(std.time.local(jan)?.date,jan.ns.to_f64()/1000000000.0,"month")
+        assert first.num("earlier")==year.get("bars").at(11).num("start")
+        assert first.num("stop")==first.num("earlier")
+    }
+}
+
+test "calendar usage is opt in and returns the selected conversation service without its text" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-settings-usage")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let cfg=load(join(dir,"config.json"))
+        cfg.merge(obj([("provider",js(CHAT)),("api_base",js("https://usage.example/v1"))]))
+        save(join(dir,"config.json"),cfg)?
+        save(join(dir,"messages.json"),parse(r#"[{"text":"private message"}]"#))?
+        let old=api(app,parse(r#"{"op":"usage"}"#))?
+        assert !old.has("periods") && old.get("items").at(0).s("id")==leaf(dir)
+        let data=api(app,obj([("op",js("usage")),("id",js(leaf(dir))),("period",js("week"))]))?
+        assert data.s("current_service")=="usage.example" && data.get("items").at(0).s("service")=="usage.example"
+        assert !data.get("items").at(0).has("summary") && !data.get("items").at(0).has("id")
+        assert !data.json().contains("private message")
+        assert data.get("periods").get("year").get("bars").size()==12
+    }
+}

@@ -1,0 +1,44 @@
+namespace bloodhand
+
+priv fn recall_rows(mut c:Console,query:str) {
+    c.recall_query=query.clone()
+    c.choices.clear()
+    c.values.clear()
+    c.selected=0
+    let seen:Set<str>=Set.new()
+    let needle=std.text.lower(query.trim())
+    let i=c.history.len()
+    while i>0 {
+        i-=1
+        let sent=c.history[i].clone()
+        if seen.contains(sent) || sent.trim().is_empty() {continue}
+        let _=seen.insert(sent.clone())
+        let lines=sent.lines()
+        let label=prefix_chars(lines[0],200)
+        if lines.len()>1 {label.push("  +${lines.len()-1} 行")}
+        if needle.is_empty() || std.text.lower(label).contains(needle) {pick_option(mut c,label,sent)}
+    }
+}
+
+priv fn start_recall(mut c:Console) {
+    if c.history.is_empty() {c.info="尚未发送消息";return}
+    c.recall_draft=c.draft.clone()
+    c.recall_pos=c.pos
+    console_menu(mut c,"recall")
+    fill_draft(mut c,"")
+    recall_rows(mut c,"")
+}
+
+priv fn finish_recall(mut c:Console,choice:Option<str>) {
+    let saved=std.mem.take(mut c.recall_draft)
+    c.recall_query=""
+    console_menu(mut c,"")
+    if choice is .Some(text) {
+        if !saved.trim().is_empty() && saved!=text {c.history.push(saved)}
+        c.history_at=c.history.len()
+        fill_draft(mut c,text)
+    } else {
+        fill_draft(mut c,saved)
+        c.pos=std.num.min<u64>(c.recall_pos,c.draft.len())
+    }
+}

@@ -1,0 +1,166 @@
+namespace bloodhand
+
+priv fn open_desktop(app: App, args: [str]) -> u8 needs { Local } fails { Problem } {
+    let engine = std.sys.Process.self_path() catch { _ => fail problem("Could not locate the running BloodHand core.") }
+    let name = if windows() { "bloodhand-desktop.exe" } else { "bloodhand-desktop" }
+    let installed = first(env("BLOODHAND_DESKTOP"), join(parent(engine), name))
+    let source = join(parent(app.assets), "desktop")
+    let dev = !file(installed)
+    let program = installed.clone()
+    let flags: Vec<str> = []
+    if dev {
+        if !env("BLOODHAND_DESKTOP").is_empty() { fail problem("BLOODHAND_DESKTOP must name an existing native client.") }
+        if !file(join(source, "package.blood")) { fail problem("The native desktop client is missing beside the BloodHand core.") }
+        program = std.sys.which("blood", .BinaryOnly) ?? ""
+        if program.is_empty() { fail problem("Blood 0.0.26 is required for a development checkout.") }
+        flags = ["run", "bloodhand_desktop.main", "--"]
+    }
+    flags.push(engine)
+    flags.push(app.cwd.clone())
+    for arg in args {
+        if arg != "--probe" && arg != "--native" { fail problem("Usage: bloodhand desktop [--probe] [--native]") }
+        flags.push(arg.clone())
+    }
+    let cmd = command(program, flags, if dev { source.clone() } else { app.cwd.clone() }, 0)
+    let extra = obj([("BLOODHAND_HOME", js(app.home)), ("BLOODHAND_ASSETS", js(app.assets))])
+    if dev && !env("BLOODHAND_DESKTOP_CC").is_empty() { extra.put("BLOOD_CC", js(env("BLOODHAND_DESKTOP_CC"))) }
+    cmd.env = .Some(child_env(J {}, extra))
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    options.own_group = false
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail problem("Cannot start the desktop. ${e.kind.message()}") }
+    let status = child.close_exit() catch { e => fail problem(e.kind.message()) }
+    std.num.min<u64>(exit_number(status), 255).to_u8()
+}
+
+priv fn desktop_state(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let path = join(app.home, "desktop.json")
+    if body.s("op") == "desktop_save" {
+        let item = body.pick(["session", "cwd", "standalone", "compact"])
+        save(path, item)?
+        return obj([("ok", jb(true))])
+    }
+    let value = ui_state(app, body)?
+    if body.flag("brand",false) {
+        value.put("brand",js(mark_pixels(app)?))
+        let info=desktop_updates(app)
+        info.put("notice",js(update_notice(app)))
+        value.put("updates",move info)
+    }
+    let stored = load(path)
+    if !directory(stored.s("cwd")) { stored.put("cwd", js(app.cwd)); stored.put("standalone", jb(true)) }
+    value.put("desktop", stored)
+    value.put("saved",workbench_state(app,obj([]))?)
+    value
+}
+
+priv fn desktop_updates(app:App) -> J needs {Local} {
+    let status=load(join(app.home,"update.json"))
+    let current=active_install()
+    let latest=status.s("latest")
+    obj([("managed",jb(!current.is_empty())),("version",js(VERSION)),("latest",js(latest)),
+        ("available",jb(!current.is_empty() && newer_version(latest,VERSION))),("checked",status.get("checked")),
+        ("automatic",jb(app.settings.flag("auto_update",true))),("enabled",jb(update_enabled(app)))])
+}
+
+priv fn desktop_terminals(app:App,state:J,hello:J) -> Vec<J> needs {Local} fails {Problem} {
+    let live:Vec<J>=[]
+    if !hello.flag("busy",false) {return live}
+    let sessions:Vec<str>=[]
+    for term in terminal_entries(app) {
+        let id=term.s("owner")
+        if !term.get("exit").raw.is_null() || id.is_empty() || sessions.contains(id) {continue}
+        sessions.push(id.clone())
+        let reply=web_call(app,state,obj([("op",js("terminals")),("id",js(id))]),3000)?
+        for row in reply.get("items").list() {
+            if row.s("owner")==id && row.get("exit").raw.is_null() {live.push(row.pick(["id","owner"]))}
+        }
+    }
+    live.sort_by_key(|row:J| -> str {row.s("id")})
+    live
+}
+
+priv fn confirm_terminals(app:App,state:J,hello:J,approved:J) needs {Local} fails {Problem} {
+    let live=desktop_terminals(app,state,hello)?
+    if live.is_empty() {return}
+    if approved.json()!=arr(live).json() {
+        fail invalid("busy","内置终端已发生变化，请重新选择完全退出。")
+    }
+    if working_sessions(app) {fail invalid("busy","有任务正在运行，请先等待任务结束。")}
+    for term in live {
+        let request=obj([("op",js("terminal")),("action",js("close")),("id",term.get("owner")),("terminal_id",term.get("id"))])
+        let reply=web_call(app,state,request,5000) catch {_=>fail invalid("busy","未能关闭内置终端，请检查终端后重试。")}
+        if !reply.flag("ok",false) {fail invalid("busy","未能关闭内置终端，请检查终端后重试。")}
+    }
+    let deadline=ticks()+3000
+    for term in live {
+        let path=join(app.home,"terminals/${term.s("id")}.json")
+        while file(path) && ticks()<deadline {pause(25)}
+    }
+}
+
+priv fn stop_desktop_web(app:App,body:J) needs {Local} fails {Problem} {
+    if !body.flag("web_host",false) {return}
+    let state=web_state(join(app.home,"web.json"))?
+    let hello=web_ping(app,state)
+    if !hello.flag("ok",false) {return}
+    if body.s("action")=="quit" && body.get("close_terminals").size()>0 {
+        confirm_terminals(app,state,hello,body.get("close_terminals"))?
+    }
+    let reply=web_call(app,state,obj([("op",js("shutdown")),("only_if_idle",jb(true))]),5000) catch {e=>{
+        if e.code=="http_409" {fail invalid("busy","有任务或内置终端正在运行，请检查后重新选择完全退出。")}
+        fail e.clone()
+    }}
+    if !reply.flag("ok",false) {fail problem("本地服务未能安全关闭。")}
+    let deadline=ticks()+10000
+    while ticks()<deadline {
+        if (try acquire(join(app.home,"web.lock"),false)) is .Ok(guard) {close_file(move guard);return}
+        pause(50)
+    }
+    fail problem("本地服务还没有退出。")
+}
+
+priv fn desktop_maintenance(app:App,body:J) -> J needs {Local} fails {Problem} {
+    let action=body.s("action")
+    if action=="prepare-quit" || action=="quit" {
+        if !can_shutdown(app,action=="quit") {fail invalid("busy","请先结束正在运行的任务并关闭内置终端，再完全退出 BloodHand。")}
+        if action=="prepare-quit" && body.flag("web_host",false) {
+            let state=web_state(join(app.home,"web.json"))?
+            let hello=web_ping(app,state)
+            let terms=desktop_terminals(app,state,hello)?
+            return obj([("ok",jb(true)),("terminals",arr(terms))])
+        }
+        if action=="quit" {stop_desktop_web(app,body)?}
+        return obj([("ok",jb(true)),("quit",jb(action=="quit"))])
+    }
+    if action=="status" { return desktop_updates(app) }
+    if action=="restart" {
+        let health=local_health(app)
+        if health.flag("busy",false) || health.n("terminals")>0 { fail problem("任务或终端正在运行，请完成后再重启。") }
+        stop_desktop_web(app,body)?
+        return obj([("restart",jb(true))])
+    }
+    if action=="automatic" {
+        let .Some(on)=body.get("value").raw.as_bool() else { fail problem("Invalid automatic update preference.") }
+        update_settings(app,obj([("auto_update",jb(on))]))?
+        let current=app.clone()
+        load_preferences(mut current)
+        return desktop_updates(current)
+    }
+    if !member(["install","check"],action) { fail problem("Unknown update action.") }
+    if active_install().is_empty() { fail invalid("unmanaged","开发目录没有签名更新源。") }
+    if action=="install" && !body.flag("confirm",false) { fail problem("请确认安装更新。") }
+    if action=="install" {
+        let health=local_health(app)
+        if health.flag("busy",false) || health.n("terminals")>0 { fail problem("任务或终端正在运行，请完成后再更新。") }
+    }
+    let exe=std.sys.Process.self_path() catch { _=>fail problem("Cannot locate the active controller.") }
+    let args:Vec<str>=if action=="check" { ["update","--check"] } else { ["update"] }
+    let output=capture(exe,args,parent(exe),120)?
+    if !(output.status is .Code(0)) { fail problem(first(head(output.stderr,300),"更新未完成。")) }
+    let data=desktop_updates(app)
+    data.put("relaunch",jb(action=="install" && !data.flag("managed",false)))
+    data
+}

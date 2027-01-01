@@ -1,0 +1,120 @@
+namespace bloodhand_web
+
+priv fn source_index(s:State,items:[Value]) -> u64 {
+    let id=first(s.picker_connection,current_connection(s))
+    for i in 0..items.len {if items[i].s("id")==id {return i}}
+    0
+}
+
+priv fn source_menu_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="highlight-model" {
+        if s.menu=="model" && !s.input_flow.source_open {s.highlighted_model=arg.clone()}
+        return true
+    }
+    if name=="source-focus" {s.input_flow.source_open=false;return true}
+    if name!="source-menu" && name!="source-browse" && name!="source-manage" {return false}
+    if s.menu!="model" {return true}
+    let groups=s.state.get("connections").entries()
+    if groups.len()<2 {return true}
+    if name=="source-menu" {
+        s.input_flow.source_open=!s.input_flow.source_open
+        s.input_flow.source_cursor=source_index(s,groups)
+        if s.input_flow.source_open {
+            let at=s.input_flow.source_cursor
+            cmds.focus_sel("#model-source-$at")
+        }
+        return true
+    }
+    s.input_flow.source_open=false
+    if name=="source-manage" {start_preferences(mut s,"account",mut cmds);return true}
+    for group in groups {
+        if group.s("id")!=arg {continue}
+        if group.yes("setup") {start_preferences(mut s,"account",mut cmds)}
+        else {browse_models(mut s,arg,mut cmds)}
+        break
+    }
+    true
+}
+
+priv fn source_menu_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if !s.input_flow.source_open || s.menu!="model" || key.composing {return false}
+    let groups=s.state.get("connections").entries()
+    if key.key=="Escape" || groups.len()<2 {
+        s.input_flow.source_open=false
+        cmds.focus_sel("#model-switch")
+        return true
+    }
+    let count=groups.len()+1
+    let at=s.input_flow.source_cursor%count
+    if key.key=="Enter" || key.key==" " {
+        if at==groups.len() {return source_menu_click(mut s,"source-manage","",mut cmds)}
+        return source_menu_click(mut s,"source-browse",groups[at].s("id"),mut cmds)
+    }
+    if key.key=="ArrowDown" {at=(at+1)%count}
+    else if key.key=="ArrowUp" {at=(at+count-1)%count}
+    else if key.key=="Home" {at=0}
+    else if key.key=="End" {at=count-1}
+    else {return false}
+    s.input_flow.source_cursor=at
+    cmds.focus_sel("#model-source-$at")
+    true
+}
+
+priv fn model_switch(s:State,mut v:web.View<Msg>) {
+    let groups=s.state.get("connections").entries()
+    if groups.len()<2 {return}
+    let current=source_index(s,groups)
+    let source=groups[current]
+    let active=current_connection(s)
+    v.div {v=>
+        v.class("picker-groups")
+        v.button {v=>
+            v.type_attr("button")
+            v.class("picker-switch")
+            v.id("model-switch")
+            v.attr("aria-haspopup","menu")
+            v.attr("aria-controls","model-sources")
+            v.attr("aria-expanded",if s.input_flow.source_open {"true"} else {"false"})
+            v.on_click(.Click("source-menu",""))
+            let label=if s.input.trim().is_empty() {first(source.s("name"),source.s("id"))} else {page_label(s,"所有连接","All connections")}
+            small_text(mut v,"picker-label",label)
+            icon(mut v,"down")
+        }
+        if s.input_flow.source_open {
+            v.div {v=>
+                v.id("model-sources")
+                v.role("menu")
+                v.attr("aria-label",page_label(s,"模型服务","Model services"))
+                for i in 0..groups.len() {
+                    let item=groups[i]
+                    let id=item.s("id")
+                    v.button {v=>
+                        v.id("model-source-$i")
+                        v.type_attr("button")
+                        v.class("picker-item")
+                        v.role("menuitemradio")
+                        v.attr("data-connection",id)
+                        v.attr("tabindex",if i==s.input_flow.source_cursor {"0"} else {"-1"})
+                        v.attr("aria-checked",if i==current {"true"} else {"false"})
+                        v.on_click(.Click("source-browse",id.clone()))
+                        small_text(mut v,"picker-label",first(item.s("name"),id))
+                        if id==active {small_text(mut v,"picker-note",if s.chosen.is_empty() {page_label(s,"默认","Default")} else {page_label(s,"当前","Current")})}
+                        else if item.yes("setup") {small_text(mut v,"picker-note",page_label(s,"登录","Sign in"))}
+                        if i==current {icon(mut v,"check")}
+                    }
+                }
+                let n=groups.len()
+                v.button {v=>
+                    v.id("model-source-$n")
+                    v.class("picker-manage")
+                    v.type_attr("button")
+                    v.role("menuitem")
+                    v.attr("tabindex",if n==s.input_flow.source_cursor {"0"} else {"-1"})
+                    v.on_click(.Click("source-manage",""))
+                    icon(mut v,"gear")
+                    v.text(page_label(s,"管理连接","Manage connections"))
+                }
+            }
+        }
+    }
+}

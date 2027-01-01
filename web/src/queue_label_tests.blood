@@ -1,0 +1,21 @@
+namespace bloodhand_web
+
+test "queue labels follow the returned photographs before the current draft without exposing snapshot identifiers" {
+    let s=State.open("local")
+    s.chosen="here"
+    s.composer="later"
+    s.attachments=["data:image/png;base64,BA=="]
+    s.image_labels=["retained.png"]
+    let rows=parse(r#"[{"text":"same","images":["bloodhand-image:abc"],"image_labels":["first.png"]},{"text":"same","images":["bloodhand-image:def"],"image_labels":["second.png"]}]"#)
+    restore_messages(mut s,rows)
+    save_draft(mut s)
+    read_draft(mut s)
+    assert s.image_labels==["first.png","second.png","retained.png"]
+    assert s.composer=="same\n\nsame\n\nlater" && s.attachments.len()==3
+    let v=web.View.new<Msg>()
+    photo_strip(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("first.png") && html.contains("second.png") && !html.contains("bloodhand-image:")
+    drop_photo(mut s,0)
+    assert s.image_labels[0]=="second.png" && s.attachments[0]=="bloodhand-image:def"
+}

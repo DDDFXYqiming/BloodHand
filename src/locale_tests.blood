@@ -1,0 +1,24 @@
+namespace bloodhand
+
+test "locale only serves packaged labels and rejects filenames or traversal" {
+    provide {std.sys.Host} {
+        let app=sample_app()
+        app.assets=resources()?
+        for name in supported_languages() {
+            let pack=translations(app,name)?
+            let labels=pack.get("translations")
+            assert pack.s("language")==name && labels.size()>700
+            assert !labels.s("New conversation").is_empty()
+        }
+        for input in ["","../catalog","en/../zh-CN","de.json","../../config"] {
+            assert (try translations(app,input)).is_err()
+        }
+    }
+}
+
+test "browser preference ignores unsupported languages and differentiates Chinese scripts" {
+    assert preferred_language("zz, zh-Hant-HK;q=0.9, en;q=0.8")=="zh-TW"
+    assert preferred_language("zh-Hans,zh;q=0.9")=="zh-CN"
+    assert preferred_language("en-GB,en;q=0.9")=="en"
+    assert preferred_language("de;q=0,pt-PT")=="pt-BR"
+}

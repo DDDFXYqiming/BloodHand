@@ -1,0 +1,119 @@
+namespace bloodhand
+
+priv fn focus_reply(mut c:Console,index:u64) {
+    if index>c.replies.len() || c.replies.is_empty() {return}
+    if c.mode=="answer" {if c.answer_at<c.replies.len() {c.replies[c.answer_at]=c.draft.clone()}}
+    else {c.message=c.draft.clone();c.message_pos=c.pos}
+    c.answer_at=index
+    console_menu(mut c,"answer")
+    if index==c.replies.len() {fill_draft(mut c,"");c.info="Review your answers";return}
+    let q=c.question.get("questions").at(index)
+    let value=c.replies[index].clone()
+    fill_draft(mut c,value)
+    for option in q.get("options").list() {
+        pick_option(mut c,option.text(),option.text())
+        if option.text()==value {c.selected=c.values.len()-1}
+    }
+    if !value.is_empty() && !c.values.contains(value) {c.selected=c.values.len()}
+    c.info=q.s("title")
+}
+
+priv fn leave_reply(mut c:Console) {
+    if c.mode!="answer" {return}
+    if c.answer_at<c.replies.len() {c.replies[c.answer_at]=c.draft.clone()}
+    c.draft=std.mem.replace(mut c.message,"")
+    c.pos=c.message_pos
+    c.info=""
+    console_menu(mut c,"")
+}
+
+priv fn save_answer_activity(mut c:Console) needs {Local} {
+    if !c.terminal || c.question.s("id").is_empty() || c.question.flag("wait",false) || c.job.is_empty() {return}
+    let active=false
+    for i in 0..c.replies.len() {
+        if c.mode=="answer" && i==c.answer_at {
+            if !c.draft.trim().is_empty() {active=true}
+        } else if !c.replies[i].trim().is_empty() {active=true}
+    }
+    if active!=c.answer_active {
+        let result=try send_answer(c.job,obj([("id",c.question.get("id")),("draft",jb(active))]))
+        if result.is_ok() {c.answer_active=active}
+    }
+}
+
+priv fn submit_reply(mut c:Console,skip:bool) needs {Local} fails {Problem} {
+    if c.mode!="answer" || c.replies.is_empty() {return}
+    if c.answer_at<c.replies.len() {c.replies[c.answer_at]=c.draft.clone()}
+    if !skip {
+        for i in 0..c.replies.len() {
+            c.replies[i]=c.replies[i].trim()
+            if c.replies[i].is_empty() {focus_reply(mut c,i);return}
+        }
+    }
+    let request=obj([("id",c.question.get("id")),("answers",if skip {J {}} else {strings(c.replies)})])
+    let dir=if c.job.is_empty() {current_run(c.app,leaf(c.dir))} else {c.job.clone()}
+    let reply=send_answer(dir,request)?
+    if reply.has("followup") {console_followup(mut c,request,reply.s("display"))?}
+    leave_reply(mut c)
+    c.question=J {}
+    c.replies.clear()
+    c.queue=inbox(dir)
+}
+
+priv fn reply_key(mut c:Console,code:u32,shift:bool,ctrl:bool) -> bool needs {Local} fails {Problem} {
+    if !c.terminal {return false}
+    if code==c.answer_key.code && ctrl==c.answer_key.ctrl && !c.question.s("id").is_empty() {
+        if c.mode=="answer" {c.held_question=c.question.s("id");leave_reply(mut c)}
+        else if c.mode.is_empty() {let at=c.answer_at;focus_reply(mut c,at)}
+        return true
+    }
+    if c.mode!="answer" {
+        if code==terminal.KEY_UP && c.mode.is_empty() && c.draft.is_empty() && !c.job.is_empty() && !c.queue.is_empty() {
+            let last=c.queue[c.queue.len()-1]
+            let group=last.get("reply_group")
+            if group.has("id") {
+                c.queue=change_queue(c.job,last.s("id"),"remove",J {})?.list()
+                console_questions(mut c,obj([(group.s("id"),group.clone())]))
+                focus_reply(mut c,0)
+                return true
+            }
+            let result=change_queue(c.job,last.s("id"),"remove",obj([("restore",jb(true))]))?
+            c.queue=result.get("queue").list()
+            let returned=result.get("taken").at(0)
+            if returned.has("id") {
+                let previous=if returned.has("draft_text") {returned.s("draft_text")} else {returned.s("text")}
+                fill_draft(mut c,previous)
+                let images=image_inputs(returned)
+                images.append_cloned(c.images)
+                c.images=images
+                c.info=""
+            }
+            return true
+        }
+        return false
+    }
+    if code==terminal.KEY_ESCAPE || code==terminal.KEY_F1+2 {submit_reply(mut c,true)?;return true}
+    if code==terminal.KEY_ENTER {confirm_row(mut c)?;return true}
+    let review=c.answer_at>=c.replies.len()
+    let count=if review {2u64} else {c.values.len()+1}
+    let listing=review || c.selected<c.values.len()
+    if code==terminal.KEY_UP || code==terminal.KEY_DOWN {
+        c.selected=(c.selected+if code==terminal.KEY_UP {count-1} else {1})%count
+        return true
+    }
+    if code==terminal.KEY_TAB || code==terminal.KEY_LEFT && (listing || c.pos==0) || code==terminal.KEY_RIGHT && (listing || c.pos==c.draft.len()) {
+        let back=code==terminal.KEY_LEFT || shift
+        let at=c.answer_at
+        if back && at>0 {focus_reply(mut c,at-1)}
+        if !back && c.replies.len()>1 && !review {focus_reply(mut c,at+1)}
+        return true
+    }
+    if listing && !ctrl {
+        if !review && code>=49 && code<=57 && code.to_u64()-49<count {
+            c.selected=code.to_u64()-49
+            if c.selected<c.values.len() {confirm_row(mut c)?}
+        }
+        return true
+    }
+    false
+}

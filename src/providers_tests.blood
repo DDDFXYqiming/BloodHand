@@ -1,0 +1,45 @@
+namespace bloodhand
+
+test "Responses excludes stale IDs while preserving encrypted native reasoning" {
+    let cfg = obj([("model", js("gpt-6-astra")), ("max_output_tokens", jn(300))])
+    let input: Vec<J> = [obj([("type", js("reasoning")), ("id", js("old"))]),
+        obj([("type", js("reasoning")), ("id", js("stale")), ("encrypted_content", js("signed"))])]
+    let body = parse(responses_request(cfg, "system", input, arr([]), "session", true))
+    assert !body.has("max_output_tokens") && !body.flag("store", true)
+    assert body.get("input").size() == 1
+    assert !body.get("input").at(0).has("id")
+    assert body.get("input").at(0).s("encrypted_content") == "signed"
+}
+
+test "Responses index replay replaces a call and requires completion" {
+    let frame = parse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"bash","call_id":"a","arguments":"{}"}}"#)
+    let end = parse(r#"{"type":"response.completed","response":{"status":"completed"}}"#)
+    let reply = assemble_responses([frame.clone(), frame.clone(), end])?
+    assert digest(RESPONSES, reply, true)?.calls.len() == 1
+    assert (try assemble_responses([frame.clone()])).is_err()
+}
+
+test "chat fragments are joined only on completion" {
+    let first = parse(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}"#)
+    let last = parse(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"pwd\"}"}}]},"finish_reason":"tool_calls"}]}"#)
+    let answer = digest(CHAT, assemble_chat([first.clone(), last])?, true)?
+    assert answer.calls.len() == 1
+    assert parse(answer.calls[0].s("arguments")).s("command") == "pwd"
+    assert (try assemble_chat([first])).is_err()
+}
+
+test "Claude accounts for cache creation and reads once" {
+    let usage = normalize_usage(obj([("input_tokens", jn(11)), ("cache_read_input_tokens", jn(7)),
+        ("cache_creation_input_tokens", jn(3))]), CLAUDE)
+    assert usage.n("input_tokens") == 21
+    assert usage.n("cache_write_tokens") == 3
+}
+
+test "DeepSeek high effort and explicit request overrides" {
+    let cfg = obj([("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("high"))])
+    assert chat_effort(cfg).s("reasoning_effort") == "high"
+    assert chat_effort(cfg).get("thinking").s("type") == "enabled"
+    assert parse(responses_request(cfg, "", [], J {}, "id", false)).get("reasoning").s("effort") == "high"
+    cfg.put("request_extra", obj([("temperature", jf(0.1))]))
+    assert chat_request(cfg, "", [], J {}).num("temperature") == 0.1
+}

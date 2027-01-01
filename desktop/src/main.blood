@@ -1,0 +1,296 @@
+namespace bloodhand_desktop
+
+priv bundle Native = { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, bloodhand_desktop.native_host.Host }
+@derive(Show)
+priv struct Failure { priv reason: str }
+
+priv fn failed(reason: str) -> Failure { Failure { reason: reason.clone() } }
+
+priv fn connect(core: str, cwd: str) -> std.sys.IoChild needs { Native } fails { Failure } {
+    connect_profile(core,cwd,"")?
+}
+
+priv fn connect_profile(core:str,cwd:str,home:str) -> std.sys.IoChild needs {Native} fails {Failure} {
+    if !std.path.is_abs_in(std.path.host_flavor(), core) || !(std.sys.Fs.exists(core) ?? false) { fail failed("Start the desktop with bloodhand desktop.") }
+    let cmd = std.sys.command(core)
+    cmd.cwd = cwd.clone()
+    cmd.args = ["control"]
+    if !home.is_empty() {
+        let vars:Vec<str>=["BLOODHAND_HOME=$home","BLOODHAND_NO_UPDATE_CHECK=1"]
+        for pair in std.sys.Env.vars() {
+            let key=std.text.upper(pair.0)
+            if key!="BLOODHAND_HOME" && key!="BLOODHAND_NO_UPDATE_CHECK" {vars.push("${pair.0}=${pair.1}")}
+        }
+        cmd.env=.Some(vars)
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = std.os.target() is .Windows
+    std.sys.spawn_io(cmd, options) catch { e => fail failed("Cannot start the local BloodHand controller. ${e.kind}") }
+}
+
+priv fn pump(mut s: Model, mut child: std.sys.IoChild, mut data: std.bytes.Bytes) -> bool needs { Native } fails { Failure } {
+    if s.pending.is_none() && !s.requests.is_empty() {
+        let request = s.requests[0].clone()
+        s.requests = s.requests.slice(1, s.requests.len())
+        child.write_all(request.body) catch { e => fail failed("Controller write failed. ${e.kind}") }
+        s.pending = .Some(request)
+    }
+    if s.pending.is_none() { return false }
+    loop {
+        let count = child.read_stdout_within(mut data, 1000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false
+            e => fail failed("Controller read failed. ${e.kind}")
+        }
+        if count == 0 { fail failed("Controller closed the connection.") }
+        if data.len() > 134217728 { fail failed("Local response exceeded the desktop limit.") }
+        if data.view_of()[data.len() - 1] == '\n' { break }
+    }
+    let response = decode(std.text.from_utf8_lossy(data.view_of()).trim())
+    data.clear()
+    let previous = std.mem.replace(mut s.pending, .None)
+    if previous is .Some(req) { receive(mut s, req, response) }
+    true
+}
+
+priv fn window_spec(s:Model,defer_first:bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(1120.0, 760.0), min: .Some(ui.Size.new(720.0, 510.0)),visible:!defer_first || s.first_frame },
+        theme: if s.dark { .Dark } else { .Light }, capacity: 1024 }
+}
+
+priv fn declare(s: Model, mut shell: ui.app.Shell<u64, Msg>) {
+    let spec=window_spec(s,std.os.target() is .Windows)
+    shell.window_with(0, "BloodHand", spec)
+    if s.tray_ready {shell.on_close(.Click("tray-hide",""))}
+    notice_windows(s,mut shell)
+    if s.pending.is_some() || !s.requests.is_empty() { shell.every("io", std.time.millis(24), .Tick) }
+    else if s.busy || !s.shell_job.is_empty() || s.panel == "terminal" { shell.every("live", std.time.millis(130), .Tick) }
+    else if s.hint.status=="pending" || s.hint.watching() && hint_allowed(s) { shell.every("suggestion",std.time.millis(250),.Tick) }
+}
+
+priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {ThumbnailWin, Native,Attention,TraySys,WebWin,WebCall,std.Unsafe } fails { Failure } {
+    let key=if std.os.target() is .Windows && !legacy && !probe {profile_window_name(std.sys.Env.var("BLOODHAND_HOME") ?? "")} else {""}
+    let lock=claim_window(key)?
+    if !key.is_empty() && lock==0 {return 0}
+    defer release_window(lock)
+    let (url,service_stale)=if legacy {("",false)} else {desktop_url(core,cwd)?}
+    if !legacy && !(std.os.target() is .Windows) {return unix_web_window(url,probe)?}
+    if std.os.target() is .Windows && !legacy && WebWin.init(0)<0 {fail failed("Cannot initialize WebView2 on the window thread.")}
+    defer {if !legacy {uninit_frame()}}
+    let child = connect(core, cwd)?
+    defer { child.close_stdin(); let _ = child.close_exit() ?? .Unknown }
+    let runner = ui.app.Runner.open<u64, Msg>()
+    defer runner.close()
+    let s = Model {web_host:!legacy,service_stale}
+    let frame=WebFrame {}
+    defer close_webview(frame)
+    let page_ready=legacy
+    let tray=Tray {}
+    defer {if std.os.target() is .Windows {drop_tray(tray)}}
+    let attempted=false
+    let check_tray=probe && std.os.target() is .Windows && (std.sys.Env.var("BLOODHAND_TRAY_PROBE") ?? "")=="1"
+    defer { s.badge.count=0; update_badge(mut s.badge) }
+    let bytes = std.bytes.Bytes.new()
+    request(mut s, "state", object([("desktop", flag(true)),("brand", flag(true)),("track",flag(true))]))
+    let begin = std.sys.Clock.now()
+    let overview_at=begin
+    let last = ""
+    let diagnostics = (std.sys.Env.var("BLOODHAND_WINDOW_DIAGNOSTICS") ?? "") == "1"
+    let seen: u64 = 0
+    let noted = begin
+    let frames: u64 = 0
+    runner.set_idle_wait_ms(240)
+    runner.wake_now()
+    while runner.next(mut s, declare, draw_shell, update) {
+        if s.web_host && frame.hwnd!=0 {
+            let was=s.notices.len()
+            focus_changed(mut s,desktop_in_front(frame.hwnd))
+            if was!=s.notices.len() {runner.invalidate_all();runner.wake_now()}
+        }
+        if diagnostics {
+            frames += 1
+            let now = std.sys.Clock.now()
+            if s.interactions != seen || now - noted > 5000000000 {
+                seen = s.interactions
+                std.sys.Stdio.eprintln("desktop frames=$frames input=$seen windows=${runner.open_count()} pending=${s.pending.is_some()} busy=${s.busy}")
+                frames = 0
+                noted = now
+            }
+        }
+        if runner.open_error_count() > 0 { fail failed("The native window could not be opened.") }
+        if !s.first_frame && runner.open_count()>0 && (s.ready || s.disconnected || !s.error.is_empty() || std.sys.Clock.now()-begin>1000000000) {
+            s.first_frame=true
+            runner.invalidate_all()
+            runner.wake_now()
+        }
+        if s.quitting is .Done {runner.request_quit();continue}
+        if std.os.target() is .Windows && s.quitting is .Terminals(_) {
+            ask_terminal_quit(mut s,frame.hwnd)
+            runner.wake_now()
+        }
+        if std.os.target() is .Windows && s.web_host && runner.open_count()>0 {
+            if frame.hwnd==0 {
+                let hwnd=window_for_pid()
+                if hwnd!=0 {
+                    if !key.is_empty() {let _=TraySys.set(hwnd,std.sys.utf8_to_utf16_nul(key),1)}
+                    s.badge.window=hwnd
+                    focus_changed(mut s,desktop_in_front(hwnd))
+                    start_webview(mut frame,hwnd)?
+                }
+            }
+            if frame.hwnd!=0 {page_ready=frame_tick(mut frame,url)?}
+            let empty=s.notices.is_empty()
+            bridge_tick(mut frame,mut s)
+            if !s.notices.is_empty() {
+                if empty {
+                    s.notice_screen=notice_screen()
+                }
+                let now=std.sys.Clock.now()
+                let hover=place_cards(s)
+                let hovered=notice_hover(mut s,hover,now)
+                let expired=expire_notices(mut s,now)
+                let dirty=prepare_card_art(mut s,runner.window_handle(1),runner.window_handle(2),runner.window_handle(3))
+                if hovered || expired || dirty {runner.invalidate_all();runner.wake_now()}
+            } else {s.notice_hover=false;s.notice_images=[NoticeImage {};3]}
+            if probe && (!frame.handshake || frame.drop_wait==0) {page_ready=false}
+            if probe && frame.handshake && frame.drop_target==0 {fail failed("Windows file drop registration failed.")}
+            if !page_ready && std.sys.Clock.now()-begin>45000000000 {
+                if probe {fail failed("Timed out waiting for the WebView2 client to load its first state.")}
+                if frame.view==0 {fail failed("Timed out opening WebView2.")}
+            }
+        }
+        if std.os.target() is .Windows && s.ready && (!probe || check_tray) {
+            if !attempted && runner.open_count()>0 {
+                attempted=true
+                tray=install_tray(window_for_pid(),std.sys.Env.var("BLOODHAND_ASSETS") ?? "",s.badge.art)
+                s.tray_ready=tray.hwnd!=0
+                runner.invalidate_all()
+            }
+            if handle_tray(mut s,mut tray) {runner.invalidate_all();runner.wake_now()}
+        }
+        if draw_images(mut s,runner.window_handle(0)) { runner.invalidate_all() }
+        if !s.pick.is_empty() {
+            let selected = std.mem.replace(mut s.pick, "")
+            if selected=="connection-key" {
+                let value=ui.engine.host_clipboard_read(runner.window_handle(0)) ?? ""
+                if value.trim().is_empty() {s.error="剪贴板中没有文本"}
+                else {s.form.edit("key",value.trim())}
+            } else {picker(mut s, selected) catch { e => s.error = e.reason }}
+            if selected == "image" || selected == "paste" || selected=="file" || selected=="insert-path" { persist_draft(mut s,"") }
+            runner.invalidate_all()
+            runner.wake_now()
+        }
+        if s.ready && !probe && !s.disconnected && s.quitting is .Open {
+            if !s.web_host && runner.window(0) is .Some(info) {focus_changed(mut s,info.focused)}
+            deliver_notices(mut s)
+            if std.sys.Clock.now()-overview_at>4000000000 && s.pending.is_none() && s.requests.is_empty() &&
+                s.filter!="search" && s.filter!="trash" && s.menu.is_empty() {
+                overview_at=std.sys.Clock.now()
+                refresh(mut s)
+            }
+            let current=desktop_selection(s)
+            let selection = current.raw.encode()
+            if !s.web_host && selection != last && s.pending.is_none() && s.requests.is_empty() {
+                last = selection
+                request(mut s, "desktop_save", current)
+            }
+        }
+        if !s.clipboard.is_empty() {
+            if ui.engine.host_clipboard_write(runner.window_handle(0), s.clipboard) { s.info = "已复制" }
+            else { s.error = "剪贴板不可用" }
+            s.clipboard = ""
+            runner.invalidate_all()
+        }
+        if s.restart_requested && s.pending.is_none() {
+            s.restart_requested=false
+            if std.os.target() is .Windows && s.web_host && !s.disconnected {
+                match try desktop_url(core,cwd) {
+                    .Ok(next_url)=>{
+                        s.notice_target=std.mem.take(mut s.restart_target)
+                        close_webview(frame)
+                        frame=WebFrame {}
+                        url=next_url.0.clone()
+                        s.service_stale=next_url.1
+                        page_ready=false
+                        begin=std.sys.Clock.now()
+                        s.info="本地服务已重启。"
+                        runner.wake_now()
+                    }
+                    .Err(e)=>s.error=e.reason.clone()
+                }
+                continue
+            }
+            match try connect(core,cwd) {
+                .Ok(next)=>{
+                    let previous=std.mem.replace(mut child,move next)
+                    previous.close_stdin()
+                    let _=previous.close_exit() ?? .Unknown
+                    bytes.clear()
+                    reconnected(mut s)
+                    runner.wake_now()
+                }
+                .Err(e)=>{ s.error=e.reason.clone(); s.disconnected=true }
+            }
+            runner.invalidate_all()
+        }
+        if s.disconnected { continue }
+        let changed=pump(mut s,mut child,mut bytes) catch { e=>{
+            if probe { fail e.clone() }
+            connection_lost(mut s,e.reason)
+            true
+        } }
+        if changed {
+            runner.invalidate_all()
+            runner.wake_now()
+        }
+        if probe && s.ready && page_ready && runner.open_count() > 0 && std.sys.Clock.now() - begin > 300000000 {
+            if std.os.target() is .Windows && !legacy {
+                probe_visible(frame.hwnd)?
+            }
+            if std.os.target() is .Windows && check_tray {
+                if !attempted {runner.wake_now();continue}
+                if !probe_tray(mut s,mut tray) {fail failed("Windows tray registration, visibility or callback failed.")}
+                if !tray.from_file {fail failed("Windows could not load the shortcut icon for the tray.")}
+                probe_visible(tray.hwnd)?
+                let _=TraySys.show(tray.hwnd,6)
+                if TraySys.minimized(tray.hwnd)==0 {fail failed("Could not minimize the BloodHand window.")}
+                show_tray_window(tray.hwnd)
+                probe_visible(tray.hwnd)?
+                std.sys.Stdio.write_out("Windows tray ready with bloodhand.ico. Hidden, restored, minimized, reopened and menu event received.\n") ?? ()
+            }
+            let surface=if legacy {"Native"} else {"WebView2"}
+            std.sys.Stdio.write_out("$surface BloodHand window ready. ${s.model} · ${s.effort}\n") ?? ()
+            if !legacy {std.sys.Stdio.write_out("Native file drop registered and WebView2 listener connected.\n") ?? ()}
+            runner.request_quit()
+        }
+        if probe { runner.wake_now() }
+    }
+    if runner.open_error_count() > 0 { fail failed("The native window could not be opened.") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, bloodhand_desktop.native_host.DesktopSys, bloodhand_desktop.native_host.Host.Live, Attention,TraySys } {
+        if false {let _=tray_callback(0,0,0,0,0,0)}
+        if std.os.target() is .Windows {
+            let registered = provide { WindowsIdentity } { desktop_identity() }
+            if !registered { std.sys.Stdio.eprintln("Could not set the BloodHand application identity.") }
+        }
+        let args = std.os.args()
+        if args.len()==1 && args[0]=="--clipboard-png" {
+            let .Some(bytes)=bloodhand_desktop.native_host.clipboard_read_png() ?? .None else {return 1}
+            if bytes.is_empty() || bytes.len()>20000000 {return 1}
+            if (try std.sys.Stdio.write_out_no_sigpipe(bytes)).is_err() {return 1}
+            return 0
+        }
+        if args.len() < 2 { std.sys.Stdio.eprintln("Start with bloodhand desktop."); return 2 }
+        provide {std.Unsafe} {
+            provide {WebCall,WebWin,ThumbnailWin} {
+                if false {let _=wv_query(0,0,0);let _=wv_add(0);let _=wv_release(0);let _=wv_invoke(0,0,0)}
+                desktop(args[0], args[1], args.contains("--probe"),args.contains("--native")) catch { e => {
+                    std.sys.Stdio.eprintln(e.reason)
+                    2
+                } }
+            }
+        }
+    }
+}

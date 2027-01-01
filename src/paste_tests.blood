@@ -1,0 +1,132 @@
+namespace bloodhand
+
+test "composer paste collapses only long bodies and restores all lines for recall and queued returns" {
+    let c=terminal_fixture()
+    let short="句".repeat(1500)
+    assert paste_label(mut c,short,false)==short
+    let few="x\n".repeat(20)
+    assert paste_label(mut c,few,false)==few
+    let body="first\n".repeat(30)
+    let other="second\n".repeat(30)
+    let first=paste_label(mut c,body,false).trim()
+    let second=paste_label(mut c,other,false).trim()
+    assert first=="[Pasted text #1 +30 lines]" && second=="[Pasted text #2 +30 lines]"
+    fill_draft(mut c,second)
+    console_event(mut c,obj([("type",js("returned")),("messages",arr([obj([("text",js(first))])]))]))
+    assert c.draft=="$first\n\n$second"
+    assert expand_pastes(c,c.draft,true)=="$body\n\n$other" && expand_pastes(c,c.draft,false)=="$body\n\n$other"
+}
+
+test "composer paste typing inside a token moves after it without rewriting the pasted body" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        let screen=sample_screen(80,24)
+        let body="示例\n".repeat(29)
+        body.push("end")
+        terminal_feed(mut c,mut screen,"\x1b[200~${body}\x1b[201~")?
+        for i in 0..10 {console_key(mut c,terminal.KEY_LEFT,0)?}
+        terminal_feed(mut c,mut screen,"additional")?
+        assert c.draft=="[Pasted text #1 +30 lines]additional "
+        assert expand_pastes(c,c.draft,false)=="${body}additional "
+    }
+}
+
+test "composer paste partial cuts and word deletion keep other images and yanks intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        let first=paste_label(mut c,"A\n".repeat(30),false)
+        let pic=paste_label(mut c,"local.png",true)
+        let last=paste_label(mut c,"B\n".repeat(40),false).trim()
+        fill_draft(mut c,"$first$pic$last")
+        let n=c.draft.len()
+        erase_input(mut c,n-7,n-3)
+        assert c.draft=="$first$pic" && c.yank==last
+        console_key(mut c,121,terminal.MOD_CTRL)?
+        assert c.draft=="$first$pic$last"
+        console_key(mut c,119,terminal.MOD_CTRL)?
+        assert c.draft=="$first$pic" && c.yank==last
+        let start=first.len()
+        erase_input(mut c,start+3,start+6)
+        assert c.draft=="$first " && c.yank=="[Image #1]"
+        undo_input(mut c,false)
+        assert c.draft=="$first$pic"
+        undo_input(mut c,true)
+        assert c.draft=="$first "
+    }
+}
+
+test "composer paste deleting the first image preserves the second across undo redo and backspace" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        let a=paste_label(mut c,"a.png",true)
+        let b=paste_label(mut c,"b.png",true).trim()
+        fill_draft(mut c,"$a$b")
+        c.pos=0
+        console_key(mut c,terminal.KEY_DELETE,0)?
+        assert c.draft==" [Image #2]" && c.yank=="[Image #1]"
+        undo_input(mut c,false)
+        assert expand_pastes(c,c.draft,true)=="a.png b.png"
+        undo_input(mut c,true)
+        assert c.draft==" [Image #2]"
+        console_key(mut c,terminal.KEY_END,0)?
+        console_key(mut c,terminal.KEY_BACKSPACE,0)?
+        assert c.draft==" "
+    }
+}
+
+test "composer paste Ctrl G uses full text and the edited document returns without placeholders" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-composer")?
+        defer temp.close_quiet()
+        let c=terminal_fixture()
+        c.app=temporary_app(temp.path())?
+        let body="pasted\n".repeat(30)
+        paste_input(mut c,body)
+        console_key(mut c,103,terminal.MOD_CTRL)?
+        let path=c.launch.clone()
+        assert c.editing && read(path)=="$body "
+        append(path,"EDITED")?
+        finish_draft(mut c,path)?
+        assert c.draft=="$body EDITED" && !exists(path)
+        let pic=join(c.app.cwd,"image.png")
+        std.sys.Fs.write_atomic(pic,std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        paste_input(mut c,"\"$pic\"")
+        assert c.draft.ends_with("[Image #1] ") && expand_pastes(c,c.draft,true).contains(pic)
+    }
+}
+
+test "composer paste Vim delete word and put keep both placeholders atomic" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for register in [false,true] {
+            let c=terminal_fixture()
+            c.vim=true
+            let first=paste_label(mut c,"pasted\n".repeat(30),false).trim()
+            let other=paste_label(mut c,"other\n".repeat(30),false).trim()
+            fill_draft(mut c,"$first $other")
+            let screen=sample_screen(80,24)
+            console_key(mut c,terminal.KEY_ESCAPE,0)?
+            terminal_feed(mut c,mut screen,if register {"0\"adw"} else {"0dw"})?
+            assert c.draft==" $other"
+            terminal_feed(mut c,mut screen,if register {"\"ap"} else {"p"})?
+            assert c.draft==" $first$other"
+        }
+    }
+}
+
+test "composer paste backslash at cursor inserts a newline and unknown commands stay editable" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-composer-slash")?
+        defer temp.close_quiet()
+        let c=terminal_fixture()
+        c.app=temporary_app(temp.path())?
+        fill_draft(mut c,"hello\\world")
+        c.pos=6
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.draft=="hello\nworld" && c.pos==6
+        for bad in ["/quitt now","/modle gpt","/notreal\nargument"] {
+            fill_draft(mut c,bad)
+            assert (try console_key(mut c,terminal.KEY_ENTER,0)).is_err()
+            assert c.draft==bad && c.dir.is_empty() && c.job.is_empty()
+        }
+    }
+}

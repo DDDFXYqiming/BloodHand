@@ -1,0 +1,30 @@
+namespace handui
+
+pub fn user_boundary(item:std.json.Value) -> bool {
+    string(item,"kind")=="user" && !yes(item,"queued") && !yes(item,"context_only")
+}
+
+pub fn restore_action(file:std.json.Value) -> str {
+    if yes(file,"blocked") {return "无法写入"}
+    if yes(file,"conflict") {return "有冲突"}
+    if yes(file,"kept") {return "保留后续编辑"}
+    if string(file,"status")=="A" {"删除"} else {"恢复"}
+}
+
+pub fn restore_delta(file:std.json.Value) -> str {
+    if yes(file,"binary") {return "二进制"}
+    if file.get_view("added").is_none() {return ""}
+    "+${count(file,"added")} −${count(file,"deleted")}"
+}
+
+test "rewind rows distinguish a removal from a recovered file a preserved edit and a blocked conflict" {
+    for (raw,action,delta) in [
+        (r#"{"status":"A","added":0,"deleted":2}"#,"删除","+0 −2"),
+        (r#"{"status":"D","added":5,"deleted":0}"#,"恢复","+5 −0"),
+        (r#"{"status":"M","kept":true,"added":1,"deleted":1}"#,"保留后续编辑","+1 −1"),
+        (r#"{"conflict":true,"binary":true}"#,"有冲突","二进制"),
+        (r#"{"blocked":true,"conflict":true}"#,"无法写入","")] {
+        let file=std.json.Value.parse(raw)?
+        assert restore_action(file)==action && restore_delta(file)==delta
+    }
+}

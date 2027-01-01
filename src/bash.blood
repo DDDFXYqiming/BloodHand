@@ -1,0 +1,390 @@
+namespace bloodhand
+
+priv const NO_BASH:str="no bash was found. Install Git for Windows (https://gitforwindows.org), which brings Git Bash, or set BLOODHAND_BASH to the full path of bash.exe"
+
+priv fn native_bash(path:str) -> bool {
+    let lower=std.text.lower(path).replace("\\","/")
+    !lower.is_empty() && !lower.contains("/system32/") && !lower.contains("/sysnative/") && !lower.contains("/windowsapps/")
+}
+
+priv fn bash_required(verb:str,shell:str) fails {Problem} {
+    if shell.is_empty() && member(["","check","send"],verb) {
+        fail Problem {code:"missing_bash",message:"BloodHand runs the model's commands in Git Bash, and $NO_BASH.",status:2}
+    }
+}
+
+priv fn find_bash() -> str needs { std.sys.Env, std.sys.Fs } {
+    let explicit = env("BLOODHAND_BASH")
+    if !explicit.is_empty() {
+        let named=std.sys.which(explicit,.BinaryOnly) ?? ""
+        if windows() && !native_bash(named) {return ""}
+        return named
+    }
+    let found = std.sys.which("bash", .BinaryOnly) ?? ""
+    if !windows() {return first(found,std.sys.which("sh",.BinaryOnly) ?? "")}
+    let git = std.sys.which("git", .BinaryOnly) ?? ""
+    if !git.is_empty() {
+        for top in [parent(parent(git)), parent(parent(parent(git)))] {
+            let path = join(top, "bin/bash.exe")
+            if native_bash(path) && file(path) { return path.clone() }
+        }
+    }
+    for dir in [env("ProgramFiles"),env("ProgramW6432"), env("ProgramFiles(x86)"), join(env("LOCALAPPDATA"), "Programs")] {
+        if !absolute(dir) {continue}
+        let path = join(dir, "Git/bin/bash.exe")
+        if native_bash(path) && file(path) { return path.clone() }
+    }
+    if native_bash(found) {found} else {""}
+}
+
+priv fn wildcard(mask: str, name: str) -> bool {
+    let p: u64 = 0
+    let i: u64 = 0
+    let star = mask.len()
+    let previous: u64 = 0
+    while i < name.len() {
+        if p < mask.len() && mask.byte(p) == '*' {
+            star = p
+            previous = i
+            p += 1
+        } else if p < mask.len() && (mask.byte(p) == '?' || mask.byte(p) == name.byte(i)) {
+            p += 1
+            i += 1
+        } else if star < mask.len() {
+            p = star + 1
+            previous += 1
+            i = previous
+        } else { return false }
+    }
+    while p < mask.len() && mask.byte(p) == '*' { p += 1 }
+    p == mask.len()
+}
+
+priv fn env_match(patterns: J, name: str) -> bool {
+    for pattern in patterns.list() {
+        if wildcard(std.text.upper(pattern.text()), name) { return true }
+    }
+    false
+}
+
+priv fn inherit_env(name: str, policy: J) -> bool {
+    if !policy.raw.is_object() { return true }
+    let upper = std.text.upper(name)
+    let mode = std.text.lower(policy.s("inherit"))
+    if mode == "none" { return false }
+    if mode == "core" && !member(["HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM",
+        "TMPDIR", "USER", "TZ", "BLOODHAND_HOME", "BLOODHAND_SESSION", "BLOODHAND_ASSETS"],if windows() {upper.clone()} else {name.clone()}) &&
+        !(windows() && member(["APPDATA", "COMSPEC", "HOMEDRIVE",
+        "HOMEPATH", "LOCALAPPDATA", "PATHEXT", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERNAME", "USERPROFILE", "WINDIR"], upper)) { return false }
+    if !policy.flag("ignore_default_excludes", true) && (upper.contains("KEY") || upper.contains("SECRET") ||
+        upper.contains("TOKEN")) { return false }
+    if env_match(policy.get("exclude"), upper) { return false }
+    let only = policy.get("include_only")
+    only.size() == 0 || env_match(only, upper)
+}
+
+priv fn child_env(policy: J, extra: J) -> Vec<str> needs { std.sys.Env } {
+    let set = policy.get("set")
+    set.merge(extra)
+    let names = set.keys()
+    let seen: Vec<str> = []
+    let values: Vec<str> = []
+    for key in names {
+        if key.is_empty() || key.contains("=") || set.get(key).raw.is_null() { continue }
+        let val = set.get(key)
+        let s = if val.raw.is_str() { val.text() } else { val.json() }
+        seen.push(if windows() { std.text.upper(key) } else { key.clone() })
+        values.push("$key=$s")
+    }
+    for pair in std.sys.Env.vars() {
+        let key = if windows() { std.text.upper(pair.0) } else { pair.0.clone() }
+        if !seen.contains(key) && inherit_env(pair.0, policy) && !key.starts_with("__BLOODHAND_") {
+            values.push("${pair.0}=${pair.1}")
+        }
+    }
+    values
+}
+
+priv struct Location {
+    priv cwd: str
+    priv dir: str
+}
+
+priv fn shell_command(shell: str, script: str, location: Location, policy: J, login: bool, timeout: u64)
+    -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dir = location.dir
+    if shell.is_empty() {fail problem(NO_BASH)}
+    let flag = if login { "-lc" } else { "-c" }
+    let payload = script.clone()
+    let extra = obj([])
+    if !dir.is_empty() { extra.put("BLOODHAND_SESSION", js(dir)) }
+    if windows() {
+        extra.put("CHERE_INVOKING", js("1"))
+        if script.len() < 30000 {
+            extra.put("__BLOODHAND_COMMAND", js(script))
+            payload = r#"bh_source=$__BLOODHAND_COMMAND; unset __BLOODHAND_COMMAND; eval "$bh_source""#
+        } else {
+            let file_path = join(dir, ".state/command-${random_id(10)?}.sh")
+            private_write(file_path, script)?
+            extra.put("__BLOODHAND_SCRIPT", js(file_path.replace("\\", "/")))
+            payload = r#"bh_source=$(<"$__BLOODHAND_SCRIPT"); rm -f -- "$__BLOODHAND_SCRIPT"; unset __BLOODHAND_SCRIPT; eval "$bh_source""#
+        }
+    }
+    let cmd = command(shell, [flag, payload], location.cwd, timeout)
+    cmd.env = .Some(child_env(policy, extra))
+    cmd
+}
+
+priv fn pipe_input(cmd: std.sys.Command, body: str) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail problem(e.kind.message()) }
+    if (try child.write_all(body)).is_err() {
+        child.abort()
+        fail problem("Failed to send process input")
+    }
+    child.close() catch { e => fail problem(e.kind.message()) }
+}
+
+priv fn hook(app: App, dir: str, cwd: str, event: str, data: J) -> str needs { Local } {
+    let spec=load(join(app.home,"config.json")).get("hooks").get(event)
+    if spec.raw.is_null() {return ""}
+    let entries:Vec<J>=if spec.raw.is_array() {spec.list()} else {[spec.clone()]}
+    let payload=obj([("event",js(event)),("session",js(leaf(dir))),("cwd",js(cwd))])
+    payload.merge(data)
+    for item in entries {
+        let script=command_script(item)
+        if script.is_empty() {continue}
+        let reason=hook_exit(app.home,Location {dir:dir.clone(),cwd:cwd.clone()},script,command_timeout(item,false),payload) catch {e=>"hook could not run (${e.message})"}
+        if event=="pre_bash" && !reason.is_empty() {return reason}
+    }
+    ""
+}
+
+priv fn truncate_middle(text: str, limit: u64, path: str) -> str {
+    clipped_text(text,limit,path,false)
+}
+
+priv fn interface_clip(text:str) -> str {
+    clipped_text(text,20000,"",true)
+}
+
+priv fn clipped_text(text:str,limit:u64,path:str,display:bool) -> str {
+    if limit == 0 || text.len() <= limit { return text.clone() }
+    let count = std.text.char_count(text)
+    if count <= limit { return text.clone() }
+    let start = limit / 2
+    let end = text.len() - (limit - start)
+    if count != text.len() {
+        let bytes: [u8] = text
+        let n: u64 = 0
+        for i in 0..bytes.len {
+            if bytes[i] & 0xc0 != 0x80 {
+                if n == limit / 2 { start = i; break }
+                n += 1
+            }
+        }
+        end = bytes.len
+        let wanted = limit - limit / 2
+        while end > 0 && wanted > 0 {
+            end -= 1
+            if bytes[end] & 0xc0 != 0x80 { wanted -= 1 }
+        }
+    }
+    if display {return "${text[0..start]}\n… ${commas(count-limit)} characters …\n${text[end..text.len()]}"}
+    let where = if path.is_empty() { "" } else { "; full output: $path" }
+    "${text[0..start]}\n…[${count - limit} chars truncated$where]…\n${text[end..text.len()]}"
+}
+
+priv fn log_segment(fd: std.os.Fd, at: u64, length: u64, mut data: std.bytes.Bytes) needs { std.sys.Fs } fails { Problem } {
+    let read: u64 = 0
+    while read < length {
+        let got = std.sys.Fs.read_at(fd, at + read, length - read, mut data) catch { _ => fail problem("Unable to read command output.") }
+        if got == 0 { break }
+        read += got
+    }
+}
+
+priv fn tool_log(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let file = std.sys.Fs.open(path, .Read) catch { _ => fail problem("Cannot open $path") }
+    defer close_file(move file)
+    let size = (std.sys.Fs.stat_fd(file) catch { _ => fail problem("Cannot inspect $path") }).len
+    let raw = std.bytes.Bytes.with_capacity(std.num.min<u64>(size, 4000000) + path.len() + 120)
+    if size <= 4000000 { log_segment(file, 0, size, mut raw)? }
+    else {
+        log_segment(file, 0, 2000000, mut raw)?
+        raw.push_str("\n…[${size - 4000000} bytes omitted here; full output: $path]…\n")
+        log_segment(file, size - 2000000, 2000000, mut raw)?
+    }
+    if windows() && size<=4000000 && leaf(parent(path))=="outputs" && leaf(parent(parent(path)))=="log" && path.ends_with(".txt") {
+        if (try std.text.from_utf8_slice(raw.view_of())) is .Ok(valid) {return valid}
+        let recovered:Option<str>=try std.sys.Fs.read_text(path)
+        if recovered is .Some(local) {return local}
+    }
+    raw.into_str_lossy()
+}
+
+priv fn strip_linefeeds(text: str) -> str {
+    let n = text.len()
+    while n > 0 && text.byte(n - 1) == '\n' { n -= 1 }
+    text[0..n].clone()
+}
+
+priv struct Execution {
+    priv result: str
+    priv code: u64 = 1
+    priv seconds: f64 = 0.0
+    priv killed: bool = false
+    priv ran: bool = false
+    priv chars: u64 = 0
+    priv path: str = ""
+}
+
+priv struct ToolTail {
+    priv path:str
+    priv offset:u64
+    priv next:u64
+    priv remaining:u64=20000
+}
+
+priv fn complete_output(bytes:[u8]) -> u64 {
+    let at=bytes.len
+    while at>0 && bytes.len-at<4 {
+        at-=1
+        let b=bytes[at]
+        if b>=128 && b<192 { continue }
+        let width:u64=if b>=194 && b<=223 {2} else if b>=224 && b<=239 {3} else if b>=240 && b<=244 {4} else {1}
+        if bytes.len-at<width { return at }
+        break
+    }
+    bytes.len
+}
+
+priv fn follow_output(mut log:ToolTail,out:Output) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    if out.path.is_empty() || log.remaining==0 || ticks()<log.next { return }
+    log.next=ticks()+200
+    let .Ok(fd)=try std.sys.Fs.open(log.path,.ReadNonBlockNoFollow) else { return }
+    defer close_file(move fd)
+    let .Ok(info)=try std.sys.Fs.stat_fd(fd) else { return }
+    if !(info.kind is .File) || info.len<=log.offset { return }
+    let buf=std.bytes.Bytes.new()
+    let limit=std.num.min<u64>(80000,info.len-log.offset)
+    if (std.sys.Fs.read_at(fd,log.offset,limit,mut buf) ?? 0)==0 { return }
+    let n=complete_output(buf.view_of())
+    if n==0 { return }
+    log.offset+=n
+    let .Ok(decoded)=try std.text.from_utf8_slice(buf.view_of()[0..n]) else {
+        if windows() {log.remaining=0;return}
+        let part=prefix_chars(std.text.from_utf8_lossy(buf.view_of()[0..n]),log.remaining)
+        log.remaining-=characters(part)
+        emit(out,"tool_output",obj([("delta",js(part))]))
+        return
+    }
+    let text=prefix_chars(decoded,log.remaining)
+    log.remaining-=characters(text)
+    emit(out,"tool_output",obj([("delta",js(text))]))
+}
+
+priv fn wait_bash(mut child: std.sys.IoChild, out: Output, start: u64, timeout: u64,mut log:ToolTail,mut lease:SdkLease)
+    -> (u64,bool) needs { Local } fails { Problem } {
+    loop {
+        if stopped(out) { fail interrupted() }
+        let at=ticks()
+        if at - start >= timeout * 1000 { return (124,true) }
+        sdk_idle(mut lease,at)
+        follow_output(mut log,out)
+        let done = child.wait_within(50000000) catch { e => fail problem(e.kind.message()) }
+        if done is .Some(status) { return (exit_number(status),false) }
+    }
+}
+
+priv fn bash_output_file(dir:str,turn:u64,index:u64) -> str {
+    let label="$turn"
+    while label.len()<3 {label="0$label"}
+    join(dir,"log/outputs/t${label}_c$index.txt")
+}
+
+priv fn invalid_bash_args(args:J) -> str {
+    if !args.raw.is_object() {return "bash: arguments must be a JSON object; nothing was run"}
+    if !args.get("command").raw.is_str() {
+        return "bash: missing or invalid argument(s) command; nothing was run. Received: ${head(legacy_wire(args.json()), 500)}"
+    }
+    let limit=args.get("timeout_s")
+    if limit.raw.is_null() || limit.raw.is_number() || limit.raw.is_bool() {return ""}
+    let raw=limit.text().trim()
+    if !raw.is_empty() {
+        for i in 0..raw.len() {if raw.byte(i)<'0' || raw.byte(i)>'9' {return "bash: timeout_s must be a number of seconds; nothing was run"}}
+        return ""
+    }
+    "bash: timeout_s must be a number of seconds; nothing was run"
+}
+
+priv fn run_bash(app: App, cfg: J, dir: str, args: J, index: u64, out: Output, mut cache: CacheRefresh, meta: J,mut lease:SdkLease) -> Execution needs { Local } fails { Problem } {
+    let invalid=invalid_bash_args(args)
+    if !invalid.is_empty() {return Execution {result:invalid}}
+    let script = args.s("command")
+    let timeout = 120u64
+    let limit = args.get("timeout_s")
+    if limit.raw.is_null() && cfg.has("bash_timeout_s") {
+        let fallback=cfg.get("bash_timeout_s")
+        if fallback.raw.is_number() && cfg.num("bash_timeout_s")!=0.0 || !fallback.raw.is_number() && !fallback.text().is_empty() {limit=fallback}
+    }
+    if !limit.raw.is_null() {
+        let seconds = if limit.raw.is_str() { std.num.parse_f64(limit.text().trim()) ?? 1.0e20 } else if limit.raw.is_bool() { if limit.raw.as_bool() ?? false { 1.0 } else { 0.0 } }
+            else { limit.raw.as_f64() ?? 0.0 }
+        if seconds > 9.22e18 || seconds < -9.22e18 { return Execution { result: "bash: timeout_s must be a number of seconds, got ${head(limit.json(), 200)}; the command was not run" } }
+        let whole = seconds.to_i64()
+        if whole < 1 || whole > 86400 {
+            return Execution { result: "bash: timeout_s must be between 1 and 86400 seconds, got $whole; the command was not run" }
+        }
+        timeout = whole.to_u64()
+    }
+    let cwd = cfg.s("workdir")
+    let pre = obj([("command", js(script))])
+    let block = hook(app, dir, cwd, "pre_bash", pre)
+    if !block.is_empty() { return Execution { result: "bash: blocked by hook: $block" } }
+    let shell = find_bash()
+    if shell.is_empty() { return Execution { result: "bash: $NO_BASH. The command was not run." } }
+    let path=bash_output_file(dir,out.turn,index)
+    let cmd = shell_command(shell, script, Location { cwd: cwd.clone(), dir: dir.clone() }, cfg.get("shell_environment_policy"), true, 0)?
+    let owned_script=""
+    if windows() && script.len()>=30000 {
+        if cmd.env is .Some(entries) {
+            for entry in entries {if entry.starts_with("__BLOODHAND_SCRIPT=") {owned_script=without(entry,"__BLOODHAND_SCRIPT=");break}}
+        }
+    }
+    defer {if !owned_script.is_empty() {erase_file(owned_script)}}
+    if windows() {
+        let payload = cmd.args[1].replace(r#"eval "$bh_source""#, r#"printf '$ %s\n' "$bh_source"; eval "$bh_source""#)
+        cmd.args[1] = payload
+    } else { write(path, "$ $script\n")? }
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    options.stdout = .File { path: path.clone(), append: !windows() }
+    options.stderr = .MergeStdout
+    let start = ticks()
+    let child = std.sys.spawn_io(cmd, options) catch { e => {
+        return Execution { result: "bash: ${e.kind.message()}; the command was not run" }
+    } }
+    child.close_stdin()
+    let log=ToolTail {path:path.clone(),offset:script.len()+3,next:start+200}
+    if !cache.body.is_empty() {
+        if (try refresh_command(mut child,mut cache,cfg,meta,out,start+timeout*1000,mut log)) is .Err(_) { cache.body="" }
+    }
+    let outcome = try wait_bash(mut child, out, start, timeout,mut log,mut lease)
+    if outcome is .Ok((_,false)) { let _ = child.close_exit() ?? .Unknown } else { child.abort() }
+    let (code,killed) = outcome?
+    let seconds = (ticks() - start).to_f64() / 1000.0
+    let post = pre.clone()
+    post.put("exit_code", jn(code))
+    post.put("duration_s", jf(seconds))
+    let _ = hook(app, dir, cwd, "post_bash", post)
+    format_execution(cfg,path,script,code,seconds,killed,timeout)?
+}
+
+priv fn format_execution(cfg: J, path: str, script: str, code: u64, seconds: f64, killed: bool, timeout: u64) -> Execution needs { std.sys.Fs } fails { Problem } {
+    let text = without(tool_log(path)?, "$ $script\n")
+    let shown = truncate_middle(text, or_num(cfg.n("tool_output_max_chars"), 40000), path)
+    let suffix = if killed { "[killed after ${timeout}s timeout]" } else { "[exit $code, ${decimal(seconds, 1)}s]" }
+    let result = if shown.trim().is_empty() { suffix.clone() } else { "${strip_linefeeds(shown)}\n$suffix" }
+    Execution { result, code, seconds, killed, ran: true, path:path.clone(), chars: std.text.char_count(text) }
+}

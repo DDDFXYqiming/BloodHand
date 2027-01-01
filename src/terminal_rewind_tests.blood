@@ -1,0 +1,110 @@
+namespace bloodhand
+
+priv fn open_rewind(mut c:Console) needs {Local} fails {Problem} {
+    console_key(mut c,terminal.KEY_ESCAPE,0)?
+    assert c.mode.is_empty() && c.info.contains("回退")
+    console_key(mut c,terminal.KEY_ESCAPE,0)?
+    assert c.mode=="rewind" && c.selected+1==c.choices.len() && c.draft.is_empty()
+    console_key(mut c,terminal.KEY_ENTER,0)?
+    assert c.mode=="restore"
+}
+
+test "terminal rewind double Escape defaults to restoring both and puts the last message back in the input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-key-both")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=commit_fixture(app,dir,"first message","left.txt","keep")?
+        let _=commit_fixture(app,dir,"second message","made.txt","hi")?
+        let c=Console {app:app.clone(),overrides:J {},terminal:true}
+        resume_console(mut c,dir)?
+        open_rewind(mut c)?
+        assert c.values.len()==4 && parse(c.values[0]).s("what")=="both" && c.info.contains("made.txt")
+        assert asked(dir).len()==2 && file(join(app.cwd,"made.txt"))
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.mode.is_empty() && c.draft=="second message" && c.pos==c.draft.len() && c.info.contains("second message")
+        assert !file(join(app.cwd,"made.txt")) && read(join(app.cwd,"left.txt"))=="keep"
+        assert asked(dir).len()==1 && asked(dir)[0].s("text")=="first message"
+        let transcript=read(join(dir,"transcript.json"))
+        assert transcript.contains("first message") && !transcript.contains("second message")
+        assert !command_screen(c,90).contains("second message") && command_screen(c,90).contains("first message")
+        console_key(mut c,117,terminal.MOD_CTRL)?
+        assert c.draft.is_empty()
+    }
+}
+
+test "terminal rewind scope keeps files or conversation and sends the corresponding note only once" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for only_code in [false,true] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-key-scope")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let dir=new_session(app,app.cwd,true,true,J {})?
+            let _=commit_fixture(app,dir,"edit","file","hi")?
+            let c=Console {app:app.clone(),overrides:J {},dir:dir.clone()}
+            open_rewind(mut c)?
+            console_key(mut c,terminal.KEY_DOWN,0)?
+            if only_code {console_key(mut c,terminal.KEY_DOWN,0)?}
+            console_key(mut c,terminal.KEY_ENTER,0)?
+            assert c.mode.is_empty() && asked(dir).is_empty()==!only_code
+            assert file(join(app.cwd,"file"))==!only_code && c.draft.is_empty()==only_code
+            let notes=load(join(dir,".state/notes.json"))
+            assert notes.size()==1
+            let expected=if only_code {"[harness] the user put the files back as they were before their message “edit”: file."}
+                else {"[harness] the user rewound the conversation to before one of their messages; the files kept the changes made after it: file."}
+            assert notes.at(0).text()==expected
+        }
+    }
+}
+
+test "terminal rewind a stale selection cannot drop newer work and overwrite requires a separate positive choice" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-key-conflict")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let path=join(app.cwd,"file")
+        let _=commit_fixture(app,dir,"edit","file","generated")?
+        let c=Console {app:app.clone(),overrides:J {},dir:dir.clone()}
+        open_rewind(mut c)?
+        write(path,"mine")?
+        assert (try console_key(mut c,terminal.KEY_ENTER,0)).is_err()
+        assert read(path)=="mine" && asked(dir).len()==1
+        open_rewind(mut c)?
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.mode=="overwrite" && c.selected==0
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert read(path)=="mine" && asked(dir).len()==1 && c.mode.is_empty()
+        open_rewind(mut c)?
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert !exists(path) && asked(dir).is_empty()
+        let _=restore_files(app,dir,obj([("op",js("recover"))]))?
+        assert read(path)=="mine"
+    }
+}
+
+test "terminal rewind Escape cancels the menu and an empty history or attachment never creates a session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-key-back")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=Console {app:app.clone(),overrides:J {}}
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.dir.is_empty() && c.mode.is_empty() && c.info.contains("没有")
+        c.images.push("image.png")
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert !c.images.is_empty()
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.dir.is_empty() && c.images.is_empty()
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=commit_fixture(app,dir,"edit","file","hi")?
+        c.dir=dir.clone()
+        open_rewind(mut c)?
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.mode.is_empty() && asked(dir).len()==1 && read(join(app.cwd,"file"))=="hi"
+    }
+}

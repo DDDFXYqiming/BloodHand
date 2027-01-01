@@ -1,0 +1,89 @@
+namespace bloodhand
+
+priv fn pending_id(result:J) -> str {
+    if result.s("status")=="pending" {result.s("request_id")} else {""}
+}
+
+priv fn answer_pairs(result:J) -> Vec<J> {
+    if result.s("status")!="answered" {return []}
+    let rows:Vec<J>=[]
+    for pair in result.get("answers").list() {
+        if !pair.s("question").is_empty() && !pair.s("answer").is_empty() {rows.push(pair.clone())}
+    }
+    rows
+}
+
+priv fn question_receipt(result:J) -> J {
+    let pairs=answer_pairs(result)
+    let lines:Vec<str>=[]
+    for row in pairs {lines.push("${row.s("question")} → ${row.s("answer")}")}
+    let (status,output)=match result.s("status") {
+        "pending"=>("Asked","Sent to the conversation")
+        "already_pending"=>("Pending","Questions already pending")
+        "not_pending"=>("Not pending","No longer waiting for this request")
+        "skipped"=>("Skipped","Skipped")
+        "answered"=>("Answered",std.text.join(lines,"\n"))
+        _=>("","")
+    }
+    obj([("status",js(status)),("output",js(output)),("answers",arr(pairs)),("request",js(pending_id(result)))])
+}
+
+priv fn question_text(group:J,result:J) -> str {
+    let status=result.s("status")
+    if status=="already_pending" {return "已有问题等待回答"}
+    if status=="not_pending" {return "这组问题已结束"}
+    if !member(["pending","answered","skipped"],status) {return ""}
+    let lines:Vec<str>=[]
+    let pairs=answer_pairs(result)
+    let questions=group.get("questions")
+    let count=if !pairs.is_empty() {pairs.len()} else {questions.size()}
+    if count==0 {return ""}
+    lines.push("已提问 $count 个问题")
+    if !pairs.is_empty() {
+        for pair in pairs {
+            lines.push(pair.s("question"))
+            lines.push("› ${pair.s("answer")}")
+        }
+    } else {
+        for q in questions.list() {lines.push(q.s("title"))}
+        if status=="skipped" {lines.push("› 已跳过")}
+    }
+    std.text.join(lines,"\n")
+}
+
+priv fn late_reply(text:str,known:J) -> str {
+    if !text.starts_with("Reply to ") {return ""}
+    let (heading,body)=cut(text,"\n")
+    if !heading.ends_with(":") || heading.len()<=10 {return ""}
+    let key=heading[9..heading.len()-1]
+    let titles=known.get(key).get("questions")
+    if titles.size()==0 {return ""}
+    let lines:Vec<str>=[]
+    if body=="Skipped." {
+        for q in titles.list() {lines.push(q.s("title"))}
+        lines.push("› 已跳过")
+    } else {
+        let rest=body.clone()
+        for i in 0..titles.size() {
+            let title=titles.at(i).s("title")
+            if !rest.starts_with("$title\n") {return ""}
+            let answer=rest[title.len()+1..].clone()
+            if i+1<titles.size() {
+                let (first_part,remaining)=cut(answer,"\n${titles.at(i+1).s("title")}\n")
+                if remaining.is_empty() {return ""}
+                answer=first_part
+                rest="${titles.at(i+1).s("title")}\n$remaining"
+            }
+            if answer.is_empty() {return ""}
+            lines.push(title)
+            lines.push("› $answer")
+        }
+    }
+    std.text.join(lines,"\n")
+}
+
+priv fn delivered_view(entry:J) -> str {
+    let group=entry.get("reply_group")
+    if group.s("id").is_empty() {return entry.s("text")}
+    first(late_reply(entry.s("text"),obj([(group.s("id"),group.clone())])),entry.s("text"))
+}

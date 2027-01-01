@@ -1,0 +1,109 @@
+namespace bloodhand_web
+
+test "settings context edits are staged until save and survive reopening after acknowledgement" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"config":{"model":"example","compaction":{"enabled":false,"reserve_tokens":1234}}}"#)
+    click(mut s,"settings-tab","context",mut cmds)
+    let before=s.seq
+    assert !rendered_preferences(s).contains("settings-back")
+    assert s.prefs.compact.reserve=="1234" && s.prefs.compact.recent=="20000"
+    click(mut s,"compact-toggle","",mut cmds)
+    assert rendered_preferences(s).contains("按模型覆盖")
+    assert preference_input(mut s,"settings-context-start","24000",mut cmds)
+    assert preference_input(mut s,"settings-context-recent","0",mut cmds)
+    assert preference_input(mut s,"settings-context-overrides",r#"{"a/b":{"reserve_tokens":2048}}"#,mut cmds)
+    let cfg=compaction_values(s.prefs.compact)
+    assert cfg.yes("enabled") && cfg.n("threshold_tokens")==24000 && cfg.n("reserve_tokens")==1234 && cfg.n("keep_recent_tokens")==0
+    assert cfg.get("model_overrides").get("a/b").n("reserve_tokens")==2048 && s.seq==before
+    click(mut s,"compact-save","",mut cmds)
+    let save=s.prefs.compact.request
+    assert save>before && save==s.last_config
+    click(mut s,"compact-save","",mut cmds)
+    assert s.seq==save
+    accept(mut s,save,parse(r#"{"ok":true}"#),mut cmds)
+    assert s.prefs.compact.request==0 && !s.prefs.compact.notice.is_empty()
+    click(mut s,"close-layers","settings",mut cmds)
+    click(mut s,"settings-tab","context",mut cmds)
+    assert compaction_values(s.prefs.compact).raw.encode()==cfg.raw.encode() && s.state.get("config").s("model")=="example"
+}
+
+test "settings context separates global and current limits and honours pending turn settings" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="session"
+    s.state=parse(r#"{"config":{"compaction":{"enabled":false,"reserve_tokens":9000}}}"#)
+    s.active=parse(r#"{"config":{"compaction":{"enabled":true,"reserve_tokens":8000}}}"#)
+    s.deferred=parse(r#"{"compaction":{"enabled":true,"reserve_tokens":7000}}"#)
+    click(mut s,"settings-tab","context",mut cmds)
+    assert s.prefs.compact.session=="session" && s.prefs.compact.reserve=="7000"
+    assert rendered_preferences(s).contains("当前会话与新会话")
+    assert preference_input(mut s,"settings-context-apply","defaults",mut cmds)
+    assert s.prefs.compact.session.is_empty() && s.prefs.compact.reserve=="9000" && !s.prefs.compact.enabled
+    assert preference_input(mut s,"settings-context-apply","current",mut cmds)
+    assert preference_input(mut s,"settings-context-reserve","6000",mut cmds)
+    click(mut s,"compact-save","",mut cmds)
+    let request=s.prefs.compact.request
+    let pending=parse(r#"{"info":{"id":"session"},"pending":{"compaction":{"enabled":true,"reserve_tokens":6000}}}"#)
+    accept(mut s,request,pending,mut cmds)
+    assert s.prefs.compact.notice.contains("当前轮") && s.deferred.get("compaction").n("reserve_tokens")==6000
+    assert s.active.get("config").get("compaction").n("reserve_tokens")==8000
+    s.chosen="other"
+    click(mut s,"compact-save","",mut cmds)
+    assert s.prefs.compact.request==0 && !s.prefs.compact.issue.is_empty()
+}
+
+test "settings context rejects invalid thresholds and preserves edits on a failed save" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","context",mut cmds)
+    click(mut s,"compact-toggle","",mut cmds)
+    for bad in ["0","-9","2.5","wrong"] {
+        assert preference_input(mut s,"settings-context-start",bad,mut cmds)
+        click(mut s,"compact-save","",mut cmds)
+        assert s.prefs.compact.request==0 && !s.prefs.compact.issue.is_empty()
+    }
+    assert preference_input(mut s,"settings-context-start","",mut cmds)
+    assert preference_input(mut s,"settings-context-overrides","[]",mut cmds)
+    click(mut s,"compact-save","",mut cmds)
+    assert s.prefs.compact.request==0 && !s.prefs.compact.issue.is_empty()
+    assert preference_input(mut s,"settings-context-overrides","",mut cmds)
+    click(mut s,"compact-save","",mut cmds)
+    let id=s.prefs.compact.request
+    assert id!=0 && flow_failed(mut s,id,parse(r#"{"error":"try again"}"#),mut cmds)
+    assert s.last_config==0 && s.prefs.compact.issue=="try again" && s.prefs.compact.enabled
+    click(mut s,"dismiss","",mut cmds)
+    click(mut s,"settings-tab","context",mut cmds)
+    assert !s.prefs.compact.enabled && s.prefs.compact.issue.is_empty()
+}
+
+test "settings advanced page remembers which section opened it and language applies to desktop navigation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.locale.language="en"
+    click(mut s,"settings-tab","defaults",mut cmds)
+    click(mut s,"settings-tab","advanced",mut cmds)
+    assert s.prefs.parent=="defaults"
+    let html=rendered_preferences(s)
+    assert html.contains(">General</button>") && html.contains(">Appearance</button>")
+    click(mut s,"settings-retry","",mut cmds)
+    assert s.prefs.parent=="defaults"
+    click(mut s,"settings-tab","account",mut cmds)
+    click(mut s,"settings-tab","advanced",mut cmds)
+    assert s.prefs.parent=="account" && rendered_preferences(s).contains(">Models</button>")
+}
+
+test "settings shortcuts reserve system keys and notifications respect the desktop default" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    assert !notification_enabled(s)
+    s.window_bridge.enabled=true
+    assert notification_enabled(s)
+    click(mut s,"settings-tab","shortcuts",mut cmds)
+    click(mut s,"prefs-key","search",mut cmds)
+    for key in ["q","w","r","t","l"] {
+        assert global_key(mut s,web.KeyEvent.parse("${key}\t\t2\t0\t0"),mut cmds)
+        assert s.prefs.recording=="search" && !s.prefs.issue.is_empty()
+        assert preference_key(s,"search","k")=="k"
+    }
+}

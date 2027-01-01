@@ -1,0 +1,48 @@
+namespace bloodhand
+
+test "Responses repairs after an entire call block, preserving results already returned" {
+    let a = obj([("call_id", js("1")), ("type", js("function_call"))])
+    let b = obj([("call_id", js("2")), ("type", js("function_call"))])
+    let c = obj([("call_id", js("3")), ("type", js("function_call"))])
+    let items: Vec<J> = [a, b, c, tool_result(RESPONSES, "3", "returned"), note(RESPONSES, "end")]
+    assert repair_pairs(mut items, RESPONSES) == 2
+    assert items.len() == 7 && items[3].s("output") == "returned"
+    assert items[4].s("call_id") == "1" && items[5].s("call_id") == "2"
+    assert items[6].s("role") == "developer"
+    assert repair_pairs(mut items, RESPONSES) == 0
+}
+
+test "Claude combines multiple missing results in one user message and marks all as errors" {
+    let assistant = parse(r#"{"role":"assistant","content":[{"type":"tool_use","name":"bash","id":"x"},{"type":"tool_use","name":"bash","id":"y"}]}"#)
+    let items: Vec<J> = [assistant, user_message(CLAUDE, "continue", [])]
+    assert repair_pairs(mut items, CLAUDE) == 2
+    assert items.len() == 3 && items[1].s("role") == "user"
+    assert items[1].get("content").size() == 2
+    assert items[1].get("content").at(1).flag("is_error", false)
+    assert repair_pairs(mut items, CLAUDE) == 0
+}
+
+test "native conversation and tool pairs survive a provider switch" {
+    let call = obj([("call_id", js("abc")), ("name", js("bash")), ("arguments", js(r#"{"command":"pwd"}"#))])
+    for provider in [RESPONSES, CLAUDE, CHAT] {
+        let input: Vec<J> = [user_message(provider, "task", ["data:image/png;base64,AA=="]),
+            tool_item(provider, call), tool_result(provider, "abc", "result"), assistant_message(provider, "final")]
+        for next in [RESPONSES, CLAUDE, CHAT] {
+            let output = convert_items(input, provider, next)
+            assert output.len() == 4
+            assert content_text(output[0].get("content")) == "task"
+            assert tool_calls(output[1])[0].s("call_id") == "abc"
+            assert result_pairs(output[2])[0].1 == "result"
+            assert content_text(output[3].get("content")) == "final"
+            assert repair_pairs(mut output, next) == 0
+        }
+    }
+}
+
+test "crash repair does not repeat the interrupted command" {
+    let call = obj([("call_id", js("x")), ("name", js("bash")), ("arguments", js("{}"))])
+    let items: Vec<J> = [tool_item(RESPONSES, call), user_message(RESPONSES, "continue", [])]
+    assert repair_pairs(mut items, RESPONSES) == 1
+    assert result_pairs(items[1])[0].0 == "x"
+    assert repair_pairs(mut items, RESPONSES) == 0
+}

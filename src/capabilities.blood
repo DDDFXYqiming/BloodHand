@@ -1,0 +1,165 @@
+namespace bloodhand
+
+priv fn capability_fields(row:J) -> J {
+    let out=obj([])
+    for key in ["context_window","max_output_tokens"] {
+        if row.n(key)>0 && row.n(key)<=100000000 {out.put(key,row.get(key))}
+    }
+    if row.get("reasoning").raw.as_bool().is_some() {out.put("reasoning",row.get("reasoning"))}
+    let modes:Vec<str>=[]
+    let values=row.get("input_modalities")
+    if values.raw.is_array() {
+        for item in values.list() {
+            if item.text().is_empty() {return out}
+            if !modes.contains(item.text()) {modes.push(item.text())}
+        }
+    }
+    if !modes.is_empty() {modes.sort();out.put("input_modalities",strings(modes))}
+    out
+}
+
+priv fn merged_capabilities(name:str,windows_table:J,bundle:J,known:J) -> J {
+    let base=base_model(name)
+    let local=capability_fields(bundle.get(name))
+    if local.size()==0 {local=capability_fields(bundle.get(base))}
+    let cached=capability_fields(known.get(name))
+    let limit=or_num(cached.n("context_window"),or_num(windows_table.n(name),windows_table.n(base)))
+    local.merge(cached)
+    if limit>0 && limit<=100000000 {local.put("context_window",jn(limit))}
+    local
+}
+
+priv fn model_capabilities(app:App,name:str) -> J needs {std.sys.Fs} {
+    let bundle=load(join(app.assets,"model-metadata.json")).get("models")
+    let known=model_directory(app).get("models")
+    merged_capabilities(name,app.catalog.get("windows"),bundle,known)
+}
+
+priv fn service_names(url: str) -> Vec<str> {
+    let host=std.text.lower(cut(cut(cut(url,"://").1,"/").0,":").0)
+    if host.is_empty() { return [] }
+    let names: Vec<str>=[]
+    for (suffix,provider) in [("api.openai.com","openai"),("chatgpt.com","openai"),("api.anthropic.com","anthropic"),
+        ("generativelanguage.googleapis.com","google"),("api.x.ai","xai"),("api.groq.com","groq"),("api.mistral.ai","mistral"),
+        ("amazonaws.com","amazon-bedrock"),("openai.azure.com","azure"),("services.ai.azure.com","azure-cognitive-services"),
+        ("services.ai.azure.com","azure"),("aiplatform.googleapis.com","google-vertex"),("aiplatform.googleapis.com","google-vertex-anthropic")] {
+        if host==suffix || host.ends_with(".$suffix") { names.push(provider.clone()) }
+    }
+    names.push(host)
+    names
+}
+
+priv fn published_efforts(table: J, cfg: J) -> Option<Vec<str>> {
+    let model=cfg.s("model")
+    if model.is_empty() { return .None }
+    let plain=cut(model,"@").0
+    for service in service_names(cfg.s("api_base")) {
+        let rows=table.get(service)
+        for name in [model.clone(),plain.clone(),leaf(plain),"$plain@default"] {
+            if !rows.get(name).raw.is_str() { continue }
+            let choices: Vec<str>=[]
+            let valid=for key in rows.s(name).split(" ") {
+                if key.is_empty() { continue }
+                if !member(["none","low","medium","high","xhigh","max"],key) { break false }
+                choices.push(key.clone())
+            } else {true}
+            if valid { return .Some(choices) }
+        }
+    }
+    .None
+}
+
+priv fn model_efforts(app: App, cfg: J) -> Vec<str> needs { std.sys.Fs } {
+    let options=published_efforts(model_directory(app).get("efforts"),cfg)
+    if options.is_none() { options=published_efforts(load(join(app.assets,"model-metadata.json")).get("efforts"),cfg) }
+    offered_levels(app,cfg,move options)
+}
+
+priv fn offered_levels(app:App,cfg:J,move options:Option<Vec<str>>) -> Vec<str> needs {std.sys.Fs} {
+    let levels: Vec<str>=options ?? ["low","medium","high","xhigh","max"]
+    if supports_clock(cfg) {
+        let account=active_account(auth_store(app) ?? J {})
+        if !use_plan(cfg,account) { levels.push("persistent") }
+    }
+    levels
+}
+
+priv fn catalog_choices(app:App,cfg:J,ids:J,data:J) -> J needs {std.sys.Fs} {
+    let source=load(join(app.assets,"model-metadata.json"))
+    let bundled=source.get("efforts")
+    let cache=data.get("efforts")
+    let table=source.get("models")
+    let windows_table=app.catalog.get("windows")
+    let known=data.get("models")
+    let config=cfg.pick(["model","api_base","provider","gateway","auth","api_key_env"])
+    let levels=std.json.object()
+    let metadata=std.json.object()
+    for id in ids.list() {
+        let name=id.text()
+        if name.is_empty() {continue}
+        config.put("model",id.clone())
+        let options=published_efforts(cache,config)
+        if options.is_none() {options=published_efforts(bundled,config)}
+        levels.push(name,strings(offered_levels(app,config,move options)).raw)
+        metadata.push(name,merged_capabilities(name,windows_table,table,known).raw)
+    }
+    obj([("efforts",J {raw:levels.finish()}),("metadata",J {raw:metadata.finish()})])
+}
+
+priv fn effort_label(key:str,levels:[str]) -> str {
+    if key=="none" {return "off"}
+    if key=="high" && levels.len==2 && levels[0]=="none" && levels[1]=="high" {return "on"}
+    key.clone()
+}
+
+priv fn efforts_text(levels:[str]) -> str {
+    let result=""
+    for i in 0..levels.len {
+        if i>0 {result.push(if i+1==levels.len {" or "} else {", "})}
+        result.push(effort_label(levels[i],levels))
+    }
+    result
+}
+
+priv fn check_effort(app:App,cfg:J,effort:str,cli:bool) needs {std.sys.Fs} fails {Problem} {
+    let offered=model_efforts(app,cfg)
+    if offered.contains(effort) {return}
+    let model=cfg.s("model")
+    let message=if offered.is_empty() {"The reasoning effort of $model cannot be set."}
+        else if cli {"$model takes the reasoning effort ${std.text.join(offered,", ")}."}
+        else {"$model takes the effort ${efforts_text(offered)}."}
+    fail invalid("invalid_request",message)
+}
+
+priv fn effort_index(key: str) -> u64 {
+    match key { "none"=>0, "low"=>1, "medium"=>2, "xhigh"=>4, "max"=>5, _=>3 }
+}
+
+priv fn fit_effort(value: str, levels: [str]) -> str {
+    if levels.len==0 || member(levels,value) { return value.clone() }
+    let desired=effort_index(value)
+    let best=""
+    let distance:u64=10
+    for key in levels {
+        if key=="persistent" || key=="none" { continue }
+        let at=effort_index(key)
+        let delta=if at>desired { at-desired } else { desired-at }
+        if delta<distance || delta==distance && at>effort_index(best) { distance=delta; best=key.clone() }
+    }
+    if best.is_empty() { return if member(levels,"none") { "none" } else { value.clone() } }
+    best
+}
+
+priv fn fit_config(app: App, mut cfg: J, changed: bool) needs { std.sys.Fs } {
+    let value=cfg.s("reasoning_effort")
+    if value=="persistent" && !changed { return }
+    let levels=model_efforts(app,cfg)
+    let key=fit_effort(value,levels)
+    if key!=value { cfg.put("reasoning_effort",js(key)) }
+}
+
+priv fn gui_config(app: App, cfg: J) -> J needs { std.sys.Fs } {
+    let data=public_config(cfg)
+    data.put("efforts",strings(model_efforts(app,cfg)))
+    data
+}

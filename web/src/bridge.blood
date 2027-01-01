@@ -1,0 +1,101 @@
+namespace bloodhand_web
+
+priv fn refresh_tree(mut h: web.IslandHost<State, u32>, first: bool, mut out: [u8]) -> u32 {
+    let layout = web.View.new<Msg>()
+    sync_model_mark(mut h.state,mut h.cmds)
+    warm_picker(mut h.state,mut h.cmds)
+    draw(h.state, mut layout)
+    watch_sites(mut h.state.icons,layout,mut h.cmds)
+    let tree = h.begin_view()
+    tree.nodes = std.mem.replace(mut layout.nodes, [])
+    tree.attrs = std.mem.replace(mut layout.attrs, [])
+    tree.tier = layout.tier
+    let handlers = std.mem.replace(mut layout.bindings, [])
+    h.state.bindings.clear()
+    for binding in move handlers {
+        let web.Binding { node, kind, msg } = move binding
+        let index = h.state.bindings.len().to_u32()
+        tree.bindings.push(web.Binding { node, kind, msg: index })
+        h.state.bindings.push(move msg)
+    }
+    if first { h.mount(move tree, mut out) } else { h.commit(move tree, mut out) }
+}
+
+@export("bw_open")
+pub fn bw_open(bytes: [u8]) -> u64 {
+    std.hot.box_new(web.IslandHost.new<State, u32>(State.open(std.text.from_utf8_lossy(bytes))))
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<web.IslandHost<State, u32>>(handle) { 1 } else { 0 }
+}
+
+priv fn mount(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, u32>>(handle) else { return 0 }
+    h.cmds.clear()
+    init(mut h.state, mut h.cmds)
+    let size = refresh_tree(mut h, true, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, u32>>(handle, move h)
+    size
+}
+
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 { mount(handle, mut out) }
+
+@export("bw_resume")
+pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 { mount(handle, mut out) }
+
+@export("bw_event")
+pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, u32>>(handle) else { return 0 }
+    h.cmds.clear()
+    let dirty = false
+    if h.binding_at(slot) is .Some(pair) && pair.0.to_u64() < h.state.bindings.len() {
+        let action = h.state.bindings[pair.0.to_u64()].clone()
+        let event = web.Event.text(pair.1, std.text.from_utf8_lossy(payload))
+        let panel=h.state.panel.clone()
+        let hidden=h.state.collapsed
+        let terminal=h.state.term.open
+        dirty = on(mut h.state, move action, event, mut h.cmds)
+        if dirty && (panel!=h.state.panel || hidden!=h.state.collapsed || terminal!=h.state.term.open) {follow_resize(h.state,mut h.cmds);measure_terminal(h.state,mut h.cmds)}
+    }
+    let size = if dirty { refresh_tree(mut h, false, mut out) } else { h.emit_cmds_only(mut out) }
+    let _ = std.hot.try_box_put<web.IslandHost<State, u32>>(handle, move h)
+    size
+}
+
+@export("bw_notify")
+pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, u32>>(handle) else { return 0 }
+    h.cmds.clear()
+    let ev = web.HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
+    let dirty = notify(mut h.state, ev, mut h.cmds)
+    let size = if dirty { refresh_tree(mut h, false, mut out) } else { h.emit_cmds_only(mut out) }
+    let _ = std.hot.try_box_put<web.IslandHost<State, u32>>(handle, move h)
+    size
+}
+
+@export("bw_flush")
+pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, u32>>(handle) else { return 0 }
+    let size = h.flush(mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, u32>>(handle, move h)
+    size
+}
+
+@export("bw_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4257_4f50u32 {
+        let empty: [u8; 1] = [0u8]
+        let out: [u8; 64] = [0u8; 64]
+        let h = bw_open(empty)
+        let _ = bw_mount(h, mut out)
+        let _ = bw_resume(h, mut out)
+        let _ = bw_event(h, 0, empty, mut out)
+        let _ = bw_notify(h, 0, 0, empty, mut out)
+        let _ = bw_flush(h, mut out)
+        let _ = bw_close(h)
+    }
+    0x4257_4f50u32
+}

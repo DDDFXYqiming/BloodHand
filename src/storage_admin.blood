@@ -1,0 +1,156 @@
+namespace bloodhand
+
+priv fn workspace_owners(app: App, path: str) -> Vec<J> needs { std.sys.Fs } {
+    let owners: Vec<J>=[]
+    for group in ["sessions","trash"] {
+        let root=join(app.home,group)
+        for name in session_ids(root) {
+            let dir=join(root,name)
+            let info=load(join(dir,"session.json"))
+            if same_directory(info.s("cwd"),path) || same_directory(load(join(dir,"config.json")).s("workdir"),path) {
+                owners.push(obj([("id",js(name)),("title",info.get("title")),("trash",jb(group=="trash"))]))
+            }
+        }
+    }
+    owners
+}
+
+priv fn workspace_inventory(folder: str) -> J needs { std.sys.Fs } {
+    let pending: Vec<str>=[folder.clone()]
+    let size: u64=0
+    let count: u64=0
+    let visited: u64=0
+    let partial=false
+    while !pending.is_empty() {
+        let .Ok(path)=try pending.pop() else { break }
+        let .Ok(list)=try std.sys.Fs.list(path) else { partial=true; continue }
+        for item in list {
+            visited+=1
+            if visited>100000 { partial=true; break }
+            let entry=join(path,item.name)
+            let .Ok(st)=try std.sys.Fs.lstat(entry) else { partial=true; continue }
+            if st.kind is .Dir && folded(real(entry))==folded(entry) { pending.push(entry) }
+            else if st.kind is .File { size+=st.len; count+=1 }
+        }
+        if visited>100000 { break }
+    }
+    obj([("bytes",jn(size)),("files",jn(count)),("partial",jb(partial))])
+}
+
+priv fn managed_folder(root: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !simple_name(name) || folded(real(root))!=folded(root) { fail problem("Invalid storage root.") }
+    let dir=join(root,name)
+    let st=std.sys.Fs.lstat(dir) catch { _ => fail problem("Storage entry not found.") }
+    if !(st.kind is .Dir) || folded(real(dir))!=folded(dir) { fail problem("Invalid storage entry.") }
+    dir
+}
+
+priv fn manage_storage(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let op=body.s("op")
+    let trash=op=="purge" || op=="trash-list"
+    let root=join(app.home,if trash { "trash" } else { "workspaces" })
+    if op=="purge" || op=="cleanup" {
+        let name=first(body.s("entry"),body.s("id"))
+        if name.is_empty() || body.s("confirm")!=name { fail invalid("needs_confirmation","Type the exact ID to confirm permanent removal.") }
+        let dir=managed_folder(root,name)?
+        let lock=acquire(join(app.home,".storage.lock"),false)?
+        defer close_file(move lock)
+        if trash {
+            if !file(join(dir,"session.json")) { fail problem("Not a session.") }
+        } else {
+            if !workspace_owners(app,dir).is_empty() { fail invalid("busy","This workspace is still owned by a session, including Trash.") }
+            idle_folder(app,dir,true)?
+        }
+        remove_tree(root,dir)?
+        return obj([("ok",jb(true))])
+    }
+    if trash { return obj([("items",arr(overview(app,true,"")))]) }
+    let items: Vec<J>=[]
+    for e in entries(root) {
+        let .Ok(path)=try managed_folder(root,e.name) else { continue }
+        let row=workspace_inventory(path)
+        row.put("id",js(e.name))
+        row.put("path",js(path))
+        row.put("owners",arr(workspace_owners(app,path)))
+        items.push(row)
+    }
+    items.sort_by_key(|row| row.s("id"))
+    obj([("items",arr(items)),("free",available_space(app.home))])
+}
+
+priv fn task_activity(app: App) -> J needs { Local } {
+    let account=active_account(auth_store(app) ?? J {})
+    let seen=parse((workbench_state(app,J {}) ?? J {}).get("data").s("bloodhand.seen"))
+    let items=overview(app,false,"")
+    for row in mut items {
+        let id=row.s("id")
+        let dir=join(app.home,"sessions/$id")
+        let job=current_run(app,id)
+        let busy=job_busy(job) || (try session_lock_probe(dir)) is .Err(_)
+        let meta=load(join(dir,".state/meta.json"))
+        let cfg=load(join(dir,"config.json"))
+        let info=load(join(dir,".state/workbench.json"))
+        let state=if meta.s("status")=="running" { "running" } else { first(info.s("outcome"),meta.s("status")) }
+        if !busy && state=="running" { state="interrupted" }
+        let service=service_display(app,cfg,meta.s("auth"),account)
+        row.merge(obj([("busy",jb(busy)),("summary",js(first(info.s("summary"),meta.s("finish_summary")))),
+            ("model",cfg.get("model")),("status",js(state)),("cost",meta.get("cost_usd")),("cost_known",jb(meta.flag("cost_known",true))),("seen",seen.get(id)),
+            ("service",js(service)),("plan",jb(service=="ChatGPT plan" || service=="GitHub Copilot")),
+            ("input",meta.get("input_tokens")),("output",meta.get("output_tokens")),("steps",meta.get("model_calls")),("commands",meta.get("bash_calls"))]))
+        if busy {
+            row.put("since",row.get("asked"))
+            let doing=""
+            for event in read(join(job,"events.jsonl")).lines() {
+                let item=parse(event)
+                if item.s("type")=="tool_start" { doing=first(item.get("args").s("description"),item.get("args").s("command")) }
+                if item.s("type")=="tool_end" { doing="" }
+            }
+            row.put("doing",js(doing))
+        }
+    }
+    obj([("items",arr(items)),("note",js("Local session estimates, not a provider bill or remaining subscription quota."))])
+}
+
+priv fn session_lock_probe(dir: str) needs { std.sys.Fs } fails { Problem } {
+    let lock=session_lock(dir)?
+    close_file(move lock)
+}
+
+priv fn working_sessions(app:App) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    for id in session_ids(join(app.home,"sessions")) {
+        if job_busy(current_run(app,id)) || job_busy(shell_path(app,id)) || (try session_lock_probe(join(app.home,"sessions/$id"))) is .Err(_) {return true}
+    }
+    false
+}
+
+priv fn can_shutdown(app:App,only_idle:bool) -> bool needs {Local} {
+    if working_sessions(app) {return false}
+    if only_idle {
+        for term in terminal_entries(app) {
+            if term.get("exit").raw.is_null() && (app.owner.is_empty() || term.s("controller")==app.owner) {return false}
+        }
+    }
+    true
+}
+
+priv fn local_health(app: App) -> J needs { Local } {
+    let size=if (try std.sys.Fs.stat(join(app.home,"workbench.sqlite3"))) is .Ok(st) { st.len } else { 0 }
+    let busy=working_sessions(app)
+    let git=!(std.sys.which("git",.BinaryOnly) ?? "").is_empty()
+    obj([("ok",jb(true)),("version",js(VERSION)),("home",js(app.home)),("busy",jb(busy)),("git",jb(git)),("ui_bytes",jn(size)),
+        ("pid",jn(std.sys.Process.pid().to_u64())),("started",jf(app.started)),("disk_free",available_space(app.home)),
+        ("config_ok",jb(app.config_error.is_empty())),("config_error",js(app.config_error)),("terminals",jn(terminal_entries(app).len()))])
+}
+
+priv fn repair_config(app: App, body: J) -> J needs { Local } fails { Problem } {
+    if !body.flag("confirm",false) { fail problem("Confirm configuration recovery.") }
+    let lock=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let path=join(app.home,"config.json")
+    if !file(path) || (try read_object(path)) is .Ok(_) || folded(real(path))!=folded(path) { fail problem("Only an invalid configuration can be reset.") }
+    let backup=join(app.home,"config.recovery-${random_id(12)?}.json")
+    std.sys.Fs.rename(path,backup) catch { _ => fail problem("Could not back up the configuration.") }
+    errdefer { std.sys.Fs.rename(backup,path) ?? () }
+    save(path,obj([]))?
+    obj([("backup",js(backup))])
+}

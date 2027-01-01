@@ -1,0 +1,38 @@
+{
+  "shortcut_reopened": [
+    "Button \"复制回复\" [help=\"复制回复\" actions=[invoke]]",
+    "Button \"分支到新会话\" [help=\"分支到新会话\" actions=[invoke]]",
+    "Text \"2026-12-31 13:45\" [actions=[text]]",
+    "Button \"复制回复\" [help=\"复制回复\" actions=[invoke]]",
+    "Button \"分支到新会话\" [help=\"分支到新会话\" actions=[invoke]]",
+    "Text \"2026-12-31 13:45\" [actions=[text]]",
+    "Edit \"消息\" [value=\"保留草稿\" id=composer help=\"问个问题，或描述你想完成的任务\" actions=[set_value,text]]"
+  ],
+  "unread": [
+    "Button \"活动 待查看 1\" [id=inbox actions=[expand]]"
+  ],
+  "reviewed": [
+    "Button \"待查看\" [actions=[invoke]]",
+    "+ Text \"都看过了\"",
+    "Button \"撤销\" [actions=[invoke]]"
+  ],
+  "after_refresh": [
+    "Button \"待查看\" [actions=[invoke]]"
+  ],
+  "during": [
+    "Text \"正在思考\" [actions=[text]]",
+    "Button \"停止\" [help=\"停止 (Esc)\" actions=[invoke]]",
+    "Button \"活动 运行中 1\" [id=inbox actions=[expand]]"
+  ],
+  "completed": [
+    "Text \"收到\" [actions=[text]]",
+    "Button \"复制回复\" [help=\"复制回复\" actions=[invoke]]",
+    "Button \"分支到新会话\" [help=\"分支到新会话\" actions=[invoke]]",
+    "Text \"17:34\" [actions=[text]]",
+    "Button \"发送\" [help=\"发送 (Enter)\" enabled=false actions=[invoke]]",
+    "Button \"活动\" [id=inbox actions=[expand]]"
+  ],
+  "branch": [
+    "Button \"你好👋，请只回复「收到」。 (branch) 刚刚\""
+  ]
+}

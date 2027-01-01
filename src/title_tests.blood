@@ -1,0 +1,58 @@
+namespace bloodhand
+
+test "title generation strips labels wrappers and punctuation and limits Unicode by characters" {
+    assert clean_title("  **Title: \"Budget plan\"**\nignored")=="Budget plan"
+    assert clean_title("   \n ### 标题：『导出报表』")=="导出报表"
+    assert clean_title("Next action。！")=="Next action"
+    assert clean_title("Title case")=="Title case"
+    assert clean_title("数".repeat(95))=="数".repeat(80)
+    assert clean_title("  ")==""
+}
+
+test "title generation isolates effort progress and inputs from the working conversation" {
+    let cfg=parse(r#"{"reasoning_effort":"high","progress_updates":true,"status_line":true,"model":"group/deepseek-v4.1-flash","workdir":"source"}"#)
+    let copy=title_config(cfg,"temporary")
+    assert copy.s("reasoning_effort")=="low" && copy.n("max_turns")==1 && copy.s("model")==cfg.s("model")
+    assert !copy.flag("progress_updates",true) && !copy.flag("status_line",true) && copy.s("workdir")=="temporary"
+    assert cfg.flag("progress_updates",false) && cfg.s("reasoning_effort")=="high" && cfg.s("workdir")=="source"
+    let rows=parse(r#"[{"kind":"user","queued":true,"text":"skip"},{"kind":"user","text":" Why? "},{"kind":"assistant","text":" Because. "},{"kind":"assistant","text":"later"}]"#).list()
+    assert title_context(rows)=="The person wrote:\nWhy?\n\nThe reply began:\nBecause."
+    assert title_context([])==""
+    assert title_context([obj([("kind",js("user")),("text",js("你".repeat(2500)))])])=="The person wrote:\n${"你".repeat(2000)}"
+}
+
+test "title generation fallback never overrides a manual title and does not change usage" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-title")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        submit(app,mut s,"First line\nSecond line",[])?
+        checkpoint(mut s)?
+        let before=read(join(s.dir,".state/meta.json"))
+        assert title_needed(app,s.dir) && first_user_text(s.dir)=="First line"
+        assert ui_session(app,s.dir)?.get("info").s("title")=="First line"
+        app.settings.put("session_titles",js("off"))
+        assert !title_needed(app,s.dir)
+        update_session_info(s.dir,obj([("title",js("手动命名"))]))?
+        assert !save_generated_title(s.dir,"automatic")?
+        assert load(join(s.dir,"session.json")).s("title")=="手动命名"
+        assert read(join(s.dir,".state/meta.json"))==before
+    }
+}
+
+test "title fallback ignores broken text parts and context only messages without editing the transcript" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-title-fallback")?
+        defer temp.close_quiet()
+        let path=join(temp.path(),"transcript.json")
+        for content in [js("<context>demo</context>\n "),parse(r#"[{"text":null},{"text":false},{"text":42},null,7,{}]"#)] {
+            save(path,arr([message("user",content)]))?
+            assert first_user_text(temp.path())==""
+        }
+        let mixed=parse(r#"[{"text":"<context>demo</context>\nHello "},null,7,{"text":[]},{"text":"world\nNext line"}]"#)
+        save(path,arr([message("user",mixed)]))?
+        let raw=read(path)
+        assert first_user_text(temp.path())=="Hello world" && raw==read(path)
+    }
+}

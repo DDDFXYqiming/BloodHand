@@ -1,0 +1,114 @@
+namespace bloodhand
+
+test "a classifier stop discards every tool and message while keeping usage" {
+    let blocked = digest(RESPONSES, parse(r#"{"output":[{"type":"function_call","name":"bash","arguments":"{}","call_id":"x"},{"type":"message","content":[{"type":"refusal","refusal":"cannot"}]}],"usage":{"input_tokens":112}}"#), true)?
+    assert blocked.reason == "refusal" && blocked.discarded == 2
+    assert blocked.calls.is_empty() && blocked.items.is_empty() && blocked.text.is_empty()
+    assert blocked.usage.n("input_tokens") == 112
+    let claude = digest(CLAUDE, parse(r#"{"content":[{"type":"text","text":"ignored"}],"stop_reason":"refusal","stop_details":{"category":"blocked"}}"#), true)?
+    assert claude.refusal.s("category") == "blocked" && claude.text.is_empty()
+    let chat = digest(CHAT, parse(r#"{"choices":[{"finish_reason":"content_filter","message":{"content":"ignored"}}]}"#), true)?
+    assert chat.reason == "refusal" && chat.items.is_empty()
+    let fragment = assemble_chat([parse(r#"{"choices":[{"delta":{"refusal":"protected"},"finish_reason":"stop"}]}"#)])?
+    assert digest(CHAT, fragment, true)?.reason == "refusal"
+}
+
+test "transformations only prune explicitly removed old reasoning items" {
+    let v = parse(r#"[{"type":"reasoning","id":"old"},{"type":"reasoning","id":"new"},{"type":"message","id":"old"},{"type":"reasoning","id":"other"}]"#).list()
+    let entries = parse(r#"[null,{"type":"reasoning","action":"removed","id":"old"},{"type":"reasoning","action":"removed","id":"new"},{"type":"reasoning","action":"retained","id":"other"}]"#)
+    let fresh = v[1].clone()
+    prune_transformed(mut v, entries, [fresh])
+    assert v.len() == 3 && v[0].s("id") == "new" && v[1].s("type") == "message" && v[2].s("id") == "other"
+    prune_transformed(mut v, J {}, [])
+    assert v.len() == 3
+}
+
+test "persistent clocks require the supported provider and summarizing does not start a second clock" {
+    let cfg = obj([("provider", js(RESPONSES)), ("model", js("gpt-6.3-astra")), ("reasoning_effort", js("persistent"))])
+    assert supports_clock(cfg)
+    let deadline = parse(r#"{"type":"reasoning_deadline","deadline":1893456000}"#)
+    let body = parse(responses_request(cfg, "text", [deadline.clone()], arr([]), "id", false))
+    assert body.get("tools").at(0).s("type") == "clock"
+    assert body.get("reasoning").get("experimental").get("persistent").s("deadline") == "24h"
+    let summary = parse(responses_request(summary_cfg(cfg, 1000)?, "text", [], arr([]), "id", false))
+    assert !summary.has("reasoning") && summary.get("tools").size() == 0
+    assert next_clock(J {}, Answer { items: [deadline.clone()] })? == deadline
+    assert next_clock(deadline, Answer {})? == deadline
+    assert (try next_clock(J {}, Answer {})).is_err()
+    assert (try next_clock(deadline, Answer { reason: "reasoning_deadline_exceeded" })).is_err()
+    cfg.put("api_base", js("http://127.0.0.1:3425/v1"))
+    assert !supports_clock(cfg)
+    cfg.put("api_base", js(OPENAI_URL))
+    cfg.put("auth", js("chatgpt"))
+    assert !supports_clock(cfg)
+}
+
+test "a stopped response keeps only visible text of the active attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-interrupt-")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app, app.cwd, true, true, J {})?
+        let events = Output { path: join(dir, "live.jsonl"), turn: 1 }
+        emit(events, "text", obj([("delta", js("prior"))]))
+        events.turn = 2
+        let s = open_session(dir, true, events)?
+        s.meta.put("turn",jn(1))
+        start_attempt(mut s)
+        begin_stream(mut s)
+        assert s.meta.n("turn")==s.out.turn && s.out.turn==events.turn
+        emit(events, "text", obj([("delta", js("failed"))]))
+        emit(events, "retry", J {})
+        emit(events, "reasoning", obj([("delta", js("private"))]))
+        emit(events, "text", obj([("delta", js("可见"))]))
+        emit(events, "text", obj([("delta", js("部分"))]))
+        keep_interrupted(mut s)?
+        assert s.items.len() == 1
+        assert content_text(s.items[0].get("content")) == "可见部分"
+        assert !read(join(dir, "log/journal.jsonl")).contains("private")
+        emit(events, "tool_start", J {})
+        assert visible_reply(events).is_empty()
+    }
+}
+
+test "a rejected transcript edit retains the next user input and never changes effort" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-edit")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app, app.cwd, true, false, obj([("reasoning_effort", js("high"))]))?
+        let s = open_session(dir, true, Output {})?
+        submit(app, mut s, "first", [])?
+        mark_activity(mut s, "")?
+        let previous = s.items[0].clone()
+        write(join(dir, "transcript.json"), r#"{"items":[{"type":"message","role":"user","content":"manual change"}]}"#)?
+        let edited = open_session(dir, true, Output {})?
+        assert edited.pending
+        submit(app, mut edited, "second", [])?
+        assert !recover_rejection(mut edited, invalid("http_400", "unsupported reasoning_effort"))?
+        assert edited.pending && edited.cfg.s("reasoning_effort") == "high"
+        assert recover_rejection(mut edited, invalid("http_400", "Invalid input[0].content"))?
+        assert edited.items.len() == 3 && edited.items[0] == previous
+        assert content_text(edited.items[1].get("content")) == "second"
+        assert !edited.pending && edited.tail.is_empty()
+        assert !read(join(dir, "transcript.json")).contains("manual change")
+    }
+}
+
+test "the first interactive message has no added linefeed while headless tasks keep their file newline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-prompt")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        for pair in [(false, false), (true, false), (true, true)] {
+            let dir = new_session(app, app.cwd, pair.0, pair.1, J {})?
+            let s = open_session(dir, pair.0, Output {})?
+            submit(app, mut s, "task", [])?
+            let text = content_text(s.items[0].get("content"))
+            assert text == "${context_block(app, app.cwd, false)}task${if pair.0 { "" } else { "\n" }}"
+            assert timeline(dir).len() == 1
+            assert asked(dir).len() == 1
+            assert file(join(dir, "task.md")) == !pair.0
+        }
+    }
+}

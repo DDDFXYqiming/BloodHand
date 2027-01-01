@@ -1,0 +1,138 @@
+namespace bloodhand_desktop
+
+priv struct Reader {
+    priv serial:u64=0
+    priv loading:bool=false
+    priv page:u64=1
+    priv pages:u64=0
+    priv zoom:u64=100
+    priv mode:str=""
+    priv picture:str=""
+    priv issue:str=""
+    priv position:Map<str,u64>=Map.new()
+    priv scales:Map<str,u64>=Map.new()
+}
+
+priv fn document_key(s: Model) -> str { "${s.chosen}:${s.area}:${s.key}" }
+
+priv fn request_page(mut s: Model, page: u64, fresh: bool) {
+    if s.panel!="document" || page==0 || !fresh && page>s.reader.pages { return }
+    s.reader.serial+=1
+    s.reader.loading=true
+    s.reader.issue=""
+    let data=object([("path",text(s.key)),("area",text(s.area)),("page",num(page)),("serial",num(s.reader.serial)),
+        ("hash",text(if fresh { "" } else { s.work.s("hash") }))])
+    request(mut s,"desktop-document",data)
+}
+
+priv fn open_document(mut s: Model, path: str, kind: str) {
+    s.key=path.clone()
+    s.panel="document"
+    s.menu=""
+    s.work=object([("format",text(kind))])
+    let key=document_key(s)
+    s.reader.zoom=s.reader.scales.get(key) ?? 100
+    s.reader.page=s.reader.position.get(key) ?? 1
+    s.reader.pages=0
+    s.reader.mode=""
+    s.reader.picture=""
+    request_page(mut s,s.reader.page,true)
+}
+
+priv fn receive_page(mut s: Model, req: Request, data: Data) {
+    let body=decode(req.body)
+    if s.panel!="document" || body.n("serial")!=s.reader.serial || body.s("path")!=s.key || body.s("area")!=s.area { return }
+    s.reader.loading=false
+    if !data.s("error").is_empty() {
+        s.reader.issue=data.s("error")
+        return
+    }
+    let key=document_key(s)
+    s.reader.page=data.n("page")
+    s.reader.pages=data.n("pages")
+    if s.reader.page>0 { let _=s.reader.position.put(key.clone(),s.reader.page) }
+    s.reader.picture=""
+    if data.n("width")>0 && data.n("height")>0 && data.n("width")<=1600 && data.n("height")<=1600 && !data.s("rgba").is_empty() {
+        let name="doc:$key:${s.reader.serial}"
+        let keep:Vec<Picture>=[]
+        for old in s.pictures {
+            if old.key.starts_with("doc:") {
+                if !old.id.is_none() { s.media_release.push(old.id) }
+            } else { keep.push(old.clone()) }
+        }
+        s.pictures=move keep
+        s.pictures.push(Picture {key:name.clone(),data:data.clone(),width:data.n("width"),height:data.n("height")})
+        s.reader.picture=name
+    }
+    s.work=object([("format",data.get("format")),("hash",data.get("hash")),("text",data.get("text")),("notice",data.get("notice"))])
+}
+
+priv fn document_action(mut s: Model, action: str) {
+    if s.panel!="document" { return }
+    match action {
+        "open" | "copy" => request(mut s,"desktop-preview",object([("path",text(s.key)),("area",text(s.area)),("open",flag(action=="open"))]))
+        "first" => request_page(mut s,1,false)
+        "prev" => if s.reader.page>1 { request_page(mut s,s.reader.page-1,false) }
+        "next" => if s.reader.page<s.reader.pages { request_page(mut s,s.reader.page+1,false) }
+        "last" => request_page(mut s,s.reader.pages,false)
+        "refresh" => request_page(mut s,1,true)
+        "text" => s.reader.mode=if s.reader.mode=="text" { "" } else { "text" }
+        "copy-text" => s.clipboard=s.work.s("text")
+        "plus" | "minus" | "reset" => {
+            s.reader.zoom=if action=="reset" { 100 } else if action=="plus" { std.num.min<u64>(150,s.reader.zoom+25) } else { std.num.max<u64>(50,s.reader.zoom-25) }
+            let key=document_key(s)
+            let _=s.reader.scales.put(key,s.reader.zoom)
+        }
+        _ => ()
+    }
+}
+
+priv fn document_panel(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    v.text_box("name",s.key,.Fill,.Hug,t.strong)
+    v.row("doc-controls",ui.Box {gap:6.0}) { mut v =>
+        act(mut v,"files","返回目录",std.path.parent_in(std.path.host_flavor(),s.key) ?? "",t.tab)
+        pill(mut v,"document","刷新","refresh",t.tab)
+        pill(mut v,"document","浏览器预览","open",t.tab)
+        pill(mut v,"document","复制预览链接","copy",t.tab)
+        if s.work.s("format")=="preview" { act(mut v,"source",if s.area.is_empty() { "编辑源文件" } else { "查看源文件" },s.key,t.tab) }
+        if s.area.is_empty() { act(mut v,"save-as","另存为",s.key,t.tab) }
+    }
+    v.text_box("expires","浏览器链接仅限本机使用，5 分钟后或关闭客户端时失效。",.Fill,.Hug,t.light)
+    if s.reader.loading { v.text("load","载入文档…",t.light); return }
+    if !s.reader.issue.is_empty() { v.text_box("issue",s.reader.issue,.Fill,.Hug,t.strong); return }
+    let text=s.work.s("text")
+    let raster=!s.reader.picture.is_empty() && s.reader.mode!="text"
+    v.row("doc-pages",ui.Box {gap:5.0,align:.Center}) { mut v =>
+        if s.reader.page>1 {
+            pill(mut v,"document","首页","first",t.quiet)
+            pill(mut v,"document","上一页","prev",t.tab)
+        }
+        if s.reader.pages>0 { v.text("count","${s.reader.page} / ${s.reader.pages}",t.body) }
+        if s.reader.page<s.reader.pages {
+            pill(mut v,"document","下一页","next",t.tab)
+            pill(mut v,"document","末页","last",t.quiet)
+        }
+        if raster {
+            pill(mut v,"document","−","minus",t.tab)
+            pill(mut v,"document","${s.reader.zoom}%","reset",t.quiet)
+            pill(mut v,"document","+","plus",t.tab)
+        }
+        if !text.is_empty() {
+            if !s.reader.picture.is_empty() { pill(mut v,"document",if raster { "文字" } else { "原页" },"text",t.tab) }
+            pill(mut v,"document","复制正文","copy-text",t.quiet)
+        }
+    }
+    if !s.work.s("notice").is_empty() { v.text_box("note",s.work.s("notice"),.Fill,.Hug,t.light) }
+    if raster {
+        for p in s.pictures {
+            if p.key!=s.reader.picture { continue }
+            if p.failed { v.text("failed","原页图像不可用",t.light); break }
+            if p.id.is_none() { v.text("render","正在显示页面…",t.light); return }
+            let w=std.num.min<u64>(p.width,510*s.reader.zoom/100).to_f32()
+            v.image("page-${s.reader.page}",ui.Size {w,h:w*p.height.to_f32()/p.width.to_f32()},p.id)
+            return
+        }
+    }
+    if !text.is_empty() { v.text_box("body",text,.Fill,.Hug,t.body) }
+    else { v.text("empty","未检测到静态正文。",t.light) }
+}

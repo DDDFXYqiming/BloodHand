@@ -1,0 +1,50 @@
+namespace bloodhand
+
+priv fn clipboard_png(cwd:str) -> std.bytes.Bytes needs {Local} fails {Problem} {
+    let program=""
+    let args:Vec<str>=[]
+    if windows() || std.os.target() is .MacOs {
+        let engine=std.sys.Process.self_path() ?? ""
+        let exe=if windows() {"bloodhand-desktop.exe"} else {"bloodhand-desktop"}
+        program=first(env("BLOODHAND_DESKTOP"),join(parent(engine),exe))
+        if !absolute(program) || !file(program) {fail problem("BloodHand desktop clipboard reader unavailable")}
+        args=["--clipboard-png"]
+    } else {
+        program=std.sys.which("wl-paste",.BinaryOnly) ?? ""
+        if !program.is_empty() {args=["--no-newline","--type","image/png"]}
+        else {
+            program=std.sys.which("xclip",.BinaryOnly) ?? ""
+            if program.is_empty() {fail problem("install wl-clipboard (Wayland) or xclip (X11)")}
+            args=["-selection","clipboard","-t","image/png","-o"]
+        }
+    }
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdin=.Null
+    let child=std.sys.spawn_io(command(program,args,cwd,15),opts) catch {e=>fail problem("Cannot open the clipboard reader: ${e.kind}")}
+    let data=std.bytes.Bytes.new()
+    let deadline=ticks()+15000
+    while ticks()<deadline && data.len()<=MAX_IMAGE {
+        let n=child.read_stdout_within(mut data,500000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            e=>{child.abort();fail problem("Cannot read the clipboard image: ${e.kind}")}
+        }
+        if n==0 {
+            if (child.close_exit() ?? .Unknown) is .Code(0) {return data}
+            return std.bytes.Bytes.new()
+        }
+    }
+    child.abort()
+    if data.len()>MAX_IMAGE {fail problem("Clipboard image exceeds the size limit.")}
+    fail problem("${leaf(program)} did not answer")
+}
+
+priv fn paste_clipboard_png(mut c:Console,data:[u8],mac:bool) {
+    if data.len>MAX_IMAGE || !complete_image(data) {
+        c.info=if mac {"No image on the clipboard (Cmd+V pastes text)"} else {"No image on the clipboard"}
+        return
+    }
+    let token=paste_label(mut c,"",true)
+    let index=c.pastes.len()-1
+    c.pastes[index].bytes=Vec.from_fn<u8>(data.len,|i| data[i])
+    insert_input(mut c,token)
+}

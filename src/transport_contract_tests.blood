@@ -1,0 +1,150 @@
+namespace bloodhand
+
+priv fn finished_event() -> J {
+    parse(r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":1}}}"#)
+}
+
+priv fn response_events(frames:[J]) -> str {
+    let body=""
+    for frame in frames {body.push("data: ${frame.json()}\r\n\r\n")}
+    body
+}
+
+test "transport contract replay replaces only indexed items and sorts ties by first arrival" {
+    let events=parse(r#"[{"type":"response.output_item.done","output_index":1,"item":{"text":"old"}},
+        {"type":"response.output_item.done","item":{"text":"unindexed"}},
+        {"type":"response.output_item.done","output_index":0,"item":{"text":"first"}},
+        {"type":"response.output_item.done","output_index":1,"item":{"text":"updated"}},
+        {"type":"response.output_item.done","item":{"text":"last"}},
+        {"type":"response.incomplete"}]"#).list()
+    let result=assemble_responses(sse_frames(response_events(events))?)?
+    assert result==parse(r#"{"output":[{"text":"first"},{"text":"updated"},{"text":"unindexed"},{"text":"last"}]}"#)
+    let sparse=parse(r#"[{"type":"response.output_item.done","output_index":null,"item":{"n":2}},
+        {"type":"response.output_item.done","output_index":0,"item":{"n":0}},
+        {"type":"response.output_item.done","output_index":2000000000,"item":{"n":5}},
+        {"type":"response.output_item.done","output_index":"0","item":{"n":3}},
+        {"type":"response.output_item.done","output_index":0,"item":null},
+        {"type":"response.output_item.done","output_index":-1,"item":{"n":1}},
+        {"type":"response.output_item.done","item":{"n":4}},
+        {"type":"response.completed","response":{"status":"completed","output":[{"n":9}]}}]"#).list()
+    assert assemble_responses(sparse)?.get("output")==parse(r#"[{"n":1},{"n":2},{"n":3},{"n":4},{"n":5}]"#)
+    assert assemble_responses([sparse[7].clone()])?.get("output")==parse(r#"[{"n":9}]"#)
+}
+
+test "transport contract both SSE and steering emit one actual Bash result for repeated tool completion" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        for socket in [false,true] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-transport-once")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let s=tool_session(app)?
+            let tool=tool_input("bash",r#"{"command":"echo ran >> runs","description":"Write a marker"}"#)
+            tool.put("type",js("function_call"))
+            let done=obj([("type",js("response.output_item.done")),("output_index",jn(0)),("item",tool)])
+            let frames=[done.clone(),done.clone(),finished_event()]
+            let answer=if socket {
+                let state=Steering {}
+                for frame in frames {let _=steering_event(mut state,frame)?}
+                steering_answer(state,true)?
+            } else {read_response(s.cfg,response_events(frames),true)?}
+            assert answer.calls.len()==1
+            s.items.append_cloned(answer.items)
+            for i in 0..answer.calls.len() {run_call(app,mut s,answer.calls[i],i+1)?}
+            assert read(join(app.cwd,"runs")).replace("\r","")=="ran\n"
+            let next=parse(responses_request(s.cfg,"",s.items,arr([]),s.meta.s("session_id"),false))
+            let outputs=0u64
+            for item in next.get("input").list() {
+                if item.s("type")=="function_call_output" {
+                    assert item.s("call_id")=="first"
+                    outputs+=1
+                }
+            }
+            assert outputs==1 && s.meta.n("bash_calls")==1
+        }
+    }
+}
+
+test "transport contract requested stream without a media type and explicit event streams stop at the first terminal event" {
+    provide {std.sys.Host} {
+        let cfg=obj([("provider",js(RESPONSES))])
+        let sse=": keepalive\r\n\r\ndata: invalid\r\n\r\nevent: response.completed\r\ndata: {\"type\":null,\r\ndata: \"response\":{\"status\":\"completed\"}}\r\n\r\ndata: {\"type\":\"error\"}\r\n\r\n"
+        let reply=Reply {status:200,body:sse}
+        let result=response_payload(cfg,reply,true)?
+        assert result.streamed && result.stream_events==1 && result.calls.is_empty()
+        reply.headers=http_headers(["Content-Type: text/event-stream; charset=utf-8"])
+        assert response_payload(cfg,reply,false)?.streamed
+        reply.headers=http_headers(["Content-Type: application/json"])
+        reply.body=finished_event().get("response").json()
+        assert !response_payload(cfg,reply,true)?.streamed
+    }
+}
+
+test "transport contract early stream has no charge or actionable calls until the retry finishes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-cut")?
+        defer tmp.close_quiet()
+        let s=tool_session(temporary_app(tmp.path())?)?
+        let done=parse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"bash","arguments":"{}","call_id":"a"}}"#)
+        let retries=RetryState {}
+        let .Err(e)=try read_response(s.cfg,response_events([done.clone()]),true) else {fail problem("Accepted partial data.")}
+        assert e.code=="stream_interrupted" && next_retry(mut retries,s.cfg,e,1.0).is_some()
+        assert s.meta.n("model_calls")==0 && s.items.is_empty()
+        let bad=parse(r#"{"type":"response.completed","response":{"status":"in_progress"}}"#)
+        assert (try read_response(s.cfg,response_events([done.clone(),bad]),true)).is_err()
+        let answer=read_response(s.cfg,response_events([done,finished_event()]),true)?
+        account(mut s,answer,1.0)?
+        assert retries.streams==1 && s.meta.n("model_calls")==1 && answer.calls.len()==1
+        assert s.meta.n("input_tokens")==10 && s.meta.n("output_tokens")==1
+    }
+}
+
+test "transport contract unreadable nonstream data has one retry and a parse diagnostic" {
+    provide {std.sys.Host} {
+        let cfg=obj([("provider",js(RESPONSES)),("stream",jb(false))])
+        for stream in [true,false] {
+            let reply=Reply {status:200,headers:http_headers(["Content-Type: application/json"]),body:"<html>not json</html>"}
+            let retries=RetryState {}
+            for i in 0..2 {
+                let .Err(e)=try response_payload(cfg,reply,stream) else {fail problem("Unreadable reply accepted.")}
+                assert e.code=="invalid_json"
+                assert next_retry(mut retries,cfg,e,1.0).is_some()==(i==0)
+                assert display_problem(cfg,e,false).message.contains("could not be parsed")
+            }
+            assert retries.streams==1
+        }
+    }
+}
+
+test "transport contract subscription failures inside a stream distinguish temporary unavailability and usage limits" {
+    provide {std.sys.Host} {
+        let cfg=obj([("provider",js(RESPONSES))])
+        let headers=http_headers(["Content-Type: text/event-stream","Retry-After: 7"])
+        for (code,again) in [("subscription_sharing_usage_unavailable",true),("subscription_sharing_usage_limit_exceeded",false)] {
+            let failure=obj([("error",obj([("code",js(code)),("message",js("x"))]))])
+            let bad=obj([("type",js("response.failed")),("response",failure)])
+            let reply=Reply {status:200,headers:headers.clone(),body:response_events([bad,finished_event()])}
+            let .Err(err)=try response_payload(cfg,reply,true) else {fail problem("Failure was ignored.")}
+            let retries=RetryState {}
+            assert err.remote==code && err.advice==.Some(7000)
+            assert next_retry(mut retries,cfg,err,1.0).is_some()==again
+            if again {assert retries.waited==7000 && retries.streams==1}
+        }
+        let outer=parse(r#"{"type":"error","code":"insufficient_quota","error":{"code":"server_error","message":"x"}}"#)
+        assert stream_error(outer).remote=="insufficient_quota"
+    }
+}
+
+test "transport contract exhausted subscription stops the turn even when HTTP 429 invites immediate retry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-quota")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let reply=Reply {status:429,headers:http_headers(["Retry-After: 0"]),body:r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"usage limit"}}"#}
+        let error=service_problem(reply,Credential {kind:"chatgpt"})
+        let retries=RetryState {}
+        assert next_retry(mut retries,s.cfg,error,1.0).is_none()
+        let .Err(end)=try recover_failure(app,mut s,"",arr([]),error) else {fail problem("Retried an exhausted account.")}
+        assert end.code=="stopped_usage_limit" && end.message.contains("chatgpt.com/settings/usage")
+    }
+}

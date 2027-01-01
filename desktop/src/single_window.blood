@@ -1,0 +1,49 @@
+namespace bloodhand_desktop
+
+priv fn profile_window_name(home:str) -> str {
+    let raw=std.text.lower(home.replace("\\","/"))
+    let hash=std.enc.hex_32(std.crypto.sha256(raw))
+    "$WINDOWS_ID.${hash[0..32]}"
+}
+
+priv fn claim_window(key:str) -> u64 needs {WebWin,Attention,TraySys,std.sys.Clock} fails {Failure} {
+    if !(std.os.target() is .Windows) || key.is_empty() {return 0}
+    let title=std.sys.utf8_to_utf16_nul("BloodHand")
+    let marker=std.sys.utf8_to_utf16_nul(key)
+    let lock=WebWin.mutex(0,0,std.sys.utf8_to_utf16_nul("Local\\$key"))
+    let code=WebWin.error()
+    if lock==0 {fail failed("Could not reserve a BloodHand window.")}
+    if code!=183 {return lock}
+    let _=WebWin.close_handle(lock)
+    for attempt in 0..100 {
+        let window=0u64
+        loop {
+            window=Attention.find(0,window,0,title)
+            if window==0 {break}
+            if WebWin.prop(window,marker)!=0 {
+                show_tray_window(window)
+                let _=TraySys.post(window,TRAY_EVENT,TRAY_ID,514)
+                return 0
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail failed("BloodHand is already starting for this profile.")
+}
+
+priv fn release_window(lock:u64) needs {WebWin} {
+    if !(std.os.target() is .Windows) || lock==0 {return}
+    let _=WebWin.close_handle(lock)
+}
+
+priv fn window_for_pid() -> u64 needs {Attention} {
+    if !(std.os.target() is .Windows) {return 0}
+    let title=std.sys.utf8_to_utf16_nul("BloodHand")
+    let hwnd=0u64
+    loop {
+        hwnd=Attention.find(0,hwnd,0,title)
+        if hwnd==0 {return 0}
+        let pid:[u32;1]=[0]
+        if Attention.owner(hwnd,mut pid)!=0 && pid[0]==Attention.own() {return hwnd}
+    }
+}

@@ -1,0 +1,167 @@
+namespace trials
+
+priv fn editor_start(box:Sandbox) -> std.sys.IoChild needs {Host} fails {Fault} {
+    let cmd=process(false,box.home,box.work,["acp"])?
+    let opts=std.sys.SpawnOptions.piped()
+    opts.detached=std.os.target() is .Windows
+    std.sys.spawn_io(cmd,opts) catch {e=>fail bad(e.kind.message())}
+}
+
+priv fn editor_init(mut child:std.sys.IoChild,mut probe:EditorProbe) needs {Host} fails {Fault} {
+    let hello=editor_request(mut child,mut probe,"initialize",1,r#"{"protocolVersion":1}"#)?
+    if num(hello,"protocolVersion")!=1 {fail bad("ACP handshake failed.")}
+}
+
+priv fn editor_open_project(mut child:std.sys.IoChild,mut probe:EditorProbe,work:str,id:u64,servers:str) -> str needs {Host} fails {Fault} {
+    let params="{\"cwd\":${std.json.encode(work)},\"mcpServers\":$servers}"
+    let created=editor_request(mut child,mut probe,"session/new",id,params)?
+    let sid=field(created,"sessionId")
+    if sid.is_empty() {fail bad("Empty ACP session.")}
+    sid
+}
+
+priv fn paired_editor_results(mut child:std.sys.IoChild,mut probe:EditorProbe,ids:[str]) needs {Host} fails {Fault} {
+    let start=std.sys.Clock.now()
+    let done:Vec<bool>=[false,false]
+    let replies:Vec<str>=["",""]
+    let active:Vec<str>=["",""]
+    let saw:Vec<bool>=[false,false]
+    let metrics:Vec<bool>=[false,false]
+    while !done[0] || !done[1] {
+        let frame=editor_frame(mut child,mut probe,start)?
+        let id=num(frame,"id")
+        if id==4 || id==5 {
+            let i=id-4
+            if done[i] || !active[i].is_empty() || field(frame.get("result") ?? .Null,"stopReason")!="end_turn" {
+                fail bad("Concurrent task $i did not finish cleanly.")
+            }
+            done[i]=true
+            continue
+        }
+        if field(frame,"method")!="session/update" {fail bad("Unexpected response to concurrent prompt.")}
+        let params=frame.get("params") ?? .Null
+        let session=field(params,"sessionId")
+        let i=if session==ids[0] {0u64} else if session==ids[1] {1u64} else {fail bad("Unexpected session for update.")}
+        if done[i] {fail bad("Late session update.")}
+        let update=params.get("update") ?? .Null
+        let tool=field(update,"toolCallId")
+        let status=field(update,"status")
+        match field(update,"sessionUpdate") {
+            "tool_call"=>{
+                if !active[i].is_empty() || tool.is_empty() {fail bad("Bad per-session tool ordering.")}
+                let script=field(update.get("rawInput") ?? .Null,"command")
+                if script.contains("mcp call metrics total") {metrics[i]=true}
+                active[i]=tool
+                replies[i]=""
+                saw[i]=true
+            }
+            "tool_call_update"=>{
+                if active[i]!=tool || tool.is_empty() {fail bad("Unpaired tool id.")}
+                if update.encode().contains("Cannot find BloodHand assets") {fail bad("An MCP child lost the assets directory.")}
+                if status=="completed" || status=="failed" {active[i]=""}
+            }
+            "agent_message_chunk"=>replies[i].push(field(update.get("content") ?? .Null,"text"))
+            _=>()
+        }
+    }
+    if !saw[0] || !saw[1] || !metrics[0] || !metrics[1] {fail bad("Missing metrics calls in one or both sessions.")}
+    if replies[0].trim()!="75" || replies[1].trim()!="43" {fail bad("Concurrent answers did not match the two projects.")}
+}
+
+priv fn editor_parallel(root:str) needs {Host} fails {Fault} {
+    let box=launch_trial(root)?
+    let other=join(root,"second")
+    make(other)?
+    let _=git(other,["init","-q"])?
+    write(join(box.work,"amounts.csv"),"area,amount\na,65\nb,10\n")?
+    write(join(other,"amounts.csv"),"area,amount\na,32\nb,11\n")?
+    let binary=std.sys.Process.self_path() catch {_=>fail bad("Missing test executable.")}
+    let server="[{\"name\":\"metrics\",\"command\":${std.json.encode(binary)},\"args\":[\"serve-metrics\"],\"env\":[]}]"
+    let child=editor_start(box)?
+    let probe=EditorProbe {}
+    defer {child.close_stdin();let _=child.close_exit() ?? .Unknown;write(join(root,"wire.jsonl"),probe.events) ?? ()}
+    editor_init(mut child,mut probe)?
+    let left=editor_open_project(mut child,mut probe,box.work,2,server)?
+    let right=editor_open_project(mut child,mut probe,other,3,server)?
+    if left==right {fail bad("Reused session.")}
+    let task="请用已配置的 metrics 服务的 total 工具计算此目录的总额，把工具返回的数字写入 total.txt，然后只回复该数字。"
+    editor_send(mut child,"session/prompt",4,editor_prompt(left,task))?
+    editor_send(mut child,"session/prompt",5,editor_prompt(right,task))?
+    paired_editor_results(mut child,mut probe,[left,right])?
+    if read(join(box.work,"total.txt")).trim()!="75" || read(join(other,"total.txt")).trim()!="43" {fail bad("Cross-project output.")}
+    print_line("Two concurrent ACP sessions returned 75 and 43 with separate workdirs, tool ids and same-name MCP services.")
+}
+
+priv fn editor_current(box:Sandbox,sid:str) -> str needs {std.sys.Fs} {
+    let dir=join(box.home,"runs/$sid")
+    let run=read(join(dir,"current")).trim()
+    if run.is_empty() {return ""}
+    join(dir,run)
+}
+
+priv fn editor_interrupt(root:str) needs {Host} fails {Fault} {
+    let box=launch_trial(root)?
+    let child=editor_start(box)?
+    let probe=EditorProbe {}
+    defer {child.close_stdin();let _=child.close_exit() ?? .Unknown;write(join(root,"wire.jsonl"),probe.events) ?? ()}
+    editor_init(mut child,mut probe)?
+    let sid=editor_open_project(mut child,mut probe,box.work,2,"[]")?
+    let stop="{\"sessionId\":\"$sid\"}"
+    for id in [3u64,5u64] {
+        probe.output=""
+        let previous=editor_current(box,sid)
+        let start=std.sys.Clock.now()
+        editor_send(mut child,"session/prompt",id,editor_prompt(sid,"请从第一条开始逐条写出一百条不同的项目评审建议，每条用一个完整句子。"))?
+        if id==3 {
+            loop {
+                let dir=editor_current(box,sid)
+                if !dir.is_empty() && dir!=previous && read(join(dir,"events.jsonl")).contains("\"model_call\"") {break}
+                if std.sys.Clock.now()-start>30000000000 {fail bad("No live model call.")}
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+        } else {
+            loop {
+                let frame=editor_frame(mut child,mut probe,start)?
+                let params=frame.get("params") ?? .Null
+                let update=params.get("update") ?? .Null
+                if num(frame,"id")==id {fail bad("No interruptible stream.")}
+                if field(update,"sessionUpdate")=="agent_message_chunk" {
+                    probe.output.push(field(update.get("content") ?? .Null,"text"))
+                    if !probe.output.trim().is_empty() {break}
+                }
+            }
+        }
+        editor_send(mut child,"session/cancel",0,stop)?
+        let cancelled=editor_await(mut child,mut probe,id,false)?
+        if field(cancelled,"stopReason")!="cancelled" {fail bad("Expected a cancellation for $id")}
+        let path=join(box.home,"sessions/$sid")
+        let saved=read(join(path,"log/journal.jsonl"))
+        let visible=""
+        for row in saved.lines() {
+            let e=parse(row)
+            if field(e,"kind")=="user" {visible=""}
+            if field(e,"kind")=="assistant" {visible=field(e,"text").trim()}
+        }
+        if id==5 && (visible.is_empty() || !visible.starts_with(probe.output.trim())) {
+            fail bad("Stopped text on screen was not preserved.")
+        }
+        if id==3 && !visible.is_empty() {fail bad("A cancelled wait left a reply in the conversation.")}
+        probe.output=""
+        let answer=editor_request(mut child,mut probe,"session/prompt",id+1,editor_prompt(sid,"计算 38 加 37。只回复数字。"))?
+        if field(answer,"stopReason")!="end_turn" || probe.output.trim()!="75" {fail bad("Unable to continue after interruption.")}
+        print_line("ACP cancelled ${if id==3 {"model wait"} else {"a live stream"}} and continued with result 75.")
+    }
+    editor_send(mut child,"session/prompt",7,editor_prompt(sid,"请在当前目录执行前台命令 printf started > began.txt && sleep 20 && printf finished > after.txt，等命令执行完再回复。"))?
+    let start=std.sys.Clock.now()
+    while !read(join(box.work,"began.txt")).contains("started") {
+        if std.sys.Clock.now()-start>45000000000 {fail bad("No command start marker.")}
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    child.close_stdin()
+    let ended=child.wait_within(8000000000) catch {_=>fail bad("ACP shutdown timed out.")}
+    let run=editor_current(box,sid)
+    if !(ended is .Some(.Code(0))) || !read(join(run,"events.jsonl")).contains("\"status\":\"interrupted\"") ||
+        (std.sys.Fs.exists(join(box.work,"after.txt")) ?? true) {fail bad("EOF did not interrupt the tool.")}
+    print_line("EOF during a real Bash command interrupted the worker before the final write.")
+}

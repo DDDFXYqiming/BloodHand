@@ -1,0 +1,74 @@
+namespace bloodhand_web
+
+priv fn block_file_save(mut s:State,name:str,arg:str) -> bool {
+    if name=="save" && (s.panel=="file" || s.panel=="context") {
+        if s.last_save!=0 || s.last_work!=0 || s.hash.is_empty() || s.panel=="file" && !s.area.is_empty() {return true}
+        s.error=""
+        return false
+    }
+    if name!="save-as" && name!="move-project" && name!="promote" && name!="destination" {return false}
+    if s.chosen.is_empty() || !s.area.is_empty() {return true}
+    if s.file_op!=0 || s.window_bridge.request!=0 && s.window_bridge.action=="save" {
+        s.error=page_label(s,"正在等候上一次操作完成，请稍后重试。","Wait for the previous operation to finish.")
+        return true
+    }
+    if name!="destination" {return arg.is_empty()}
+    if s.export_source.is_empty() || s.modal!="destination" && !(s.window_bridge.enabled && s.export_type=="save-as" && s.window_bridge.draft==draft_key(s)) {return true}
+    if s.modal=="destination" {
+        let dest=reference_location(s.input)
+        if dest.is_empty() {s.error=page_label(s,"请填写新的绝对路径，包含文件名或目录名。","Enter a new absolute path, including the name.");return true}
+        s.input=dest
+    }
+    false
+}
+
+priv fn row_action(mut s:State,name:str,path:str,mut cmds:web.Cmds<u32>) -> bool {
+    let folder=name=="folder-open" || name=="folder-editor"
+    if !folder && name!="file-save-as" && name!="file-feedback" && name!="file-add-feedback" {return false}
+    let submit=name=="file-add-feedback"
+    if submit && (s.modal!="document-actions" || !s.file_info.feedback) || !submit && s.menu!="file" {return true}
+    let info=s.file_info.data
+    let git=submit && s.file_info.source=="git" && s.panel=="status" && s.git_review.file==path
+    if s.chosen.is_empty() || s.chosen!=s.file_info.session || !git && (s.panel!="files" || !s.file_info.row) ||
+        s.file_info.pending!=0 || s.file_info.path!=path || info.s("path").is_empty() || info.yes("external") ||
+        info.yes("directory")!=folder || !s.area.is_empty() && name!="folder-open" {
+        dismiss(mut s)
+        return true
+    }
+    if submit && s.input.trim().is_empty() {cmds.focus_sel("#file-feedback");return true}
+    dismiss(mut s)
+    if name=="folder-open" {open_file_list(mut s,path,mut cmds)}
+    else if name=="folder-editor" {
+        let body=obj([("editor",val(first(s.prefs.editor,"code"))),("path",val(path)),("line",num(1))])
+        let _=send(mut s,mut cmds,"editor",body)
+    } else if name=="file-save-as" {
+        click(mut s,"save-as",path,mut cmds)
+    } else if name=="file-feedback" {
+        s.file_info.feedback=true
+        s.input=""
+        s.modal="document-actions"
+        cmds.focus_sel("#file-feedback")
+    } else {
+        let text="Review: $path\n${s.input.trim()}"
+        clear_recall(mut s.sent)
+        s.composer=if s.composer.trim().is_empty() {text.clone()} else {"$text\n\n${s.composer}"}
+        s.input=""
+        s.file_info.feedback=false
+        draft_changed(mut s,mut cmds,true)
+        cmds.focus_sel("#composer")
+        s.info=page_label(s,"反馈已添加到草稿","Feedback added to draft")
+        cmds.timeout(3,1500)
+    }
+    true
+}
+
+priv fn file_feedback(s:State,mut v:web.View<Msg>) {
+    v.p {v=>v.text(page_label(s,"描述你希望进行的修改。反馈将添加到草稿，不会自动发送。","Describe the change you want. It will be added to your draft, not sent automatically."))}
+    v.textarea {v=>
+        v.id("file-feedback")
+        v.attr("aria-label",page_label(s,"审阅反馈","Review feedback"))
+        v.value_prop(s.input)
+        v.on_input(.Input("input"))
+    }
+    button(mut v,"solid",binding("file-add-feedback",s.file_info.path),"check",page_label(s,"添加到草稿","Add to draft"))
+}

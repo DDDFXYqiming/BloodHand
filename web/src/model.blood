@@ -1,0 +1,353 @@
+namespace bloodhand_web
+
+priv fn pretty_model(model:str) -> str {
+    let base=basename(model)
+    if base.is_empty() {return "选择模型"}
+    if base.len()>1 && (base.byte(0)=='o' || base.byte(0)=='O') && model_digit(base.byte(1)) {return base}
+    let start=model_family(base)
+    let words=base[start..].clone().split("-")
+    let end=words.len()
+    if end>=4 && model_digits(words[end-3],4) && model_digits(words[end-2],2) && model_digits(words[end-1],2) {end-=3}
+    else if end>=2 {
+        let tail=std.text.lower(words[end-1])
+        if model_digits(tail,8) || tail=="latest" || tail=="preview" {end-=1}
+    }
+    let label=""
+    let prev=""
+    for i in 0..end {
+        let word=words[i]
+        if word.is_empty() {continue}
+        let lower=std.text.lower(word)
+        let digit=model_digit(word.byte(0))
+        if !prev.is_empty() {
+            let last=prev.len()
+            let at=last
+            while at>0 && model_digit(prev.byte(at-1)) {at-=1}
+            if last>at && last-at<=2 && word.len()<=2 && model_digits(word,word.len()) {label.push(".")}
+            else if prev=="gpt" && digit {label.push("-")}
+            else {label.push(" ")}
+        }
+        if label.is_empty() && lower.len()>1 && lower.byte(0)=='o' && model_digit(lower.byte(1)) {label.push(lower)}
+        else if label.is_empty() && (lower=="gpt" || lower=="glm") {label.push(std.text.upper(word))}
+        else if label.is_empty() && lower=="deepseek" {label.push("DeepSeek")}
+        else if label.is_empty() && lower=="qwen" {label.push("Qwen")}
+        else {
+            let n=std.text.decode_char_bounded(word,0,word.len()).len
+            label.push(std.text.upper(word[0..n]))
+            label.push(word[n..].clone())
+        }
+        prev=lower
+    }
+    first(label,model)
+}
+
+@derive(Eq)
+pub struct Value {
+    priv raw: std.json.Value = .Null
+}
+
+priv fn parse(text: str) -> Value { Value { raw: std.json.Value.parse(text) ?? .Null } }
+priv fn val(text: str) -> Value { Value { raw: .Str(text.clone()) } }
+priv fn bit(yes: bool) -> Value { Value { raw: .Bool(yes) } }
+priv fn num(n: u64) -> Value { Value { raw: std.json.Value.from_u64(n) } }
+priv fn obj(fields: [(str, Value)]) -> Value {
+    let b = std.json.object()
+    for p in fields { b.push(p.0, p.1.raw) }
+    Value { raw: b.finish() }
+}
+
+priv fn strings(values: [str]) -> Value {
+    let b = std.buf.new<std.json.Value>()
+    for value in values { b.push(.Str(value.clone())) }
+    Value { raw: .List(b) }
+}
+
+pub fn Value.has(v: Value, key: str) -> bool { v.raw.get_view(key).is_some() }
+pub fn Value.get(v: Value, key: str) -> Value { Value { raw: v.raw.get(key) ?? .Null } }
+pub fn Value.s(v: Value, key: str) -> str {
+    if v.raw.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+pub fn Value.n(v: Value, key: str) -> u64 {
+    if v.raw.get_view(key) is .Some(x) { return x.as_u64() ?? 0 }
+    0
+}
+pub fn Value.yes(v: Value, key: str) -> bool {
+    if v.raw.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+pub fn Value.children(v:Value,key:str) -> Vec<Value> {
+    let result:Vec<Value>=[]
+    let .Some(field)=v.raw.get_view(key) else {return result}
+    result.reserve(field.len())
+    if field is .List(items) {for i in 0..items.len() {result.push(Value {raw:items.get(i).clone()})}}
+    if field is .Object {values,..} {for i in 0..values.len() {result.push(Value {raw:values.get(i).clone()})}}
+    result
+}
+
+pub fn Value.lookup(v:Value,field:str,key:str,expected:str) -> Value {
+    let .Some(items)=handui.json_rows(v.raw,field) else {return Value {}}
+    for row in items {
+        if row.get_view(key) is .Some(id) && id.as_str_view() is .Some(name) && name==expected {return Value {raw:row.clone()}}
+    }
+    Value {}
+}
+
+pub fn Value.entries(v: Value) -> Vec<Value> {
+    let result: Vec<Value> = []
+    if v.raw is .List(items) { result.reserve(items.len());for i in 0..items.len() { result.push(Value { raw: items.get(i).clone() }) } }
+    if v.raw is .Object { values, .. } { result.reserve(values.len());for i in 0..values.len() { result.push(Value { raw: values.get(i).clone() }) } }
+    result
+}
+
+pub fn Value.texts(v: Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if v.raw is .List(xs) { for i in 0..xs.len() { result.push(xs.get(i).as_str() ?? "") } }
+    result
+}
+
+priv fn first(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+priv fn title(v: Value) -> str { first(v.s("title"), "新对话") }
+
+priv fn basename(path: str) -> str {
+    let segments = path.replace("\\", "/").split("/")
+    if segments.is_empty() { return path.clone() }
+    first(segments[segments.len() - 1], path)
+}
+
+priv fn child_path(path: str, name: str) -> str {
+    let sep = if path.contains("\\") { "\\" } else { "/" }
+    if path.ends_with(sep) { "$path$name" } else { "$path$sep$name" }
+}
+
+priv fn snippet(text: str, n: u64) -> str {
+    if text.len() <= n { text.clone() } else { "${text[0..text.floor_char_boundary(n)]}…" }
+}
+
+
+priv fn pretty_effort(level: str) -> str {
+    if level.is_empty() { return "High" }
+    let parts = level.split("-")
+    if parts[0] == "xhigh" { return "Extra high" }
+    let at = level.floor_char_boundary(1)
+    "${std.text.upper(level[0..at])}${level[at..level.len()]}"
+}
+
+pub enum Msg {
+    ContextMenu(str,str)
+    OpenMenuKey(str,str)
+    CompositionKey
+    SearchPress(str)
+    QuickHover(u64)
+    SideSearchKey
+    DialogPointer(str,str)
+    Click(str, str)
+    Input(str)
+    Answer(u64)
+    QuestionKey
+    TerminalKey
+    GlobalKey
+    PicturePointer(str)
+    PictureWheel
+    LogScroll
+    LogWheel
+    FindKey
+    BranchKey(u64)
+    ModelKey
+    SideKey(str)
+    ProjectKey(str)
+    TitleBlur(str)
+    TitleKey
+    ProjectRenameBlur(str)
+    ProjectEditKey
+    ProjectPickKey
+    ProjectHover(str)
+    MenuKey(u64,u64)
+    MenuBoundary(bool)
+    DocumentKey(u64)
+    PanelKey(str)
+    PanelPointer(str,str)
+    RailKey(u64)
+    RailHover(str)
+    Writing(bool)
+    Key
+}
+
+pub struct State {
+    priv phase:str="thinking"
+    priv downloads:DownloadState=DownloadState {}
+    priv sync_drafts:DraftSync=DraftSync {}
+    priv prefs:Preferences=Preferences {}
+    priv locale:InterfaceLocale=InterfaceLocale {}
+    priv title_edit:TitleEdit=TitleEdit {}
+    priv reply_copy:ReplyCopy=ReplyCopy {}
+    priv alerts:ReplyAlerts=ReplyAlerts {}
+    priv input_flow:InputFlow=InputFlow {}
+    priv connections:InputConnections=InputConnections {}
+    priv sent:SentHistory=SentHistory {}
+    priv pic:Picture=Picture {}
+    priv old_reads: Set<u32> = Set.new()
+    priv trust_id: u32 = 0
+    priv pending_op: str = ""
+    priv pending_body: Value = Value {}
+    priv tree_name: str = ""
+    priv tree_base: str = ""
+    priv area: str = ""
+    priv file_op: u32 = 0
+    priv export_source: str = ""
+    priv export_type: str = ""
+    priv form: handui.Form = handui.Form {}
+    priv commit_drafts:Map<str,str>=Map.new()
+    priv git_review:GitReview=GitReview {}
+    priv form_id: u32 = 0
+    priv form_op: str = ""
+    priv term: TerminalPanel = TerminalPanel {}
+    priv token: str = ""
+    priv ready: bool = false
+    priv auth: bool = false
+    priv busy: bool = false
+    priv sending: bool = false
+    priv collapsed: bool = false
+    priv menu: str = ""
+    priv popup:PopupLayout=PopupLayout {}
+    priv side_session:SideSession=SideSession {}
+    priv project_rail:ProjectRail=ProjectRail {}
+    priv file_info:FileInfo=FileInfo {}
+    priv reading:Reading=Reading {}
+    priv diff_ui:DiffView=DiffView {}
+    priv undo:SessionUndo=SessionUndo {}
+    priv branches:BranchPicker=BranchPicker {}
+    priv documents:DocumentTabs=DocumentTabs {}
+    priv development:Development=Development {}
+    priv folders:Map<str,FolderPlace>=Map.new()
+    priv sizing:PanelSize=PanelSize {}
+    priv icons:SiteIcons=SiteIcons {}
+    priv writing_focus:bool=false
+    priv panel: str = ""
+    priv modal: str = ""
+    priv filter: str = ""
+    priv browse: handui.Browse = handui.Browse.new()
+    priv activity:ActivityDrawer=ActivityDrawer {}
+    priv receipts: Value = Value {}
+    priv reopen: u32 = 0
+    priv watching: bool = false
+    priv hidden: bool = false
+    priv query: str = ""
+    priv input: str = ""
+    priv extra: str = ""
+    priv filename: str = ""
+    priv token_input: str = ""
+    priv composer: str = ""
+    priv continue_list:bool=false
+    priv chosen: str = ""
+    priv hint: handui.Suggestion = handui.Suggestion {}
+    priv hint_id: u32 = 0
+    priv shell_job: str = ""
+    priv shell_id: u32 = 0
+    priv mention_id: u32 = 0
+    priv mention_token: str = ""
+    priv candidates: Vec<str> = []
+    priv selection: u64 = 0
+    priv run: str = ""
+    priv offset: u64 = 0
+    priv error: str = ""
+    priv info: str = ""
+    priv home: str = ""
+    priv cwd: str = ""
+    priv standalone: bool = false
+    priv model: str = ""
+    priv effort: str = ""
+    priv levels: Vec<str> = ["low","medium","high","xhigh","max"]
+    priv metadata_id: u32 = 0
+    priv project_id: u32 = 0
+    priv navigation:Navigation=Navigation {}
+    priv connection: str = ""
+    priv next_route:handui.NextRoute=handui.NextRoute {}
+    priv live: str = ""
+    priv pace:Pacing=Pacing {}
+    priv frame_id:u32=20
+    priv thinking: str = ""
+    priv tool: str = ""
+    priv tool_output:str=""
+    priv turn: u64 = 0
+    priv state: Value = Value {}
+    priv active: Value = Value {}
+    priv records: Vec<Value> = []
+    priv work: Value = Value {}
+    priv draft: str = ""
+    priv unsent: Map<str, Value> = Map.new()
+    priv last_ui: u32 = 0
+    priv client: str = ""
+    priv dirty: Vec<str> = []
+    priv draft_timer: bool = false
+    priv saving_draft: Map<u32,Vec<str>> = Map.new()
+    priv deliveries:Map<u32,DraftDelivery>=Map.new()
+    priv writing:Map<str,u32>=Map.new()
+    priv accepted:Map<str,Value>=Map.new()
+    priv saving_ack:Map<u32,Value>=Map.new()
+    priv media: Map<str,str> = Map.new()
+    priv pending_media: Map<u32,str> = Map.new()
+    priv renewing:u32=0
+    priv pending_text: str = ""
+    priv pending_images: Vec<str> = []
+    priv sending_file: str = ""
+    priv review: Value = Value {}
+    priv strategy: str = ""
+    priv target: str = ""
+    priv recovery: str = ""
+    priv recovering: bool = false
+    priv past: bool = false
+    priv all_turns: bool = false
+    priv last_review: u32 = 0
+    priv review_text:str=""
+    priv last_apply: u32 = 0
+    priv hash: str = ""
+    priv selected: str = ""
+    priv attachments: Vec<str> = []
+    priv image_labels:Vec<str>=[]
+    priv failed_files:Vec<str>=[]
+    priv files: Vec<str> = []
+    priv pending_files: Vec<str> = []
+    priv attaching: u32 = 0
+    priv questions: Vec<Value> = []
+    priv question_pages:QuestionPages=QuestionPages {}
+    priv answer_cache:handui.AnswerDrafts=handui.AnswerDrafts.new()
+    priv answering:str=""
+    priv answers: Vec<str> = []
+    priv drafted_answer:bool=false
+    priv upload:AttachmentUpload=AttachmentUpload {}
+    priv returned:Set<str>=Set.new()
+    priv deferred:Value=Value {}
+    priv queue: Vec<Value> = []
+    priv sessions: Vec<Value> = []
+    priv wrap_changes:Set<str>=Set.new()
+    priv markdown_sources:Set<str>=Set.new()
+    priv bindings: Vec<Msg> = []
+    priv window_bridge:WindowBridge=WindowBridge {}
+    priv seq: u32 = 10
+    priv last_state: u32 = 0
+    priv last_open: u32 = 0
+    priv older:str=""
+    priv first_turn:u64=0
+    priv earlier_request:u32=0
+    priv last_poll: u32 = 0
+    priv last_submit: u32 = 0
+    priv last_work: u32 = 0
+    priv last_save: u32 = 0
+    priv last_config: u32 = 0
+    priv last_action: u32 = 0
+    priv last_answer: u32 = 0
+    priv last_model: u32 = 0
+    priv favorites:Value=Value {}
+    priv picker_connection:str=""
+    priv highlighted_model:str=""
+    priv saving_star:u32=0
+    priv prior_favorites:Value=Value {}
+    priv models: Vec<str> = []
+    priv model_icons:Value=Value {}
+    priv discovery:PickerFetch=PickerFetch {}
+    priv model_mark:ModelMark=ModelMark {}
+    priv scroll: bool = false
+}
+
+pub fn State.open(token: str) -> State { State { token: token.clone() } }

@@ -1,0 +1,152 @@
+namespace bloodhand_web
+
+priv fn quick_excerpt(mut v:web.View<Msg>,line:str,query:str) {
+    let matches:Vec<MatchLine>=[]
+    found_lines(mut matches,0,line,query)
+    if matches.is_empty() {v.text(line);return}
+    let hit=matches[0]
+    let offset=hit.start
+    for _ in 0..24 {
+        if offset==0 {break}
+        offset=line.floor_char_boundary(offset-1)
+    }
+    if offset!=0 {v.text("…")}
+    v.text(line[offset..hit.start].clone())
+    v.custom("mark") {v=>v.text(line[hit.start..hit.end].clone())}
+    v.text(line[hit.end..].clone())
+}
+
+priv fn quick_option(mut v:web.View<Msg>,item:QuickRow,index:u64,selected:bool,query:str) {
+    v.button {v=>
+        v.type_attr("button")
+        v.id("palette-option-$index")
+        v.class(if selected {"palette-option on"} else {"palette-option"})
+        v.role("option")
+        v.attr("tabindex","-1")
+        v.attr("aria-selected",if selected {"true"} else {"false"})
+        v.on_pointer_move(.QuickHover(index))
+        v.on_click(.Click("quick-choose","$index"))
+        v.span {v=>
+            v.class("palette-text")
+            v.span {v=>v.class("name");v.text(item.label)}
+            if !item.line.is_empty() {
+                v.span {v=>v.class("line");quick_excerpt(mut v,item.line,query)}
+            }
+        }
+        v.small {v=>v.attr("title",item.detail);v.text(item.detail)}
+        v.custom("kbd") {v=>
+            if item.hint.is_empty() {v.class("enter");v.aria_hidden();v.text("↵")}
+            else {v.text(item.hint)}
+        }
+    }
+}
+
+priv fn quick_view(s:State,mut v:web.View<Msg>) {
+    let palette=s.input_flow.quick
+    let index=s.input_flow.search_index
+    let count=palette.rows.len()
+    let waiting=palette.timer!=0 || palette.request!=0
+    let query=std.text.lower(s.input.trim())
+    let placeholder=if palette.archived {page_label(s,"搜索已归档的对话","Search archived conversations")}
+        else {page_label(s,"搜索会话、项目和操作…","Search sessions, projects and actions…")}
+    v.div {v=>
+        v.class("dialog palette")
+        dialog_inside(mut v)
+        v.role("dialog")
+        v.attr("aria-label",page_label(s,"快速切换","Quick switcher"))
+        v.h2 {v=>
+            if !palette.archive_path.is_empty() {
+                let project=project_record(s,palette.archive_path)
+                let label=first(project.s("name"),basename(palette.archive_path))
+                v.text(page_label(s,"$label 中已归档的会话","Archived in $label"))
+            } else {v.text(if palette.archived {page_label(s,"已归档的对话","Archived conversations")} else {page_label(s,"快速前往","Go anywhere")})}
+        }
+        v.input {v=>
+            v.id("dialog-field")
+            v.class("palette-search")
+            v.type_attr("search")
+            v.attr("placeholder",placeholder)
+            v.attr("aria-label",placeholder)
+            v.role("combobox")
+            v.attr("aria-expanded","true")
+            v.attr("aria-autocomplete","list")
+            v.attr("aria-controls","palette-results")
+            if index<count {v.attr("aria-activedescendant","palette-option-$index")}
+            v.attr("autocomplete","off")
+            v.value_prop(s.input)
+            v.on_input(.Input("input"))
+        }
+        v.div {v=>
+            v.id("palette-results")
+            v.class("palette-results")
+            v.role("listbox")
+            v.attr("aria-label",page_label(s,"快速切换结果","Quick switcher results"))
+            v.attr("aria-busy",if waiting {"true"} else {"false"})
+            v.on_pointer_down(.SearchPress("choices"))
+            v.on_pointer_up(.SearchPress(""))
+            v.on_pointer_cancel(.SearchPress(""))
+            let group=""
+            for i in 0..count {
+                let item=palette.rows[i]
+                let next=match item.action {
+                    "open"=>"sessions"
+                    "project"=>"projects"
+                    _=>"actions"
+                }
+                if group!=next {
+                    group=next
+                    v.h3 {v=>
+                        if i==0 {v.id("palette-first")}
+                        v.role("presentation")
+                        v.text(match group {
+                            "sessions"=>page_label(s,"会话","Sessions")
+                            "projects"=>page_label(s,"项目","Projects")
+                            _=>page_label(s,"操作","Actions")
+                        })
+                    }
+                }
+                quick_option(mut v,item,i,i==index,query)
+            }
+        }
+        v.p {v=>
+            v.role("status")
+            v.class("muted")
+            if !palette.problem.is_empty() {v.text(palette.problem)}
+            else if waiting {v.text(page_label(s,"正在搜索对话…","Searching conversations…"))}
+            else if count==0 {v.text(page_label(s,"没有匹配项","No matches"))}
+            else if palette.archived {v.text(page_label(s,"打开对话后，可以在菜单中取消归档。","Open one, then Unarchive it from its menu to list it again."))}
+            else {v.text(page_label(s,"↑ ↓ 选择 · Enter 打开 · Esc 关闭","↑ ↓ to choose · Enter to open · Esc to close"))}
+        }
+    }
+}
+
+priv fn sidebar_search(s:State,mut v:web.View<Msg>) {
+    let prompt=page_label(s,"筛选会话","Filter sessions")
+    v.input {v=>
+        v.id("filter-sessions")
+        v.type_attr("search")
+        v.attr("placeholder",prompt)
+        v.attr("aria-label",prompt)
+        v.value_prop(s.query)
+        v.on_focus(.Writing(true))
+        v.on_blur(.Writing(false))
+        v.on_input(.Input("filter-sessions"))
+        v.on_keydown(.SideSearchKey)
+    }
+}
+
+priv fn sidebar_search_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing {return false}
+    if key.key=="Escape" {
+        click(mut s,"filter","",mut cmds)
+        cmds.focus_sel("#composer")
+    } else if key.key=="ArrowDown" || key.key=="Enter" {
+        let rows=side_order(s)
+        if !rows.is_empty() {
+            if key.key=="Enter" {click(mut s,"open",side_identity(rows[0]),mut cmds)}
+            else {cmds.focus_sel("#${side_session_id(rows[0])}")}
+        }
+    } else {return global_key(mut s,key,mut cmds)}
+    cmds.prevent_default()
+    true
+}

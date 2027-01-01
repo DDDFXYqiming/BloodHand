@@ -1,0 +1,90 @@
+namespace bloodhand
+
+priv fn worktree_identity(repo:Repo) -> (str,str) needs {Local} fails {Problem} {
+    let data=repo_output(repo_cmd(repo,["rev-parse","--show-toplevel","--git-common-dir"],true,2),false)?
+    let lines=untrail(data.replace("\r\n","\n"),"\n").split("\n")
+    if lines.len()!=2 || lines[0].is_empty() || lines[1].is_empty() {fail problem("Invalid worktree identity.")}
+    let top=real(if absolute(lines[0]) {lines[0].clone()} else {join(repo.root,lines[0])})
+    let common=real(if absolute(lines[1]) {lines[1].clone()} else {join(repo.root,lines[1])})
+    if !directory(top) || !directory(common) {fail problem("Worktree metadata unavailable.")}
+    (top,common)
+}
+
+priv fn worktree_contains(root:str,path:str) -> bool needs {std.sys.Fs} {
+    if inside(root,path) {return folded(root)!=folded(path)}
+    if !windows() {return false}
+    let folder=parent(path)
+    while !folder.is_empty() {
+        let .Ok(st)=try std.sys.Fs.lstat(folder) else {return false}
+        if !(st.kind is .Dir) {return false}
+        if same_directory(root,folder) {return true}
+        let next=parent(folder)
+        if folder==next {break}
+        folder=next
+    }
+    false
+}
+
+priv fn worktree_access(repo:Repo,listing:str,path:str) -> bool needs {Local} {
+    if !listing.ends_with("\0\0") || !absolute(path) {return false}
+    for block in listing.split("\0\0") {
+        let raw=""
+        let inactive=false
+        for field in block.split("\0") {
+            let (name,value)=cut(field," ")
+            if name=="worktree" {raw=value}
+            if name=="bare" || name=="prunable" {inactive=true}
+        }
+        if inactive || raw.is_empty() || !absolute(raw) || raw.replace("\\","/").starts_with("//") {continue}
+        let listed=if windows() {raw.replace("/","\\")} else {raw.clone()}
+        let root=real(listed)
+        if root.is_empty() || folded(root)!=folded(listed) || !worktree_contains(root,path) {continue}
+        let .Ok(source)=try worktree_identity(repo) else {return false}
+        if same_directory(root,source.0) {continue}
+        let other=Repo {root:root.clone(),program:repo.program.clone()}
+        let .Ok(target)=try worktree_identity(other) else {return false}
+        return same_directory(target.0,root) && same_directory(target.1,source.1)
+    }
+    false
+}
+
+priv fn related_file(cwd:str,path:str) -> bool needs {Local} {
+    let root=real(cwd)
+    if root.is_empty() || git_root(root).is_empty() || !file(path) {return false}
+    let program=std.sys.which("git",.BinaryOnly) ?? ""
+    if program.is_empty() {return false}
+    let repo=Repo {root,program}
+    let listing=repo_output(repo_cmd(repo,["worktree","list","--porcelain","-z"],true,2),false) ?? ""
+    worktree_access(repo,listing,path)
+}
+
+priv fn link_name(raw:str) -> str needs {std.sys.Env} fails {Problem} {
+    let path=raw.clone()
+    if std.text.lower(head(raw,5))=="file:" {
+        let end=std.num.min<u64>(raw.find("?") ?? raw.len(),raw.find("#") ?? raw.len())
+        path=raw[5..end].clone()
+        if path.starts_with("//") {
+            let (host,rest)=cut(without(path,"//"),"/")
+            if !member(["","localhost"],std.text.lower(host)) || !without(path,"//").contains("/") {fail problem("Choose a local file.")}
+            path="/$rest"
+        }
+        if !path.starts_with("/") {fail problem("Choose a local file.")}
+        if windows() && path.len()>=4 && path.byte(2)==':' && path.byte(3)=='/' {path=without(path,"/")}
+    }
+    path=decoded(path.replace("+","%2B"))
+    if path.is_empty() || path.starts_with("\\") || path.replace("\\","/").starts_with("//") {fail problem("Choose a local file.")}
+    for i in 0..path.len() {
+        if path.byte(i)<32 || path.byte(i)==':' && (!windows() || i!=1 || !absolute(path)) {fail problem("Choose a local file.")}
+    }
+    if path.starts_with("~/") || windows() && path.starts_with("~\\") {return join(user_home(),path[2..].clone())}
+    path
+}
+
+priv fn readable_file(root:str,raw:str,session_area:bool) -> str needs {Local} fails {Problem} {
+    if session_area {return relative_file(root,raw)?}
+    if std.text.lower(head(raw,5))!="file:" && (try relative_file(root,raw)) is .Ok(path) && file(path) {return path.clone()}
+    let name=link_name(raw)?
+    let path=real(if absolute(name) {name.clone()} else {join(root,name)})
+    if !path.is_empty() && file(path) && (inside(real(root),path) || related_file(root,path)) {return path}
+    fail invalid("outside_root","This file is unavailable in the working directory or its registered Git worktrees.")
+}

@@ -1,0 +1,152 @@
+namespace bloodhand
+
+priv fn hint_fixture(app:App) -> (str,str,str) needs {Local} fails {Problem} {
+    let dir=new_session(app,"",true,true,J {})?
+    let turn=random_id(16)?
+    let path=join(dir,".state/meta.json")
+    let state=read_object(path)?
+    state.put("suggestion_turn",js(turn))
+    save(path,state)?
+    let folder=join(run_folder(app,leaf(dir)),"suggest-$turn")
+    mkdir(folder)?
+    save_conversation(app,parse(r#"{"next_question":true}"#))?
+    (dir,turn,folder)
+}
+
+priv fn pending_hint(turn:str,owner:str) -> J needs {std.sys.Clock} {
+    let state=prediction_status(turn,"pending","")
+    state.put("start",jf(now()))
+    state.put("owner",js(owner))
+    state
+}
+
+test "suggestion lifecycle expired owners and cancellations consume the attempt and suppress late results" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-expired-hint")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for mode in ["restart","timeout","cancel","stale"] {
+            let (dir,turn,folder)=hint_fixture(app)?
+            let path=join(folder,"result.json")
+            let body=obj([("turn",js(turn))])
+            let pending=pending_hint(turn,if mode=="restart" {random_id(16)?} else {""})
+            if mode=="timeout" {pending.put("start",jf(now()-17.0))}
+            save(path,pending)?
+            if mode=="cancel" {
+                let cancel=obj([("turn",js(turn)),("cancel",jb(true))])
+                assert suggest(app,dir,cancel)?.s("status")=="cancelled"
+            }
+            if mode=="stale" {
+                save(join(dir,".state/meta.json"),obj([("suggestion_turn",js(random_id(16)?))]))?
+                assert suggest(app,dir,body)?.s("status")=="stale"
+            } else {assert suggest(app,dir,body)?.s("status")=="cancelled"}
+            publish_prediction(app,dir,folder,prediction_status(turn,"ready","late"))?
+            assert load(path)==prediction_status(turn,"cancelled","")
+            assert prediction_worker(app,leaf(dir),turn)?==0 && !file(join(folder,"attempt"))
+        }
+    }
+}
+
+test "suggestion lifecycle completed cache survives reopening and an ineligible turn never triggers a call" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-cache-hint")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let (dir,turn,folder)=hint_fixture(app)?
+        let meta=read(join(dir,".state/meta.json"))
+        let history=read(join(dir,"transcript.json"))
+        let path=join(folder,"result.json")
+        let request=obj([("turn",js(turn))])
+        assert !file(path) && !file(join(folder,"attempt"))
+        assert suggest(app,dir,parse(r#"{"turn":"wrong"}"#))?.s("status")=="stale"
+        save(path,pending_hint(turn,""))?
+        let cached=prediction_status(turn,"ready","Add a regression test")
+        publish_prediction(app,dir,folder,cached)?
+        let reopened=temporary_app(temp.path())?
+        assert ui_session(reopened,dir)?.s("suggestion_turn")==turn
+        assert suggest(reopened,dir,request)?==cached && !file(join(folder,"attempt"))
+        assert read(join(dir,".state/meta.json"))==meta && read(join(dir,"transcript.json"))==history
+        let guard=session_lock(dir)?
+        defer close_file(move guard)
+        assert suggest(reopened,dir,request)?.s("status")=="disabled"
+    }
+}
+
+test "suggestion lifecycle public text is bounded and tool free and never modifies the session settings" {
+    let rows=parse(r#"[{"kind":"user","text":"Fix this failure"},{"kind":"tool_result","text":"private"},{"kind":"assistant","text":"Fixed it."}]"#).list()
+    let context=prediction_context(rows)
+    assert context==r#"[{"role": "user", "text": "Fix this failure"}, {"role": "assistant", "text": "Fixed it."}]"#
+    for provider in [CHAT,RESPONSES,CLAUDE] {
+        let cfg=obj([("provider",js(provider)),("model",js("ordinary")),("request_extra",parse(r#"{"model":"wrong"}"#)),
+            ("progress_updates",jb(true)),("reasoning_effort",js("high"))])
+        let config=suggestion_settings(cfg,"temp")
+        let body=request_body(config,PREDICT,[user_message(provider,context,[])],arr([]),"turn",false)
+        assert parse(body).s("model")=="ordinary" && parse(body).get("tools")==arr([])
+        assert body.contains("Fix this failure") && body.contains("Fixed it.") && !body.contains("private") && !body.contains("## Progress updates")
+        assert cfg.flag("progress_updates",false) && cfg.get("request_extra").s("model")=="wrong" && cfg.s("reasoning_effort")=="high"
+        assert config.n("max_output_tokens")==512 && config.s("reasoning_effort")=="low"
+    }
+    assert suggestion_text(Answer {text:"a",calls:[tool_input("bash","{}")]}).is_empty()
+    assert suggestion_text(Answer {text:"b",incomplete:true}).is_empty()
+    for raw in [""," ","one\ntwo","- a","<value>","```","# heading"] {assert clean_prediction(raw).is_empty()}
+}
+
+test "suggestion lifecycle one failed connection stays silent and a second request never relaunches the worker" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-failed-hint")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let (dir,turn,folder)=hint_fixture(app)?
+        let config=join(dir,"config.json")
+        let cfg=read_object(config)?
+        cfg.merge(parse(r#"{"provider":"openai-responses","model":"local","api_base":"http://127.0.0.1:1/v1","auth":"none","max_retries":9}"#))
+        save(config,cfg)?
+        let result=join(folder,"result.json")
+        save(result,pending_hint(turn,""))?
+        assert prediction_worker(app,leaf(dir),turn)?==0
+        let saved=required(result)?
+        assert parse(saved)==prediction_status(turn,"failed","") && file(join(folder,"attempt"))
+        assert suggest(app,dir,obj([("turn",js(turn))]))?==parse(saved)
+        assert prediction_worker(app,leaf(dir),turn)?==0 && read(result)==saved
+    }
+}
+
+test "suggestion lifecycle validation is boolean scoped and live suggestions never change accounting" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-hint-accounting")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        assert !global_flags(app,J {}).flag("next_question",true)
+        for value in [jn(1),jn(0),js("true"),obj([]),arr([])] {
+            let item=obj([("next_question",value.clone())])
+            assert (try validate_session_patch(item,true)).is_err() && (try validate_session_patch(item,false)).is_err()
+        }
+        for value in [jb(true),jb(false),J {}] {
+            save_conversation(app,obj([("next_question",value.clone())]))?
+            assert global_flags(app,J {}).flag("next_question",false)==(value==jb(true))
+        }
+        if env("BLOODHAND_LIVE_HINT")!="1" {return}
+        let path=env("BLOODHAND_HANDOFF")
+        let source=join(path,"BloodHand/home/sessions")
+        let ids=session_ids(source)
+        assert ids.len()==1 && !path.is_empty()
+        let (dir,turn,folder)=hint_fixture(app)?
+        let session=join(source,ids[0])
+        let cfg=read_object(join(session,"config.json"))?
+        assert cfg.s("api_base")=="http://127.0.0.1:3425/v1" && cfg.s("model")=="group/deepseek-v4.1-flash" && cfg.s("reasoning_effort")=="high"
+        let safe=cfg.pick(["model","api_base","provider","auth","reasoning_effort","stream"])
+        safe.put("workdir",js(app.cwd))
+        save(join(dir,"config.json"),safe)?
+        for row in timeline(session) {
+            if member(["user","assistant"],row.s("kind")) {journal(dir,0,row.s("kind"),row.pick(["text"]))?}
+        }
+        let meta=read(join(dir,".state/meta.json"))
+        let history=read(join(dir,"transcript.json"))
+        save(join(folder,"result.json"),pending_hint(turn,""))?
+        assert prediction_worker(app,leaf(dir),turn)?==0
+        let value=suggest(app,dir,obj([("turn",js(turn))]))?
+        assert member(["empty","ready"],value.s("status")) && file(join(folder,"attempt"))
+        assert read(join(dir,".state/meta.json"))==meta && read(join(dir,"transcript.json"))==history
+        assert value==suggest(app,dir,obj([("turn",js(turn))]))?
+    }
+}

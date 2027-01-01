@@ -1,0 +1,219 @@
+namespace bloodhand
+
+test "loop boundary a suffix edit preserves accepted prefix and current tool pair in a single outgoing request" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-suffix")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let path=join(s.dir,"transcript.json")
+        let prefix=[user_message(RESPONSES,"stage one",[]),assistant_message(RESPONSES,"accepted")]
+        let original=prefix[0].clone()
+        s.items=[original,prefix[1].clone(),user_message(RESPONSES,"stage two",[]),assistant_message(RESPONSES,"dispensable-stage-two-detail")]
+        checkpoint(mut s)?
+        let call=tool_input("bash",r#"{"command":"printf 'hello\\n' > hello.txt","description":"Write greeting"}"#)
+        call.put("type",js("function_call"))
+        s.items.push(call.clone())
+        run_call(app,mut s,call,1)?
+        let summary=assistant_message(RESPONSES,"Stage two complete; hello.txt verified.")
+        write(path,frame_json(J {},[prefix[0].clone(),prefix[1].clone(),summary.clone()],false,false))?
+        reload_context(mut s,"mid-turn")?
+        flush_notes(mut s)
+        assert s.meta.n("transcript_edits")==1 && read(join(app.cwd,"hello.txt"))=="hello\n"
+        assert s.items[0]==prefix[0] && s.items[1]==prefix[1] && s.items[2]==summary
+        assert s.items[3].s("type")=="function_call" && s.items[4].s("type")=="function_call_output"
+        assert s.items[3].s("call_id")==s.items[4].s("call_id")
+        let wire=request_body(s.cfg,"",s.items,arr([]),"",false)
+        assert !wire.contains("dispensable-stage-two-detail") && wire.contains("hello.txt verified.")
+        assert wire.split(r#""call_id":"first""#).len()==3
+    }
+}
+
+test "loop boundary invalid transcript is archived without dropping the accepted context or repeating a warning" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-invalid-edit")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let original=user_message(RESPONSES,"kept",[])
+        s.items.push(original.clone())
+        checkpoint(mut s)?
+        let path=join(s.dir,"transcript.json")
+        write(path,"not json")?
+        reload_context(mut s,"mid-turn")?
+        reload_context(mut s,"before the call")?
+        assert s.notes.len()==1 && !s.pending && s.items[0]==original
+        flush_notes(mut s)
+        checkpoint(mut s)?
+        let after=open_session(s.dir,true,Output {})?
+        assert after.items[0]==original && after.items.len()==2 && after.items[1].s("role")=="developer"
+        assert after.items[1].json().contains("could not be loaded") && read(join(s.dir,".state/transcript.invalid.json"))=="not json"
+    }
+}
+
+test "loop boundary restoring a rejected edit after rewind does not revive the removed user message" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trim-reject")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let dir=s.dir.clone()
+        s.items=[user_message(RESPONSES,"first",[]),assistant_message(RESPONSES,"acknowledged")]
+        checkpoint(mut s)?
+        let path=join(dir,"transcript.json")
+        let orphan=parse(r#"{"type":"function_call_output","call_id":"orphan","output":"invalid edit"}"#)
+        write(path,frame_json(J {},[s.items[0].clone(),s.items[1].clone(),orphan],false,false))?
+        share_output(app,dir,"kept")?
+        s=open_session(dir,true,Output {})?
+        let before=s.items.len()
+        assert s.pending && s.tail.len()==1
+        submit(app,mut s,"rewound",[])?
+        assert !recover_rejection(mut s,invalid("http_401","Authentication failed"))?
+        trim_messages(mut s,before)
+        checkpoint(mut s)?
+        s=open_session(dir,true,Output {})?
+        submit(app,mut s,"again",[])?
+        assert recover_rejection(mut s,invalid("http_400","No tool call found for function call output"))?
+        let users:Vec<str>=[]
+        for item in s.items {if item.s("role")=="user" {users.push(content_text(item.get("content")))}}
+        assert users==["first","kept","again"] && !read(path).contains("rewound") && !read(path).contains("orphan")
+    }
+}
+
+test "loop boundary an image added by transcript edit reaches the wire and a rejection restores the accepted input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-edit-reject-image")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let first=user_message(RESPONSES,"inspect",[])
+        s.items.push(first.clone())
+        checkpoint(mut s)?
+        std.sys.Fs.write_atomic(join(s.cfg.s("workdir"),"edited.png"),std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        let input=user_message(RESPONSES,"",["edited.png"])
+        let path=join(s.dir,"transcript.json")
+        write(path,frame_json(J {},[first.clone(),input],false,false))?
+        reload_context(mut s,"mid-turn")?
+        assert freeze_history(s.dir,s.cfg,mut s.items)
+        flush_notes(mut s)
+        checkpoint(mut s)?
+        assert !read(path).contains(TINY_PNG) && read(path).contains(BLOB)
+        let wire=request_with_images(s.dir,s.cfg,"",s.items,arr([]),"",false)
+        assert wire.contains(TINY_PNG) && wire.contains("input_image")
+        assert recover_rejection(mut s,invalid("http_400","invalid image data"))?
+        let restored=open_session(s.dir,true,Output {})?
+        assert restored.items[0]==first && !arr(restored.items).json().contains("input_image")
+        assert read(path).contains("rejected your edited transcript") && !read(path).contains(BLOB)
+    }
+}
+
+test "loop boundary retry restores delivered input once after reopening and refuses a stale failed turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-resume-delivered")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let job=boundary_job(app,s.dir)?
+        s.out.control=job.clone()
+        submit(app,mut s,"check this",[])?
+        let _=queue_message(job,parse(r#"{"text":"include the report"}"#))?
+        assert deliver_inbox(mut s)?
+        checkpoint(mut s)?
+        finish(mut s,"error","Offline")?
+        let retry=open_session(s.dir,true,Output {})?
+        let turn=retry.meta.n("turn")
+        assert (try resume_failed(mut retry,turn+1)).is_err()
+        resume_failed(mut retry,turn)?
+        let wire=request_body(retry.cfg,"",retry.items,arr([]),"",false)
+        assert wire.split("check this").len()==2 && wire.split("include the report").len()==2
+        assert retry.items.len()==2 && retry.items[0].s("role")=="user" && retry.items[1].s("role")=="user"
+        finish(mut retry,"replied","")?
+        assert (try resume_failed(mut retry,turn)).is_err() && inbox(job).is_empty()
+    }
+}
+
+test "loop boundary bash timeout terminates its children and returns an explicit timeout to the invoking call" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-tool-timeout")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let args=parse(r#"{"command":"(sleep 2 && echo late > child.txt) & wait","timeout_s":1,"description":"Check child cancellation"}"#)
+        let start=ticks()
+        run_call(app,mut s,tool_input("bash",args.json()),1)?
+        assert s.items[0].s("output").contains("[killed after 1s timeout]")
+        pause(1450)
+        assert ticks()-start>=2000 && !file(join(app.cwd,"child.txt"))
+    }
+}
+
+test "loop boundary output limits continue a task and a progress reminder cannot turn a final answer into another call" {
+    let cut=Answer {text:"partial",incomplete:true,details:parse(r#"{"reason":"max_output_tokens"}"#)}
+    assert !final_reply(cut)
+    let tools=Answer {calls:[tool_input("bash","{}")]}
+    assert !final_reply(tools)
+    let reply=Answer {text:"complete"}
+    let reminder=Reminder {silent:5,since:10}
+    assert final_reply(reply) && reminder.sent==0
+    observe_progress(mut reminder,61000,reply.text)
+    assert !progress_due(mut reminder,62000)
+}
+
+test "release 022 records the batch before execution and each completed result without promoting a partial transcript" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-022-calls")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.items=[user_message(RESPONSES,"write two files",[])]
+        checkpoint(mut s)?
+        let accepted=read(join(s.dir,".state/transcript.last_good.json"))
+        s.step_from=.Some(s.saved_count)
+        let call=tool_input("bash",r#"{"command":"printf run > witness.txt","description":"Write witness"}"#)
+        call.put("type",js("function_call"))
+        let second=call.clone()
+        second.put("call_id",js("second"))
+        s.items.push(call.clone())
+        s.items.push(second.clone())
+        checkpoint_tools(mut s)?
+        let path=join(s.dir,"transcript.json")
+        let before=open_session(s.dir,true,Output {})?
+        assert before.items.len()==3 && !before.pending && !exists(join(app.cwd,"witness.txt"))
+        run_call(app,mut s,call,1)?
+        let after=open_session(s.dir,true,Output {})?
+        assert after.items.len()==4 && !after.pending && after.items[3].s("output").contains("[exit 0")
+        assert after.meta.s("transcript_sha")==fingerprint(read(path)) && read(join(s.dir,".state/transcript.last_good.json"))==accepted
+        assert repair_pairs(mut after.items,RESPONSES)==1 && after.items[4].s("call_id")=="second"
+        assert after.items[4].s("output").contains("[harness]") && read(join(app.cwd,"witness.txt"))=="run"
+        write(path,frame_json(J {},[s.items[0].clone(),call.clone(),second.clone()],false,false))?
+        run_call(app,mut s,second,2)?
+        assert s.pending && s.items.len()==5 && s.tail.len()==4
+        assert revert_context(mut s,"HTTP 400","bad edit")? && repair_pairs(mut s.items,RESPONSES)==0
+    }
+}
+
+test "release 022 exhausted windows retain mid-turn input and reject partial tool effects without retry advice" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-022-input")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for reason in ["model_context_window_exceeded","context_window_exceeded","context_length_exceeded"] {
+            let s=tool_session(app)?
+            let follow=user_message(RESPONSES,"also this",[])
+            let reply=parse(r#"{"status":"incomplete","output":[{"type":"function_call","name":"bash","call_id":"never","arguments":"{}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"unfinished"}]}]}"#)
+            reply.put("incomplete_details",obj([("reason",js(reason))]))
+            let added=follow.clone()
+            added.put("type",js("message"))
+            let answer=digest(RESPONSES,reply,true)?
+            answer.items.push(added.clone())
+            assert context_exhausted(answer)
+            retain_accepted_input(mut s,answer,false)?
+            assert s.items==[added] && !read(join(s.dir,"transcript.json")).contains("unfinished")
+        }
+        let response=digest(CLAUDE,parse(r#"{"stop_reason":"model_context_window_exceeded","content":[{"type":"text","text":"unfinished"}]}"#),true)?
+        assert context_exhausted(response) && !context_exhausted(Answer {incomplete:true,reason:"max_tokens"})
+        let error=invalid("http_500","maximum context length exceeded")
+        error.advice=.Some(10000)
+        assert overflow_error(error)
+    }
+}

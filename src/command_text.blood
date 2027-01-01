@@ -1,0 +1,93 @@
+namespace bloodhand
+
+@target(os:"windows")
+priv shareable extern service CommandTextWin {
+    fn code_page() -> u32 = "GetOEMCP";
+    fn default_page(locale:u32,number:u32,mut page:u32,length:i32) -> i32 = "GetLocaleInfoW";
+    fn wide(page:u32,flags:u32,@ptr source:[u8],length:i32,@ptr mut target:[u16],size:i32) -> i32 = "MultiByteToWideChar";
+}
+
+priv fn legacy_page() -> u32 needs {CommandTextWin} {
+    let page=CommandTextWin.code_page()
+    if page!=65001 {return page}
+    let native=0u32
+    if CommandTextWin.default_page(0x0800,0x2000000b,mut native,2)>0 && native>0 {return native}
+    page
+}
+
+priv fn console_line(bytes:[u8],page:u32) -> str needs {CommandTextWin} {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(valid) {return valid}
+    if bytes.len>0 && bytes.len<=8192 && page!=65001 && std.os.target() is .Windows {
+        let storage:[u16;8192]=[0;8192]
+        let n=CommandTextWin.wide(page,8,bytes,bytes.len.to_i32(),mut storage,8192)
+        if n>0 {return std.utf16.utf16_to_utf8_strict(storage[0..n.to_u64()]) ?? std.text.from_utf8_lossy(bytes)}
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn mixed_command_text(bytes:[u8],page:u32) -> str needs {CommandTextWin} {
+    let result=""
+    let start=0u64
+    for i in 0..bytes.len {
+        if bytes[i]=='\n' {
+            result.push(console_line(bytes[start..i],page))
+            result.push("\n")
+            start=i+1
+        }
+    }
+    if start<bytes.len {result.push(console_line(bytes[start..],page))}
+    result
+}
+
+priv layer CommandLogFiles:std.sys.Fs needs {std.sys.Fs,CommandTextWin} {
+    fn read_text(path:str) -> str fails {std.sys.IoError,std.Malformed} {
+        if leaf(parent(path))!="outputs" || leaf(parent(parent(path)))!="log" || !path.ends_with(".txt") {
+            return std.sys.Fs.read_text(path)?
+        }
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,4000000)?
+        if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(valid) {return valid}
+        mixed_command_text(bytes.view_of(),legacy_page())
+    }
+    ..
+}
+
+test "command output preserves UTF-8 and decodes legacy Windows lines independently" {
+    let sample="磁盘一\ninput ✓\r\n"
+    assert std.text.from_utf8_slice(sample)?==sample
+    if std.os.target() is .Windows {
+        provide {CommandTextWin} {
+            assert mixed_command_text(sample,936)==sample
+            let data:[u8;14]=[0xe4,0xb8,0xad,10,0xd6,0xd0,0xce,0xc4,13,10,0xf0,0x9f,0x91,0x8b]
+            assert mixed_command_text(data,936)=="中\n中文\r\n👋"
+            assert console_line(data[4..5],936)=="�"
+        }
+    }
+}
+
+test "on disk command history uses the configured Windows decoding layer and preserves the raw file" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-codepage")?
+        defer tmp.close_quiet()
+        let home=tmp.path().clone()
+        let path=bash_output_file(home,7,1)
+        mkdir(parent(path))?
+        let raw:[u8;9]=[0xe4,0xb8,0xad,10,0xd6,0xd0,0xce,0xc4,10]
+        std.sys.Fs.write_atomic(path,raw)?
+        let original=std.sys.Fs.read_regular_bounded_nofollow(path,80)?
+        assert original.len()==9 && (try std.text.from_utf8_slice(original.view_of())).is_err()
+        if std.os.target() is .Windows {
+            provide {CommandTextWin} {
+                provide {HostStateFiles(home)} {
+                    provide {CommandLogFiles} {
+                        let text=tool_log(path)?
+                        assert text==mixed_command_text(raw,legacy_page())
+                        assert text.starts_with("中\n") && (legacy_page()!=936 || text=="中\n中文\n")
+                    }
+                }
+            }
+        }
+        let after=std.sys.Fs.read_regular_bounded_nofollow(path,80)?
+        assert after.len()==original.len()
+        for i in 0..after.len() {assert after.byte(i)==original.byte(i)}
+    }
+}

@@ -1,0 +1,10 @@
+namespace bloodhand_desktop
+
+test "desktop compaction notices leave the assistant response and draft untouched" {
+    let s=Model {draft:"draft",live:"answer"}
+    stream(mut s,decode(r#"{"events":[{"type":"compaction_start"}]}"#))
+    assert s.status=="正在压缩上下文"
+    stream(mut s,decode(r#"{"events":[{"type":"compaction","note":"Context compaction skipped: interrupted"}]}"#))
+    assert s.status=="正在思考" && s.timeline.len()==1 && s.timeline[0].s("text")=="Context compaction skipped: interrupted"
+    assert s.draft=="draft" && s.live=="answer"
+}

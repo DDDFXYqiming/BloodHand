@@ -1,0 +1,57 @@
+namespace bloodhand
+
+priv fn command_files(home:str) -> str needs {std.sys.Fs,std.sys.Random} fails {Problem} {
+    join(safe_folder(home,".commands")?,random_id(16)?)
+}
+
+priv fn clear_command_files(base:str) needs {std.sys.Fs} {
+    if base.is_empty() {return}
+    for suffix in [".in",".out",".err"] {erase_file("$base$suffix")}
+}
+
+priv fn command_chunk(path:str) -> str needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else {return ""}
+    defer close_file(move fd)
+    let .Ok(info)=try std.sys.Fs.stat_fd(fd) else {return ""}
+    if !(info.kind is .File) {return ""}
+    let data=std.bytes.Bytes.new()
+    log_segment(fd,0,std.num.min<u64>(65536,info.len),mut data) ?? ()
+    data.into_str_lossy()
+}
+
+priv fn personal_start(base:str,location:Location,script:str,limit:u64,payload:J) -> std.sys.IoChild needs {Local} fails {Problem} {
+    errdefer clear_command_files(base)
+    let path="$base.in"
+    private_write(path,"${payload.json()}\n")?
+    private_write("$base.out","")?
+    private_write("$base.err","")?
+    let cmd=shell_command(find_bash(),script,location,J {},false,0)?
+    cmd.timeout_ns=limit*1000000
+    cmd.args[1]="exec < \"$$1\" || exit 1\nshift\n${cmd.args[1]}"
+    std.sys.arg(mut cmd,"bash")
+    std.sys.arg(mut cmd,if windows() {path.replace("\\","/")} else {path.clone()})
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdin=.Null
+    opts.stdout=.File {path:"$base.out"}
+    opts.stderr=.File {path:"$base.err"}
+    opts.detached=windows()
+    std.sys.spawn_io(cmd,opts) catch {e=>fail problem(e.kind.message())}
+}
+
+priv fn hook_exit(home:str,location:Location,script:str,limit:u64,payload:J) -> str needs {Local} fails {Problem} {
+    let base=command_files(home)?
+    defer clear_command_files(base)
+    let child=personal_start(base,location,script,limit,payload)?
+    let status=child.close_exit() catch {
+        std.sys.IoError {kind:.TimedOut,..}=>{
+            let seconds=decimal(limit.to_f64()/1000.0,3)
+            while seconds.ends_with("0") {seconds=untrail(seconds,"0")}
+            return "hook timed out after ${untrail(seconds,".")}s"
+        }
+        e=>fail problem(e.kind.message())
+    }
+    if status is .Code(0) {return ""}
+    let reason=command_chunk("$base.err").trim()
+    if reason.is_empty() {reason=command_chunk("$base.out").trim()}
+    prefix_chars(first(reason,"hook exited with status ${exit_number(status)}"),1000)
+}

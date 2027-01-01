@@ -1,0 +1,112 @@
+namespace bloodhand
+
+priv fn rpc_error(code: i64, message: str) -> Problem {
+    invalid("$code", message)
+}
+
+priv fn bad_params(message: str) -> Problem { rpc_error(-32602, message) }
+
+priv fn rpc_failed(id: J, error: Problem) -> J {
+    let code = std.num.parse_i64(error.code) ?? -32603
+    let message = if error.code == "$code" { error.message.clone() } else { "BloodHand could not complete the request." }
+    obj([("jsonrpc", js("2.0")), ("id", id.clone()),
+        ("error", obj([("code", J { raw: std.json.Value.from_i64(code) }), ("message", js(message))]))])
+}
+
+priv fn rpc_reply(id: J, value: J) -> J {
+    obj([("jsonrpc", js("2.0")), ("id", id.clone()), ("result", value.clone())])
+}
+
+priv fn rpc_message(id: J, method: str, params: J) -> J {
+    let value = obj([("jsonrpc", js("2.0")), ("method", js(method)), ("params", params.clone())])
+    if !id.raw.is_null() { value.put("id", id.clone()) }
+    value
+}
+
+priv fn rpc_text(block: J, name: str) -> str fails { Problem } {
+    let value = block.s(name)
+    if value.is_empty() || value.contains("\0") { fail bad_params("$name must be a nonempty string.") }
+    value
+}
+
+priv fn rpc_line(data: J) needs { EditorWire } fails { Problem } {
+    EditorWire.transmit("${data.json()}\n")?
+}
+
+priv fn read_relay(ack:bool) -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        bytes.clear()
+        let count = std.sys.Stdio.read_in_max(mut bytes, 65536) ?? 0
+        if count == 0 { return 0 }
+        if (try std.sys.Stdio.write_out_no_sigpipe(bytes.view_of())) is .Err(_) { return 1 }
+        if ack && (try std.sys.Stdio.write_err_bytes_no_sigpipe("$count\n")) is .Err(_) {return 1}
+    }
+}
+
+priv fn stdio_stream() -> std.sys.IoChild needs { Local } fails { Problem } {
+    let core = std.sys.Process.self_path() catch { _ => fail problem("Cannot locate the installed agent.") }
+    let cmd = command(core, ["stdio-relay"], "", 0)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Inherit
+    opts.stderr = .Null
+    std.sys.spawn_io(cmd, opts) catch { e => fail problem(e.kind.message()) }
+}
+
+priv fn rpc_frames(mut buffer: std.bytes.Bytes, limit: u64) -> Vec<str> fails { Problem } {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    while start < buffer.len() {
+        let end = find_bytes(buffer.view_of(), start, b"\n")
+        if end - start > limit { fail rpc_error(-32600, "Message exceeds ${limit / 1048576} MiB.") }
+        if end == buffer.len() { break }
+        let frame = buffer.to_str_range(start, end) ?? ""
+        lines.push(untrail(frame, "\r"))
+        start = end + 1
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(buffer.view_of()[start..buffer.len()])
+        buffer = rest
+    }
+    lines
+}
+
+priv fn acp_content(parts: J) -> J fails { Problem } {
+    if !parts.raw.is_array() || parts.size() == 0 { fail bad_params("prompt must be a nonempty list of content blocks.") }
+    let texts: Vec<str> = []
+    let images: Vec<str> = []
+    for item in parts.list() {
+        if !item.raw.is_object() { fail bad_params("Content blocks must be objects.") }
+        let kind = item.s("type")
+        if kind == "text" {
+            if !item.get("text").raw.is_str() { fail bad_params("Text content must be a string.") }
+            texts.push(item.s("text"))
+        } else if kind == "resource_link" {
+            texts.push("${rpc_text(item, "name")?}: ${rpc_text(item, "uri")?}")
+        } else if kind == "resource" || kind == "image" {
+            let resource = if kind == "image" { item.clone() } else { item.get("resource") }
+            if !resource.raw.is_object() { fail bad_params("resource must be an object.") }
+            let label = if kind == "image" { "image" } else { rpc_text(resource, "uri")? }
+            if kind == "resource" && resource.get("text").raw.is_str() {
+                texts.push("$label:\n${resource.s("text")}")
+                continue
+            }
+            let blob = rpc_text(resource, if kind == "image" { "data" } else { "blob" })?
+            let bytes = std.enc.base64_decode_vec(blob, .Standard) catch { _ => fail bad_params("Invalid base64 content.") }
+            let mime = resource.s("mimeType")
+            if mime.starts_with("image/") {
+                if image_mime(bytes) != mime || !complete_image(bytes) { fail bad_params("Unsupported image format or mismatched MIME type.") }
+                images.push("data:$mime;base64,$blob")
+            } else if kind == "resource" {
+                let utf8 = std.text.from_utf8(bytes) catch { _ => fail bad_params("Binary resources other than images are not supported.") }
+                texts.push("$label:\n$utf8")
+            } else { fail bad_params("Image content requires a supported image MIME type.") }
+        } else { fail bad_params("Unsupported prompt content type.") }
+    }
+    let text = std.text.join(texts, "\n\n")
+    if images.len() > 8 || text.trim().is_empty() && images.is_empty() {
+        fail bad_params("The prompt is empty or contains too many images (maximum 8).")
+    }
+    obj([("mode", js("acp")), ("text", js(text)), ("images", strings(images))])
+}

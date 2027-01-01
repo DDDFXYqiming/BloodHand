@@ -1,0 +1,118 @@
+namespace bloodhand_web
+
+test "view search follows every older cursor without moving an existing hit and releases the outstanding read" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.first_turn=8
+    s.older="older8"
+    s.chosen="A"
+    s.records=[parse(r#"{"kind":"user","text":"last needle"}"#)]
+    search_log(mut s,"needle",mut cmds)
+    let first=s.earlier_request
+    assert first!=0 && s.reading.hits.len()==1
+    accept(mut s,first,parse(r#"{"info":{"id":"A"},"first":4,"older":"older4","messages":[{"kind":"user","text":"middle needle"}]}"#),mut cmds)
+    let second=s.earlier_request
+    assert second>first && s.reading.hits.len()==2 && s.reading.index==1
+    accept(mut s,second,parse(r#"{"info":{"id":"A"},"first":2,"older":"older2","messages":[{"kind":"assistant","text":"early needle"}]}"#),mut cmds)
+    let oldest=s.earlier_request
+    assert oldest>second && s.reading.hits.len()==3 && s.reading.index==2
+    click(mut s,"log-close","",mut cmds)
+    assert s.earlier_request==0 && s.old_reads.contains(oldest)
+    accept(mut s,oldest,parse(r#"{"info":{"id":"A"},"first":0,"messages":[{"kind":"user","text":"stale"}]}"#),mut cmds)
+    assert s.records.len()==3 && s.older=="older2"
+}
+
+test "view find keeps the query across sessions and marks the selected repeated line inside collapsed work" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="first"
+    search_log(mut s,"needle",mut cmds)
+    click(mut s,"log-work","",mut cmds)
+    accept_session(mut s,parse(r#"{"info":{"id":"second"},"messages":[{"kind":"tool_call","text":"cat out"},{"kind":"tool_result","text":"needle\nbefore\nneedle\nafter"}]}"#),mut cmds)
+    assert s.reading.open && s.reading.work && s.reading.query=="needle"
+    assert s.reading.hits.len()==2 && s.reading.index==0
+    assert find_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    refresh_matches(mut s,0)
+    assert s.reading.index==1 && s.reading.hits[1].ordinal==2
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("needle\nbefore\n<mark id=\"work-match\">needle</mark>\nafter")
+    assert page.contains("work-section") && page.split(" open").len()>=3
+}
+
+test "view timeline compacts the oldest turns into equal ranges and lets the reader enter and leave a preview" {
+    let s=State.open("local")
+    s.chosen="chat"
+    let cmds=web.Cmds.new<u32>()
+    for i in 0..143 {s.records.push(obj([("kind",val("user")),("text",val("Message $i"))]))}
+    let marks=timeline_marks(143)
+    let size=marks[0].1+1
+    let height=0u64
+    let start=0u64
+    for (first,last) in marks {
+        assert first==start && (last==first || last-first+1==size)
+        start=last+1
+        height+=if last==first {10u64} else {16u64}
+    }
+    assert size>1 && start==143 && height<=168 && marks[marks.len()-2].0==141
+    let key=web.KeyEvent.parse("ArrowRight\tArrowRight\t0\t0\t0")
+    assert rail_key(mut s,0,key,mut cmds)
+    let v=web.View.new<Msg>()
+    reading_controls(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.split("timeline-row").len()==size+1
+    assert html.contains("data-start=\"142\"") && html.contains("aria-current=\"true\"")
+    assert !rail_key(mut s,0,web.KeyEvent.parse("Escape\tEscape\t0\t0\t1"),mut cmds)
+    click(mut s,"log-jump","2",mut cmds)
+    assert !s.reading.follow && s.reading.timeline.row==2 && s.reading.timeline.preview.is_empty()
+}
+
+test "view image correction observes layout size only for a bounded interval and respects cancellation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="active"
+    s.records=[parse(r#"{"kind":"user","text":"where"}"#)]
+    let _=s.media.put("active/1","/resource/item")
+    click(mut s,"log-jump","0",mut cmds)
+    assert s.reading.timeline.settling && s.reading.timeline.jump=="#entry-0"
+    let _=measured_log(mut s,500.0,mut cmds)
+    let _=measured_log(mut s,800.0,mut cmds)
+    assert s.reading.timeline.height==800.0 && s.reading.timeline.checks==2
+    s.reading.timeline.jump=""
+    let _=settle_jump(mut s,mut cmds)
+    assert !s.reading.timeline.settling
+    click(mut s,"log-bottom","",mut cmds)
+    for _ in 0..12 {let _=measured_log(mut s,890.0,mut cmds)}
+    assert !s.reading.timeline.settling && s.reading.timeline.jump.is_empty()
+}
+
+test "view archive and confirmed trash get single action undo with isolated session identity" {
+    let s=State.open("local")
+    s.chosen="a"
+    s.active=parse(r#"{"info":{"id":"a","title":"A"}}"#)
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"archive","",mut cmds)
+    let op=s.undo.request
+    assert op!=0 && !s.active.get("info").yes("archived")
+    accept(mut s,op,parse("{}"),mut cmds)
+    assert s.active.get("info").yes("archived") && s.undo.action=="archive"
+    click(mut s,"session-undo","",mut cmds)
+    let undo=s.undo.request
+    click(mut s,"session-undo","",mut cmds)
+    assert s.undo.request==undo && s.undo.action=="unarchive"
+    accept(mut s,undo,parse("{}"),mut cmds)
+    let v=web.View.new<Msg>()
+    undo_toast(s,mut v)
+    assert !s.active.get("info").yes("archived") && !v.render_html(.Static).contains("<button")
+    click(mut s,"trash","",mut cmds)
+    assert s.modal=="confirm-trash" && s.undo.request==0
+    click(mut s,"trash-confirm","",mut cmds)
+    let deleting=s.undo.request
+    accept(mut s,deleting,parse("{}"),mut cmds)
+    assert s.chosen.is_empty() && s.undo.session=="a" && s.undo.action=="trash"
+    click(mut s,"session-undo","",mut cmds)
+    let restoring=s.undo.request
+    accept(mut s,restoring,parse("{}"),mut cmds)
+    assert s.chosen=="a" && s.last_open!=0 && s.undo.action=="restore"
+}

@@ -1,0 +1,85 @@
+namespace bloodhand_web
+
+test "desktop restart is explicit escape cancels and a failed restart stays inside settings" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.window_bridge.enabled=true
+    s.ready=true
+    s.state=parse(r#"{"ready":true,"config":{"request_user_input":true,"next_question":false},"settings":{"web_language":"en"}}"#)
+    click(mut s,"settings-tab","defaults",mut cmds)
+    let pane=rendered_preferences(s)
+    assert pane.contains("progress-setting") && pane.contains("restart-progress_updates")
+    assert !pane.contains("aria-label=\"Progress updates\"") && s.last_config==0
+    click(mut s,"restart-open","progress_updates",mut cmds)
+    let stacked=rendered_preferences(s)
+    assert stacked.contains("dialog stacked") && stacked.contains("Local terminals will be closed")
+    assert s.window_bridge.request==0 && s.prefs.restart=="progress_updates"
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.modal=="settings" && s.prefs.restart.is_empty() && s.window_bridge.request==0
+    click(mut s,"restart-confirm","",mut cmds)
+    assert s.window_bridge.request==0
+    click(mut s,"restart-open","progress_updates",mut cmds)
+    click(mut s,"restart-confirm","",mut cmds)
+    let request=s.window_bridge.request
+    assert request!=0 && s.window_bridge.action=="restart" && s.last_config==0
+    click(mut s,"restart-confirm","",mut cmds)
+    assert s.window_bridge.request==request && s.seq==request
+    assert window_reply(mut s,request,parse(r#"{"error":"test restart failed"}"#),mut cmds)
+    let failed=rendered_preferences(s)
+    assert failed.contains("id=\"settings-error\"") && failed.contains("role=\"alert\"")
+    assert failed.contains("test restart failed") && !failed.contains("dialog stacked")
+    let view=web.View.new<Msg>()
+    draw(s,mut view)
+    assert view.render_html(.Static).split("test restart failed").len()==2
+    click(mut s,"settings-error-close","",mut cmds)
+    assert s.error.is_empty() && s.window_bridge.notice.is_empty() && s.modal=="settings" && s.last_config==0
+}
+
+test "desktop restart waits for durable draft acknowledgement and refuses running work on confirmation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.window_bridge.enabled=true
+    s.ready=true
+    s.client="desktop"
+    s.chosen="session"
+    s.composer="尚未发送"
+    draft_changed(mut s,mut cmds,false)
+    click(mut s,"settings-tab","about",mut cmds)
+    assert rendered_preferences(s).contains("restart-about")
+    click(mut s,"restart-open","about",mut cmds)
+    let pending=s.sync_drafts.sent.get("session") ?? 0
+    assert pending!=0 && s.dirty.is_empty() && s.saving_draft.len()==1
+    click(mut s,"restart-confirm","",mut cmds)
+    assert s.window_bridge.request==0 && s.prefs.restart=="about"
+    assert draft_error(mut s,pending)
+    click(mut s,"restart-confirm","",mut cmds)
+    assert s.window_bridge.request==0 && !s.dirty.is_empty() && s.composer=="尚未发送"
+    click(mut s,"restart-save","",mut cmds)
+    let retry=s.sync_drafts.sent.get("session") ?? 0
+    assert retry>pending && saved_drafts(mut s,retry)
+    s.busy=true
+    click(mut s,"restart-confirm","",mut cmds)
+    assert s.window_bridge.request==0 && !s.error.is_empty() && s.modal=="settings"
+    s.busy=false
+    click(mut s,"restart-open","about",mut cmds)
+    click(mut s,"restart-confirm","",mut cmds)
+    assert s.window_bridge.request!=0 && s.window_bridge.action=="restart" && s.composer=="尚未发送"
+}
+
+test "desktop restart controls are absent in a regular browser and supported settings keep switches" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"config":{}}"#)
+    click(mut s,"settings-tab","defaults",mut cmds)
+    let old=rendered_preferences(s)
+    assert old.contains("重启本地服务") && old.contains("bloodhand web") && !old.contains("restart-progress_updates")
+    assert !old.contains("aria-label=\"进度汇报\"") && !old.contains("aria-label=\"主动提问\"")
+    click(mut s,"restart-open","progress_updates",mut cmds)
+    assert s.prefs.restart.is_empty() && s.window_bridge.request==0
+    s.window_bridge.enabled=true
+    s.state=parse(r#"{"config":{"progress_updates":true,"request_user_input":true,"next_question":false}}"#)
+    let current=rendered_preferences(s)
+    assert current.contains("aria-label=\"进度汇报\"") && !current.contains("restart-progress_updates")
+    click(mut s,"restart-open","progress_updates",mut cmds)
+    assert s.prefs.restart.is_empty() && s.last_config==0
+}

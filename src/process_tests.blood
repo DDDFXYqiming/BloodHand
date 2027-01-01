@@ -1,0 +1,37 @@
+namespace bloodhand
+
+test "Git Bash runs a command in its working directory with the intended environment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bloodhand-bash")?
+        defer temp.close_quiet()
+        let cwd = temp.path()
+        write(join(cwd, "input.csv"), "sample\n")?
+        let policy = obj([("inherit", js("core")), ("ignore_default_excludes", jb(false))])
+        let cmd = shell_command(find_bash(), "cat input.csv; printf 'checked' >&2", Location { cwd: cwd.clone(), dir: cwd.clone() }, policy, true, 15)?
+        let result = std.sys.Process.run_status(cmd)?
+        assert result.stdout.trim() == "sample"
+        assert result.stderr.contains("checked")
+        assert result.status is .Code(0)
+    }
+}
+
+test "Git Bash merges output and reports a real exit code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bloodhand-stdout")?
+        defer temp.close_quiet()
+        let cwd = temp.path()
+        create_layout(cwd)?
+        write(join(cwd, "input.csv"), "sample\n")?
+        let app = sample_app()
+        let policy = obj([("inherit", js("core")), ("ignore_default_excludes", jb(false))])
+        policy.put("set",obj([("TERM",js("dumb"))]))
+        let cfg = obj([("workdir", js(cwd)), ("shell_environment_policy", policy)])
+        let args = obj([("command", js("cat input.csv; printf 'checked' >&2; exit 3"))])
+        let lease=SdkLease {}
+        let cache=CacheRefresh {}
+        let result = run_bash(app, cfg, cwd, args, 1, Output { turn: 1 },mut cache,J {},mut lease)?
+        assert result.code == 3
+        assert result.result.starts_with("sample\nchecked\n[exit 3,")
+        assert read(result.path).contains("sample\nchecked")
+    }
+}

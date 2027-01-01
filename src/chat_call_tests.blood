@@ -1,0 +1,79 @@
+namespace bloodhand
+
+priv fn call_delta(index:J,id:str,name:str,args:str) -> J {
+    let call=obj([("index",index.clone()),("function",obj([("name",js(name)),("arguments",js(args))]))])
+    if !id.is_empty() {call.put("id",js(id))}
+    call
+}
+
+priv fn fragmented_reply(calls:[J],stream:bool,history:[J]) -> Answer fails {Problem} {
+    let cfg=obj([("provider",js(CHAT))])
+    let body=""
+    if stream {
+        for call in calls {
+            let delta=obj([("tool_calls",arr([call.clone()]))])
+            let choice=obj([("delta",delta)])
+            let frame=obj([("choices",arr([choice]))])
+            body.push("data: ${frame.json()}\n\n")
+        }
+        body.push("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\ndata: [DONE]\n\n")
+    } else {
+        let msg=message("assistant",js(""))
+        msg.put("tool_calls",arr(calls))
+        let choice=obj([("message",msg),("finish_reason",js("tool_calls"))])
+        body=obj([("choices",arr([choice]))]).json()
+    }
+    read_response_history(cfg,body,stream,history)?
+}
+
+test "chat calls null absent and invalid indices preserve interleaved ids and late ids" {
+    let left=call_delta(J {},"left","ba","{\"command\":")
+    let right=call_delta(jb(false),"right","bash","{\"command\":")
+    let tail=call_delta(js("bad"),"left","sh","\"a\"}").omit(["index"])
+    let last=call_delta(J {},"right","","\"b\"}")
+    let answer=fragmented_reply([left,right,tail,last],true,[])?
+    assert answer.calls.len()==2 && answer.calls[0].s("call_id")=="left" && answer.calls[0].s("name")=="bash"
+    assert answer.calls[0].s("arguments")=="{\"command\":\"a\"}" && answer.calls[1].s("arguments")=="{\"command\":\"b\"}"
+    let start=call_delta(J {},"","bash","{\"command\":")
+    let end=call_delta(J {},"later","","\"ok\"}").omit(["index"])
+    let single=fragmented_reply([start,end],true,[])?
+    assert single.calls.len()==1 && single.calls[0].s("call_id")=="later" && single.calls[0].s("arguments")=="{\"command\":\"ok\"}"
+    let anon=call_delta(J {},"","bash","{}")
+    assert fragmented_reply([anon.clone(),anon],true,[])?.calls.len()==2
+}
+
+test "chat calls repeated index preserves arrival order and sparse indices create no phantom calls" {
+    let a=call_delta(jn(0),"a","bash","{\"command\":\"a\"}")
+    let b=call_delta(js("0"),"b","bash","{\"command\":")
+    let c=call_delta(jn(0),"","","\"b\"}")
+    let far=call_delta(jn(10000000),"last","bash","{}")
+    let answer=fragmented_reply([far,a,b,c],true,[])?
+    assert answer.calls.len()==3 && answer.calls[0].s("call_id")=="a" && answer.calls[1].s("call_id")=="b"
+    assert answer.calls[1].s("arguments")=="{\"command\":\"b\"}" && answer.calls[2].s("call_id")=="last"
+    let calls=answer.items[0].get("tool_calls")
+    for call in calls.list() {assert !call.has("index") && call.s("type")=="function"}
+}
+
+test "chat calls fill missing ids after reserving provider and prior turn ids on streaming and json paths" {
+    let history=parse(r#"[{"role":"assistant","tool_calls":[{"id":"call_0"},{"id":"call_3"}]},{"role":"tool","tool_call_id":"call_0","content":"ok"}]"#).list()
+    for streaming in [false,true] {
+        let calls=[call_delta(jn(0),"","bash","{}"),call_delta(jn(1),"call_1","bash","{}"),call_delta(jn(2),"","bash","{}")]
+        let before=arr(calls)
+        let reply=fragmented_reply(calls,streaming,history)?
+        assert reply.calls.len()==3 && reply.calls[0].s("call_id")=="call_2" && reply.calls[1].s("call_id")=="call_1"
+        assert reply.calls[2].s("call_id")=="call_4" && reply.items[0].get("tool_calls").at(2).s("id")=="call_4"
+        assert before==arr(calls) && history[0].get("tool_calls").at(1).s("id")=="call_3"
+    }
+}
+
+test "chat calls ambiguous continuation interrupts the entire response before any command is returned" {
+    for index in [J {},jn(0)] {
+        let left=call_delta(index,"left","bash","{\"command\":")
+        let right=call_delta(index,"right","bash","{\"command\":")
+        let more=call_delta(index,"","","\"a\"}")
+        let .Err(e)=try fragmented_reply([left,right,more],true,[]) else {fail problem("Ambiguous command accepted")}
+        assert e.code=="stream_interrupted" && e.message.contains("ambiguous tool-call")
+        let retry=RetryState {}
+        assert next_retry(mut retry,J {},e,0.0).is_some() && retry.streams==1
+    }
+}

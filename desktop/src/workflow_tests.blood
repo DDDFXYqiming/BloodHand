@@ -1,0 +1,328 @@
+namespace bloodhand_desktop
+
+test "route scope desktop project selection preserves explicit effort and invalidates same name service edits" {
+    let s=Model {ready:true,home:"workspace",cwd:"workspace",model:"base",effort:"low"}
+    s.state=decode(r#"{"settings":{"active_connection":"a"},"models_scope":"before","config":{"model":"base","reasoning_effort":"low"}}"#)
+    click(mut s,"model","chosen")
+    click(mut s,"reasoning_effort","high")
+    project(mut s,"next")
+    assert s.model=="chosen" && s.effort=="high"
+    let req=encode_request("state","",Data {},s.generation)
+    receive(mut s,req,decode(r#"{"settings":{"active_connection":"a"},"models_scope":"after","config":{"model":"new","reasoning_effort":"low"}}"#))
+    assert s.model=="new" && s.effort=="high" && s.connection.is_empty()
+    project(mut s,"@")
+    assert s.model=="new" && s.effort=="high"
+}
+
+test "question groups desktop skipping one promoted wait keeps the earlier unfinished answer separate" {
+    let s=Model {ready:true,busy:true,chosen:"session",draft:"local message"}
+    questions(mut s,decode(r#"{"questions":{"a":{"id":"a","questions":[{"title":"file"}]}}}"#))
+    set_answer(mut s,"answer-0","work.txt")
+    questions(mut s,decode(r#"{"questions":{"b":{"id":"b","wait":true,"questions":[{"title":"format"}]},"a":{"id":"a","questions":[{"title":"file"}]}}}"#))
+    assert s.answers==[""]
+    click(mut s,"answer","skip")
+    let sent=s.requests[s.requests.len()-1].clone()
+    assert decode(sent.body).get("response").s("id")=="b"
+    receive(mut s,sent,decode(r#"{"status":"skipped","request_id":"b"}"#))
+    assert s.questions.len()==1 && s.questions[0].s("id")=="a" && s.answers==["work.txt"]
+    assert s.draft=="local message" && !s.sending
+}
+
+test "withdrawal puts a queued attachment before the desktop draft and reopens answers separately" {
+    let s=Model {ready:true,busy:true,chosen:"session",draft:"later"}
+    let request=encode_request("change_queue","session",Data {},s.generation)
+    let reply=decode(r#"{"id":"session","token":"take-a","taken":[{"text":"encoded","draft_text":"before","files":["notes"],"images":["pic"]}],"queue":[]}"#)
+    receive(mut s,request,reply)
+    receive(mut s,request,reply)
+    assert s.draft=="before\n\nlater" && s.files==["notes"] && s.images==["pic"]
+    receive(mut s,request,decode(r#"{"id":"session","taken":[],"questions":{"id":{"id":"id","questions":[{"title":"format"}],"draft":["CSV"]}}}"#))
+    assert s.answers==["CSV"] && s.draft=="before\n\nlater"
+}
+
+test "question interface restores a draft without consuming typed input or losing returned messages" {
+    let s=Model {ready:true,busy:true,chosen:"session",draft:"typed"}
+    let batch=decode(r#"{"questions":{"key":{"id":"key","questions":[{"title":"file"}]}}}"#)
+    questions(mut s,batch)
+    set_answer(mut s,"answer-0","new")
+    set_answer(mut s,"answer-0","new.csv")
+    questions(mut s,batch)
+    assert s.requests.len()==1 && s.requests[0].name=="question-draft" && s.answers[0]=="new.csv"
+    questions(mut s,Data {})
+    questions(mut s,decode(r#"{"questions":{"key":{"id":"key","questions":[{"title":"file"}],"draft":["reopened"]}}}"#))
+    assert s.answers==["reopened"] && s.draft=="typed"
+    stream(mut s,decode(r#"{"events":[{"type":"returned","messages":[{"text":"second","images":["img"]}]}]}"#))
+    assert s.draft=="second\n\ntyped" && s.images==["img"]
+}
+
+test "failed stream text is discarded without resetting the desktop draft or prior tools" {
+    let s=Model {ready:true,busy:true,chosen:"current",draft:"later"}
+    stream(mut s,decode(r#"{"events":[{"type":"tool_end","result":"kept"},{"type":"text","delta":"discard"},{"type":"transport_fallback","message":"HTTPS"}]}"#))
+    assert s.live.is_empty() && s.timeline.len()==1 && s.status=="HTTPS"
+    stream(mut s,decode(r#"{"events":[{"type":"reasoning","delta":"old"},{"type":"retry","reason":"lost"},{"type":"text","delta":"accepted"}]}"#))
+    assert s.live=="accepted" && s.thinking.is_empty() && s.timeline.len()==1 && s.draft=="later"
+}
+
+test "running tool output is transient and never enters the assistant reply or the draft" {
+    let s=Model {ready:true,busy:true,chosen:"current",draft:"later"}
+    stream(mut s,decode(r#"{"events":[{"type":"tool_start","args":{"command":"echo ok"}},{"type":"tool_output","delta":"first"},{"type":"tool_output","delta":" second"}],"next":20}"#))
+    assert s.tool_output=="first second" && s.live.is_empty() && s.timeline.len()==1
+    stream(mut s,decode(r#"{"events":[{"type":"tool_end","result":"first second"}],"next":40}"#))
+    assert s.tool_output.is_empty() && s.draft=="later" && s.timeline.len()==2
+    assert s.timeline[1].s("kind")=="tool_result"
+}
+
+test "reserved shortcuts, duplicate bindings and malformed settings leave working keys unchanged" {
+    for value in ["Mod+C","Mod+Q","Alt+4","Mod+N","A","Mod+","Mod+↖","Mod+Shift+G"] {
+        let s=Model {ready:true,menu:"shortcuts",draft:"unsent"}
+        click(mut s,"change-key","files")
+        click(mut s,"capture-key",value)
+        assert !s.error.is_empty() && s.requests.is_empty() && s.record_key.is_empty()
+        assert s.bindings.raw.is_null() && s.draft=="unsent"
+    }
+}
+
+test "shortcut recording intercepts the next chord, supports escape and restores factory bindings" {
+    let s=Model {ready:true,menu:"shortcuts",chosen:"abc",draft:"unsent"}
+    let host=ui.Window.headless(.Light)
+    let scene=ui.Scene.open<Msg>(1024,1120.0,760.0)
+    scene.prefer(.Instant)
+    let target=ui.key("app").child("main").child("work").child("sidebar").child("change-key")
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    press_control(mut scene,mut s,mut host,target)
+    assert s.record_key=="sidebar"
+    scene.input_with(mut s,.Key {key:.Escape},paint_window,route)
+    assert s.record_key.is_empty() && s.menu=="shortcuts" && s.requests.is_empty()
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    press_control(mut scene,mut s,mut host,target)
+    assert s.record_key=="sidebar"
+    let key=ui.Input.Key {key:.Char {ch:'7'},mods:ui.Mods {opt:true}}
+    scene.input_with(mut s,key,paint_window,route)
+    assert s.record_key.is_empty() && s.error.is_empty()
+    assert s.bindings.s("sidebar")=="Alt+7" && s.requests.len()==1
+    scene.input_with(mut s,.Key {key:.Escape},paint_window,route)
+    assert s.menu.is_empty()
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    let prior=s.compact
+    scene.input_with(mut s,key,paint_window,route)
+    assert s.compact!=prior
+    click(mut s,"popup","shortcuts")
+    click(mut s,"reset-keys","")
+    assert s.bindings.raw.len()==0 && s.requests.len()==2 && s.draft=="unsent"
+    assert decode(s.requests[1].body).get("patch").s("bloodhand.keybindings")=="{}"
+}
+
+priv fn shortcut_round(core:str,dir:str,save:bool) needs {Native} fails {Failure} {
+    let child=connect(core,dir)?
+    defer { child.close_stdin(); let _=child.close_exit() ?? .Unknown }
+    let bytes=std.bytes.Bytes.new()
+    let s=Model {}
+    request(mut s,"state",object([("desktop",flag(true))]))
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.ready && !s.client.is_empty()
+    click(mut s,"popup","shortcuts")
+    if save {
+        click(mut s,"change-key","health")
+        click(mut s,"capture-key","Alt+8")
+    } else {
+        assert s.bindings.s("health")=="Alt+8"
+        click(mut s,"reset-keys","")
+    }
+    finish_requests(mut s,mut child,mut bytes)?
+}
+
+test "keyboard settings survive a controller restart in an isolated profile" {
+    provide { std.sys.Host, ui.WindowHost, bloodhand_desktop.native_host.DesktopSys, bloodhand_desktop.native_host.Host.Live } {
+        let exe=std.sys.Env.var("BH_DESK_TEST_CORE") ?? ""
+        let dir=std.sys.Env.var("BH_DESK_TEST_CWD") ?? ""
+        let s=Model {}
+        saved_drafts(mut s,decode(r#"{"data":{"bloodhand.keybindings":"{\"health\":\"Alt+8\"}"}}"#))
+        assert s.bindings.s("health")=="Alt+8"
+        if !exe.is_empty() && !dir.is_empty() {
+            shortcut_round(exe,dir,true)?
+            shortcut_round(exe,dir,false)?
+        }
+    }
+}
+
+test "native Alt workbench keys route through the same panels without sending the draft" {
+    let bindings:Vec<(u32,str,str)>=[('1',"files","files"),('2',"status","status"),('3',"terminal","terminals"),('4',"tasks","tasks"),('5',"health","health")]
+    for (ch,panel,op) in bindings {
+        let s=Model {ready:true,chosen:"current",draft:"草稿"}
+        let host=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<Msg>(1024,1120.0,760.0)
+        scene.prefer(.Instant)
+        let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+        scene.input_with(mut s,.Key {key:.Char {ch},mods:ui.Mods {opt:true}},paint_window,route)
+        assert s.panel==panel && s.requests.len()==1 && s.requests[0].name==op
+        assert s.draft=="草稿" && !s.sending
+    }
+}
+
+test "native primary modifier opens find and navigates both ways while the system key stays free" {
+    let s=Model {ready:true,chosen:"current",draft:"draft"}
+    added(mut s,"user","help one")
+    added(mut s,"assistant","help two")
+    let host=ui.Window.headless(.Light)
+    let scene=ui.Scene.open<Msg>(1024,1120.0,760.0)
+    scene.prefer(.Instant)
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    scene.input_with(mut s,.Key {key:.Char {ch:'f'},mods:ui.Mods {ctrl:true}},paint_window,route)
+    assert !s.find.open
+    scene.input_with(mut s,.Key {key:.Char {ch:'f'},mods:ui.Mods {cmd:true}},paint_window,route)
+    assert s.find.open
+    find_query(mut s,"help")
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    scene.input_with(mut s,.Key {key:.Char {ch:'g'},mods:ui.Mods {cmd:true}},paint_window,route)
+    assert s.find.index==1
+    scene.input_with(mut s,.Key {key:.Char {ch:'g'},mods:ui.Mods {cmd:true,shift:true}},paint_window,route)
+    assert s.find.index==0 && s.draft=="draft"
+}
+
+test "primary Enter on the focused draft queues exactly one followup" {
+    let s=Model {ready:true,busy:true,chosen:"current",draft:"稍后检查"}
+    let host=ui.Window.headless(.Light)
+    let scene=ui.Scene.open<Msg>(1024,1120.0,760.0)
+    scene.prefer(.Instant)
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    press_control(mut scene,mut s,mut host,ui.key("app").child("main").child("draft"))
+    scene.input_with(mut s,.Key {key:.Enter,mods:ui.Mods {cmd:true}},paint_window,route)
+    assert s.sending && s.requests.len()==1 && s.requests[0].name=="queue"
+    let body=decode(s.requests[0].body)
+    assert body.yes("queued") && body.s("text")=="稍后检查"
+}
+
+priv fn reading_fixture() -> Model {
+    let s=Model {ready:true,chosen:"s",draft:"草稿"}
+    open_document(mut s,"example.pdf","pdf")
+    let req=s.requests[0].clone()
+    receive(mut s,req,decode(r#"{"format":"pdf","text":"page one","page":1,"pages":3,"hash":"abc"}"#))
+    s
+}
+
+test "native page switches include the version that was actually displayed" {
+    let s=reading_fixture()
+    click(mut s,"document","next")
+    let request=decode(s.requests[1].body)
+    assert request.n("page")==2 && request.s("hash")=="abc" && request.s("id")=="s"
+    let old=s.requests[1].clone()
+    click(mut s,"document","refresh")
+    assert decode(s.requests[2].body).s("hash").is_empty()
+    receive(mut s,old,decode(r#"{"page":2,"pages":3,"text":"obsolete"}"#))
+    assert s.reader.loading && s.reader.page==1 && s.work.s("text")=="page one"
+}
+
+test "reader ignores a reply after switching file areas or closing the panel" {
+    let s=reading_fixture()
+    click(mut s,"document","next")
+    let req=s.requests[1].clone()
+    s.area="session"
+    receive(mut s,req,decode(r#"{"page":2,"text":"wrong area"}"#))
+    assert s.reader.page==1
+    s.area=""
+    click(mut s,"close","")
+    receive(mut s,req,decode(r#"{"error":"old page failed"}"#))
+    assert s.error.is_empty() && s.reader.issue.is_empty()
+}
+
+test "PDF page and zoom survive switching documents within one session only" {
+    let s=reading_fixture()
+    click(mut s,"document","last")
+    let req=s.requests[1].clone()
+    receive(mut s,req,decode(r#"{"format":"pdf","text":"three","page":3,"pages":3,"hash":"abc"}"#))
+    for _ in 0..8 { click(mut s,"document","plus") }
+    assert s.reader.zoom==150 && s.reader.page==3
+    click(mut s,"document","next")
+    assert s.requests.len()==2
+    click(mut s,"file","other.pdf")
+    assert s.reader.zoom==100 && s.reader.page==1
+    click(mut s,"file","example.pdf")
+    assert s.reader.zoom==150 && s.reader.page==3
+    switch_to(mut s,"other")
+    click(mut s,"file","example.pdf")
+    assert s.reader.zoom==100 && s.reader.page==1
+}
+
+test "copying visible PDF text and reading the HTML source do not submit a prompt" {
+    let s=reading_fixture()
+    click(mut s,"document","copy-text")
+    assert s.clipboard=="page one" && s.draft=="草稿"
+    click(mut s,"file","report.html")
+    click(mut s,"source","report.html")
+    assert s.panel=="file" && s.requests[2].name=="file"
+    for req in s.requests { assert req.name!="send" && req.name!="desktop-preview" }
+}
+
+test "desktop reader renders a headless page and accepts pointer navigation" {
+    let s=reading_fixture()
+    let host=ui.Window.headless(.Light)
+    let scene=ui.Scene.open<Msg>(1024,1120.0,760.0)
+    scene.prefer(.Instant)
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    let content=ui.key("app").child("main").child("work").child("doc-pages")
+    press_control(mut scene,mut s,mut host,content.child("document/next"))
+    assert decode(s.requests[1].body).n("page")==2 && s.draft=="草稿"
+}
+
+test "find covers older messages and wraps without exposing hidden summaries" {
+    let s=Model {ready:true,chosen:"one",draft:"unsent"}
+    added(mut s,"user","first Id526")
+    added(mut s,"reasoning","Id526")
+    for _ in 0..11 { added(mut s,"assistant","ordinary reply") }
+    added(mut s,"user","ID526 最后")
+    find_query(mut s,"id526")
+    assert s.find.hits.len()==2 && s.find.preview=="first Id526" && s.view_offset>0
+    find_action(mut s,"prev")
+    assert s.find.index==1 && s.view_offset==0
+    find_action(mut s,"next")
+    assert s.find.index==0 && s.draft=="unsent"
+    switch_to(mut s,"another")
+    assert !s.find.open && s.find.hits.is_empty()
+}
+
+test "find respects visibility for summaries and resets the offset after clearing" {
+    let s=Model {ready:true,chosen:"one",state:decode(r#"{"settings":{"show_thinking":true}}"#)}
+    added(mut s,"reasoning","公开摘要")
+    for _ in 0..8 { added(mut s,"assistant","普通回复") }
+    find_query(mut s,"摘要")
+    assert s.find.hits.len()==1 && s.view_offset>0
+    find_query(mut s,"")
+    assert s.view_offset==0 && s.find.hits.is_empty()
+}
+
+test "ready notifications only occur on a background completion edge" {
+    let s=Model {ready:true,chosen:"current"}
+    let result=decode(r#"{"sessions":[{"id":"current","title":"A"},{"id":"background","title":"B"}],"settings":{"notify":"system"}}"#)
+    observe_sessions(mut s,result)
+    assert s.notices.is_empty()
+    s.sessions=decode(r#"{"sessions":[{"id":"current","busy":true},{"id":"background","busy":true}]}"#).get("sessions").entries()
+    observe_sessions(mut s,result)
+    assert s.notices.len()==1 && s.notices[0].id=="background"
+    s.sessions=result.get("sessions").entries()
+    observe_sessions(mut s,result)
+    assert s.notices.len()==1
+    click(mut s,"open","background")
+    assert s.notices.is_empty() && s.chosen=="background"
+}
+
+test "unfocused completion stays unread until the foreground window returns" {
+    let s=Model {ready:true,busy:true,chosen:"one",focused:false}
+    stream(mut s,decode(r#"{"done":true,"events":[{"type":"result","status":"replied"}]}"#))
+    assert s.notices.len()==1
+    activity_request(mut s,"complete","")
+    assert !decode(s.requests[s.requests.len()-1].body).yes("reading")
+    focus_changed(mut s,true)
+    assert s.notices.is_empty() && decode(s.requests[s.requests.len()-1].body).yes("reading")
+}
+
+test "disabled alerts remain silent and stale notices cannot displace an unsaved editor" {
+    let s=Model {ready:true,chosen:"one",state:decode(r#"{"settings":{"notify":"bell"}}"#)}
+    completed_notice(mut s,"two","title","done")
+    assert s.notices.is_empty()
+    s.state=Data {}
+    completed_notice(mut s,"two","title","done")
+    completed_notice(mut s,"two","title","error")
+    assert s.notices.len()==1 && s.notices[0].body.contains("失败")
+    s.modified=true
+    click(mut s,"open","two")
+    assert s.chosen=="one" && s.notices.len()==1 && !s.error.is_empty()
+}

@@ -1,0 +1,178 @@
+namespace bloodhand
+
+priv struct ReplyLine {
+    priv text:str
+    priv links:Vec<WebSpan>=[]
+    priv heading:bool=false
+    priv code:bool=false
+}
+
+priv struct ReplyInline {
+    priv words:str=""
+    priv links:Vec<WebSpan>=[]
+    priv link:str=""
+    priv start:u64=0
+}
+
+priv fn reply_piece(mut out:ReplyInline,token:md.Inline) {
+    match token {
+        .Text {text} | .Code {text} | .Html {text} => out.words.push(std.text.from_utf8_lossy(text))
+        .Autolink {text,..}=>{
+            let url=std.text.from_utf8_lossy(text)
+            web_span(mut out.links,url,out.words.len(),out.words.len()+url.len())
+            out.words.push(url)
+        }
+        .Break {..}=>out.words.push("\n")
+        .Link {dest,safe,..}=>{
+            out.start=out.words.len()
+            out.link=if safe {std.text.from_utf8_lossy(dest)} else {""}
+        }
+        .EndLink=>{
+            let address=without(out.link,"mailto:").replace("%20"," ")
+            if !address.is_empty() && address!=out.words[out.start..] {out.words.push(" (${out.link})")}
+            web_span(mut out.links,out.link,out.start,out.words.len())
+            out.link=""
+        }
+        _=>()
+    }
+}
+
+priv fn reply_inline(mut scan:md.Inlines,bytes:[u8],cell:bool) -> str {
+    let out=ReplyInline {}
+    if cell {scan.parse_cell(bytes,|token| {reply_piece(mut out,token)})}
+    else {scan.parse(bytes,|token| {reply_piece(mut out,token)})}
+    safe_terminal_text(out.words)
+}
+
+priv fn reply_rule(widths:[u64],left:str,middle:str,right:str) -> str {
+    let rule=left.clone()
+    for i in 0..widths.len {
+        if i>0 {rule.push(middle)}
+        rule.push("─".repeat(widths[i]+2))
+    }
+    rule.push(right)
+    rule
+}
+
+priv fn reply_table(mut lines:Vec<ReplyLine>,batch:md.Batch,mut scan:md.Inlines,table:[u8],layout:md.TableLayout,lead:str,width:u64) {
+    let headers:Vec<str>=[]
+    let widths:Vec<u64>=[]
+    for i in layout.start..layout.end {
+        let value=reply_inline(mut scan,batch.columns[i].cell.slice(table),true)
+        widths.push(ui.tokens.str_width_with(value,.Unicode))
+        headers.push(value)
+    }
+    let cells:Vec<Vec<str>>=[]
+    cells.push(headers)
+    let parts:Vec<md.Span>=[]
+    let at=layout.body
+    while at<table.len {
+        let end=std.bytes.find_byte(table,at,table.len,10u8)
+        let row=table[at..end]
+        md.split_table_row(row,mut parts)
+        let values:Vec<str>=[]
+        for i in 0..std.num.min<u64>(parts.len(),widths.len()) {
+            let value=reply_inline(mut scan,parts[i].slice(row),true)
+            widths[i]=std.num.max<u64>(widths[i],ui.tokens.str_width_with(value,.Unicode))
+            values.push(value)
+        }
+        cells.push(values)
+        at=end+1
+    }
+    let columns=ui.tokens.str_width_with(lead,.Unicode)+1
+    for w in widths {columns+=w+3}
+    if columns>width {
+        for row in cells {lines.push(ReplyLine {text:"$lead${std.text.join(row," │ ")}"})}
+        return
+    }
+    let bar=reply_rule(widths,"├","┼","┤")
+    lines.push(ReplyLine {text:"$lead${reply_rule(widths,"┌","┬","┐")}"})
+    for r in 0..cells.len() {
+        if r>0 {lines.push(ReplyLine {text:"$lead$bar"})}
+        let text="$lead│"
+        for i in 0..widths.len() {
+            let value=if i<cells[r].len() {cells[r][i].clone()} else {""}
+            let pad=widths[i]-ui.tokens.str_width_with(value,.Unicode)
+            let align=batch.columns[layout.start+i].align
+            let left=if r==0 || align is .Center {pad/2} else if align is .Right {pad} else {0}
+            text.push(" ${" ".repeat(left)}$value${" ".repeat(pad-left)} │")
+        }
+        lines.push(ReplyLine {text})
+    }
+    lines.push(ReplyLine {text:"$lead${reply_rule(widths,"└","┴","┘")}"})
+}
+
+priv fn reply_blocks(mut lines:Vec<ReplyLine>,batch:md.Batch,mut scan:md.Inlines,width:u64) {
+    let depth=0u64
+    let quoted=0u64
+    let bullet=""
+    for block in batch.events {
+        match block {
+            .Quote {count}=>{quoted+=count;continue}
+            .EndQuote {count}=>{quoted-=count;continue}
+            .Item {kind,position,task}=>{
+                if position is .First {..} {depth+=1}
+                bullet=match kind {.Bullet=>"- ",.Ordered {start}=>"$start. "}
+                if task is .Checked {bullet.push("[x] ")}
+                if task is .Unchecked {bullet.push("[ ] ")}
+                continue
+            }
+            .EndList {count,..}=>{depth-=count;bullet="";continue}
+            .EndItem=>{bullet="";continue}
+            _=>()
+        }
+        let level=if depth>0 && !bullet.is_empty() {depth-1} else {depth}
+        let margin="${"│ ".repeat(std.num.min<u64>(quoted,16))}${"  ".repeat(std.num.min<u64>(level,16))}"
+        let lead="$margin$bullet"
+        bullet=""
+        let formatted=ReplyInline {}
+        let words=match block {
+            .Table {text,layout}=>{reply_table(mut lines,batch,mut scan,text.slice(batch.text),layout,lead,width);continue}
+            .Heading {text,..} | .Para {text,..}=>{
+                scan.parse(text.slice(batch.text),|token| {reply_piece(mut formatted,token)})
+                let raw=safe_terminal_text(formatted.words)
+                if raw!=formatted.words {formatted.links.clear()}
+                raw
+            }
+            .Code {text,..} | .Raw {text}=>safe_terminal_text(std.text.from_utf8_lossy(text.slice(batch.text)).trim_end())
+            .Rule=>"---"
+            _=>continue
+        }
+        let first_line=true
+        let offset=0u64
+        for row in words.split("\n") {
+            let text=if first_line {"$lead$row"} else {"$margin$row"}
+            let links=intersect_links(formatted.links,offset,row.len(),text.len()-row.len())
+            offset+=row.len()+1
+            lines.push(ReplyLine {text,links,heading:block is .Heading {..},code:block is .Code {..}})
+            first_line=false
+        }
+    }
+}
+
+priv fn reply_lines(text:str,width:u64) -> Vec<ReplyLine> {
+    let lines:Vec<ReplyLine>=[]
+    md.parse_events(safe_terminal_text(text),.Gfm,|batch,mut scan| {reply_blocks(mut lines,batch,mut scan,width)})
+    lines
+}
+
+priv fn wrap_reply(mut rows:Vec<TextRow>,text:str,width:u64,light:bool) {
+    let first_line=true
+    for line in reply_lines(text,if width>2 {width-2} else {width}) {
+        let style=style_for(if line.heading {"user"} else {"text"},light)
+        let start=rows.len()
+        console_wrap(mut rows,line.text,if width>2 {width-2} else {width},style)
+        let offset=0u64
+        for i in start..rows.len() {
+            let prefix=if first_line && i==start {"● "} else {"  "}
+            if !line.links.is_empty() && !rows[i].text.is_empty() && (try line.text.find_from(rows[i].text,offset)) is .Ok(found) {
+                rows[i].links=intersect_links(line.links,found,rows[i].text.len(),prefix.len())
+                offset=found+rows[i].text.len()
+            }
+            rows[i].text="$prefix${rows[i].text}"
+            rows[i].skip=prefix.len()
+            rows[i].code=line.code
+        }
+        first_line=false
+    }
+}

@@ -1,0 +1,78 @@
+namespace bloodhand_web
+
+test "message path web rewind prepends images and labels before a newer draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.modal="rewind"
+    s.composer="new"
+    s.attachments=["current"]
+    s.image_labels=["new.png"]
+    applied(mut s,parse(r#"{"conversation":true,"files":0,"text":"earlier","images":["selected"],"image_labels":["old.png"]}"#),mut cmds)
+    assert s.composer=="earlier\n\nnew" && s.attachments==["selected","current"] && s.image_labels==["old.png","new.png"]
+}
+
+test "message path web queue requires advertised intent without losing draft or attachments" {
+    for busy in [false,true] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.chosen="one"
+        s.busy=busy
+        s.composer="wait for the next turn"
+        s.attachments=["image"]
+        s.files=[handui.attach_path("memo.pdf","memo.pdf")]
+        submit(mut s,mut cmds,true)
+        assert !s.sending && s.last_submit==0 && s.error.contains("重启")
+        assert s.composer=="wait for the next turn" && s.attachments==["image"] && s.files.len()==1
+        s.state=parse(r#"{"message_modes":["steer","queue"]}"#)
+        submit(mut s,mut cmds,true)
+        assert s.sending && s.last_submit!=0 && s.error.is_empty()
+    }
+}
+
+test "rewind opens on conversation without requesting a file preview and can confirm immediately" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="current"
+    s.first_turn=18
+    s.records=[parse(r#"{"kind":"user","text":"first"}"#),parse(r#"{"kind":"user","text":"follow-up","queued":true}"#),
+        parse(r#"{"kind":"user","text":"selected"}"#)]
+    click(mut s,"rewind","19",mut cmds)
+    assert s.modal=="rewind" && s.strategy=="conversation" && s.last_review==0 && can_apply(s)
+    assert s.review_text=="selected"
+    let body=review_data(s,false,true)
+    assert body.s("what")=="conversation" && !body.has("hash") && !body.has("force") && body.s("expected_text")=="selected"
+    click(mut s,"apply-history","",mut cmds)
+    assert s.last_review==0 && s.last_apply!=0 && s.recovering
+}
+
+test "rewind pending file preview never blocks conversation and switching back reuses the review" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="current"
+    click(mut s,"rewind","2",mut cmds)
+    click(mut s,"strategy","both",mut cmds)
+    let id=s.last_review
+    assert id!=0 && !can_apply(s)
+    click(mut s,"strategy","conversation",mut cmds)
+    assert can_apply(s) && s.last_review==id
+    accept(mut s,id,parse(r#"{"hash":"digest","files":[{"path":"one"}]}"#),mut cmds)
+    assert can_apply(s) && s.strategy=="conversation"
+    click(mut s,"strategy","code",mut cmds)
+    assert can_apply(s) && s.last_review==0 && review_data(s,false,false).s("hash")=="digest"
+    click(mut s,"strategy","both",mut cmds)
+    assert can_apply(s) && s.last_review==0
+}
+
+test "rewind unavailable file checkpoint keeps conversation confirmation available" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="current"
+    click(mut s,"rewind","2",mut cmds)
+    click(mut s,"strategy","both",mut cmds)
+    let id=s.last_review
+    accept(mut s,id,parse(r#"{"hash":"digest","off":"Unavailable","files":[]}"#),mut cmds)
+    assert can_apply(s) && s.strategy=="conversation" && s.review.s("off")=="Unavailable"
+    click(mut s,"strategy","code",mut cmds)
+    assert !can_apply(s)
+}

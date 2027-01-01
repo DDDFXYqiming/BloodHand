@@ -1,0 +1,121 @@
+namespace bloodhand
+
+priv fn conformance_target(provider:str,model:str,host:str,effort:str) -> J {
+    obj([("provider",js(provider)),("model",js(model)),("api_base",js("https://$host")),("reasoning_effort",js(effort)),
+        ("stream",jb(true)),("parallel_tool_calls",jb(true)),("send_reasoning",js("auto"))])
+}
+
+test "conformance Responses and Messages preserve the selected effort in the encoded request" {
+    for effort in ["low","medium","high","xhigh","max"] {
+        for model in ["gpt-5.6-sol","gpt-6-astra","gw-gpt-6-astra"] {
+            let cfg=conformance_target(RESPONSES,model,"api.openai.com/v1",effort)
+            assert parse(request_body(cfg,"sys",[],arr([]),"session",false)).get("reasoning").s("effort")==effort
+        }
+        for model in ["claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-2","gw-claude-opus-5-5"] {
+            let cfg=conformance_target(CLAUDE,model,"api.anthropic.com",effort)
+            assert parse(request_body(cfg,"sys",[],arr([]),"session",false)).get("output_config").s("effort")==effort
+        }
+    }
+}
+
+test "conformance Chat preserves supported levels without shadowing explicit overrides" {
+    for (host,model) in [("openrouter.ai/api/v1","anthropic/claude-opus-5-5"),("api.deepseek.com/v1","deepseek-v4-pro"),
+        ("api.moonshot.ai/v1","kimi-k3.1-pro"),("api.z.ai/api/paas/v4","glm-5.3"),
+        ("dashscope.aliyuncs.com/compatible-mode/v1","qwen3.8-max"),("api.mistral.ai/v1","mistral-large-4"),
+        ("api.mistral.ai/v1","mistral-medium-3"),("api.groq.com/openai/v1","gpt-oss-120b"),
+        ("generativelanguage.googleapis.com/v1beta/openai","gemini-4-carbon"),("generativelanguage.googleapis.com/v1beta/openai","gemini-4-neon"),
+        ("gateway.invalid/v1","gpt-6-astra"),("gateway.invalid/v1","gemini-3-pro")] {
+        for effort in ["low","medium","high","xhigh","max"] {
+            let cfg=conformance_target(CHAT,model,host,effort)
+            let body=parse(request_body(cfg,"sys",[],arr([]),"session",false))
+            if host.starts_with("openrouter.") {assert body.get("reasoning").s("effort")==effort}
+            else {assert body.s("reasoning_effort")==effort}
+            cfg.put("request_extra",parse(r#"{"reasoning_effort":"low"}"#))
+            assert chat_request(cfg,"sys",[],arr([])).s("reasoning_effort")=="low"
+        }
+    }
+}
+
+test "conformance MiniMax M4 and M3.1 distinguish direct hosts proxy and OpenRouter" {
+    for host in ["api.minimax.io","api.minimax.cn","api.minimaxi.com"] {
+        for model in ["MiniMax-M4","MiniMax-M3.1-Flash"] {
+            for effort in ["low","medium","high","xhigh","max","off","none",""] {
+                let cfg=conformance_target(CHAT,model,"$host/v1",effort)
+                if effort.is_empty() {cfg.put("reasoning_effort",J {})}
+                let body=chat_request(cfg,"sys",[],arr([]))
+                assert !body.has("thinking")
+                if member(["none","off",""],effort) {assert !body.has("reasoning_effort")}
+                else {assert body.s("reasoning_effort")==effort}
+            }
+        }
+    }
+    let route=vendor_body("openrouter.ai/api/v1","minimax/minimax-m4","xhigh")
+    assert route.get("reasoning")==parse(r#"{"effort":"xhigh"}"#) && !route.has("reasoning_effort")
+    assert !vendor_body("proxy.example/v1","MiniMax-M4","xhigh").has("reasoning_effort")
+    assert !vendor_body("api.minimax.io/v1","MiniMax-M4","unsupported").has("reasoning_effort")
+    let cfg=conformance_target(CHAT,"MiniMax-M4","api.minimax.io/v1","xhigh")
+    cfg.put("request_extra",parse(r#"{"reasoning_effort":"low"}"#))
+    assert chat_request(cfg,"sys",[],arr([])).s("reasoning_effort")=="low"
+}
+
+test "conformance DeepSeek hosted by Mistral and OpenRouter handles off separately from direct thinking" {
+    let model="deepseek-v4-1-flash-1017"
+    for effort in ["none","off","low","high","max"] {
+        let off=member(["none","off"],effort)
+        let sent=if off {"none"} else {effort.clone()}
+        let cfg=conformance_target(CHAT,model,"api.mistral.ai/v1",effort)
+        let body=chat_request(cfg,"sys",[],arr([]))
+        assert !body.has("thinking") && body.s("reasoning_effort")==sent
+        cfg.put("request_extra",parse(r#"{"reasoning_effort":"high"}"#))
+        assert chat_request(cfg,"sys",[],arr([])).s("reasoning_effort")=="high"
+        for base in ["api.deepseek.com/v1","gateway.example/v1"] {
+            let native=vendor_body(base,model,effort)
+            assert native.get("thinking").s("type")==if off {"disabled"} else {"enabled"}
+            assert native.get("reasoning_effort")==if off {J {}} else {js(effort)}
+        }
+        let route=vendor_body("openrouter.ai/api/v1",model,effort)
+        assert route.get("reasoning").s("effort")==sent && !route.has("thinking") && !route.has("reasoning_effort")
+    }
+}
+
+test "conformance interleaved reasoning and steering follow future generations but ignore unrelated aliases" {
+    let cfg=conformance_target(RESPONSES,"gpt-7-astra","api.openai.com/v1","high")
+    assert steerable(cfg,true)
+    cfg.put("model",js("gpt-4o"))
+    assert !steerable(cfg,true)
+    assert claude_system("claude-opus-6") && claude_system("my-gw-claude-sonnet-6-5") && !claude_system("claude-3-5-sonnet")
+    for slug in ["deepseek-v5-pro","kimi-k4","glm-6","qwen5-max","minimax-m4"] {
+        assert chat_reasoning(cfg,"proxy.local",slug,[]).0
+    }
+    let body=vendor_body("gateway.invalid/v1","alias-deepseek-v4","high")
+    assert !body.has("thinking") && !body.get("messages").at(2).has("reasoning_content")
+    assert vendor_body("api.mistral.ai:443/v1","deepseek-v4","off").s("reasoning_effort")=="none"
+    assert vendor_body("api.groq.com/v1","qwen3","off").s("reasoning_effort")=="none"
+    assert vendor_body("api.mistral.ai/v1","mistral-medium-3.5","off").s("reasoning_effort")=="none"
+}
+
+test "conformance Chat merges split tool names arguments details thought signatures cached input and cost" {
+    let cfg=conformance_target(CHAT,"google/gemini-4-neon","openrouter.ai/api/v1","high")
+    let frames=parse(r#"[{"choices":[{"delta":{"reasoning_content":"step 1 "}}]},
+        {"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"partA"}]}}]},
+        {"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"partB"}]}}]},
+        {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_gem_1","type":"function","function":{"name":"ba","arguments":"{\"com"},"extra_content":{"google":{"thought_signature":"sig-xyz"}}}]}}]},
+        {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"sh","arguments":"mand\": \"ls\"}"}}]},"finish_reason":"tool_calls"}]},
+        {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":45,"cost":0.0042,"prompt_tokens_details":{"cached_tokens":900}}}]"#).list()
+    let answer=read_response(cfg,": keepalive\n${response_events(frames)}",true)?
+    let msg=answer.items[0]
+    assert msg.s("reasoning_content")=="step 1 " && msg.get("reasoning_details").at(0).s("text")=="partApartB"
+    let call=msg.get("tool_calls").at(0)
+    assert call.get("function").s("name")=="bash" && call.get("function").s("arguments")==r#"{"command": "ls"}"#
+    assert call.get("extra_content").get("google").s("thought_signature")=="sig-xyz"
+    assert answer.usage.n("cached_tokens")==900 && answer.usage.num("cost_usd")==0.0042
+}
+
+test "conformance Chat distinguishes a vendor failure from an interrupted stream" {
+    let cfg=conformance_target(CHAT,"deepseek-v4-pro","api.deepseek.com/v1","high")
+    let vendor="data: {\"error\":{\"code\":\"overloaded\",\"message\":\"busy\"}}\n\n"
+    let partial="data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"
+    let .Err(service)=try read_response(cfg,vendor,true) else {fail problem("Missing vendor error.")}
+    let .Err(interrupt)=try read_response(cfg,partial,true) else {fail problem("Missing interruption.")}
+    assert service.remote=="overloaded" && service.message=="busy" && interrupt.code=="stream_interrupted"
+}

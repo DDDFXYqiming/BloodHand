@@ -1,0 +1,99 @@
+namespace bloodhand
+
+@derive(Copy)
+priv struct RecentFilter {
+    priv limit:u64
+    priv all:bool=false
+    priv archived:bool=false
+    priv interactive:bool=false
+}
+
+priv struct RankedSession {
+    priv id:str
+    priv time:f64
+    priv fallback:Option<J>=.None
+}
+
+priv fn history_ids(root:str) -> Vec<str> needs {std.sys.Fs} {
+    let ids:Vec<str>=[]
+    for item in move entries(root) {
+        if item.kind is .Dir && simple_name(item.name) {ids.push(item.name)}
+    }
+    ids.sort()
+    ids
+}
+
+priv fn rank_quarters(root:str,ids:[str]) -> Vec<RankedSession> needs {std.sys.Fs,std.tasks.Tasks} {
+    let n=ids.len/4
+    let (a,b,c,d)=all {
+        rank_batch(root,ids[0..n]),
+        rank_batch(root,ids[n..2*n]),
+        rank_batch(root,ids[2*n..3*n]),
+        rank_batch(root,ids[3*n..ids.len]),
+    }
+    a.reserve(b.len()+c.len()+d.len())
+    for item in move b {a.push(move item)}
+    for item in move c {a.push(move item)}
+    for item in move d {a.push(move item)}
+    a
+}
+
+priv fn rank_sessions(root:str,ids:[str]) -> Vec<RankedSession> needs {std.sys.Fs,std.tasks.Tasks} {
+    if ids.len<512 {return rank_quarters(root,ids)}
+    let half=ids.len/2
+    let (left,right)=all {
+        rank_quarters(root,ids[0..half]),
+        rank_quarters(root,ids[half..ids.len]),
+    }
+    left.reserve(right.len())
+    for item in move right {left.push(move item)}
+    left
+}
+
+priv fn rank_batch(root:str,ids:[str]) -> Vec<RankedSession> needs {std.sys.Fs} {
+    let order:Vec<RankedSession>=[]
+    order.reserve(ids.len)
+    for id in ids {
+        let dir=join(root,id)
+        let timing=last_sent(dir)
+        if timing.sent>0.0 {
+            order.push(RankedSession {id:id.clone(),time:timing.sent})
+        } else {
+            let row=summary_details(dir,.Some(timing))
+            if visible_summary(row,false) {order.push(RankedSession {id:id.clone(),time:row.num("asked"),fallback:.Some(row)})}
+        }
+    }
+    order
+}
+
+priv fn recent_match(row:J,filter:RecentFilter,cwd:str) -> bool {
+    visible_summary(row,false) && row.flag("archived",false)==filter.archived &&
+        (!filter.interactive || row.flag("interactive",false)) && (filter.all || folded(row.s("cwd"))==cwd)
+}
+
+priv fn recent_history(app:App,filter:RecentFilter) -> Vec<J> needs {std.sys.Fs,std.tasks.Tasks} {
+    let rows:Vec<J>=[]
+    if filter.limit==0 {return rows}
+    let root=join(app.home,"sessions")
+    let ids=history_ids(root)
+    let cwd=if filter.all {""} else {folded(app.cwd)}
+    if ids.len()<96 || filter.limit>=ids.len()/3 {
+        for row in move ordered_rows(history_groups(root,ids,false,"")) {
+            if recent_match(row,filter,cwd) {rows.push(move row)}
+            if rows.len()==filter.limit {break}
+        }
+        return rows
+    }
+    let ranked=rank_sessions(root,ids)
+    ranked.sort_by_key(|item| -(item.time*1000000.0).to_i64())
+    rows.reserve(filter.limit)
+    for item in move ranked {
+        let dir=join(root,item.id)
+        let row=if item.fallback is .Some(saved) {saved} else {summary_details(dir,.Some(MessageTime {present:true,sent:item.time}))}
+        if !recent_match(row,filter,cwd) {continue}
+        if row.string_view("title").is_empty() {row.put("title",js(first_user_text(dir)))}
+        rows.push(move row)
+        if rows.len()==filter.limit {break}
+    }
+    rows
+}

@@ -1,0 +1,112 @@
+namespace bloodhand
+
+priv fn refused(provider: str, reply: J) -> J {
+    if !reply.get("refusal").raw.is_null() { return reply.get("refusal") }
+    let generic = obj([("type", js("refusal"))])
+    if provider == CHAT {
+        let choice = reply.get("choices").at(0)
+        if choice.s("finish_reason") == "content_filter" || !choice.get("message").s("refusal").is_empty() { return generic }
+    } else if provider == CLAUDE {
+        if reply.s("stop_reason") == "refusal" {
+            let details = reply.get("stop_details")
+            return if details.raw.is_object() && details.size() > 0 { details } else { generic }
+        }
+    } else if reply.raw.get_view("output") is .Some(.List(output)) {
+        for i in 0..output.len() {
+            let item = output.get(i)
+            if item.get_view("type") is .Some(.Str("message")) && item.get_view("content") is .Some(.List(parts)) {
+                for j in 0..parts.len() { if parts.get(j).get_view("type") is .Some(.Str("refusal")) { return generic } }
+            }
+        }
+    }
+    J {}
+}
+
+priv fn refuse_turn(s: Session, answer: Answer) needs { Local } fails { Problem } {
+    if answer.refusal.raw.is_null() { return }
+    let name = answer.refusal.s("category")
+    let label = if name.is_empty() { "" } else { " ($name)" }
+    journal(s.dir, s.out.turn, "refusal", obj([("details", answer.refusal.clone()), ("discarded_blocks", jn(answer.discarded))]))?
+    fail invalid("stopped_refusal", "the model's safety classifier declined this turn$label; nothing from that response was kept or run")
+}
+
+priv fn supports_clock(cfg: J) -> bool {
+    first(cfg.s("provider"), RESPONSES) == RESPONSES && cfg.s("model") == "gpt-6.3-astra" &&
+        cfg.get("gateway").size() == 0 && untrail(first(cfg.s("api_base"), OPENAI_URL), "/") == OPENAI_URL &&
+        member(["", "auto", "api_key"], cfg.s("auth"))
+}
+
+priv fn last_clock(items: [J]) -> J {
+    let at = items.len
+    while at > 0 {
+        at -= 1
+        if items[at].s("type")!="reasoning_deadline" {continue}
+        let value=items[at].get("deadline")
+        if !value.text().is_empty() || value.raw.is_number() && items[at].num("deadline")!=0.0 {return items[at].clone()}
+    }
+    J {}
+}
+
+priv fn next_clock(previous: J, answer: Answer) -> J fails { Problem } {
+    if answer.reason == "reasoning_deadline_exceeded" { fail problem("The Persistent reasoning deadline expired.") }
+    let got = last_clock(answer.items)
+    if got.raw.is_object() { return got }
+    if previous.raw.is_object() { return previous.clone() }
+    fail problem("No Persistent deadline returned. Check whether this connection supports it.")
+}
+
+priv fn prune_transformed(mut items: Vec<J>, entries: J, fresh: [J]) {
+    if !entries.raw.is_array() || entries.size() == 0 { return }
+    let ids: Set<str> = Set.new()
+    for entry in entries.list() {
+        if entry.s("type") == "reasoning" && entry.s("action") == "removed" && !entry.s("id").is_empty() {
+            let _ = ids.insert(entry.s("id"))
+        }
+    }
+    let keep: Set<str> = Set.new()
+    for item in fresh { if item.s("type") == "reasoning" { let _ = keep.insert(item.s("id")) } }
+    let at: u64 = 0
+    for i in 0..items.len() {
+        if items[i].s("type") == "reasoning" && ids.contains(items[i].s("id")) && !keep.contains(items[i].s("id")) { continue }
+        if at != i { items[at] = items[i].clone() }
+        at += 1
+    }
+    items.truncate(at)
+}
+
+priv fn unpaired_rejection(text: str) -> bool {
+    for hint in ["`tool_use` ids were found without `tool_result` blocks", "no tool output found for function call",
+        "must be followed by tool messages responding to each", "number of function response parts",
+        "not the same number of function calls and responses"] {
+        if text.contains(hint) { return true }
+    }
+    false
+}
+
+priv fn visible_reply(out: Output) -> str needs { std.sys.Fs } {
+    if out.path.is_empty() || !file(out.path) { return "" }
+    let text = ""
+    for row in read(out.path).lines() {
+        let event = parse(row)
+        if event.n("turn") != out.turn { continue }
+        let kind = event.s("type")
+        if member(["model_call", "retry", "transport_fallback", "tool_start", "tool_end"], kind) { text = "" }
+        if kind == "text" { text.push(event.s("delta")) }
+    }
+    text.trim()
+}
+
+priv fn keep_interrupted(mut s: Session) needs { Local } fails { Problem } {
+    let provider = s.cfg.s("provider")
+    let partial = if s.interactive && s.stream_at==.Some(s.items.len()) && member([RESPONSES, CHAT, CLAUDE], provider) {
+        visible_reply(s.out)
+    } else { "" }
+    s.stream_at=.None
+    let _ = close_calls(mut s.items, provider, "[interrupted by the user before this finished]")
+    if !partial.is_empty() {
+        journal(s.dir, s.out.turn, "assistant", obj([("text", js(partial))]))?
+        s.items.push(assistant_message(provider, partial))
+    }
+    queue_note(s.dir, "[harness] the user interrupted your previous turn.")?
+    journal(s.dir, s.out.turn, "interrupt", J {})?
+}

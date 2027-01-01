@@ -1,0 +1,79 @@
+namespace bloodhand
+
+test "provider messages preserve phases on replay without copying ids or empty phases" {
+    let raw=parse(r#"{"output":[{"type":"message","role":"assistant","phase":"commentary","id":"a","content":[{"type":"output_text","text":"Working"}]},{"type":"message","role":"assistant","phase":"final_answer","id":"b","content":[{"type":"output_text","text":"Done"}]},{"type":"message","role":"assistant","phase":"","id":"c","content":[]},{"type":"message","role":"assistant","phase":null,"content":[]}]}"#)
+    let answer=digest(RESPONSES,raw,true)?
+    assert answer.text=="WorkingDone" && answer.items.len()==4
+    assert !answer.items[2].has("phase") && !answer.items[3].has("phase")
+    let wire=parse(responses_request(obj([]),"fixed",answer.items,arr([]),"key",false)).get("input")
+    assert wire.at(0).s("phase")=="commentary" && wire.at(1).s("phase")=="final_answer"
+    assert !wire.at(0).has("id") && answer.items[0].s("id")=="a"
+}
+
+test "provider messages keep tool parts in storage flatten on the wire and omit empty replies" {
+    let cfg=parse(r#"{"model":"general","provider":"openai-chat"}"#)
+    let rows=parse(r#"[{"role":"assistant","content":null},{"role":"assistant","content":"","reasoning":"not sent"},{"role":"tool","tool_call_id":"a","content":[{"type":"input_text","text":"README.md"},{"type":"output_text","text":" done"}]},{"role":"tool","tool_call_id":"b","content":"unchanged"}]"#).list()
+    let sent=chat_request(cfg,"system",rows,arr([])).get("messages")
+    assert sent.size()==3 && sent.at(1).s("content")=="README.md done" && sent.at(2)==rows[3]
+    assert rows[2].get("content").raw.is_array()
+}
+
+test "provider messages DeepSeek preserves interleaved reasoning and fills missing tool content" {
+    let cfg=parse(r#"{"model":"deepseek-reasoner","reasoning_effort":"high"}"#)
+    let items=parse(r#"[{"role":"assistant","reasoning":"step 1","content":null,"tool_calls":[{"id":"one"}]},{"role":"assistant","tool_calls":[{"id":"two"}]}]"#).list()
+    let request=chat_request(cfg,"fixed",items,arr([]))
+    let sent=request.get("messages")
+    assert request.get("thinking").s("type")=="enabled"
+    assert sent.at(1).s("reasoning_content")=="step 1" && sent.at(2).get("reasoning_content")==js("")
+    assert sent.at(1).get("content")==js("") && sent.at(2).get("content")==js("")
+    cfg.put("send_reasoning",js("off"))
+    let clean=chat_request(cfg,"fixed",items,arr([])).get("messages")
+    assert !clean.at(1).has("reasoning") && !clean.at(2).has("reasoning_content")
+}
+
+test "provider messages streamed tool metadata and indexed reasoning survive the next request" {
+    let frames=parse(r#"[{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"data":"abc"}],"tool_calls":[{"index":0,"id":"one","function":{"name":"bash","arguments":"{"},"extra_content":{"google":{"thought_signature":"tag"}}}]}}]},{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"data":"def"}],"tool_calls":[{"index":0,"id":null,"function":{"arguments":"}"},"extra_content":{"other":1}}]},"finish_reason":"tool_calls"}]}]"#).list()
+    let answer=digest(CHAT,assemble_chat(frames)?,true)?
+    let sent=chat_request(parse(r#"{"model":"gemini-2.5-pro","reasoning_effort":"high"}"#),"fixed",answer.items,arr([]))
+    let row=sent.get("messages").at(1)
+    let tool=row.get("tool_calls").at(0)
+    assert tool.s("id")=="one" && tool.get("function").s("arguments")=="{}"
+    assert tool.get("extra_content").get("google").s("thought_signature")=="tag" && tool.get("extra_content").n("other")==1
+    assert row.get("reasoning_details").size()==1 && row.get("reasoning_details").at(0).s("data")=="abcdef"
+}
+
+test "provider messages Mistral assigns distinct paired ids and separates tool output from the next user" {
+    let cfg=parse(r#"{"model":"mistral-large-4"}"#)
+    let items=parse(r#"[{"role":"assistant","tool_calls":[{"id":"a-12345678x"},{"id":"a-12345678y"}]},{"role":"tool","tool_call_id":"a-12345678x","content":"one"},{"role":"tool","tool_call_id":"a-12345678y","content":"two"},{"role":"user","content":"next"}]"#).list()
+    let sent=chat_request(cfg,"fixed",items,arr([])).get("messages")
+    let calls=sent.at(1).get("tool_calls")
+    assert calls.at(0).s("id")=="a12345678" && calls.at(1).s("id").len()==9 && calls.at(1).s("id")!="a12345678"
+    assert sent.at(2).s("tool_call_id")==calls.at(0).s("id") && sent.at(3).s("tool_call_id")==calls.at(1).s("id")
+    assert sent.at(4).s("content")=="Done." && sent.at(5).s("content")=="next"
+    assert items[1].s("tool_call_id")=="a-12345678x"
+}
+
+test "provider messages Claude conversion pairs invalid tool ids and only joins pure result messages" {
+    let id="call_x|${"y".repeat(80)}"
+    let call=tool_input("bash","{}")
+    call.put("call_id",js(id))
+    let raw=[assistant_message(RESPONSES,"before"),tool_item(RESPONSES,call),tool_result(RESPONSES,id,"output")]
+    let converted=convert_items(raw,RESPONSES,CLAUDE)
+    assert converted.len()==2
+    let name=converted[0].get("content").at(1).s("id")
+    assert !name.is_empty() && name.len()<=64 && !name.contains("|") && result_pairs(converted[1])[0].0==name
+    let mixed=parse(r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"z","content":"ok"},{"type":"text","text":"more"}]}"#)
+    let rows=[converted[1].clone(),tool_result(CLAUDE,"two","done"),mixed.clone()]
+    let messages=claude_request(obj([]),"fixed",rows,arr([])).get("messages")
+    assert messages.size()==2 && messages.at(0).get("content").size()==2 && messages.at(1)==mixed
+    assert rows[0].get("content").size()==1
+}
+
+test "provider messages OpenRouter cache markers affect only the first and last content blocks" {
+    let cfg=parse(r#"{"model":"anthropic/claude-sonnet-4-6","api_base":"https://openrouter.ai/api/v1"}"#)
+    let items=[message("user",js("first")),message("assistant",js("next")),message("user",arr([text_part("text","last")]))]
+    let rows=chat_request(cfg,"sys",items,arr([])).get("messages")
+    assert rows.at(0).get("content").at(0).get("cache_control").s("type")=="ephemeral"
+    assert rows.at(1)==items[0] && rows.at(2)==items[1]
+    assert rows.at(3).get("content").at(0).has("cache_control") && !items[2].get("content").at(0).has("cache_control")
+}

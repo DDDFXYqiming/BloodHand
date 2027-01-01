@@ -1,0 +1,140 @@
+namespace bloodhand
+
+test "no project workspace is distinct from the launch folder and metadata and listing never creates one" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-no-project")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let root=join(app.home,"workspaces")
+        write(join(app.cwd,"launch.txt"),"private")?
+        let state=api(app,parse(r#"{"op":"state","standalone":true}"#))?
+        assert state.get("project").raw.is_null() && state.get("cwd").raw.is_null() && state.get("trust").raw.is_null()
+        assert !state.flag("git",true) && state.get("no_project").n("count")==0 && !directory(root)
+        assert api(app,parse(r#"{"op":"mentions","standalone":true}"#))?.get("files").size()==0
+        let .Err(err)=try create_workspace_session(app,J {}) else {fail problem("Untrusted launch folder was accepted.")}
+        assert err.code=="needs_trust"
+        let standalone=parse(r#"{"standalone":true}"#)
+        let a=create_workspace_session(app,standalone)?
+        let b=create_workspace_session(app,standalone)?
+        assert a!=b
+        for dir in [a,b] {
+            let info=ui_session(app,dir)?.get("info")
+            let cwd=join(root,leaf(dir))
+            let cfg=load(join(dir,"config.json"))
+            assert info.get("project").raw.is_null() && info.s("cwd")==cwd && directory(cwd) && !file(join(cwd,"transcript.json"))
+            assert cfg.s("workdir")==cwd && !cfg.flag("project_instructions",true) && trust(app,cwd).is_empty()
+            write(join(cwd,"local.txt"),"keep")?
+            let files=api(app,obj([("op",js("mentions")),("id",js(leaf(dir))),("q",js("local"))]))?
+            assert files.get("files")==strings(["local.txt"]) && !file(join(app.cwd,"local.txt"))
+            assert open_session(dir,true,Output {})?.cfg.s("workdir")==cwd && read(join(cwd,"local.txt"))=="keep"
+        }
+    }
+}
+
+test "no project legacy records with an absent field still use their original folder without rewriting disk" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-legacy-scope")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let file=join(dir,"session.json")
+        let info=read_object(file)?
+        save(file,info.omit(["project"]))?
+        save(join(dir,"messages.json"),parse(r#"[{"time":1}]"#))?
+        let id=leaf(dir)
+        let state=ui_state(app,J {})?
+        assert state.get("no_project").n("count")==0 && state.get("projects").at(0).get("ids")==strings([id.clone()])
+        assert script_project(app,obj([("id",js(id))]))?==info.s("cwd")
+        assert ui_session(app,dir)?.get("info").s("project")==info.s("cwd") && !load(file).has("project")
+        let fork=fork_session(app,dir)?
+        assert load(join(fork,"session.json")).s("project")==info.s("cwd")
+    }
+}
+
+test "no project branches reopen the same workspace and real Bash cannot load its project instructions" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-free-work")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,"",true,true,J {})?
+        let s=open_session(dir,true,Output {})?
+        let cwd=s.cfg.s("workdir")
+        write(join(cwd,"AGENTS.md"),"HIDDEN-WORKSPACE-INSTRUCTIONS")?
+        submit(app,mut s,"make a file",[])?
+        let initial=content_text(s.items[0].get("content"))
+        assert !initial.contains("HIDDEN-WORKSPACE-INSTRUCTIONS") && initial.contains("cwd:")
+        run_call(app,mut s,tool_input("bash",r#"{"command":"pwd; printf made > result.txt","description":"Create a file"}"#),1)?
+        assert read(join(cwd,"result.txt"))=="made" && !exists(join(app.cwd,"result.txt"))
+        checkpoint(mut s)?
+        finish(mut s,"replied","")?
+        let fork=fork_session(app,dir)?
+        let branch=open_session(fork,true,Output {})?
+        assert branch.cfg.s("workdir")==cwd && branch.info.get("project").raw.is_null()
+        move_session(app,leaf(dir),false)?
+        assert read(join(cwd,"result.txt"))=="made" && ui_session(app,fork)?.get("info").s("cwd")==cwd
+    }
+}
+
+test "no project pagination pins first and includes archived sessions in search while keeping separate counts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-solo-page")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let ids:Vec<str>=[]
+        for i in 0..4 {
+            let dir=new_session(app,"",true,true,J {})?
+            ids.push(leaf(dir))
+            save(join(dir,"messages.json"),arr([obj([("time",jn(i+1))])]))?
+            update_session_info(dir,obj([("title",js("scratch $i")),("pinned",jb(i==0))]))?
+        }
+        let request=parse(r#"{"standalone":true,"browse":{"kind":"conversations"}}"#)
+        let first=ui_state(app,request)?
+        let rows=first.get("no_project").get("sessions")
+        assert first.get("projects").size()==0 && rows.size()==4 && rows.at(0).s("id")==ids[0] && rows.at(1).s("id")==ids[3]
+        assert first.get("sidebar").n("total")==4 && first.get("sidebar").get("rows").at(0).s("id")==ids[0]
+        update_session_info(session_dir(app,ids[0])?,parse(r#"{"archived":true}"#))?
+        let archived=read_object(join(session_dir(app,ids[0])?,"session.json"))?
+        assert archived.flag("archived",false) && !archived.has("pinned")
+        let after=ui_state(app,request)?.get("no_project")
+        assert after.n("count")==3 && after.n("archived")==1
+        for term in ["scratch","no project"] {
+            let hits=search_history(app,term,40,false)
+            assert hits.len()==4
+            for hit in hits {assert hit.s("project_name")=="No project"}
+        }
+        let path=session_dir(app,ids[0])?
+        update_session_info(path,obj([("archived",jb(false))]))?
+        let restored=read_object(join(path,"session.json"))?
+        assert !restored.has("archived") && !restored.has("pinned") && restored.s("title")=="scratch 0"
+    }
+}
+
+test "no project mode includes personal and shared skills but excludes trusted launch commands and skills" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-personal")?
+        defer tmp.close_quiet()
+        let root=real(tmp.path())
+        let patch=std.sys.EnvPatch.new().set("HOME",root)?.set("USERPROFILE",root)?
+        provide {std.sys.Env.Overlay(move patch)} {
+            let app=temporary_app(root)?
+            app.home=join(root,".bloodhand")
+            let project=join(app.cwd,".bloodhand")
+            for (base,name) in [(app.home.clone(),"personal"),(project.clone(),"projectonly")] {
+                create_skill(join(base,"skills"),name)?
+                mkdir(join(base,"commands"))?
+                write(join(base,"commands/$name.md"),"A command")?
+            }
+            create_skill(join(root,".agents/skills"),"shared-personal")?
+            set_trust(app,app.cwd,true)?
+            load_preferences(mut app)
+            for solo in [true,false] {
+                let data=ui_state(app,obj([("standalone",jb(solo))]))?
+                let sources=obj([])
+                for item in data.get("skills").list() {sources.put(item.s("name"),item.get("source"))}
+                assert sources.s("personal")=="bloodhand" && sources.s("shared-personal")=="shared" && sources.has("projectonly")!=solo
+                let commands=data.get("commands").json()
+                assert commands.contains("personal") && commands.contains("projectonly")!=solo
+            }
+        }
+    }
+}

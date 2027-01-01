@@ -1,0 +1,35 @@
+namespace bloodhand
+
+test "workspace lifecycle non repository becomes a repository and the full local branch workflow stays explicit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-git-cross")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let summary=obj([("op",js("git-summary")),("pr",jb(false))])
+        assert !workspace_git(app,app.cwd,summary)?.flag("repo",true)
+        let repo=git_fixture(app)?
+        write(join(app.cwd,"note.txt"),"hello\n")?
+        let _=git_fixture_request(app,"stage",obj([("paths",strings(["note.txt"]))]))?
+        let _=git_fixture_request(app,"commit",obj([("message",js("Workbench commit"))]))?
+        assert workspace_git(app,app.cwd,summary)?.s("branch")=="main"
+        let id=repo_read(repo,["rev-parse","HEAD"])?.trim()
+        let view=obj([("op",js("git-commit")),("commit",js(id))])
+        assert workspace_git(app,app.cwd,view)?.s("patch").contains("+hello")
+        view.put("commit",js("--help"))
+        assert (try workspace_git(app,app.cwd,view)).is_err()
+        let branch=obj([("branch",js("review"))])
+        let _=git_fixture_request(app,"branch",branch)?
+        let _=git_fixture_request(app,"switch",obj([("branch",js("main"))]))?
+        assert (try git_fixture_request(app,"branch-delete",branch)).is_err()
+        branch.put("confirm",jb(true))
+        let _=git_fixture_request(app,"branch-delete",branch)?
+        let remote=obj([("name",js("origin")),("url",js("https://example.invalid/repo.git")),("confirm",jb(true))])
+        let _=git_fixture_request(app,"remote-add",remote)?
+        assert repo_read(repo,["remote"])?.trim()=="origin"
+        let _=git_fixture_request(app,"remote-remove",remote)?
+        assert repo_read(repo,["remote"])?.trim().is_empty()
+        remote.put("url",js("ext::echo bad"))
+        assert (try git_fixture_request(app,"remote-add",remote)).is_err()
+        assert (try git_fixture_request(app,"push",J {})).is_err()
+    }
+}

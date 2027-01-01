@@ -1,0 +1,85 @@
+namespace bloodhand_web
+
+test "markdown task checks sit outside the text so wrapped lines share their starting edge" {
+    let v=web.View.new<Msg>()
+    markdown(State.open("local"),1,mut v,"- [x] Done\n- [ ] ${"Pending ".repeat(30)}\n- ordinary")
+    let html=v.render_html(.Static)
+    assert html.contains("class=\"check-box done\"") && html.contains("class=\"check-box\"")
+    assert html.contains("</span><p>Done</p>") && html.contains("</span><p>Pending Pending")
+    assert html.split("class=\"check-item\"").len()==3 && html.contains("<li><p>ordinary</p>")
+    assert !html.contains("☑") && !html.contains("☐")
+}
+
+test "markdown display math in a nested list stays with the item and punctuation cannot make a bullet" {
+    let rows:Vec<str>=["- First item:",r#"  $$"#,"  E = mc^2",r#"  $$"#,"  and more","- Second","   7. third","      + [x] done","End"]
+    let at=0u64
+    let body=list_body(rows,mut at,list_marker(rows[0]))
+    assert at==5 && body.len()==5 && body[4]=="and more"
+    assert body[1]==r#"$$"# && body[3]==r#"$$"#
+    let block=math_block(body,1)
+    assert block.body=="E = mc^2" && block.next==4
+    let second=list_body(rows,mut at,list_marker(rows[5]))
+    assert at==8 && list_marker(second[1]).ordered && list_marker(second[1]).number==7
+    assert list_marker(second[2]).indent>list_marker(second[1]).indent
+    let math=math_block([r#"$$"#,"- x + y",r#"$$."#,"next"],0)
+    assert math.body=="- x + y" && math.after=="." && math.next==3
+    let v=web.View.new<Msg>()
+    markdown(State.open("local"),1,mut v,std.text.join(rows,"\n"))
+    assert v.nodes.len()>12
+}
+
+test "markdown standalone equation and align blocks require a matching end outside code" {
+    let block=math_block([r#"\begin{equation}"#,"x = 1",r#"\end{equation}"#,"next"],0)
+    assert block.body=="x = 1" && block.next==3 && !block.align
+    let aligned=math_block([r#"\begin{align}"#,r#"a &= 1 \\"#,"b &= 2",r#"\end{align}"#],0)
+    assert aligned.align && aligned.next==4
+    assert math_block([r#"\begin{align}"#,"x"],0).next==0
+    assert math_block([r#"explain \begin{align}"#,r#"\end{align}"#],0).next==0
+    assert math_block([r#"\begin{align}"#,"```",r#"\end{align}"#],0).next==0
+    assert math_block([r#"$$"#,"",r#"$$"#],0).next==0
+    let v=web.View.new<Msg>()
+    render_math_block(mut v,aligned)
+    assert v.nodes.len()==2 && v.nodes[1].value.contains("<mtable") && v.nodes[1].value.split("<mtr>").len()==3
+}
+
+test "markdown columns preserve escaped bars inline code and formula norms" {
+    let cells=columns(r#"| 结果 | `a|b` | x\|y | $|x|$ | $\|v\|$ |"#)
+    assert cells.len()==5 && cells[0]=="结果" && cells[1]=="`a|b`" && cells[2]=="x|y"
+    assert cells[3]==r#"$|x|$"# && cells[4]==r#"$\|v\|$"#
+    assert divider("|:--|--:|") && !divider("|a|b|") && !divider("||")
+}
+
+test "markdown math delimiters ignore currencies code and unfinished expressions" {
+    assert pieces(r#"$12.50$"#)[0].kind=="text"
+    assert pieces(r#"$1 and $2"#)[0].kind=="text"
+    assert pieces(r#"$a+b"#)[0].kind=="text"
+    assert pieces(r#"`$x$`"#)[0].kind=="code"
+    assert pieces(r#"\(a^2\)"#)[0].kind=="math"
+    assert pieces(r#"$\frac{1}{2}$"#)[0].label==r#"\frac{1}{2}"#
+    assert pieces(r#"$x$ $y$"#).len()==3
+}
+
+test "markdown fences hide local images from snapshot requests regardless of embedded backticks" {
+    let s=State.open("local")
+    s.chosen="one"
+    let cmds=web.Cmds.new<u32>()
+    request_media(mut s,mut cmds,"~~~sh\n![image](ignore.png)\n~~~\n````\n```\n![nested](secret.png)\n````",1)
+    assert s.media.is_empty()
+}
+
+test "markdown highlighting preserves every byte and never treats source as markup" {
+    let code="if x > 42: # 注释\n    print(\"<script>雪</script>\")"
+    let rebuilt=""
+    let classes:Vec<str>=[]
+    for token in color_code(code,"py") {
+        rebuilt.push(token.label)
+        if !token.kind.is_empty() { classes.push(token.kind.clone()) }
+    }
+    assert rebuilt==code && classes==["kw","num","comment","fn","str"]
+    assert color_code(code,"plain")[0].label==code
+    let s=State.open("local")
+    let v=web.View.new<Msg>()
+    let math=r#"$$\frac{a^2}{\sqrt{b}}$$"#
+    markdown(s,1,mut v,"|x|y|\n|--|--|\n|**x**|`a|b`|\n\n~~~py\n$code\n~~~\n$math")
+    assert v.nodes.len()>20
+}

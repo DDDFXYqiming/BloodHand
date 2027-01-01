@@ -1,0 +1,109 @@
+namespace bloodhand_desktop
+
+priv fn bindings() -> Vec<(str,str,str)> {
+    [("new","新对话","Mod+N"),("switcher","快速跳转","Mod+K"),("settings","设置","Mod+,"),
+        ("sidebar","显示或隐藏侧栏","Mod+B"),("files","文件","Alt+1"),("git","Git","Alt+2"),
+        ("terminal","终端","Mod+J"),("tasks","活动","Alt+4"),("health","服务健康","Alt+5"),("panel","侧边面板","Mod+Alt+B")]
+}
+
+priv const KEY_CHARS:str="abcdefghijklmnopqrstuvwxyz0123456789,./;[]\\'-=`"
+
+priv fn chord_mods(combo:str) -> ui.Mods {
+    ui.Mods {cmd:combo.contains("Mod+"),opt:combo.contains("Alt+"),shift:combo.contains("Shift+")}
+}
+
+priv fn valid_chord(combo:str) -> bool {
+    let last=combo.len()
+    if last<2 || last>20 || combo.floor_char_boundary(last-1)!=last-1 { return false }
+    let prefix=combo[0..last-1]
+    if !(prefix=="Mod+" || prefix=="Alt+" || prefix=="Mod+Alt+" || prefix=="Mod+Shift+" || prefix=="Alt+Shift+" || prefix=="Mod+Alt+Shift+") { return false }
+    if !std.text.upper(KEY_CHARS).contains(combo[last-1..]) { return false }
+    for key in ["Mod+Q","Mod+W","Mod+R","Mod+L","Mod+T","Mod+C","Mod+V","Mod+X","Mod+Z","Mod+A","Mod+F","Mod+G","Mod+Shift+G","Mod+O"] {
+        if combo==key { return false }
+    }
+    true
+}
+
+priv fn checked_bindings(data:Data) -> bool {
+    let seen:Set<str>=Set.new()
+    for (id,_,initial) in bindings() {
+        let value=first(data.s(id),initial)
+        if !valid_chord(value) || seen.contains(value) { return false }
+        let _=seen.insert(value)
+    }
+    true
+}
+
+priv fn save_bindings(mut s:Model,config:Data) {
+    s.record_key=""
+    if !checked_bindings(config) { s.error="请选用未占用的组合键，编辑和系统快捷键已保留。"; return }
+    s.bindings=config.clone()
+    s.error=""
+    s.draft_seq+=1
+    let patch=object([("bloodhand.keybindings",text(config.raw.encode()))])
+    request(mut s,"ui_state",object([("patch",patch),("client",text(s.client)),("seq",num(s.draft_seq))]))
+}
+
+priv fn record_binding(mut s:Model,combo:str) {
+    if s.menu!="shortcuts" || s.record_key.is_empty() { return }
+    let fields=std.json.object()
+    for (id,_,initial) in bindings() {
+        let value=if id==s.record_key { combo.clone() } else { s.bindings.s(id) }
+        if !value.is_empty() && value!=initial { fields.push(id,.Str(value)) }
+    }
+    save_bindings(mut s,Data {raw:fields.finish()})
+}
+
+priv fn shortcut_message(s:Model,id:str) -> Msg {
+    match id {
+        "new"=>.New
+        "switcher"=>.Click("filter","search")
+        "settings"=>.Click("popup","settings")
+        "sidebar"=>.Click("nav","")
+        "terminal"=>.Click("tty","")
+        "git"=>.Click("panel","status")
+        "panel"=>if s.panel.is_empty() && s.menu.is_empty() { .Click("popup","work") } else { .Click("close","") }
+        _=>.Click("panel",id.clone())
+    }
+}
+
+priv fn bind_keys(s:Model,mut v:ui.View<Msg>) {
+    v.key(.Escape,ui.Mods {},.Dismiss)
+    if s.menu=="shortcuts" && !s.record_key.is_empty() {
+        for prefix in ["Mod+","Alt+","Mod+Alt+","Mod+Shift+","Alt+Shift+","Mod+Alt+Shift+"] {
+            let mods=chord_mods(prefix)
+            for i in 0..KEY_CHARS.len() {
+                v.key(.Char {ch:KEY_CHARS.byte(i).to_u32()},mods,.Click("capture-key","$prefix${std.text.upper(KEY_CHARS[i..i+1])}"))
+            }
+        }
+        return
+    }
+    let primary=ui.Mods {cmd:true}
+    if std.os.target() is .Windows {v.key(.Char {ch:'q'},primary,.Click("quit-fully",""))}
+    v.key(.Char {ch:'f'},primary,.Click("find","show"))
+    v.key(.Char {ch:'g'},primary,.Click("find","next"))
+    v.key(.Char {ch:'g'},ui.Mods {cmd:true,shift:true},.Click("find","prev"))
+    v.key(.Char {ch:'o'},primary,.Click("pick","project"))
+    let extra=s.bindings.s("terminal").is_empty()
+    for (id,_,initial) in bindings() {
+        let combo=first(s.bindings.s(id),initial)
+        if combo=="Alt+3" { extra=false }
+        let ch=std.text.lower(combo).byte(combo.len()-1).to_u32()
+        v.key(.Char {ch},chord_mods(combo),shortcut_message(s,id))
+    }
+    if extra { v.key(.Char {ch:'3'},ui.Mods {opt:true},.Click("tty","")) }
+}
+
+priv fn shortcut_settings(s:Model,mut v:ui.View<Msg>,t:Theme) {
+    v.text_box("help","选择要修改的快捷键，按下新的组合键。Esc 取消。",.Fill,.Hug,t.body)
+    for (id,label,initial) in bindings() {
+        let mod_name=if std.os.target() is .MacOs { "⌘" } else { "Ctrl" }
+        let combo=first(s.bindings.s(id),initial).replace("Mod",mod_name)
+        v.row(id,ui.Box {gap:8.0,align:.Center}) { mut v =>
+            v.text("label",label,t.body)
+            v.space()
+            act(mut v,"change-key",if id==s.record_key { "请按键…" } else { combo.clone() },id,t.tab)
+        }
+    }
+    wide(mut v,"reset-keys","恢复默认快捷键","",t.quiet)
+}

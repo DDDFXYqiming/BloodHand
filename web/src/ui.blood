@@ -1,0 +1,374 @@
+namespace bloodhand_web
+
+priv fn navigation(s: State, mut v: web.View<Msg>) {
+    v.aside { v =>
+        v.class("rail")
+        if rail_hidden(s) || s.modal=="settings" || s.modal=="search" {v.attr("inert","");v.attr("aria-hidden","true")}
+        panel_handle(s,"side",mut v)
+        v.div { v =>
+            v.class("wordmark")
+            mark(mut v)
+            v.strong { v => v.text("BloodHand") }
+            action(mut v,binding("nav",""),"nav",page_label(s,"收起侧栏","Hide sidebar"))
+        }
+        v.nav { v =>
+            v.attr("aria-label",page_label(s,"导航","Navigation"))
+            nav_action(s,mut v,binding("new",""),"plus",page_label(s,"新建会话","New conversation"),s.chosen.is_empty() && s.filter.is_empty() && s.panel!="tasks")
+            nav_action(s,mut v,binding("modal","search"),"search",page_label(s,"搜索","Search"),s.modal=="search")
+            nav_action(s,mut v,binding("activity",""),"activity",page_label(s,"活动","Activity"),s.panel=="tasks")
+        }
+        v.div { v =>
+            v.class("recent")
+            if s.menu=="sidebar-session" || s.menu=="side-project" {v.on_scroll(.MenuBoundary(true))}
+            if !s.filter.is_empty() {
+                v.div {v=>
+                    v.class("section-label")
+                    v.text(if s.filter=="trash" {page_label(s,"回收站","Trash")} else if s.filter=="archive" {page_label(s,"已归档","Archived")} else if s.filter=="search" {page_label(s,"筛选会话","Filter sessions")} else {page_label(s,"最近对话","Recent conversations")})
+                    action(mut v,binding("filter",""),"close",page_label(s,"返回对话","Back to conversations"))
+                }
+            }
+            if s.filter.is_empty() && !s.browse.group.is_empty() {
+                button(mut v,"choice",binding("sidebar-page","back"),"history",page_label(s,"返回上一层","Back"))
+                v.input { v =>
+                    v.attr("placeholder",page_label(s,"筛选当前列表","Filter this list"))
+                    v.value_prop(s.browse.query)
+                    v.on_focus(.Writing(true))
+                    v.on_blur(.Writing(false))
+                    v.on_input(.Input("browse"))
+                }
+            }
+            session_groups(s,mut v)
+        }
+        v.footer { v =>
+            button(mut v,"navitem",binding("modal","settings"),"settings",page_label(s,"设置","Settings"))
+            v.div {v=>
+                v.class("rail-extras")
+                action(mut v,binding("panel","stats"),"stats",page_label(s,"用量统计","Usage"))
+                action(mut v,binding("filter","archive"),"archive",page_label(s,"查看已归档对话","Archived conversations"))
+                action(mut v,binding("filter","trash"),"bin",page_label(s,"回收站","Trash"))
+            }
+            let connection=model_connection(s)
+            let raw=handui.connection_name(s.state.raw,connection)
+            let service=if connection=="current" && raw=="Current connection" {page_label(s,"当前连接","Current connection")} else {raw.clone()}
+            if service!=connection || !s.state.get("settings").s("active_connection").is_empty() {
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class("rail-service")
+                    v.attr("aria-label","$service · ${page_label(s,"用量","Usage")}")
+                    v.attr("title","$service · ${page_label(s,"用量","Usage")}")
+                    v.on_click(.Click("settings-tab","usage"))
+                    v.span {v=>v.text(service)}
+                }
+            }
+        }
+    }
+}
+
+priv fn has_workspace(s:State) -> bool {
+    !s.chosen.is_empty() || !s.standalone && !s.cwd.is_empty()
+}
+
+priv fn top(s: State, mut v: web.View<Msg>) {
+    v.header { v =>
+        v.class("topbar")
+        if s.navigation.folder!=0 {v.attr("aria-busy","true")}
+        action(mut v,binding("nav",""),if s.input_flow.phone {"hamburger"} else {"nav"},page_label(s,"切换侧栏","Toggle sidebar"))
+        v.div {v=>
+            v.class("head-context")
+            if !s.chosen.is_empty() {
+                v.span {v=>v.class("crumb");v.attr("title",s.cwd);v.text(project_caption(s))}
+                title_editor(s,mut v)
+            } else {v.h1 {v=>v.text(page_label(s,"新建会话","New conversation"))}}
+        }
+        v.div {v=>
+            v.class("head-tools")
+            v.button {v=>
+                v.id("session-actions")
+                v.class("iconbtn")
+                v.type_attr("button")
+                let label=page_label(s,"会话菜单","Session menu")
+                v.attr("aria-label",label)
+                v.attr("title",label)
+                v.disabled(s.chosen.is_empty())
+                menu_trigger(mut v,s.menu=="conversation" || s.menu=="conversation-more")
+                v.on_click(.Click("menu","conversation"))
+                v.on_keydown(.OpenMenuKey("menu","conversation"))
+                context_trigger(mut v,"menu","conversation")
+                icon(mut v,"more-vertical")
+            }
+            v.button {v=>
+                v.id("workspace-actions")
+                v.class("iconbtn")
+                v.type_attr("button")
+                let label=page_label(s,"工作区总览","Workspace overview")
+                v.attr("title",label)
+                v.attr("aria-label",label)
+                v.disabled(!has_workspace(s))
+                menu_trigger(mut v,s.menu=="workspace" || s.menu=="git-menu")
+                v.on_click(.Click("menu","workspace"))
+                v.on_keydown(.OpenMenuKey("menu","workspace"))
+                context_trigger(mut v,"menu","workspace")
+                icon(mut v,"overview")
+            }
+            v.button {v=>
+                let open=!s.panel.is_empty()
+                let label=if open {page_label(s,"隐藏侧边面板","Hide the side panel")} else {page_label(s,"显示侧边面板：改动、文件、Git、预览","Show the side panel: changes, files, Git, preview")}
+                let hint=key_label(s,"panel","mod+alt+b")
+                let title=if hint.is_empty() {label.clone()} else {"$label ($hint)"}
+                v.id("workbench-toggle")
+                v.class("iconbtn")
+                v.type_attr("button")
+                v.attr("title",title)
+                v.attr("aria-label",title)
+                v.attr("aria-pressed",if open {"true"} else {"false"})
+                if open {v.attr("aria-controls","workbench")}
+                v.on_click(.Click("toggle-workbench",""))
+                icon(mut v,"panel")
+            }
+        }
+
+    }
+}
+
+priv fn selector(s: State, mut v: web.View<Msg>) {
+    if s.menu=="find-scope" {search_scope_menu(s,mut v);return}
+    if s.menu=="branches" {branch_menu(s,mut v);return}
+    if s.menu=="project" {project_menu(s,mut v);return}
+    if s.menu=="side-project" {project_actions(s,mut v);return}
+    if s.menu=="workspace" || s.menu=="git-menu" {workspace_menu(s,mut v);return}
+    if s.menu=="conversation" || s.menu=="conversation-more" {conversation_menu(s,mut v);return}
+    if s.menu=="sidebar-session" {sidebar_menu(s,mut v);return}
+    if s.menu=="folder-options" || s.menu=="git-options" {panel_menu(s,mut v);return}
+    if s.menu=="file" {
+        v.div {v=>
+            v.class("popup file-actions")
+            popup_attrs(s,mut v,page_label(s,"文件操作","File actions"))
+            document_actions(s,mut v)
+        }
+        return
+    }
+    v.div { v =>
+        v.class("popup pick ${s.menu}")
+        popup_attrs(s,mut v,page_label(s,"模型和思考等级","Model and reasoning effort"))
+        if s.menu == "level" {
+            small_text(mut v, "section-label", page_label(s,"思考等级","Reasoning effort"))
+            for effort in offered_levels(s) {
+                button(mut v,"choice",binding("level",effort),if selected_effort(s) == effort { "check" } else { "" },level_label(s,effort))
+            }
+        } else if s.menu == "model" {
+            model_switch(s,mut v)
+            v.input { v =>
+                v.attr("id","model-picker")
+                v.on_keydown(.ModelKey)
+                v.attr("aria-controls","model-list")
+                v.role("combobox")
+                v.attr("aria-expanded","true")
+                v.attr("aria-autocomplete","list")
+                let rows=picker_rows(s)
+                if !rows.is_empty() {
+                    let at=highlighted(s,rows)
+                    v.attr("aria-activedescendant","model-option-$at")
+                }
+                v.on_focus(.Click("source-focus",""))
+                v.value_prop(s.input)
+                v.on_input(.Input("input"))
+                v.attr("placeholder", page_label(s,"搜索模型、连接或来源","Search models, connections or sources"))
+                v.attr("aria-label", page_label(s,"模型 ID","Model ID"))
+            }
+            v.div {v=>v.id("model-list");v.role("listbox");model_options(s,mut v)}
+            effort_picker(s,mut v)
+        }
+    }
+}
+
+priv fn composer(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(if s.window_bridge.dragging && s.modal.is_empty() {"dock drag-files"} else {"dock"})
+        if !s.chosen.is_empty() && !s.reading.follow {button(mut v,"chip latest",binding("log-bottom",""),"down",page_label(s,"回到最新","Back to latest"))}
+        if !s.shell_job.is_empty() || starting_shell(s) { button(mut v,"chip",binding("shell-stop",""),"terminal",page_label(s,"本机命令运行中 · 停止命令","Stop local command")) }
+        if s.composer.trim().starts_with("!") { small_text(mut v,"muted",if s.composer.trim().starts_with("!!") { page_label(s,"仅本机执行，输出不共享","Run locally without sharing output") } else { page_label(s,"在本机执行，输出将共享给模型","Run locally and share output with the model") }) }
+        if !s.candidates.is_empty() && handui.mention(s.composer)==s.mention_token {
+            v.div { v =>
+                v.class("mentions")
+                let start=s.selection/6*6
+                for i in start..std.num.min<u64>(start+6,s.candidates.len()) {
+                    button(mut v,if i==s.selection { "choice selected" } else { "choice" },binding("mention",s.candidates[i]),"doc",s.candidates[i])
+                }
+            }
+        }
+        if !s.questions.is_empty() { question(s, mut v) }
+        if s.sending && s.last_submit!=0 && !starting_shell(s) {
+            v.div {v=>
+                v.class("queued")
+                v.attr("role","status")
+                small_text(mut v,"muted",page_label(s,"发送中…","Sending…"))
+                pending_message(s,mut v,"sending",first(s.pending_text,page_label(s,"附件","Attached files")))
+            }
+        }
+        for item in s.queue {
+            v.div { v =>
+                v.class("queued")
+                pending_message(s,mut v,item.s("id"),if item.has("reply_group") {page_label(s,"问题回复","Answer")} else {item.s("text")})
+                if item.yes("queued") {button(mut v,"toolbtn",binding("steer",item.s("id")),"",page_label(s,"插入","Steer"))}
+                action(mut v,binding("dequeue",item.s("id")),"close",page_label(s,"撤回","take back"))
+            }
+        }
+        v.div { v =>
+            v.key("message-box")
+            v.class("compose")
+            for i in 0..s.failed_files.len() {button(mut v,"attachment bad",binding("remove-failed","$i"),"close",s.failed_files[i])}
+            for i in 0..s.files.len() {
+                let name=handui.attachment_name(s.files[i])
+                let path=handui.attachment_path(s.files[i])
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class("attachment file-card type-${reference_kind(name)}")
+                    v.attr("style","display:inline-flex;align-items:center;min-width:0;max-width:100%;white-space:nowrap")
+                    v.attr("title",first(path,name))
+                    v.attr("aria-label",page_label(s,"移除 $name","Remove $name"))
+                    v.on_click(.Click("remove-text","$i"))
+                    if !path.is_empty() && (try s.window_bridge.thumbnails.get(path)) is .Ok(preview) {
+                        raster_view(mut v,preview,"") {v=>v.class("document-thumb")}
+                    } else {icon(mut v,"doc")}
+                    small_text(mut v,"ellipsis file-card-name",name)
+                    if !path.is_empty() {small_text(mut v,"file-card-meta",reference_title(name,parse(s.files[i]).n("bytes")))}
+                    icon(mut v,"close")
+                }
+            }
+            if !s.attachments.is_empty() {photo_strip(s,mut v)}
+            v.div {v=>
+                v.class(if s.composer.starts_with("!") {"input-wrap shell-input"} else {"input-wrap"})
+                let suggested=can_suggest(s) && !s.hint.text.is_empty()
+                v.textarea { v =>
+                    v.key("message-input")
+                    v.id("composer")
+                    v.on_focus(.Writing(true))
+                    v.on_blur(.Writing(false))
+                    if suggested {v.attr("aria-describedby","next-question-text")}
+                    v.attr("rows",if s.composer.contains("\n") || s.composer.len()>160 {"5"} else {"1"})
+                    v.attr("aria-label", page_label(s,"消息","Message to the model"))
+                    v.attr("placeholder",page_label(s,"问个问题，或描述你想完成的任务","Ask anything, or describe a task"))
+                    v.value_prop(s.composer)
+                    v.on_input(.Input("composer"))
+                    v.on_keydown(.Key)
+                    v.on_keyup(.CompositionKey)
+                }
+                if suggested {
+                    v.div {v=>
+                        v.id("next-question")
+                        v.role("note")
+                        v.attr("aria-label",page_label(s,"建议的下一条消息","Suggested next message"))
+                        v.span {v=>v.id("next-question-text");v.text(s.hint.text)}
+                        v.custom("kbd") {v=>v.aria_hidden();v.text("Tab")}
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("tools")
+                let attach=page_label(s,"添加图片或文件","Attach images or files")
+                if s.window_bridge.enabled {action(mut v,binding("desktop","files"),"plus",attach)}
+                else {action(mut v,binding("modal","upload"),"plus",attach)}
+                branch_control(s,mut v)
+                small_text(mut v, "space", "")
+                model_control(s,mut v)
+                let pending=s.attaching!=0 || !s.failed_files.is_empty()
+                let empty= !pending && s.composer.trim().is_empty() && s.attachments.is_empty() && s.files.is_empty()
+                let stop=s.busy && empty
+                v.button { v =>
+                    v.class(if stop { "send stop" } else if empty {"send empty"} else { "send" })
+                    v.type_attr("button")
+                    let label=if stop && s.input_flow.stopping {page_label(s,"正在停止…","Stopping…")} else if stop {page_label(s,"停止","Stop")} else {page_label(s,"发送","Send")}
+                    v.attr("aria-label",label)
+                    let title=if pending {page_label(s,"请先完成附件处理","Wait for attachments")}
+                        else if stop && s.input_flow.stopping {label.clone()}
+                        else if stop {page_label(s,"停止 (Esc)","Stop (Esc)")}
+                        else if s.busy {page_label(s,"插入 (Enter)","Steer (Enter)")}
+                        else {page_label(s,"发送 (Enter)","Send (Enter)")}
+                    v.attr("title",title)
+                    v.disabled(s.sending || pending || stop && s.input_flow.stopping || !stop && (s.navigation.history!=0 || s.navigation.waiting))
+                    v.on_click(.Click(if stop { "stop" } else { "submit" }, if stop {"composer"} else {""}))
+                    icon(mut v, if stop { "stop" } else { "up" })
+                }
+            }
+        }
+        dock_hint(s,mut v)
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    let dark=preferred_dark(s)
+    v.div { v =>
+        let floating=rail_floating(s)
+        let cover=rail_covering(s)
+        let drawer=s.input_flow.phone && !s.panel.is_empty()
+        v.class("shell ${if rail_hidden(s) { "narrow" } else { "wide" }} ${if dark { "dark" } else { "light" }}")
+        if floating {v.attr("data-rail","floating")}
+        v.attr("style",panel_styles(s))
+        v.attr("lang",locale_code(s))
+        v.attr("data-font",s.locale.font)
+        v.attr("data-density",s.locale.density)
+        if !s.sizing.active.is_empty() {v.attr("data-resizing",s.sizing.active)}
+        v.on_keydown(.GlobalKey)
+        if !s.menu.is_empty() {v.on_pointer_down(.MenuBoundary(true));v.on_focus(.MenuBoundary(true))}
+        if s.ready {
+            download_target(s,mut v)
+            navigation(s, mut v)
+            v.main_el { v =>
+                v.class("main")
+                if cover || drawer || s.modal=="settings" || s.modal=="search" {v.attr("inert","");v.attr("aria-hidden","true")}
+                top(s, mut v)
+                if s.chosen.is_empty() {
+                    v.div { v =>
+                        v.class("welcome")
+                        if s.menu=="project" || s.menu=="branches" || s.menu=="model" {v.on_scroll(.MenuBoundary(true))}
+                        landing(s,mut v)
+                        composer(s, mut v)
+                    }
+                } else { conversation(s, mut v); composer(s, mut v) }
+                if s.term.open { terminal_panel(s,mut v) }
+            }
+            if cover || drawer {
+                v.div {v=>
+                    v.class(if cover {"panel-scrim over-drawer"} else {"panel-scrim"})
+                    v.aria_hidden()
+                    v.on_click(.Click(if cover {"nav"} else {"close"},""))
+                }
+            }
+            if !s.panel.is_empty() { workspace(s, mut v) }
+            if !s.menu.is_empty() && s.modal.is_empty() {selector(s,mut v)}
+            if review_modal(s.modal) { review_dialog(s, mut v) }
+            else if s.modal=="suggestion-consent" {suggestion_consent(mut v)}
+            else if !s.modal.is_empty() { dialog(s, mut v) }
+            if !s.pic.sources.is_empty() {picture_view(s,mut v)}
+        } else {
+            v.div { v =>
+                v.class("login")
+                mark(mut v)
+                v.h1 { v => v.text("BloodHand") }
+                if s.auth {
+                    v.p { v => v.text(page_label(s,"通过本机启动链接打开，或输入本机访问令牌。","Open the local launch link or enter the local access token.")) }
+                    v.input { v => v.type_attr("password"); v.on_input(.Input("auth")); v.attr("aria-label", page_label(s,"本机访问令牌","Local access token")) }
+                    button(mut v,"primary",binding("auth",""),"",page_label(s,"连接","Connect"))
+                } else { v.p { v => v.text(page_label(s,"正在连接本机服务…","Connecting to the local service…")) } }
+            }
+        }
+        if s.modal=="settings" && !s.error.is_empty() {return}
+        if !s.error.is_empty() || !s.info.is_empty() {
+            v.div { v =>
+                v.class(if s.error.is_empty() { "toast" } else { "toast alert" })
+                v.role("status")
+                v.text(first(s.error, s.info))
+                action(mut v,binding("dismiss",""),"close",page_label(s,"关闭","Close"))
+            }
+        } else if !s.undo.message.is_empty() {undo_toast(s,mut v)}
+        else if s.receipts.raw.len()>0 {review_toast(s,mut v)}
+        else if !s.alerts.toast.is_empty() && s.alerts.toast!=s.chosen {alert_toast(s,mut v)}
+        else if s.window_bridge.stale {
+            v.div {v=>
+                v.class("toast service-update")
+                v.role("status")
+                v.text(page_label(s,"应用已更新，本地服务将在当前任务结束后自动切换到新版。","The app was updated. The local service will switch to the new version when running tasks finish."))
+            }
+        }
+    }
+}

@@ -1,0 +1,96 @@
+namespace bloodhand
+
+test "conversation preference existing new and reopened sessions share choices without rewriting active or idle files" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for key in conversation_keys() {
+            let tmp=std.r#test.TempDir.with_prefix("bh-global-flags")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let idle=new_session(app,app.cwd,true,true,J {})?
+            let working=new_session(app,app.cwd,true,true,J {})?
+            let first=read(join(idle,"config.json"))
+            let second=read(join(working,"config.json"))
+            let job=boundary_job(app,working)?
+            let default_on=key!="next_question"
+            save(join(job,"conversation.json"),global_flags(app,J {}))?
+            assert ui_session(app,idle)?.get("config").flag(key,!default_on)==default_on
+            for value in [jn(0),jn(1),js("false"),obj([])] {
+                assert (try save_conversation(app,obj([(key.clone(),value.clone())]))).is_err()
+            }
+            let patch=obj([(key.clone(),jb(!default_on))])
+            let _=api(app,obj([("op",js("preferences")),("patch",patch)]))?
+            assert ui_session(app,working)?.get("config").flag(key,!default_on)==default_on
+            let fresh=new_session(app,app.cwd,true,true,J {})?
+            for dir in [fresh,idle.clone()] {assert ui_session(app,dir)?.get("config").flag(key,default_on)!=default_on}
+            write(join(job,"complete"),"0")?
+            load_preferences(mut app)
+            assert ui_session(app,working)?.get("config").flag(key,default_on)!=default_on
+            assert ui_state(app,J {})?.get("config").flag(key,default_on)!=default_on
+            save_conversation(app,obj([(key.clone(),J {})]))?
+            assert ui_session(app,working)?.get("config").flag(key,!default_on)==default_on
+            assert read(join(idle,"config.json"))==first && read(join(working,"config.json"))==second
+        }
+    }
+}
+
+test "conversation preference progress and proactive questions are fixed across tool results then reloaded on a queued turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-prefs-turn")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let job=boundary_job(app,dir)?
+        let before=read(join(dir,"config.json"))
+        let prompt=read(join(dir,"prompt.md"))
+        let s=open_session(dir,true,Output {control:job.clone(),mode:"terminal-worker"})?
+        begin_preferences(app,mut s)?
+        s.items.push(user_message(RESPONSES,"first",[]))
+        for i in 0..3u64 {
+            let q=permitted_questions(s)
+            let instructions=model_prompt(app,dir,s.cfg,q)?
+            let tools=model_tools(app,RESPONSES,true,q)
+            let body=parse(request_body(s.cfg,instructions,s.items,tools,"isolated",false))
+            let text=body.s("instructions")
+            assert text.contains("request_user_input")== (i<2) && text.contains("## Progress updates")== (i<2)
+            assert (body.get("tools").at(1).s("name")=="request_user_input")== (i<2)
+            if i==0 {
+                save_conversation(app,parse(r#"{"request_user_input":false,"progress_updates":false}"#))?
+                let call=tool_input("bash",r#"{"command":"printf ready","description":"Check output"}"#)
+                s.items.push(tool_item(RESPONSES,call))
+                s.items.push(tool_result(RESPONSES,call.s("id"),"ready"))
+            }
+            if i==1 {
+                s.items.push(assistant_message(RESPONSES,"ready"))
+                s.items.push(user_message(RESPONSES,"second",[]))
+                s.out.turn=1
+                begin_preferences(app,mut s)?
+            }
+        }
+        assert !load(join(job,"conversation.json")).flag("progress_updates",true)
+        assert read(join(dir,"config.json"))==before && read(join(dir,"prompt.md"))==prompt
+    }
+}
+
+test "conversation preference turning off suggestions cancels live generation and refuses to deliver an earlier result" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-prefs-off")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let turn=random_id(16)?
+        let folder=join(run_folder(app,leaf(dir)),"suggest-$turn")
+        mkdir(folder)?
+        let target=join(folder,"result.json")
+        save(target,prediction_status(turn,"pending",""))?
+        let meta=join(dir,".state/meta.json")
+        let value=read_object(meta)?
+        value.put("suggestion_turn",js(turn))
+        save(meta,value)?
+        save_conversation(app,parse(r#"{"next_question":true}"#))?
+        save_conversation(app,parse(r#"{"next_question":false}"#))?
+        assert file(join(folder,"interrupt")) && load(target).s("status")=="cancelled"
+        let poll=obj([("turn",js(turn)),("poll",jb(true))])
+        assert suggest(app,dir,poll)?.s("status")=="disabled"
+        assert !file(join(folder,"attempt"))
+    }
+}

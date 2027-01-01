@@ -1,0 +1,96 @@
+namespace bloodhand
+
+priv fn missing_console(root:str,used:bool) -> (Console,str) needs {Local} fails {Problem} {
+    let (c,_)=menu_sample(root,used)?
+    let path=join(c.dir,"config.json")
+    let cfg=read_object(path)?
+    let variable="BH_MISSING_${random_id(10)?}"
+    cfg.merge(obj([("api_base",js(OPENAI_URL)),("api_key_env",js(variable)),("auth",js("api_key"))]))
+    save(path,cfg)?
+    (move c,move variable)
+}
+
+test "terminal credentials missing on submit keep the precise draft and attachments without dispatch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-before-send")?
+        defer tmp.close_quiet()
+        let (c,key)=missing_console(tmp.path(),false)?
+        let question="  解释下面的代码\n保留原文  "
+        c.images.push("waiting.png")
+        fill_draft(mut c,question)
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.mode=="signin" && c.auth_draft==question && c.job.is_empty()
+        assert !c.info.contains(key) && c.choices.len()==5
+        cancel_input(mut c,false)?
+        assert c.draft==question && c.pos==question.len() && c.mode.is_empty()
+        assert c.info.contains("/login") && c.images.len()==1 && c.images[0]=="waiting.png"
+        let s=open_session(c.dir,true,Output {})?
+        assert s.items.is_empty() && s.meta.n("turn")==0 && current_run(c.app,leaf(c.dir)).is_empty()
+        set_key(c.app,key,"local-only")?
+        assert terminal_credentials(c)?.is_empty() && c.job.is_empty()
+    }
+}
+
+test "terminal credentials copilot storage needs explicit consent before any device code or external launch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-login-decide")?
+        defer tmp.close_quiet()
+        let (c,_)=missing_console(tmp.path(),false)?
+        c.setup_due=true
+        console_start(mut c)?
+        assert c.mode=="signin" && !c.setup_due
+        for action in ["cancel","escape","allow"] {
+            if c.mode.is_empty() {run_input(mut c,"/login",false)?}
+            assert c.values[0]=="chatgpt" && c.values[4]=="copilot"
+            run_input(mut c,"5",false)?
+            assert c.mode=="signin-storage" && c.info==sdk_storage_notice(c.app) && c.launch.is_empty()
+            if action=="escape" {cancel_input(mut c,false)?}
+            else {console_choose(mut c,action)?}
+            if action=="allow" {
+                assert c.launch=="@authentication" && c.auth_args[0]=="copilot" && member(c.auth_args,"--allow-plaintext")
+            } else {assert c.launch.is_empty() && c.mode.is_empty() && c.auth_args.is_empty()}
+        }
+    }
+}
+
+test "terminal credentials never change the provider of a used conversation and replace only unused sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for used in [false,true] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-login-reopen")?
+            defer tmp.close_quiet()
+            let (c,_)=missing_console(tmp.path(),used)?
+            let before=c.dir.clone()
+            let prior=read_object(join(c.dir,"config.json"))?
+            adopt_signin(mut c)?
+            assert (c.dir==before)==used
+            assert terminal_credentials(c)?.is_empty()!=used
+            assert c.job.is_empty()
+            if used {
+                assert read_object(join(c.dir,"config.json"))?==prior
+                assert open_session(c.dir,true,Output {})?.items.len()==2
+            }
+        }
+    }
+}
+
+test "terminal credentials gateway help and logout cancel keep the active saved key private and intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-login-local")?
+        defer tmp.close_quiet()
+        let (c,_)=menu_sample(tmp.path(),false)?
+        let original=auth_store(c.app)?
+        run_input(mut c,"/login",false)?
+        console_choose(mut c,"other")?
+        assert c.mode=="signin-services" && member(c.values,"gateway")
+        console_choose(mut c,"gateway")?
+        assert c.info.contains("--key-env") && c.launch.is_empty()
+        run_input(mut c,"/logout",false)?
+        assert c.mode=="signout" && member(c.values,"key/BH_SOURCE_MENU")
+        for row in c.choices {assert !row.contains("only-source")}
+        console_choose(mut c,"key/BH_SOURCE_MENU")?
+        assert c.mode=="signout-confirm" && c.launch.is_empty()
+        console_choose(mut c,"cancel")?
+        assert c.launch.is_empty() && c.auth_args.is_empty() && !c.auth_logout
+        assert auth_store(c.app)?==original && c.job.is_empty()
+    }
+}

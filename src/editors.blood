@@ -1,0 +1,63 @@
+namespace bloodhand
+
+priv fn editor_target(editor: str, path: str, line: u64, is_file: bool, script: bool) -> Vec<str> fails { Problem } {
+    if !member(["code","cursor","windsurf","zed"],editor) { fail problem("Choose a supported editor.") }
+    if path.contains("\0") || script && (path.contains("%") || path.contains("\"") || path.contains("\r") || path.contains("\n")) {
+        fail invalid("unsupported_file","This name cannot be passed to the editor on Windows. Use Copy path instead.")
+    }
+    if is_file && editor!="zed" { return ["--goto","$path:${std.num.max<u64>(1,line)}"] }
+    [path.clone()]
+}
+
+priv fn external_open(dir: str, data: J) -> J needs { Local } fails { Problem } {
+    let root=real(read_object(join(dir,"config.json"))?.s("workdir"))
+    if !directory(root) { fail problem("Folder not found.") }
+    if data.s("area")=="session" { fail problem("Choose a project file.") }
+    if data.s("op")=="open-folder" {
+        let program=if windows() { join(env("SystemRoot"),"explorer.exe") } else if std.os.target() is .MacOs { "/usr/bin/open" } else { std.sys.which("xdg-open",.BinaryOnly) ?? "" }
+        if program.is_empty() { fail problem("Folder opener unavailable.") }
+        let _=launch_detached(command(program,[root.clone()],root,0),"")?
+        return obj([("ok",jb(true))])
+    }
+    let editor=first(data.s("editor"),"code")
+    if !member(["code","cursor","windsurf","zed"],editor) { fail problem("Choose a supported editor.") }
+    let target=relative_file(root,first(data.s("path"),"."))?
+    if !file(target) && !directory(target) { fail problem("The selected file is missing.") }
+    launch_editor(root,target,editor,data.n("line"),file(target))?
+}
+
+priv fn launch_editor(root:str,target:str,editor:str,line:u64,goto_line:bool) -> J needs {Local} fails {Problem} {
+    let args=editor_target(editor,target,line,goto_line,false)?
+    let program=std.sys.which(editor,.BinaryOnly) ?? ""
+    if program.is_empty() && windows() {
+        for ext in [".cmd",".bat"] {
+            let candidate=std.sys.which("$editor$ext",.AllowScripts) ?? ""
+            if !candidate.is_empty() { program=candidate; break }
+        }
+    }
+    if program.is_empty() { fail problem("The $editor command was not found. Add it to PATH and restart BloodHand.") }
+    let lower=std.text.lower(program)
+    let script=windows() && (lower.ends_with(".cmd") || lower.ends_with(".bat"))
+    if script {args=editor_target(editor,target,line,goto_line,true)?}
+    let cmd=command(program,args,root,0)
+    if script {
+        if program.contains("\"") || program.contains("%") { fail problem("Use Copy path instead.") }
+        let labels: Vec<str>=["/d","/v:off","/c","%BLOODHAND_OPEN_EDITOR%"]
+        if args.len()==2 { labels.push("--goto") }
+        labels.push("%BLOODHAND_OPEN_TARGET%")
+        cmd=command(join(env("SystemRoot"),"System32/cmd.exe"),labels,root,0)
+        cmd.env=.Some(child_env(J {},obj([("BLOODHAND_OPEN_EDITOR",js("\"$program\"")),("BLOODHAND_OPEN_TARGET",js("\"${args[args.len()-1]}\""))])))
+    }
+    let _=launch_detached(cmd,"")?
+    obj([("ok",jb(true))])
+}
+
+test "editor targets use a fixed application with one path argument and reject unsafe script names" {
+    let path="C:\\work & test\\中文.md"
+    assert (editor_target("code",path,0,true,true) ?? [])==["--goto","$path:1"]
+    assert (editor_target("cursor",path,22,true,false) ?? [])==["--goto","$path:22"]
+    assert (editor_target("zed",path,22,true,true) ?? [])==[path.clone()]
+    assert (editor_target("windsurf",path,0,false,true) ?? [])==[path.clone()]
+    assert (try editor_target("unexpected",path,0,false,false)) is .Err(_)
+    for bad in ["C:\\%VAR%","a\"b","a\nb"] { assert (try editor_target("code",bad,3,true,true)) is .Err(_) }
+}

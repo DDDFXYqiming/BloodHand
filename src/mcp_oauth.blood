@@ -1,0 +1,137 @@
+namespace bloodhand
+
+priv fn mcp_tokens(app: App) -> str { join(app.home,"mcp-oauth.json") }
+priv fn mcp_credentials(app: App, name: str, url: str) -> J needs { std.sys.Fs } {
+    let entry = load(mcp_tokens(app)).get(name)
+    if entry.s("url") == url && !entry.s("access_token").is_empty() { entry } else { J {} }
+}
+
+priv fn mcp_forget(app: App, name: str) -> bool needs { Local } fails { Problem } {
+    let lock = acquire(join(app.home,".mcp-oauth.lock"),true)?
+    defer close_file(move lock)
+    let data = read_object(mcp_tokens(app))?
+    if !data.has(name) { return false }
+    private_write(mcp_tokens(app),data.omit([name.clone()]).pretty())?
+    true
+}
+
+priv fn mcp_save_token(app: App, name: str, previous: J, token: J) -> J needs { Local } fails { Problem } {
+    if token.s("access_token").is_empty() || !safe_header(token.s("access_token")) { fail problem("Invalid access token.") }
+    let data = read_object(mcp_tokens(app))?
+    let entry = previous.clone()
+    entry.put("access_token",token.get("access_token"))
+    let next = first(token.s("refresh_token"),previous.s("refresh_token"))
+    entry.put("refresh_token", if next.is_empty() { J {} } else { js(next) })
+    entry.put("expires_at",if token.get("expires_in").raw.is_number() { jf(now() + token.num("expires_in")) } else { J {} })
+    data.put(name,entry.clone())
+    private_write(mcp_tokens(app), data.pretty())?
+    entry
+}
+
+priv fn bearer_challenge(header:str) -> str {
+    let start=0u64
+    let quoted=false
+    let escaped=false
+    let found=""
+    for i in 0..=header.len() {
+        if i<header.len() {
+            let c=header.byte(i)
+            if escaped {escaped=false;continue}
+            if quoted && c=='\\' {escaped=true;continue}
+            if c=='"' {quoted=!quoted;continue}
+            if quoted || c!=',' {continue}
+        }
+        if quoted || escaped {return ""}
+        let part=header[start..i].trim()
+        start=i+1
+        if part.is_empty() {continue}
+        let (token,tail)=split_command(part)
+        if token.contains("=") || tail.starts_with("=") {
+            if !found.is_empty() {found.push(", $part")}
+        } else if !found.is_empty() {return found}
+        else if std.text.lower(token)=="bearer" {found=part}
+    }
+    found
+}
+
+priv fn challenge_value(header: str, key: str) -> str {
+    let parts = split_command(bearer_challenge(header))
+    if std.text.lower(parts.0) != "bearer" { return "" }
+    let current = ""
+    let quoted = false
+    let escaped = false
+    let input = "${parts.1},"
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if escaped { escaped = false }
+        else if quoted && c == '\\' { escaped = true; continue }
+        else if c == '"' { quoted = !quoted; continue }
+        else if !quoted && c == ',' {
+            let pair = cut(current,"=")
+            if std.text.lower(pair.0.trim()) == key { return pair.1.trim() }
+            current = ""
+            continue
+        }
+        if c >= 32 && c < 127 { current.push(input[i..i+1].clone()) }
+    }
+    ""
+}
+
+priv fn oauth_root(url: str) -> (str,str) {
+    let pair = cut(cut(url,"?").0,"://")
+    let loc = cut(pair.1,"/")
+    ("${pair.0}://${loc.0}", untrail("/${loc.1}","/"))
+}
+
+priv fn oauth_metadata(app: App, url: str) -> J needs { Local } fails { Problem } {
+    let reply = oauth_fetch(app,url,J {},false)?
+    if reply.status == 200 { parse(reply.body) } else { J {} }
+}
+
+priv fn resource_issuer(meta:J) -> Option<str> fails {Problem} {
+    let servers=meta.get("authorization_servers")
+    if servers.raw.is_null() || servers.raw.is_array() && servers.size()==0 {return .None}
+    if !servers.raw.is_array() {fail problem("expected a list of OAuth authorization servers")}
+    let issuer=servers.at(0).text()
+    if !auth_url(issuer) || issuer.contains("?") {fail problem("Invalid OAuth issuer.")}
+    .Some(issuer)
+}
+
+priv fn oauth_server_info(meta:J,issuer:str) -> J fails {Problem} {
+    if meta.s("issuer")!=issuer {fail problem("OAuth discovery returned a mismatched issuer.")}
+    for key in ["authorization_endpoint","token_endpoint","registration_endpoint"] {
+        if (key!="registration_endpoint" || meta.has(key)) && !auth_url(meta.s(key)) {fail problem("Invalid OAuth metadata endpoint.")}
+    }
+    let supported=meta.get("code_challenge_methods_supported")
+    if !supported.raw.is_null() && !supported.list().contains(js("S256")) {fail problem("The authorization server does not support S256.")}
+    meta.pick(["issuer","authorization_endpoint","token_endpoint","registration_endpoint"])
+}
+
+priv fn mcp_discover(app: App, url: str, challenge: str) -> J needs { Local } fails { Problem } {
+    if !auth_url(url) { fail problem("Invalid OAuth server URL.") }
+    let (root,path) = oauth_root(url)
+    let issuer = root.clone()
+    let scopes: Vec<str> = []
+    let checked: Vec<str> = []
+    for candidate in [challenge_value(challenge,"resource_metadata"),"$root/.well-known/oauth-protected-resource$path","$root/.well-known/oauth-protected-resource"] {
+        if candidate.is_empty() || checked.contains(candidate) { continue }
+        checked.push(candidate.clone())
+        let meta = oauth_metadata(app,candidate)?
+        let .Some(found)=resource_issuer(meta)? else {continue}
+        issuer=found
+        for scope in meta.get("scopes_supported").list() { scopes.push(scope.text()) }
+        break
+    }
+    let (base,prefix) = oauth_root(issuer)
+    for candidate in ["$base/.well-known/oauth-authorization-server$prefix", "$base/.well-known/openid-configuration$prefix",
+        "$base/.well-known/oauth-authorization-server", "$base$prefix/.well-known/openid-configuration"] {
+        if checked.contains(candidate) { continue }
+        checked.push(candidate.clone())
+        let meta = oauth_metadata(app,candidate)?
+        if meta.s("authorization_endpoint").is_empty() || meta.s("token_endpoint").is_empty() { continue }
+        let info=oauth_server_info(meta,issuer)?
+        info.put("scope",js(first(challenge_value(challenge,"scope"),std.text.join(scopes," "))))
+        return info
+    }
+    fail problem("No compatible OAuth server was found.")
+}

@@ -1,0 +1,51 @@
+namespace bloodhand
+
+test "web resource session exports use authenticated grants with forced attachment and no private profile data" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-web-export")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let other=new_session(app,app.cwd,true,true,J {})?
+        let id=leaf(dir)
+        let config=read_object(join(dir,"config.json"))?
+        config.put("api_key",js("not-for-export"))
+        save(join(dir,"config.json"),config)?
+        export_trace(dir,"user","one <script>alert(7)</script>",1)?
+        export_trace(dir,"assistant","answer 内容",2)?
+        export_trace(other,"user","unrelated conversation",1)?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let links:Vec<str>=[]
+        for html in [true,false] {
+            let ext=if html {"html"} else {"md"}
+            let name="bloodhand-$id.$ext"
+            let body=obj([("op",js("export")),("id",js(id)),("html",jb(html)),("download",jb(true)),("path",js("wrong.exe"))])
+            let raw=body.json()
+            let wrong=local_headers("POST",web.host,"api",web_post_headers(web,"invalid"),raw.len())?
+            assert web_packet(listener,mut web,mut app,wrong,raw)?.status==403
+            let header=local_headers("POST",web.host,"api",web_post_headers(web,web.token),raw.len())?
+            let response=web_packet(listener,mut web,mut app,header,raw)?
+            assert response.status==200 && !response.body.contains(web.token) && !response.body.contains("alert")
+            let grant=parse(response.body)
+            assert grant.s("filename")==name && grant.s("url").starts_with("/resource/") && grant.n("bytes")>0
+            let get=local_headers("GET",web.host,without(grant.s("url"),"/"),obj([]),0)?
+            let fetched=web_packet(listener,mut web,mut app,get,"")?
+            assert fetched.status==200 && fetched.body==export_conversation(dir,html)
+            assert fetched.headers.s("content-type")=="application/octet-stream"
+            assert fetched.headers.s("content-disposition")=="attachment; filename*=UTF-8''$name"
+            assert fetched.headers.s("x-content-type-options")=="nosniff"
+            assert !fetched.body.contains("not-for-export") && !fetched.body.contains(web.token)
+            assert fetched.body.contains("answer 内容") && !fetched.body.contains("unrelated conversation")
+            if html {assert !fetched.body.contains("<script>") && fetched.body.contains("&lt;script&gt;")}
+            links.push(get)
+        }
+        export_trace(dir,"assistant","additional text",3)?
+        for get in links {assert web_packet(listener,mut web,mut app,get,"")?.status==409}
+        let plain=obj([("op",js("export")),("id",js(id)),("html",jb(false))]).json()
+        let header=local_headers("POST",web.host,"api",web_post_headers(web,web.token),plain.len())?
+        let regular=web_packet(listener,mut web,mut app,header,plain)?
+        assert regular.status==200 && parse(regular.body).s("text")==export_conversation(dir,false)
+    }
+}

@@ -1,0 +1,51 @@
+namespace bloodhand_web
+
+priv fn offered_levels(s:State) -> Vec<str> {
+    if s.busy && s.deferred.has("efforts") {return s.deferred.get("efforts").texts()}
+    s.levels.clone()
+}
+
+priv fn selected_effort(s:State) -> str {
+    if s.busy {return first(s.deferred.s("reasoning_effort"),s.effort)}
+    s.effort.clone()
+}
+
+priv fn level_label(s:State,level:str) -> str {
+    match level {
+        "none"=>page_label(s,"关闭","Off")
+        "low"=>page_label(s,"低","Low")
+        "medium"=>page_label(s,"中","Medium")
+        "high" | ""=>page_label(s,"高","High")
+        "xhigh"=>page_label(s,"极高","Extra high")
+        "max"=>page_label(s,"最高","Max")
+        "persistent"=>page_label(s,"持续推理","Persistent")
+        _=>pretty_effort(level)
+    }
+}
+
+priv fn effort_caption(s:State) -> str {
+    let now=level_label(s,s.effort)
+    let later=selected_effort(s)
+    if !s.busy {return now}
+    let suffix=page_label(s,"（下一轮）"," (next turn)")
+    if !s.deferred.s("model").is_empty() && s.deferred.s("model")!=s.model {return "${level_label(s,later)}$suffix"}
+    if later==s.effort {return now}
+    "$now → ${level_label(s,later)}$suffix"
+}
+
+test "pending effort distinguishes an explicit next level from one fitted to a new model" {
+    let s=State.open("local")
+    s.chosen="one"
+    s.busy=true
+    s.model="old"
+    s.levels=["high","xhigh"]
+    s.effort="high"
+    s.deferred=parse(r#"{"reasoning_effort":"xhigh"}"#)
+    assert effort_caption(s)=="高 → 极高（下一轮）" && selected_effort(s)=="xhigh"
+    s.deferred=parse(r#"{"model":"limited","efforts":["low","high"],"reasoning_effort":"high"}"#)
+    assert composer_model(s)=="Limited" && s.deferred.s("model")=="limited"
+    assert s.model=="old" && effort_caption(s)=="高（下一轮）"
+    assert offered_levels(s)==["low","high"]
+    s.busy=false
+    assert effort_caption(s)=="高" && offered_levels(s)==s.levels
+}

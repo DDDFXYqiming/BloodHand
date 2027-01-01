@@ -1,0 +1,518 @@
+{
+  "tests/test_fullscreen.py::test_quitting_gives_the_terminal_back_as_it_was": {
+    "state": "platform",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_tab_tests.blood::terminal model menu real PTY changes connection and persists the session without changing global settings",
+    "note": "交互宿主退出用 defer 关闭、还原模式后重放会话与恢复命令。真实 PTY 测试走退出，未逐位核验回显、鼠标和备用屏。"
+  },
+  "tests/test_fullscreen.py::test_shortcuts_can_be_paged_in_a_small_terminal": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal shortcuts page with keyboard on a small screen then return to the composer",
+    "note": "问号打开三页快捷键，40×12 下用 PageDown、下箭头到第三页并取消。"
+  },
+  "tests/test_fullscreen.py::test_small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal startup filters service names before selecting credentials",
+    "note": "40×12 下首登五项可选择，按三次下箭头选其他服务，窄屏页脚优先保留 Esc。"
+  },
+  "tests/test_terminal_model_connections.py::test_signed_in_copilot_is_offered_even_when_current_discovery_returns_nothing": {
+    "state": "covered",
+    "source": "src/terminal_listing.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface signed in Copilot remains selectable with an empty current model list",
+    "note": "离线临时账户保存 Copilot 登录标志和模型，当前列表清空后仍可选中，核对会话 provider、auth、connection_id 及旧连接字段清除。"
+  },
+  "tests/test_terminal_theme.py::test_a_late_background_answer_recolours_the_trust_prompt_and_does_not_cancel_it": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal automatic theme uses the last report while waiting and preserves typeahead and the open picker",
+    "note": "信任框收到迟到的浅色通知仅更新颜色，不退出、不修改信任。"
+  },
+  "tests/test_terminal_theme.py::test_appearance_changes_while_the_model_works_do_not_interrupt_or_send_a_message": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal split background reports preserve input while working and keep explicit colors authoritative",
+    "note": "运行中收到分段背景报告后草稿、运行标识与本地日志不变。"
+  },
+  "tests/test_terminal_theme.py::test_auto_requests_fresh_background_without_blocking_or_eating_typeahead": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal automatic theme uses the last report while waiting and preserves typeahead and the open picker",
+    "note": "重复切换 auto 时每次仅发送一次 OSC 11，直接喂入先暗后亮的颜色反馈与紧随的草稿字符，核对先前选择器、模型未启动及输入无丢失。"
+  },
+  "tests/test_terminal_theme.py::test_background_replies": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface background reports decode short long and malformed colors without consuming user input",
+    "note": "实际终端事件解码覆盖短、中、长 RGB、大小写、BEL 和 ST 终止与非法颜色，保证紧随其后的草稿完整。"
+  },
+  "tests/test_terminal_theme.py::test_exit_on_exception_disables_notifications_and_restores_parser": {
+    "state": "platform",
+    "source": "src/terminal.blood",
+    "test": "",
+    "note": "异常路径通过 Host.close 的 defer 清理，模式恢复由 Blood 官方宿主执行，缺真实异常退场观测。"
+  },
+  "tests/test_terminal_theme.py::test_explicit_theme_at_startup_never_subscribes": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal background queries require interactive input and output and automatic colors",
+    "note": "只有输入、输出均为终端且没有显式配色时才传入 probes=true，亮色、暗色和重定向逐项验证。"
+  },
+  "tests/test_terminal_theme.py::test_fullscreen_cli_follows_or_rechecks_background_and_restores_terminal": {
+    "state": "platform",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_tab_tests.blood::terminal model menu real PTY changes connection and persists the session without changing global settings",
+    "note": "全屏运行、颜色反馈及退出走同一 Host，未在带 2031 通知能力的 PTY 上复核整个协商和恢复链。"
+  },
+  "tests/test_terminal_theme.py::test_late_capability_reply_does_not_override_explicit_theme": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal split background reports preserve input while working and keep explicit colors authoritative",
+    "note": "显式 dark 下晚到浅色报告仅缓存，不重写显示色板。"
+  },
+  "tests/test_terminal_theme.py::test_negotiation_and_cleanup_restore_the_original_mode": {
+    "state": "platform",
+    "source": "src/terminal.blood",
+    "test": "",
+    "note": "标准库 Modes.hear 和 Host.apply 负责已有模式、2031 和背景色重查，尚无应用层能力协商矩阵。"
+  },
+  "tests/test_terminal_theme.py::test_no_response_keeps_the_current_palette_and_input_usable": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal automatic theme uses the last report while waiting and preserves typeahead and the open picker",
+    "note": "从 dark 回到 auto 后先沿用上次报告；未回包即可继续输入。"
+  },
+  "tests/test_terminal_theme.py::test_notifications_preserve_a_draft_and_work_while_a_picker_is_open": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal automatic theme uses the last report while waiting and preserves typeahead and the open picker",
+    "note": "颜色通知不关活动菜单，模型运行草稿及定位由同一分支保护。"
+  },
+  "tests/test_terminal_theme.py::test_other_keyboard_mouse_and_cursor_input_is_unchanged": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface split keyboard text mouse cursor paste and alternate keys preserve the original events",
+    "note": "逐字节遍历普通文字、方向键、光标报告、鼠标、修改键、OSC 链接和粘贴的全部分片方式，事件与整段输入一致。"
+  },
+  "tests/test_terminal_theme.py::test_pasted_reports_remain_literal_text": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal theme reports in a bracketed paste remain literal and real reports do not disturb search or selection",
+    "note": "在括号粘贴中保留 OSC 11 与 997 字面内容，随后独立背景报告从输入中剔除。"
+  },
+  "tests/test_terminal_theme.py::test_plain_text_output_and_non_vt_input_do_not_send_terminal_queries": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal background queries require interactive input and output and automatic colors",
+    "note": "标准输入非 TTY 直接拒绝交互，标准输出重定向走 line_console，均不进入全屏 Host.open_options。"
+  },
+  "tests/test_terminal_theme.py::test_repainting_history_preserves_scroll_selection_search_and_partial_stream": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal theme reports in a bracketed paste remain literal and real reports do not disturb search or selection",
+    "note": "真实终端颜色通知只更新色板，选区、搜索命中数、滚动量和未完成输出保持不变。"
+  },
+  "tests/test_terminal_theme.py::test_reports_can_split_at_every_byte_without_becoming_keys": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal split background reports preserve input while working and keep explicit colors authoritative",
+    "note": "对 OSC 11 报告逐字节断开再交给 Screen.read_event，报告不进入草稿。"
+  },
+  "tests/test_terminal_theme.py::test_slow_reports_survive_escape_timeout_but_escape_and_alt_keys_still_work": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface a partial color report survives a delayed frame and Escape retains its own deadline",
+    "note": "Blood 官方解析器按纳秒时钟重放跨 89ms 的颜色通知，验证单 Esc 期限及 Alt+P 独立组合。"
+  },
+  "tests/test_terminal_theme.py::test_the_resume_picker_is_drawn_in_the_terminal_colours": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface background reports decode short long and malformed colors without consuming user input",
+    "note": "深浅 OSC 11 报告后绘制恢复菜单，逐格核对灰字及选中色，颜色报告没有进入输入框。未使用真实终端采样。"
+  },
+  "tests/test_terminal.py::test_a_first_start_can_pick_a_service_like_deepseek_and_the_session_uses_it": {
+    "state": "covered",
+    "source": "src/terminal_login.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface selected service becomes the session provider without exposing the saved key",
+    "note": "临时目录在服务菜单选择 DeepSeek，调用实际配置、认证落盘、采纳登录和新会话流程，核对地址、模型和环境变量。无供应商联网认证。"
+  },
+  "tests/test_terminal.py::test_a_first_start_can_pick_aimlapi_and_the_session_uses_it": {
+    "state": "covered",
+    "source": "src/terminal_login.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface selected service becomes the session provider without exposing the saved key",
+    "note": "按 AI/ML API 查到 aimlapi，使用临时密钥并实际生成新会话，核对模型、服务及配置文件内无密钥。无供应商联网认证。"
+  },
+  "tests/test_terminal.py::test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_a_key_unseen": {
+    "state": "partial",
+    "source": "src/terminal_secret.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface hidden key editor masks characters accepts a bracketed paste and cancels without saving",
+    "note": "首次入口列出五种方式。终端编辑器只将长度传给掩码渲染，逐字、删除、粘贴和 Esc 路径通过离线测试，未捕获真实 PTY 登录过程。"
+  },
+  "tests/test_terminal.py::test_a_new_session_keeps_the_folders_trust_and_a_mistyped_command_is_not_sent_to_the_model": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal a new session keeps process defaults and trust while command errors restore the draft",
+    "note": "创建独立会话，保留不信任目录状态，/modle 返回 /model 建议且保留输入，不启动模型。"
+  },
+  "tests/test_terminal.py::test_a_secret_is_typed_unseen_and_a_wait_can_be_given_up": {
+    "state": "partial",
+    "source": "src/terminal_secret.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface hidden key editor masks characters accepts a bracketed paste and cancels without saving",
+    "note": "官方 Host 以单行、不探测模式读密钥，按字符遮盖，方括号粘贴去末行、拒绝多行，Esc 中止。后台授权等待过程中 Esc 仍缺专例。"
+  },
+  "tests/test_terminal.py::test_a_slash_command_is_echoed_without_starting_a_turn": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface commands list grouped descriptions mark selection and never echo sign in arguments",
+    "note": "所有保留命令在本地回显，登录和退出的参数不显示。断言本地切换配色未启动模型且忙时拒绝命令不泄露参数。"
+  },
+  "tests/test_terminal.py::test_an_answer_sent_while_the_model_works_waits_as_what_was_said": {
+    "state": "covered",
+    "source": "src/terminal_display.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal a blocking question preempts and restores an optional draft and queued replies display only answers",
+    "note": "排队回复从 reply_group 还原用户答案或跳过，隐藏协议内容，控制台提供向上取回。"
+  },
+  "tests/test_terminal.py::test_both_palettes_follow_the_logo_and_every_colour_can_be_read": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface both theme palettes meet contrast thresholds against ground band and diff backgrounds",
+    "note": "复刻亮暗色板并计算相对亮度，验证十种关键前景、选中背景、增删文本及背景、分隔线与八个光谱色的对比度。"
+  },
+  "tests/test_terminal.py::test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal": {
+    "state": "covered",
+    "source": "src/terminal_code.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface both palettes color code without backgrounds and keep a single accent across the context meter",
+    "note": "Markdown 围栏保留代码标记，深浅模式逐格核对关键字、字符串和斜体注释颜色，保持默认终端背景。"
+  },
+  "tests/test_terminal.py::test_copy_puts_the_models_last_reply_on_the_clipboard": {
+    "state": "partial",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal previous reply and code chooser preserve Markdown and complete fenced blocks",
+    "note": "复制前读取模型原始 Markdown，离线验证内容，未改动系统剪贴板。"
+  },
+  "tests/test_terminal.py::test_diff_shows_what_the_files_changed_since_the_last_message": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal diff selects the last turn the full session and a path with meaningful file statistics",
+    "note": "以真实 Git 快照核对最近一轮与指定路径，按状态、增删行数列出文件，省略补丁索引行且保持磁盘内容。"
+  },
+  "tests/test_terminal.py::test_every_command_is_in_a_help_group_and_in_the_usage_document": {
+    "state": "partial",
+    "source": "src/terminal_help.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface commands list grouped descriptions mark selection and never echo sign in arguments",
+    "note": "按对话、会话、模型、设置分组共用帮助和补全顺序，测试逐条核对命令名称与说明。尚未将说明文档纳入该测试。"
+  },
+  "tests/test_terminal.py::test_pickers_keep_their_labels_whole_and_wrap_what_they_ask_about": {
+    "state": "covered",
+    "source": "src/terminal_picker.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface picker aligns wide labels wraps long names and keeps the active tab visible",
+    "note": "使用 Unicode 列宽排版标签，超宽名称跨行保留；选中项有独立背景，列表按可用高度限制并随选中行滚动。窄屏可能隐藏次要说明。"
+  },
+  "tests/test_terminal.py::test_the_activity_line_names_the_running_command_and_times_it": {
+    "state": "covered",
+    "source": "src/terminal_replay.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface replay closes each successful turn preserves interrupted turns and clocks an unfinished shell",
+    "note": "独立记录运行中工具和活动时间，恢复后显示完整命令名称与耗时，18 列内截断命令仍保留秒数。"
+  },
+  "tests/test_terminal.py::test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_back": {
+    "state": "covered",
+    "source": "src/oauth.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal remote ChatGPT authorization uses the forwarding port and only copies an interactive trusted link",
+    "note": "plan_login 根据 SSH 端口给出转发提示并禁止远端开浏览器，authorize 独立一行输出登录地址，仅交互式可信域名调用剪贴板。离线验证规则，不读写用户剪贴板。"
+  },
+  "tests/test_terminal.py::test_the_command_menu_and_the_shortcuts_fit_a_narrow_terminal": {
+    "state": "covered",
+    "source": "src/terminal_help.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface picker aligns wide labels wraps long names and keeps the active tab visible",
+    "note": "60、80、120 列对应两列九行、两列九行、三列六行。补全单测另断言窄屏八项窗口以及 /diff、/undo 排序。"
+  },
+  "tests/test_terminal.py::test_the_footer_gives_up_the_least_important_first_as_the_terminal_narrows": {
+    "state": "covered",
+    "source": "src/terminal_footer.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface footer reduces the bar before cost hints and percentage while shell mode uses one mark",
+    "note": "按 160、100、80、70、60、40、30 列逐步缩短和隐藏计量条、费用、提示、百分比。忙闲提示分离。"
+  },
+  "tests/test_terminal.py::test_the_spectrum_is_for_the_mark_and_the_context_bar_is_one_calm_colour": {
+    "state": "covered",
+    "source": "src/meter.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface both palettes color code without backgrounds and keep a single accent across the context meter",
+    "note": "八个品牌色分段插值用于动画。静态计量条浅深主题均逐格验证填充为 accent、空白为 rule。"
+  },
+  "tests/test_terminal.py::test_the_welcome_is_the_logos_f_the_name_and_the_slogan": {
+    "state": "specific",
+    "source": "src/branding.blood",
+    "test": "",
+    "note": "独立 BloodHand 图标与欢迎头，未复制原版 F 字商标。终端欢迎页保留项目、模型和入口。"
+  },
+  "tests/test_tui_audit.py::test_small_picker_keeps_the_selected_choice_and_cancel_hint_visible": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal startup filters service names before selecting credentials",
+    "note": "选中项驱动可见窗口，窄屏首个页脚提示为 Esc，测试在小终端选择第四项。"
+  },
+  "tests/test_tui_details.py::test_a_command_stopped_with_esc_reads_as_ran_and_stopped": {
+    "state": "covered",
+    "source": "src/terminal_commands.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal interruption and local commands leave only one matching tool summary",
+    "note": "运行时归为 Running，中断记录配对后只保留已停止摘要并单独显示 Interrupted。"
+  },
+  "tests/test_tui_details.py::test_a_command_typed_while_a_command_runs_leaves_its_line_to_finish": {
+    "state": "covered",
+    "source": "src/console.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal interruption and local commands leave only one matching tool summary",
+    "note": "在活动工具与回执间键入本地命令时将回执插回原调用后，摘要只有一次且不误标为停止。"
+  },
+  "tests/test_tui_details.py::test_a_failing_command_is_said_and_a_typo_is_not_turned_into_another_command": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal a new session keeps process defaults and trust while command errors restore the draft",
+    "note": "/qiut 只提供 /quit 建议、保留原输入且没有退出，/clear 另建会话。"
+  },
+  "tests/test_tui_details.py::test_a_long_message_keeps_its_end_in_sight": {
+    "state": "covered",
+    "source": "src/terminal_display.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal compact messages keep the question and expanded messages preserve the original input",
+    "note": "千行输入压缩中段 992 行，保留开头及末尾问题，展开恢复全文。"
+  },
+  "tests/test_tui_details.py::test_at_suggestions_leave_out_what_tools_wrote": {
+    "state": "covered",
+    "source": "src/file_search.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface file suggestions filter generated bytecode in a plain directory and in git",
+    "note": "在普通目录和真实 git init 仓库各调用候选扫描，断言仅留下 calc.py，排除 __pycache__ 与独立 .pyc。"
+  },
+  "tests/test_tui_details.py::test_context_says_whether_it_was_edited": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal a context editor reports even whitespace changes without rerecording the old file",
+    "note": "/context 返回后比较编辑前后原始字节，空白差异也标为已修改。未实际启动本机编辑器。"
+  },
+  "tests/test_tui_details.py::test_your_own_command_shows_most_of_its_output": {
+    "state": "covered",
+    "source": "src/terminal_display.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal own shell output uses screen height and the command mark appears once",
+    "note": "个人命令输出按高度减十二行且至少二十行显示首尾，四十行终端显示五百行输出时提示隐藏 473 行。"
+  },
+  "tests/test_tui_fixes.py::test_a_long_session_shows_its_last_steps_and_ctrl_o_draws_the_rest": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal replay shows the last forty records from a user boundary and expands all previous requests",
+    "note": "重放最后四十个步骤并对齐用户消息起点，二十四轮对话折叠八条，展开可查看首轮。"
+  },
+  "tests/test_tui_fixes.py::test_a_picker_open_during_a_turn_is_drawn_again_as_the_log_grows": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal theme picker persists while an active turn emits output",
+    "note": "真实菜单打开后连续重绘，输出流增长不关闭菜单、不改变选中项，Esc 仅退出选项。"
+  },
+  "tests/test_tui_fixes.py::test_a_refused_key_is_fixed_with_login_in_the_terminal": {
+    "state": "covered",
+    "source": "src/service_failure.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal sign in failure gives the correct local command and hides the rejected key",
+    "note": "相同 HTTP 401 错误在交互模式只指向 /login，非交互模式提示 bloodhand login，均隐藏无效密钥。"
+  },
+  "tests/test_tui_fixes.py::test_a_resumed_session_reads_as_it_did_live": {
+    "state": "covered",
+    "source": "src/terminal_replay.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface replay closes each successful turn preserves interrupted turns and clocks an unfinished shell",
+    "note": "按消息时间戳重放两次成功、一轮中断和未完成命令，检查收尾、时长、恢复提示及顺序，避免为中断回合填成功标记。"
+  },
+  "tests/test_tui_fixes.py::test_a_retry_counts_down_and_says_what_the_service_said": {
+    "state": "covered",
+    "source": "src/console.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal retry countdown and transport fallback clear partial output and reset on the next request",
+    "note": "事件含 wait_s 或 retry_at 时倒计时并显示服务错误，新模型请求重置状态。"
+  },
+  "tests/test_tui_fixes.py::test_alt_up_and_down_move_between_your_messages_and_end_goes_to_the_newest": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal message navigation scrolls between requests and End returns to the latest output",
+    "note": "Alt 上下跳转问题行，End 返回末尾，不改变模型内容。"
+  },
+  "tests/test_tui_fixes.py::test_copy_takes_an_earlier_reply_or_a_code_block": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal previous reply and code chooser preserve Markdown and complete fenced blocks",
+    "note": "倒数第 N 条回复、超出数量报错以及多个代码块选择均走真实回复记录。"
+  },
+  "tests/test_tui_fixes.py::test_ctrl_d_while_the_model_works_asks_in_a_flash_not_in_the_conversation": {
+    "state": "covered",
+    "source": "src/terminal_input.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal Ctrl D deletes a grapheme in a draft and asks again before stopping a running turn",
+    "note": "Ctrl+D 优先删除当前字素，运行中空输入首次只提示，三秒内再按退出，未写会话日志。"
+  },
+  "tests/test_tui_fixes.py::test_ctrl_o_shows_a_running_command_whole_with_every_line_of_a_heredoc": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal live output retains progress updates heredocs and final four lines before expansion",
+    "note": "Ctrl+O 保留所有 heredoc 文本和执行中输出，折叠时仅显示尾部。"
+  },
+  "tests/test_tui_fixes.py::test_diff_all_covers_the_whole_session_and_says_which_range": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal diff selects the last turn the full session and a path with meaningful file statistics",
+    "note": "两轮真实 Git 快照验证 /diff all 自首条消息列出两个文件，/diff 仅展示第二轮更改。"
+  },
+  "tests/test_tui_fixes.py::test_esc_leaves_the_key_question_at_once": {
+    "state": "platform",
+    "source": "src/terminal_secret.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface a partial color report survives a delayed frame and Escape retains its own deadline",
+    "note": "密钥事件处理对 Esc 直接返回中断。官方解码器控制单 Esc 歧义等待并验证截止期限低于 600ms，未在真实 PTY 计时。"
+  },
+  "tests/test_tui_fixes.py::test_fork_goes_on_in_a_copy_and_leaves_the_session_as_it_was": {
+    "state": "covered",
+    "source": "src/history.blood",
+    "test": "src/rewind_tests.blood::a branch includes the selected turn, excluding new turns but preserving mid-turn messages",
+    "note": "/branch 调用 fork_session 后切换新目录，测试核验分支继承及不污染源会话。"
+  },
+  "tests/test_tui_fixes.py::test_images_are_counted_in_words": {
+    "state": "covered",
+    "source": "src/terminal_attachments.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal clipboard image hints match the platform and pasted bytes never leak into history",
+    "note": "图片按附件张数展示，体积文字分别验证字节、KB 和 MB，粘贴的图片字节不进入输入历史。"
+  },
+  "tests/test_tui_fixes.py::test_leaving_says_the_tokens_and_the_cost": {
+    "state": "covered",
+    "source": "src/terminal_status.blood",
+    "test": "src/terminal_status_tests.blood::terminal usage names the plan page and API estimate only for a plan and pluralizes counts",
+    "note": "退出汇总包含 Session saved、输入输出用量、费用和恢复参数。"
+  },
+  "tests/test_tui_fixes.py::test_new_starts_on_a_clean_page_and_keeps_this_processes_model_and_effort": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal a new session keeps process defaults and trust while command errors restore the draft",
+    "note": "/new 和 /clear 在同一目录按启动覆盖值新建，清空日志、粘贴与附件，保留模型和推理等级。"
+  },
+  "tests/test_tui_fixes.py::test_resizing_while_scrolled_back_keeps_the_place": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface repeated log prefixes stay on the same record after the window changes width",
+    "note": "滚动锚点记录原始日志索引及段内字节偏移，30 条重复前缀信息由宽变窄后仍指向原条目。"
+  },
+  "tests/test_tui_fixes.py::test_resume_lists_this_folder_then_every_folder_and_renames_and_deletes": {
+    "state": "covered",
+    "source": "src/terminal_choices.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal resume scopes rename cancel and trash only the selected conversation",
+    "note": "Ctrl+A 加入其他目录，Ctrl+R 更名，Ctrl+D 默认取消且确认后仅目标会话进入回收站。"
+  },
+  "tests/test_tui_fixes.py::test_rows_with_wide_characters_line_up_in_pickers_and_the_menu": {
+    "state": "covered",
+    "source": "src/terminal_picker.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface picker aligns wide labels wraps long names and keeps the active tab visible",
+    "note": "中英混合宽字符标签与短英文标签的详情起始列一致，按 Unicode 单元宽度而非字节数对齐。"
+  },
+  "tests/test_tui_fixes.py::test_search_marks_the_matches_and_moves_between_them": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal search wraps across matches counts dense text and restores a draft after highlight",
+    "note": "Ctrl+F 搜索默认定位最新，方向键可循环，反色标记，Esc 恢复草稿。"
+  },
+  "tests/test_tui_fixes.py::test_search_measures_dense_matches_in_one_pass": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal search wraps across matches counts dense text and restores a draft after highlight",
+    "note": "宽字符与 200 处混合大小写连续匹配按递增区间累计显示宽度，不反复度量前缀。"
+  },
+  "tests/test_tui_fixes.py::test_the_editor_opens_at_the_end_of_what_is_typed": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal editor target depends on the selected editor and counts Unicode columns",
+    "note": "nano、vim、vi、emacs 及未知编辑器分别生成末尾定位参数，列按 Unicode 字符计。"
+  },
+  "tests/test_tui_fixes.py::test_the_footer_keeps_the_cost_and_the_hint_before_the_bar_and_shell_mode_has_one_mark": {
+    "state": "covered",
+    "source": "src/terminal_footer.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface footer reduces the bar before cost hints and percentage while shell mode uses one mark",
+    "note": "70 列保留快捷提示、百分比和费用，放弃计量条。Shell 编辑器仅添加一个感叹号标记。"
+  },
+  "tests/test_tui_fixes.py::test_the_headless_summary_is_one_line_the_terminal_wraps": {
+    "state": "covered",
+    "source": "src/events.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface result summary keeps the session path at the end of one physical line",
+    "note": "普通模式在 result 事件将状态、费用、上下文和会话目录组成单行提示，验证长路径结尾及换行清理，JSON 与模型答案分开。"
+  },
+  "tests/test_tui_fixes.py::test_the_history_puts_this_folders_messages_first": {
+    "state": "covered",
+    "source": "src/terminal_choices.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal history prioritizes the project and recalls multiline and legacy inputs without losing the draft",
+    "note": "独立历史文件兼容多行和无目录旧条目，优先本项目再逆序浏览其它目录并恢复原草稿。"
+  },
+  "tests/test_tui_fixes.py::test_the_models_command_shows_the_end_of_its_output_while_it_runs_and_ctrl_o_all_of_it": {
+    "state": "covered",
+    "source": "src/terminal_display.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal live output retains progress updates heredocs and final four lines before expansion",
+    "note": "工具运行中显示最后四行，Ctrl+O 展开完整输出，原始缓冲区不变。"
+  },
+  "tests/test_tui_fixes.py::test_theme_auto_keeps_the_last_reported_palette_until_a_new_reply": {
+    "state": "covered",
+    "source": "src/console_actions.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal automatic theme uses the last report while waiting and preserves typeahead and the open picker",
+    "note": "切换 auto 先使用最后一次报告的颜色，等待下一条通知。"
+  },
+  "tests/test_tui_fixes.py::test_transport_fallback_is_shown_once_without_a_retry_count": {
+    "state": "covered",
+    "source": "src/console.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal retry countdown and transport fallback clear partial output and reset on the next request",
+    "note": "传输回退合并消息和原因，清除部分文本，显示单条状态且没有重试次数。"
+  },
+  "tests/test_tui_fixes.py::test_your_own_command_streams_its_output_to_the_screen": {
+    "state": "covered",
+    "source": "src/terminal_shell.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface a real shell prints a frame before completion while navigation reads earlier messages",
+    "note": "实际本地 Bash 子进程打印第一行后等待文件信号，测试经同一增量读取和实时帧绘制逻辑看到第一行、跳转历史，再允许进程输出末行。"
+  },
+  "tests/test_tui.py::test_jumping_to_a_message_does_not_deadlock_with_output_being_printed": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_color_tests.blood::terminal surface a real shell prints a frame before completion while navigation reads earlier messages",
+    "note": "在真实 Bash 尚未收到释放文件时跳转到之前提问，验证滚动变化及随后完整退出。单线程事件分发不跨线程持有日志锁。"
+  },
+  "tests/test_tui.py::test_no_image_hint_does_not_suggest_mac_shortcuts_on_windows": {
+    "state": "covered",
+    "source": "src/terminal_clipboard.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal clipboard image hints match the platform and pasted bytes never leak into history",
+    "note": "Ctrl+V 读取 PNG，只有 macOS 无图提示包含 Cmd+V，历史记录不携带图片字节。离线验证注入的 PNG 内容；Windows 和 macOS 需要随附的原生桌面桥，Linux 需 wl-paste 或 xclip。"
+  },
+  "tests/test_tui.py::test_picker_body_draws_the_tabs_the_search_and_an_empty_list": {
+    "state": "covered",
+    "source": "src/terminal_picker.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface picker aligns wide labels wraps long names and keeps the active tab visible",
+    "note": "窄屏仅保留当前连接、左右切换提示与位置。验证八个标签中间项及搜索无匹配状态。"
+  },
+  "tests/test_tui.py::test_replay_keeps_long_replies_and_pasted_context_tags": {
+    "state": "covered",
+    "source": "src/terminal_replay.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface journal replay keeps pasted context tags full replies and no reply padding",
+    "note": "临时会话实际重放长回复和带 context 结束符的粘贴消息。旧日志中 3000 字截断的 finish 优先恢复 transcript 内容，无可恢复内容时显示真实片段和缺失提示。"
+  },
+  "tests/test_tui.py::test_replies_have_no_padding_around_them": {
+    "state": "covered",
+    "source": "src/terminal.blood",
+    "test": "src/terminal_surface_tests.blood::terminal surface journal replay keeps pasted context tags full replies and no reply padding",
+    "note": "重放 Markdown 的首行使用线程标记并去除行尾空白，断言长回复及代码块前后无连续冗余空行。"
+  },
+  "tests/test_tui.py::test_select_moves_with_arrows_filters_by_typing_and_cancels": {
+    "state": "covered",
+    "source": "src/terminal_models.blood",
+    "test": "src/terminal_tab_tests.blood::terminal model menu terminal escape sequences search across tabs and type a model for the tab in view",
+    "note": "模型菜单方向键、按名称检索及取消均在原生终端键事件中测试。"
+  },
+  "tests/test_wrap.py::test_a_chinese_paragraph_fills_every_line_but_its_last": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal wrapping fills Chinese paragraphs keeps punctuation attached and leaves English words intact",
+    "note": "中文段落按字素与终端列宽断行，40、60、100 列非末行至少占宽度减四列。"
+  },
+  "tests/test_wrap.py::test_english_still_wraps_at_spaces": {
+    "state": "covered",
+    "source": "src/terminal_view.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal wrapping fills Chinese paragraphs keeps punctuation attached and leaves English words intact",
+    "note": "英文仍在词间换行，40 列断点与上游一致。"
+  },
+  "tests/test_wrap.py::test_no_line_starts_with_closing_punctuation_or_ends_with_opening": {
+    "state": "covered",
+    "source": "src/terminal_navigation.blood",
+    "test": "src/terminal_behavior_tests.blood::terminal wrapping fills Chinese paragraphs keeps punctuation attached and leaves English words intact",
+    "note": "30 至 100 列逐一检查中文标点不得行首、左括号不得行尾，拼接后原文字不丢失。"
+  }
+}

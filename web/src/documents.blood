@@ -1,0 +1,184 @@
+namespace bloodhand_web
+
+priv fn document_tabs(s:State,mut v:web.View<Msg>) {
+    let active=tab_index(s,s.filename)
+    let tabs=s.documents.tabs
+    v.div {v=>
+        v.class("file-tabs")
+        v.role("tablist")
+        if s.menu=="file" && s.file_info.source=="tab-context" {v.on_scroll(.MenuBoundary(true))}
+        v.attr("aria-label",page_label(s,"已预览的文件","Previewed files"))
+        for i in 0..tabs.len() {
+            let name=basename(tabs[i].path)
+            let duplicate=for j in 0..tabs.len() {if i!=j && name==basename(tabs[j].path) {break true}} else {false}
+            if duplicate {
+                let base=basename(parent_folder(tabs[i].path))
+                let location=if tabs[i].area=="session" {page_label(s,"会话","Session")} else {first(base,".")}
+                name="$location/$name"
+            }
+            v.div {v=>
+                v.class(if i==active {"file-tab selected"} else {"file-tab"})
+                v.button {v=>
+                    v.type_attr("button")
+                    v.role("tab")
+                    v.id("file-tab-$i")
+                    v.attr("aria-selected",if i==active {"true"} else {"false"})
+                    v.attr("tabindex",if i==active {"0"} else {"-1"})
+                    v.attr("aria-controls","document-$i")
+                    v.attr("title",tabs[i].path)
+                    v.on_click(.Click("doc-select","$i"))
+                    v.on_keydown(.DocumentKey(i))
+                    context_trigger(mut v,"tab-context","$i")
+                    icon(mut v,file_icon(tabs[i].path))
+                    v.span {v=>v.text(name)}
+                }
+                action(mut v,binding("doc-close","$i"),"close",page_label(s,"关闭 $name","Close $name"))
+            }
+        }
+    }
+}
+
+priv fn document_preview(s:State,mut v:web.View<Msg>) {
+    let active=tab_index(s,s.filename)
+    let tabs=s.documents.tabs
+    if active>=tabs.len() || !preview_mode(s.panel) {
+        document_tools(s,mut v,active)
+        let tab=DocumentPage {path:s.filename.clone(),area:s.area.clone(),mode:s.panel.clone(),page:s.work.clone(),raw:s.draft.clone()}
+        document_body(s,tab,mut v)
+        return
+    }
+    document_tools(s,mut v,active)
+    v.div {v=>
+        v.class("document-pages")
+        for i in 0..tabs.len() {
+            let tab=tabs[i]
+            v.div {v=>
+                v.key("${tab.area}:${tab.path}")
+                v.class("file-preview")
+                v.id("document-$i")
+                v.role("tabpanel")
+                v.attr("tabindex","0")
+                v.attr("aria-label",basename(tab.path))
+                v.attr("aria-busy",if tab.page.raw.is_null() {"true"} else {"false"})
+                v.attr("aria-labelledby","file-tab-$i")
+                if i!=active {v.attr("hidden","")}
+                if tab.page.raw.is_null() {small_text(mut v,"muted",locale_text(s,"加载中…"))}
+                else if !tab.page.s("error").is_empty() {
+                    small_text(mut v,"warning",tab.page.s("error"))
+                    button(mut v,"soft",binding("refresh-file",tab.path),"history",locale_text(s,"重试"))
+                }
+                else {document_body(s,tab,mut v)}
+            }
+        }
+    }
+}
+
+priv fn document_tools(s:State,mut v:web.View<Msg>,active:u64) {
+    let absolute=first(s.work.s("path"),s.filename)
+    let folder=basename(parent_folder(absolute))
+    v.div {v=>
+        v.class("preview-toolbar")
+        action(mut v,binding("panel","files"),"folder",page_label(s,"浏览文件","Browse files"))
+        v.div {v=>
+            v.class("preview-breadcrumb")
+            v.attr("title",absolute)
+            v.attr("tabindex","0")
+            file_context_trigger(mut v,"crumb-context",s.filename)
+            if !folder.is_empty() && folder!="/" {
+                small_text(mut v,"muted ellipsis",folder)
+                small_text(mut v,"muted","›")
+            }
+            small_text(mut v,"ellipsis",basename(s.filename))
+        }
+        if active<s.documents.tabs.len() && (s.panel=="markdown" || s.panel=="preview") {
+            let source=s.documents.tabs[active].source
+            let kind=if s.panel=="preview" {"HTML"} else {"Markdown"}
+            let label=if source {page_label(s,locale_text(s,"显示预览"),"Rendered")} else {page_label(s,"显示 $kind 源码","Show $kind source")}
+            v.button {v=>
+                v.type_attr("button")
+                v.class("preview-mode")
+                v.attr("aria-label",label)
+                v.disabled(s.documents.source!=0 || s.work.raw.is_null())
+                v.on_click(.Click("doc-source","$active"))
+                v.text(if source {locale_text(s,"显示预览")} else {locale_text(s,"查看源码")})
+            }
+        }
+        if s.panel=="preview" && s.area.is_empty() {action(mut v,binding("file-browser",s.filename),"globe",locale_text(s,"在浏览器中打开"))}
+        if s.panel!="unavailable" {
+            v.button {v=>
+                v.type_attr("button")
+                v.class("iconbtn")
+                v.attr("title",page_label(s,"刷新","Refresh"))
+                v.attr("aria-label",page_label(s,"刷新","Refresh"))
+                v.disabled(s.last_work!=0 || s.documents.source!=0)
+                v.on_click(.Click("refresh-file",s.filename.clone()))
+                icon(mut v,"refresh")
+            }
+        }
+        item_controls(s,mut v,s.filename,"preview-more")
+    }
+}
+
+priv fn document_body(s:State,tab:DocumentPage,mut v:web.View<Msg>) {
+    if tab.mode=="unavailable" {
+        v.div {v=>
+            v.class("preview-unavailable")
+            v.p {v=>v.text(locale_text(s,"暂不支持在此预览该类型的文件。"))}
+            if tab.page.yes("can_open") {button(mut v,"soft",binding("file-open",tab.path),"doc",locale_text(s,"用默认应用打开"))}
+            button(mut v,"soft",binding("download",tab.path),"down",locale_text(s,"下载"))
+        }
+        return
+    }
+    if tab.source || tab.mode=="text-preview" {
+        v.div {v=>v.class("preview-source");fenced(s,0,mut v,tab.raw,handui.file_language(tab.path),false)}
+        return
+    }
+    let link=tab.page.s("url")
+    if tab.mode=="csv" {
+        let rows=tab.page.get("rows").entries()
+        small_text(mut v,"muted",page_label(s,"只读 · 前 1000 行、100 列","Read only · first 1,000 rows / 100 columns"))
+        v.div { v =>
+            v.class("tabular data-grid")
+            v.table { v =>
+                v.class("data-table")
+                v.tbody { v =>
+                    for i in 0..rows.len() {
+                        v.tr { v =>
+                            v.th {v=>v.attr("scope","row");v.text("${i+1}")}
+                            for col in rows[i].texts() {
+                                if i==0 { v.th { v =>v.attr("scope","col");v.text(col) } } else { v.td { v => v.text(col) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if tab.page.yes("cut") {small_text(mut v,"muted",page_label(s,"下载完整文件以查看其余内容。","More rows available in the downloaded file."))}
+    } else if tab.mode=="markdown" {v.div {v=>v.class("prose preview-markdown");markdown(s,std.u64.MAX-tab_index(s,tab.path),mut v,tab.raw)}}
+    else if tab.mode=="preview" && link.starts_with("http://127.0.0.1:") {
+        v.custom("iframe") { v =>
+            v.attr("sandbox","allow-scripts")
+            v.attr("title",tab.page.s("filename"))
+            v.attr("referrerpolicy","no-referrer")
+            v.attr("src",link)
+            v.class("html-document preview-html")
+        }
+        v.a(link) { v => v.attr("target","_blank"); v.attr("rel","noopener noreferrer"); v.text(page_label(s,"在新标签中预览","Open in a new tab")) }
+    } else if link.starts_with("/resource/") {
+        if tab.mode=="pdf" {
+            v.custom("iframe") {v=>
+                v.class("html-document preview-pdf")
+                v.attr("title",tab.page.s("filename"))
+                v.attr("referrerpolicy","no-referrer")
+                let toolbar=if tab.controls {"1"} else {"0"}
+                v.attr("src","$link#toolbar=$toolbar&navpanes=0&pagemode=none&view=FitH")
+            }
+        }
+        v.a(link) { v =>
+            if tab.mode!="download" {v.attr("target","_blank")}
+            v.attr("rel","noopener noreferrer")
+            if tab.mode=="download" { v.attr("download",tab.page.s("filename")); v.text("保存 ${tab.page.s("filename")}（${tab.page.n("bytes")} 字节）") }
+            else { v.text(page_label(s,"在新标签中预览 ${tab.page.s("filename")}","Open ${tab.page.s("filename")} in a new tab")) }
+        }
+    }
+}

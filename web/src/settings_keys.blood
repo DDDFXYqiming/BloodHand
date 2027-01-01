@@ -1,0 +1,137 @@
+namespace bloodhand_web
+
+priv fn preference_keys() -> Vec<(str,str,str)> {
+    [("new","新建会话","n"),("search","搜索对话","k"),("settings","设置",","),("sidebar","切换侧栏","b"),
+        ("files","文件","alt+1"),("git","Git","alt+2"),("terminal","切换终端","j"),("tasks","活动","alt+4"),
+        ("health","关于","alt+5"),("panel","工作台","mod+alt+b")]
+}
+
+priv fn preference_key(s:State,action:str,fallback:str) -> str {
+    let key=first(s.prefs.keys.s(action),fallback)
+    key
+}
+
+priv fn chord(key:web.KeyEvent) -> str {
+    let primary=(key.mods & (web.MOD_CTRL|web.MOD_META))!=0
+    let alt=(key.mods & web.MOD_ALT)!=0
+    if !primary && !alt || std.text.char_count(key.key)!=1 {return ""}
+    let shift=(key.mods & web.MOD_SHIFT)!=0
+    let plain=if key.code.len()==4 && key.code.starts_with("Key") {key.code[3..].clone()}
+        else if key.code.len()==6 && key.code.starts_with("Digit") {key.code[5..].clone()}
+        else {key.key.clone()}
+    let code=std.text.lower(plain)
+    if primary && !alt && !shift {return code}
+    let parts:Vec<str>=[]
+    if primary {parts.push("mod")}
+    if alt {parts.push("alt")}
+    if shift {parts.push("shift")}
+    parts.push(code)
+    std.text.join(parts,"+")
+}
+
+priv fn shortcut_hint(value:str) -> str {
+    if std.text.char_count(value)==1 {return "Ctrl ${std.text.upper(value)}"}
+    let names:Vec<str>=[]
+    for part in value.split("+") {
+        names.push(match part {"mod"=>"Ctrl","alt"=>"Alt","shift"=>"Shift",_=>std.text.upper(part)})
+    }
+    std.text.join(names," ")
+}
+
+priv fn key_label(s:State,action:str,fallback:str) -> str {
+    let key=preference_key(s,action,fallback)
+    if preference_shortcut(s,key)!=action {return ""}
+    shortcut_hint(key).replace(" ","+")
+}
+
+priv fn reserved_key(value:str) -> bool {
+    match value {"q" | "w" | "r" | "l" | "t" | "d" | "v" | "c" | "x" | "a" | "z"=>true,_=>false}
+}
+
+priv fn capture_preference_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if s.modal!="settings" || s.prefs.recording.is_empty() {return false}
+    if key.key=="Escape" {
+        s.prefs.recording=""
+        s.prefs.issue=""
+        cmds.prevent_default()
+        return true
+    }
+    cmds.prevent_default()
+    if key.key=="Shift" || key.key=="Alt" || key.key=="Meta" || key.key=="Control" {return true}
+    let value=chord(key)
+    if value.is_empty() || key.key==" " || key.key=="+" {
+        s.prefs.issue=page_label(s,"请用 Ctrl、⌘ 或 Alt 搭配一个字符键。","Use Ctrl, ⌘ or Alt with a character.")
+        return true
+    }
+    for (action,title,fallback) in preference_keys() {
+        if action!=s.prefs.recording && value==preference_key(s,action,fallback) {
+            s.prefs.issue=page_label(s,"此快捷键已用于「$title」。","Shortcut already used by ${locale_text(s,title)}.")
+            return true
+        }
+    }
+    if reserved_key(value) {
+        s.prefs.issue=page_label(s,"此组合保留给系统、文本编辑或模型选择。","Editing, system and model shortcuts are reserved.")
+        return true
+    }
+    s.prefs.keys=input_setting(s.prefs.keys,s.prefs.recording,val(value))
+    s.prefs.recording=""
+    s.prefs.issue=""
+    cmds.storage_set("bloodhand.shortcuts",s.prefs.keys.raw.encode())
+    true
+}
+
+priv fn preference_shortcut(s:State,key:str) -> str {
+    if key.is_empty() || reserved_key(key) {return ""}
+    for (action,_,fallback) in preference_keys() {
+        if key==preference_key(s,action,fallback) {return action.clone()}
+    }
+    if key=="mod+shift+o" {return "new"}
+    if key=="/" {return "help"}
+    if key=="f" && (s.window_bridge.enabled || s.reading.open || !s.older.is_empty()) {return "find"}
+    ""
+}
+
+priv fn route_preference_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    let command=preference_shortcut(s,chord(key))
+    if command.is_empty() {return false}
+    if command=="find" && !s.chosen.is_empty() {let _=reading_click(mut s,"log-find","",mut cmds)}
+    else if command=="terminal" {terminal_action(mut s,"tty-toggle","",mut cmds)}
+    else if command=="search" {click(mut s,"modal","search",mut cmds)}
+    else if command=="sidebar" {click(mut s,"nav","",mut cmds)}
+    else if command=="help" {click(mut s,"modal","help",mut cmds)}
+    else if command=="settings" {click(mut s,"modal","settings",mut cmds)}
+    else if command=="new" {click(mut s,"new","",mut cmds)}
+    else if command=="health" {click(mut s,"settings-tab","about",mut cmds)}
+    else if command=="tasks" {click(mut s,"activity","",mut cmds)}
+    else if command=="panel" {click(mut s,"toggle-workbench","",mut cmds)}
+    else if command=="files" {click(mut s,"panel","files",mut cmds)}
+    else if command=="git" && !s.chosen.is_empty() {click(mut s,"panel","status",mut cmds)}
+    else if command=="git" && s.state.yes("git") {click(mut s,"branch-menu","",mut cmds)}
+    else {return false}
+    cmds.prevent_default()
+    true
+}
+
+priv fn terminal_preference_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.repeat || key.composing || !s.modal.is_empty() {return false}
+    let command=preference_shortcut(s,chord(key))
+    if command!="terminal" && command!="panel" {return false}
+    route_preference_key(mut s,key,mut cmds)
+}
+
+priv fn preferences_shortcuts(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("settings-cards")
+        for (id,title,fallback) in preference_keys() {
+            v.div {v=>
+                v.class("card")
+                let key=preference_key(s,id,fallback)
+                settings_label(mut v,locale_text(s,title),"")
+                let combo=shortcut_hint(key).replace(" ","+")
+                button(mut v,"pref-key",binding("prefs-key",id),"",if s.prefs.recording==id {page_label(s,"请按键…","Press keys…")} else {combo})
+            }
+            if s.prefs.recording==id && !s.prefs.issue.is_empty() {small_text(mut v,"card preferences-error",s.prefs.issue)}
+        }
+    }
+    button(mut v,"soft reset-keys",binding("prefs-keys-reset",""),"",page_label(s,"恢复默认快捷键","Reset shortcuts"))
+}

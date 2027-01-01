@@ -1,0 +1,52 @@
+namespace bloodhand
+
+test "question handoff answers only its own group and transfers remaining drafts across runs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-questions-transfer")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        let a=open_question(mut s,"Format?")?
+        let b=open_question(mut s,"Path?")?
+        for id in [a.clone(),b.clone()] {
+            let _=send_answer(s.out.control,obj([("id",js(id)),("draft",jb(true))]))?
+        }
+        expire_questions(s.out)?
+        write(join(s.out.control,"complete"),"0")?
+        let response=obj([("id",js(a)),("answers",strings([" CSV "]))])
+        let preview=send_answer(s.out.control,response)?
+        assert preview.s("followup")=="Reply to $a:\nFormat?\nCSV"
+        let next=join(temp.path(),"next")
+        mkdir(next)?
+        let input=obj([])
+        assert (try transfer_questions(s.out.control,next,parse(r#"{"id":"missing"}"#),mut input)).is_err()
+        assert load(question_state(s.out)).size()==2
+        transfer_questions(s.out.control,next,response,mut input)?
+        assert input.s("text")==preview.s("followup")
+        let out=Output {control:next.clone()}
+        expire_questions(out)?
+        let pending=load(question_state(out))
+        assert pending.size()==1 && pending.has(b) && !pending.has(a)
+        write(join(next,"complete"),"0")?
+        assert (try transfer_questions(next,join(temp.path(),"new"),response,mut input)).is_err()
+    }
+}
+
+test "question handoff failed turns preserve groups while stop clears waiting and pending questions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-questions-stop")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        let a=open_question(mut s,"Format?")?
+        let _=next_task(app,s.dir,s.out,false)?
+        expire_questions(s.out)?
+        assert load(question_state(s.out)).has(a)
+        let b=open_question(mut s,"Path?")?
+        let _=register_question(s.out,obj([("request_id",js(b)),("wait",jb(true))]))?
+        save(join(s.out.control,"run.json"),obj([("start",jf(now()))]))?
+        cancel_job(s.out.control)?
+        assert stopped(s.out) && load(question_state(s.out)).size()==0
+        assert (try send_answer(s.out.control,obj([("id",js(b))]))).is_err()
+    }
+}

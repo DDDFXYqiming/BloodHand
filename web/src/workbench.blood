@@ -1,0 +1,113 @@
+namespace bloodhand_web
+
+priv fn workbench_tab(panel:str) -> bool {
+    panel=="changes" || panel=="files" || panel=="status" || panel=="dev-preview"
+}
+
+priv fn latest_edits(s:State) -> bool {
+    for i in 0..s.records.len() {
+        let record=s.records[s.records.len()-1-i]
+        let kind=record.s("kind")
+        if kind=="changes" {return record.get("files").raw.len()>0}
+        if kind=="user" {return false}
+    }
+    false
+}
+
+priv fn preferred_tab(s:State) -> str {
+    let saved=s.sizing.tab
+    if saved=="files" {return "files"}
+    if saved=="status" && !s.standalone && s.branches.cwd==s.cwd && s.branches.session==s.chosen && s.branches.data.yes("repo") {return "status"}
+    if s.chosen.is_empty() {return "files"}
+    if saved=="dev-preview" && s.development.port==s.state.n("service_port") &&
+        !development_url(s.development.saved.s(s.chosen),s.development.port).is_empty() {return "dev-preview"}
+    if saved=="changes" || latest_edits(s) {"changes"} else {"files"}
+}
+
+priv fn workbench_action(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="toggle-workbench" || name=="panel" || name=="close" {
+        s.sizing.overlay=false
+        if s.input_flow.phone {s.collapsed=false}
+    }
+    if name=="toggle-workbench" && s.panel.is_empty() {
+        let tab=preferred_tab(s)
+        click(mut s,"panel",tab,mut cmds)
+        return true
+    }
+    if name=="reload-panel" && workbench_tab(s.panel) {
+        if s.chosen.is_empty() {return true}
+        if s.panel=="dev-preview" {
+            if !s.development.active.is_empty() {s.development.revision+=1}
+            else {cmds.focus_sel("#dev-address")}
+            return true
+        }
+        if s.panel=="status" && s.form.screen=="status" {
+            form_clicked(mut s,"form-refresh","",mut cmds)
+            return true
+        }
+        if s.panel=="changes" {
+            let past=obj([("commit",val(s.diff_ui.commit)),("to",val(s.diff_ui.to))])
+            let all=s.all_turns
+            view_changes(mut s,mut cmds,past,all)
+            return true
+        }
+    }
+    if name!="panel" || !workbench_tab(arg) {return false}
+    if arg=="changes" && s.chosen.is_empty() {
+        click(mut s,"panel","files",mut cmds)
+        return true
+    }
+    if arg=="status" && s.panel==arg && s.form.screen=="status" {return true}
+    if s.sizing.tab!=arg {
+        s.sizing.tab=arg.clone()
+        store_layout(mut s,"bloodhand.panelTab",arg,mut cmds)
+    }
+    false
+}
+
+priv fn workbench_header(s:State,mut v:web.View<Msg>) {
+    v.header {v=>
+        if workbench_tab(s.panel) {
+            v.nav {v=>
+                v.class("drawer-tabs")
+                v.attr("aria-label",page_label(s,"侧边面板","Side panel"))
+                for (key,title) in [("changes",page_label(s,"改动","Changes")),("files",page_label(s,"文件","Files")),("status","Git"),("dev-preview",page_label(s,"预览","Preview"))] {
+                    v.button {v=>
+                        v.key("drawer-$key")
+                        v.type_attr("button")
+                        v.attr("data-panel",key)
+                        v.attr("aria-current",if key==s.panel {"true"} else {"false"})
+                        v.on_click(.Click("panel",key.clone()))
+                        v.text(title)
+                    }
+                }
+            }
+            small_text(mut v,"space","")
+            action(mut v,binding("reload-panel",""),"refresh",page_label(s,"刷新","Refresh"))
+        } else if preview_mode(s.panel) && tab_index(s,s.filename)<s.documents.tabs.len() {
+            v.class("document-head")
+            action(mut v,binding("panel","files"),"back",page_label(s,"文件","Files"))
+            document_tabs(s,mut v)
+        } else {
+            let doc=preview_mode(s.panel) || s.panel=="file" || s.panel=="image"
+            if doc {action(mut v,binding("panel","files"),"back",page_label(s,"文件","Files"))}
+            let title=if doc {basename(s.filename)} else if s.panel=="tasks" {page_label(s,"活动","Activity")} else {locale_text(s,heading(s.panel))}
+            v.strong {v=>v.class("ellipsis");v.attr("title",title);v.text(title)}
+        }
+        action(mut v,binding("close",""),"close",page_label(s,"关闭","Close"))
+    }
+}
+
+priv fn empty_panel_text(mut v:web.View<Msg>,glyph:str,title:str,detail:str) {
+    v.span {v=>v.class("empty-mark");icon(mut v,glyph)}
+    v.h3 {v=>v.text(title)}
+    if !detail.is_empty() {v.p {v=>v.text(detail)}}
+}
+
+priv fn empty_git(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("panel-empty")
+        empty_panel_text(mut v,"branch",page_label(s,"不是 Git 仓库","Not a Git repository"),
+            page_label(s,"此会话的文件夹不在 Git 仓库中，因此没有可显示的改动或历史记录。","This conversation's folder is not inside a Git repository, so there are no changes or history to show."))
+    }
+}

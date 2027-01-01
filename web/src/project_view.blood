@@ -1,0 +1,113 @@
+namespace bloodhand_web
+
+priv fn project_entries(s:State) -> Vec<MenuEntry> {
+    let rows:Vec<MenuEntry>=[]
+    let item=project_record(s,s.project_rail.target)
+    if item.raw.is_null() {return rows}
+    if !item.yes("missing") {
+        rows.push(menu_entry(page_label(s,"在这里新建会话","New conversation here"),binding("project-action","new"),"plus"))
+        rows.push(menu_entry(page_label(s,"重命名…","Rename…"),binding("project-action","rename"),"compose"))
+    }
+    rows.push(menu_entry(page_label(s,"复制路径","Copy its path"),binding("project-action","copy"),"copy"))
+    let count=item.n("archived")
+    if count>0 {
+        rows.push(menu_entry(page_label(s,"已归档的会话（$count）…","Archived sessions ($count)…"),binding("project-action","archive"),"archive"))
+    }
+    rows.push(MenuEntry {section:true,..menu_entry(page_label(s,"从侧栏移除","Remove from the sidebar"),binding("project-action","hide"),"close")})
+    rows
+}
+
+priv fn project_actions(s:State,mut v:web.View<Msg>) {
+    let rows=project_entries(s)
+    let count=rows.len()
+    v.div {v=>
+        v.class("popup project-actions")
+        popup_attrs(s,mut v,page_label(s,"项目菜单","Project menu"))
+        v.on_keydown(.MenuKey(count,count))
+        menu_items(rows,mut v)
+    }
+}
+
+priv fn project_dot(s:State,mut v:web.View<Msg>,path:str) {
+    let busy=0u64
+    let unread=0u64
+    for row in s.sessions {
+        if row.yes("archived") || row.s("project")!=path {continue}
+        let working=if row.s("id")==s.chosen {s.busy} else {row.yes("busy")}
+        if working {busy+=1} else if row.yes("unread") {unread+=1}
+    }
+    if busy==0 && unread==0 {return}
+    let label=if busy>0 {page_label(s,"$busy 个会话正在运行","$busy working")} else {page_label(s,"$unread 个会话待查看","$unread unread")}
+    v.span {v=>
+        v.class(if busy>0 {"fold-dot working"} else {"fold-dot"})
+        v.role("img")
+        v.attr("title",label)
+        v.attr("aria-label",label)
+    }
+}
+
+priv fn project_heading(s:State,mut v:web.View<Msg>,entry:handui.Entry) {
+    let path=entry.key
+    let meta=project_record(s,path)
+    let missing=meta.yes("missing")
+    let current=project_current(s)==path
+    let open=if entry.browse {current} else {!s.project_rail.folded.contains("project:$path")}
+    let editing=s.project_rail.editing==path
+    let menu=s.menu=="side-project" && s.project_rail.target==path
+    let name=first(meta.s("name"),entry.title)
+    let anchor=project_node(path)
+    let label=page_label(s,"项目菜单","Project menu")
+    v.div {v=>
+        v.key(anchor)
+        v.class(if menu {"project-heading menu-open"} else {"project-heading"})
+        if s.project_rail.writing.contains(path) {v.attr("aria-busy","true")}
+        if editing {
+            v.input {v=>
+                v.id("project-rename")
+                v.class("project-inline")
+                v.attr("aria-label",page_label(s,"项目名称","Project name"))
+                v.attr("placeholder",page_label(s,"使用文件夹名称","Use folder name"))
+                v.value_prop(s.project_rail.input)
+                v.prop_str("selectionStart","0")
+                v.prop_str("selectionEnd","2147483647")
+                v.on_input(.Input("project-inline"))
+                v.on_focus(.Writing(true))
+                v.on_blur(.ProjectRenameBlur(path.clone()))
+                v.on_keydown(.ProjectEditKey)
+            }
+        } else {
+            context_trigger(mut v,"project-context",path)
+            v.button {v=>
+                v.id(anchor)
+                v.type_attr("button")
+                v.class(if current {"choice group-heading current"} else {"choice group-heading"})
+                if !entry.browse {v.attr("aria-expanded",if open {"true"} else {"false"})}
+                if current {v.attr("aria-current","true")}
+                v.attr("title",if missing {page_label(s,"$path（文件夹不存在）","$path (this folder is gone)")} else {path.clone()})
+                v.on_click(.Click(if entry.browse {"sidebar-page"} else {"project-fold"},path.clone()))
+                v.on_keydown(.ProjectKey(path.clone()))
+                icon(mut v,if open {"folder-open"} else {"folder"})
+                v.span {v=>v.class("ellipsis");v.text(name)}
+                if entry.browse {
+                    let count=meta.n("count")
+                    let en=if count==1 {"1 session"} else {"$count sessions"}
+                    v.small {v=>v.class("project-count");v.text(page_label(s,"$count 个会话",en))}
+                } else if !open {project_dot(s,mut v,path)}
+            }
+            v.div {v=>
+                v.class("project-tools")
+                v.button {v=>
+                    v.id("$anchor-more")
+                    v.type_attr("button")
+                    v.class("iconbtn project-more")
+                    v.attr("aria-label",label)
+                    v.attr("title",label)
+                    menu_trigger(mut v,menu)
+                    v.on_click(.Click("project-menu",path.clone()))
+                    icon(mut v,"dots")
+                }
+                if !missing {action(mut v,binding("project",path),"plus",page_label(s,"在 $name 中新建会话","New conversation in $name"))}
+            }
+        }
+    }
+}

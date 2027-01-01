@@ -1,0 +1,51 @@
+namespace handui
+
+pub struct Suggestion {
+    turn: str = ""
+    text: str = ""
+    status: str = ""
+}
+
+pub fn Suggestion.start(mut hint: Suggestion, turn: str) {
+    if turn==hint.turn { return }
+    hint.turn=turn.clone()
+    hint.text=""
+    hint.status=if turn.is_empty() { "" } else { "waiting" }
+}
+
+pub fn Suggestion.watching(hint: Suggestion) -> bool {
+    hint.status=="waiting" || hint.status=="pending"
+}
+
+pub fn Suggestion.next(mut hint: Suggestion, empty: bool) -> str {
+    if !empty {
+        if hint.status=="pending" { hint.status="cancelled"; return "cancel" }
+        return ""
+    }
+    if !hint.watching() { return "" }
+    let action=if hint.status=="waiting" { "start" } else { "poll" }
+    hint.status="pending"
+    action
+}
+
+pub fn Suggestion.received(mut hint: Suggestion, turn: str, status: str, text: str) {
+    if hint.turn!=turn || hint.status!="pending" { return }
+    hint.status=status.clone()
+    if status=="ready" { hint.text=text.clone() }
+}
+
+test "optional suggestions ignore stale replies, cancel pending work and never edit user text" {
+    let h=Suggestion {}
+    assert h.next(true)==""
+    h.start("1")
+    assert h.next(false)=="" && h.next(true)=="start" && h.next(true)=="poll"
+    assert h.next(false)=="cancel"
+    h.received("1","ready","late")
+    assert h.text.is_empty() && h.next(true)==""
+    h.start("2")
+    assert h.next(true)=="start"
+    h.received("1","ready","stale")
+    assert h.text.is_empty()
+    h.received("2","ready","完成了吗？")
+    assert h.text=="完成了吗？" && h.next(false)=="" && h.next(true)==""
+}

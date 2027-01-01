@@ -1,0 +1,45 @@
+namespace bloodhand
+
+test "suggestion text uses only recent public messages and Unicode character limits" {
+    let rows: Vec<J>=[]
+    for i in 0..10 { rows.push(obj([("kind",js("user")),("text",js("$i"))])) }
+    for kind in ["tool_call","tool_result","reasoning","question","shared"] { rows.push(obj([("kind",js(kind)),("text",js("private"))])) }
+    let context=prediction_context(rows)
+    assert !context.contains("private") && parse(context).size()==8 && parse(context).at(0).s("text")=="2"
+    let long=""
+    for _ in 0..3001 { long.push("中") }
+    for _ in 0..4 { rows.push(obj([("kind",js("assistant")),("text",js(long))])) }
+    let raw=prediction_context(rows)
+    assert characters(raw)<=10000 && parse(raw).size()==3 && characters(parse(raw).at(1).s("text"))==3000
+    assert clean_prediction("  「再试一次」 ")=="再试一次"
+    for item in ["a\nb","```js","# 下一步","- 列表","<tool>",long] { assert clean_prediction(item).is_empty() }
+}
+
+test "a suggestion cannot start without opt-in or after cancellation, stale and poll requests do not bill" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp=std.r#test.TempDir.with_prefix("bh-hint")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,"",true,true,J {})?
+        let turn=random_id(16)?
+        let request=obj([("turn",js(turn))])
+        assert suggest(app,dir,request)?.s("status")=="stale"
+        let path=join(dir,".state/meta.json")
+        let meta=load(path)
+        meta.put("suggestion_turn",js(turn))
+        save(path,meta)?
+        assert suggest(app,dir,request)?.s("status")=="disabled"
+        let config=join(dir,"config.json")
+        let cfg=load(config)
+        cfg.put("next_question",jb(true))
+        save(config,cfg)?
+        request.put("poll",jb(true))
+        assert suggest(app,dir,request)?.s("status")=="disabled"
+        update_settings(app,parse(r#"{"next_question":true}"#))?
+        assert suggest(app,dir,request)?.s("status")=="stale"
+        request.put("cancel",jb(true))
+        assert suggest(app,dir,request)?.s("status")=="cancelled"
+        assert suggest(app,dir,request.pick(["turn"]))?.s("status")=="cancelled"
+        assert !file(join(run_folder(app,leaf(dir)),"suggest-$turn/attempt"))
+    }
+}

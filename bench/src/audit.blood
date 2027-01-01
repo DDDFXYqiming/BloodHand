@@ -1,0 +1,77 @@
+namespace trials
+
+priv struct TestSite {
+    priv name:str
+    priv line:u64
+    priv end:u64
+    priv checks:Vec<str>=[]
+    priv first:str=""
+    priv last:str=""
+}
+
+priv fn test_sites(source:str) -> Vec<TestSite> {
+    let lines=source.lines()
+    let out:Vec<TestSite>=[]
+    for i in 0..lines.len() {
+        let title=lines[i].trim_start()
+        if !title.starts_with("def test_") && !title.starts_with("async def test_") {continue}
+        let names=test_ids(title)
+        if names.is_empty() {continue}
+        let indent=lines[i].len()-title.len()
+        let site=TestSite {name:names[0].clone(),line:i+1,end:i+1}
+        for j in i+1..lines.len() {
+            let t=lines[j].trim_start()
+            if t.is_empty() || t.starts_with("#") {continue}
+            if lines[j].len()-t.len()<=indent && (t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("@") ||
+                t.starts_with("class ") || t.starts_with("import ") || t.starts_with("from ")) {break}
+            site.end=j+1
+            if t.starts_with("assert ") || t.starts_with("assert(") || t.starts_with("with pytest.raises") ||
+                t.starts_with("pytest.fail(") || t.starts_with("self.assert") || t.starts_with("expect(") {
+                site.checks.push("${j+1}")
+                if site.first.is_empty() {site.first=t.trim()}
+                site.last=t.trim()
+            }
+        }
+        out.push(move site)
+    }
+    out
+}
+
+priv fn audit_checkout(root:str) -> (str,str,std.json.Value) needs {Host} fails {Fault} {
+    let base=env("FH_SOURCE")
+    if base.is_empty() {fail bad("Set FH_SOURCE to the checked reference src directory.")}
+    let dir=join(base,"..")
+    let inventory=parse(read(join(root,"verification/reference.json")))
+    let hash=field(inventory,"commit")
+    let lock=parse(read(join(root,"upstream.lock.json")))
+    if hash.is_empty() || hash!=field(lock.get("reference") ?? .Null,"checked") || git(dir,["rev-parse","HEAD"])?!=hash {
+        fail bad("The upstream checkout differs from the inventory.")
+    }
+    if !git(dir,["status","--porcelain","--untracked-files=no","--","tests"])?.is_empty() {fail bad("Modified upstream tests.")}
+    (dir,hash,inventory.get("files") ?? .Null)
+}
+
+priv fn extract_tests(root:str,path:str) needs {Host} fails {Fault} {
+    let (dir,_,files)=audit_checkout(root)?
+    let .Object {keys,..}=files else {fail bad("Missing reference files")}
+    let lines:Vec<str>=[]
+    for i in 0..keys.len() {
+        let file=keys.get(i)
+        if !file.starts_with("tests/") || !file.ends_with(".py") {continue}
+        for item in test_sites(read(join(dir,file))) {
+            let id="${file}::${item.name}"
+            let checks=std.text.join(item.checks,",")
+            lines.push("$id\t${item.line}\t${item.end}\t$checks\t${item.first.replace("\t"," ")}\t${item.last.replace("\t"," ")}")
+        }
+    }
+    lines.sort()
+    write(path,std.text.join(lines,"\n"))?
+    print_line("${lines.len()} upstream definitions indexed.")
+}
+
+test "upstream review keeps nested assertions and splits decorated async tests without a Python runtime" {
+    let source="class Check:\n    def test_a(self):\n        def helper():\n            assert 1\n        assert True\n\n    @pytest.mark.parametrize('x', [0,1])\n    async def test_b(self,x):\n        with pytest.raises(Exception):\n            helper()\n\ndef utility():\n    assert False"
+    let sites=test_sites(source)
+    assert sites.len()==2 && sites[0].name=="test_a" && sites[0].line==2 && sites[0].end==5
+    assert sites[0].checks==["4","5"] && sites[1].checks==["9"] && sites[1].end==10
+}

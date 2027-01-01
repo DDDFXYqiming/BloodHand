@@ -1,0 +1,73 @@
+namespace bloodhand
+
+test "file restoration refuses a new directory before touching any selected files and records no model note" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-restore-folder")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let notes=join(app.cwd,"notes")
+        let other=join(app.cwd,"a.txt")
+        write(notes,"original")?
+        let start=snapshot_begin(store,"remove notes","")?
+        erase_file(notes)
+        let _=snapshot_finish(store,start,true)?
+        mkdir(notes)?
+        let mine=join(notes,"mine.txt")
+        write(mine,"mine")?
+        write(other,"keep")?
+        let req=parse(r#"{"op":"revert","paths":["a.txt","notes"]}"#)
+        let .Err(err)=try restore_files(app,dir,req) else {fail problem("Replaced personal folder")}
+        assert request_status(err.code)=="409 Conflict" && err.message.contains("notes")
+        assert read(other)=="keep" && read(mine)=="mine" && !exists(join(dir,".state/notes.json"))
+    }
+}
+
+test "file restoration recovery refuses a replacement folder without consuming the recovery or losing new data" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-restore-put-back")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let notes=join(app.cwd,"notes")
+        let _=commit_fixture(app,dir,"create notes","notes","new")?
+        let undo=restore_files(app,dir,parse(r#"{"op":"revert","paths":["notes"]}"#))?
+        assert valid_oid(undo.s("recovery")) && !exists(notes)
+        mkdir(notes)?
+        let mine=join(notes,"mine.txt")
+        write(mine,"keep")?
+        let req=obj([("op",js("recover")),("recovery",undo.get("recovery"))])
+        let .Err(err)=try restore_files(app,dir,req) else {fail problem("Replaced personal folder")}
+        assert request_status(err.code)=="409 Conflict" && read(mine)=="keep"
+        assert recovery_record(dir,undo.s("recovery")).has("before")
+        let moved=join(app.cwd,"new folder")
+        std.sys.Fs.rename(notes,moved)?
+        let _=restore_files(app,dir,req)?
+        assert read(notes)=="new" && read(join(moved,"mine.txt"))=="keep"
+        assert (try restore_files(app,dir,req)).is_err()
+    }
+}
+
+test "file restoration unreadable checkpoint exposes a short explanation and separate Git detail" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-restore-git")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=commit_fixture(app,dir,"edit","doc","changed")?
+        let path=join(dir,"snapshots.json")
+        let records=read_object(join(dir,"config.json"))?
+        let rows=load(path).list()
+        rows[0].put("commit",js("1111111111111111111111111111111111111111"))
+        save(path,arr(rows))?
+        let request=obj([("op",js("changes")),("id",js(leaf(dir))),("to",rows[0].get("end"))])
+        let .Err(err)=try api(app,request) else {fail problem("Nonexistent checkpoint accepted")}
+        let body=controller_failure(err)
+        assert request_status(err.code)=="409 Conflict" && body.s("error").contains("Git panel")
+        assert !body.s("error").contains("11111111") && body.s("detail").contains("11111111")
+        assert read(join(records.s("workdir"),"doc"))=="changed"
+        let secret=Problem {message:"Failed",detail:"unrelated"}
+        assert !controller_failure(secret).has("detail")
+    }
+}

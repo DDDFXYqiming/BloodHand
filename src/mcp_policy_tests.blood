@@ -1,0 +1,113 @@
+namespace bloodhand
+
+test "MCP OAuth the discovered issuer is exact and every returned endpoint is checked" {
+    let issuer="https://example.test/oauth/"
+    let server=obj([("issuer",js(issuer)),("authorization_endpoint",js("${issuer}authorize")),("token_endpoint",js("${issuer}token"))])
+    assert oauth_server_info(server,issuer)?==server
+    for (key,value) in [("issuer","https://example.test/oauth"),("authorization_endpoint","javascript:void(0)"),
+        ("token_endpoint","http://example.test/token"),("registration_endpoint","https://example.test/register#fragment")] {
+        let copy=server.clone()
+        copy.put(key,js(value))
+        assert (try oauth_server_info(copy,issuer)).is_err()
+    }
+    for key in ["issuer","token_endpoint","authorization_endpoint"] {
+        assert (try oauth_server_info(server.omit([key.clone()]),issuer)).is_err()
+    }
+    server.put("code_challenge_methods_supported",strings(["plain"]))
+    assert (try oauth_server_info(server,issuer)).is_err()
+    server.put("code_challenge_methods_supported",strings(["plain","S256"]))
+    assert oauth_server_info(server,issuer)?.s("issuer")==issuer
+}
+
+test "MCP OAuth only literal loopback accepts plain HTTP and no userinfo fragment or invalid port is allowed" {
+    for host in ["127.0.0.1","[::1]"] {assert auth_url("http://$host:8080/token")}
+    for url in ["http://localhost","http://127.0.0.2","https://user@example.test","https://example.test#",
+        "http://[::1","http://127.0.0.1:65536","https:///missing-host","http://[::1]:0","http://[::1]:33@example.test"] {
+        assert !auth_url(url)
+    }
+}
+
+test "MCP OAuth invalid issuer or a malformed server list stops discovery before opening an endpoint" {
+    let entry=obj([])
+    assert resource_issuer(entry)?.is_none()
+    entry.put("authorization_servers",strings([]))
+    assert resource_issuer(entry)?.is_none()
+    entry.put("authorization_servers",js("https://auth.example"))
+    assert (try resource_issuer(entry)).is_err()
+    for url in ["http://example.test","https://issuer.example?x=1","https://issuer.example/#fragment",""] {
+        entry.put("authorization_servers",strings([url.clone(),"https://issuer.example"]))
+        assert (try resource_issuer(entry)).is_err()
+    }
+    entry.put("authorization_servers",strings(["https://issuer.example/","https://ignored.example"]))
+    assert resource_issuer(entry)?==.Some("https://issuer.example/")
+}
+
+test "MCP OAuth stale requests reuse another calls renewal while an expired unchanged token is refused" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-newer")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let client=Mcp {name:"docs",spec:parse(r#"{"url":"https://example.invalid/a"}"#)}
+        let challenge=Reply {status:401,headers:parse(r#"{"www-authenticate":"Bearer"}"#)}
+        let stored=mcp_save_token(app,"docs",client.spec,parse(r#"{"access_token":"changed","expires_in":600}"#))?
+        assert mcp_renew(app,client,"old",challenge,"0",false)?=="changed"
+        assert mcp_renew(app,client,"",challenge,"0",false)?=="changed"
+        assert mcp_renew(app,client,"changed",challenge,"0",false)?.is_empty()
+        client.spec.put("url",js("https://example.invalid/b"))
+        assert mcp_access(app,client,false,"")?.is_empty()
+        assert mcp_credentials(app,"docs",stored.s("url"))==stored
+    }
+}
+
+test "MCP OAuth proactive renewal failure keeps a usable token only until its actual expiry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-proactive")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let client=Mcp {name:"docs",spec:parse(r#"{"url":"https://example.invalid/a"}"#)}
+        let value=client.spec.clone()
+        value.put("token_endpoint",js("http://example.invalid/rejected"))
+        for can_renew in [true,false] {
+            let token=if can_renew {"renew"} else {""}
+            value.put("refresh_token",js(token))
+            let _=mcp_save_token(app,"docs",value,parse(r#"{"access_token":"current","expires_in":30}"#))?
+            assert mcp_access(app,client,false,"")?=="current"
+            let _=mcp_save_token(app,"docs",value,parse(r#"{"access_token":"expired","expires_in":-1}"#))?
+            assert mcp_access(app,client,false,"")?.is_empty()
+        }
+    }
+}
+
+priv layer McpStoreLock(file:str,lock:str): std.sys.Fs needs {std.sys.Fs} {
+    fn read_text(path:str) -> str fails {std.sys.IoError,std.Malformed} {
+        if path==file && (try acquire(lock,false)) is .Ok(fd) {
+            close_file(move fd)
+            fail std.sys.io(.Denied,"store read without lock")
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    fn rename_os(from:std.path.OsPath,to:std.path.OsPath) fails {std.sys.IoError} {
+        if to.to_str_lossy()==file && (try acquire(lock,false)) is .Ok(fd) {
+            close_file(move fd)
+            fail std.sys.io(.Denied,"store write without lock")
+        }
+        std.sys.Fs.rename_os(from,to)?
+    }
+    ..
+}
+
+test "MCP OAuth logout holds the native store lock across both reading and replacing the file" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-logout")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=mcp_tokens(app)
+        let lock=join(app.home,".mcp-oauth.lock")
+        save(path,parse(r#"{"docs":{},"other":{"name":"untouched"}}"#))?
+        let gone=provide {McpStoreLock(path,lock)} {mcp_forget(app,"docs")?}
+        assert gone && load(path)==parse(r#"{"other":{"name":"untouched"}}"#)
+        let released=acquire(lock,false)?
+        defer close_file(move released)
+        if (try acquire(lock,false)) is .Ok(extra) {close_file(move extra);fail problem("Lock released early.")}
+    }
+}

@@ -1,0 +1,17 @@
+namespace bloodhand_web
+
+test "input history newest sent text is recalled without submission and returns to the original draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let up=web.KeyEvent.parse("ArrowUp\tArrowUp\t0\t0\t0")
+    let down=web.KeyEvent.parse("ArrowDown\tArrowDown\t0\t0\t0")
+    remember_sent(mut s,"first",mut cmds)
+    remember_sent(mut s,"second\nmessage",mut cmds)
+    s.composer="draft"
+    assert !sent_key(mut s,up,mut cmds)
+    assert sent_key(mut s,up,mut cmds) && s.composer=="second\nmessage"
+    assert !sent_key(mut s,up,mut cmds)
+    assert sent_key(mut s,up,mut cmds) && s.composer=="first"
+    assert sent_key(mut s,down,mut cmds) && s.composer=="second\nmessage"
+    assert sent_key(mut s,down,mut cmds) && s.composer=="draft" && s.last_submit==0
+}

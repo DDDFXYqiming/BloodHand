@@ -1,0 +1,205 @@
+namespace bloodhand_desktop
+
+priv struct Picture {
+    priv key: str
+    priv data: Data = Data {}
+    priv id: ui.ImageId = ui.ImageId.none()
+    priv width: u64 = 0
+    priv height: u64 = 0
+    priv failed: bool = false
+}
+
+priv fn image_path(path: str) -> bool {
+    let lower = std.text.lower(path)
+    for ext in [".png",".gif",".jpg",".jpeg",".webp"] { if lower.ends_with(ext) { return true } }
+    false
+}
+
+priv fn release_pictures(mut s: Model) {
+    for item in s.pictures { if !item.id.is_none() { s.media_release.push(item.id) } }
+    s.pictures.clear()
+    s.photo = ""
+}
+
+priv fn picture_key(session: str, path: str, turn: u64) -> str { "$session:$turn:$path" }
+
+priv fn request_picture(mut s: Model, path: str, turn: u64, large: bool) -> str {
+    let name = picture_key(s.chosen,path,turn)
+    for picture in s.pictures { if picture.key == name { return name } }
+    if s.pictures.len() >= 48 {
+        let old = s.pictures[0].id
+        if !old.is_none() { s.media_release.push(old) }
+        s.pictures = s.pictures.slice(1,s.pictures.len())
+    }
+    s.pictures.push(Picture { key:name.clone() })
+    let body = object([("path",text(path)),("reply",num(turn)),("key",text(name)),("large",flag(large)),("area",text(if large {s.area.clone()}else{""}))])
+    request(mut s,"desktop_image",body)
+    name
+}
+
+priv struct Span {
+    priv kind: str = ""
+    priv value: str
+    priv alt: str = ""
+}
+
+priv fn markup_line(mut spans: Vec<Span>, line: str) {
+    let code = false
+    let i: u64 = 0
+    let start: u64 = 0
+    while i+1 < line.len() {
+        if line.byte(i) == '\\' { i += 2; continue }
+        if line.byte(i) == '`' { code = !code }
+        let pic = line.byte(i) == '!' && line.byte(i+1) == '['
+        if code || (!pic && line.byte(i) != '[') { i += 1; continue }
+        let label = if pic { i+2 } else { i+1 }
+        let at = line.find_from("](",label) ?? line.len()
+        if at >= line.len() { break }
+        let end = at+2
+        let depth: u64 = 1
+        while end < line.len() {
+            if line.byte(end) == '(' { depth += 1 }
+            if line.byte(end) == ')' { depth -= 1; if depth == 0 { break } }
+            end += 1
+        }
+        if end >= line.len() { break }
+        let path = line[at+2..end].trim()
+        if path.is_empty() || path.contains("://") || path.starts_with("//") || path.starts_with("#") || path.starts_with("data:") {
+            i = end+1
+            continue
+        }
+        if start < i { spans.push(Span { value:line[start..i].clone() }) }
+        spans.push(Span { kind:if pic { "image" } else { "file" },value:path,alt:line[label..at].clone() })
+        start = end+1
+        i = start
+    }
+    if start < line.len() { spans.push(Span { value:line[start..].clone() }) }
+}
+
+priv fn markdown(content: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let fence = ""
+    let code = ""
+    for line in content.lines() {
+        let trimmed = line.trim()
+        if !fence.is_empty() {
+            if trimmed.starts_with(fence) {
+                spans.push(Span { kind:"code",value:code })
+                fence = ""
+                code = ""
+            } else { if !code.is_empty() { code.push("\n") }; code.push(line) }
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") { fence = trimmed[..3].clone() }
+        else if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            spans.push(Span { kind:"heading",value:trimmed[(trimmed.find(" ") ?? 0)+1..].clone() })
+        } else { markup_line(mut spans,line) }
+    }
+    if !code.is_empty() { spans.push(Span { kind:"code",value:code }) }
+    spans
+}
+
+priv fn picture_paths(content: str) -> Vec<str> {
+    let result: Vec<str> = []
+    if content.contains("![") {
+        for part in markdown(content) {
+            if part.kind == "image" && !result.contains(part.value) { result.push(part.value.clone()) }
+        }
+    }
+    result
+}
+
+priv fn load_reply_pictures(mut s: Model, content: str, turn: u64) {
+    for path in picture_paths(content) { let _ = request_picture(mut s,path,turn,false) }
+}
+
+priv fn load_pictures(mut s: Model) {
+    let (start,end)=visible_turns(s)
+    for i in start..end {
+        let item = s.timeline[i].clone()
+        if item.s("kind") == "assistant" { load_reply_pictures(mut s,item.s("text"),item.n("turn")) }
+        if item.s("kind") == "user" { for path in item.get("images").entries() { let _ = request_picture(mut s,path.text(),0,false) } }
+    }
+    let live = s.live.clone()
+    let turn = s.turn
+    load_reply_pictures(mut s,live,turn)
+}
+
+priv fn image_ready(mut s: Model, req: Data, data: Data) {
+    for p in mut s.pictures {
+        if p.key != req.s("key") { continue }
+        p.width = data.n("width")
+        p.height = data.n("height")
+        if p.width == 0 || p.height == 0 || p.width > 1600 || p.height > 1600 { p.failed = true }
+        else { p.data = data.clone() }
+        return
+    }
+}
+
+priv fn draw_images(mut s: Model, handle: u64) -> bool needs { ui.WindowHost } {
+    if handle == 0 { return false }
+    for id in s.media_release { let _ = ui.WindowHost.release_image(handle,id.raw.to_u64()) }
+    s.media_release.clear()
+    let changed = false
+    if s.logo.is_none() && !s.brand_bytes.is_empty() {
+        let rgba = std.enc.base64_decode_vec(s.brand_bytes,.Standard) ?? []
+        s.brand_bytes = ""
+        if rgba.len()==16384 {
+            s.logo=ui.ImageId { raw:ui.WindowHost.image(handle,0,rgba.view_of(),64,64).to_u32() }
+            changed=true
+        }
+    }
+    for p in mut s.pictures {
+        if !p.data.raw.is_object() { continue }
+        let pixels = std.enc.base64_decode_vec(p.data.s("rgba"),.Standard) ?? []
+        p.data = Data {}
+        if pixels.len() != p.width*p.height*4 { p.failed = true; continue }
+        p.id = ui.ImageId { raw:ui.WindowHost.image(handle,0,pixels.view_of(),p.width,p.height).to_u32() }
+        p.failed = p.id.is_none()
+        changed = true
+    }
+    changed
+}
+
+priv fn draw_picture(s: Model, mut v: ui.View<Msg>, t: Theme, key: str, full: bool) {
+    for p in s.pictures {
+        if p.key != key { continue }
+        if p.failed { v.text("unavailable-$key","图片不可用",t.light); return }
+        if p.id.is_none() { v.text("loading-$key","载入图片…",t.light); return }
+        let w = p.width.to_f32()
+        let h = p.height.to_f32()
+        let scale = std.f32.min(1.0,std.f32.min((if full { 680.0 } else { 420.0 })/w,(if full { 460.0 } else { 234.0 })/h))
+        v.image("pic-$key",ui.Size { w:w*scale,h:h*scale },p.id)
+        if !full { pill(mut v,"picture","查看图片",key,t.quiet) }
+        return
+    }
+}
+
+priv fn formatted_reply(s: Model, content: str, turn: u64, mut v: ui.View<Msg>, t: Theme) {
+    let spans = markdown(content)
+    for i in 0..spans.len() {
+        let part = spans[i]
+        v.col("part$i",ui.Box { w:.Fill,gap:4.0 }) { mut v =>
+            match part.kind {
+                "image" => draw_picture(s,mut v,t,picture_key(s.chosen,part.value,turn),false)
+                "file" => act(mut v,"file",first(part.alt,part.value),part.value,t.marked)
+                "heading" => v.text_box("heading",part.value,.Fill,.Hug,t.title)
+                "code" => {
+                    let block = fill(mut v,t.card,12.0,8.0,8.0)
+                    v.col("code",ui.Box { w:.Fill,gap:4.0,style:block }) { mut v =>
+                        v.text_box("text",part.value,.Fill,.Hug,t.body)
+                        act(mut v,"copy","复制代码",part.value,t.quiet)
+                    }
+                }
+                _ => v.text_box("text",part.value,.Fill,.Hug,t.body)
+            }
+        }
+    }
+}
+
+test "reply images preserve order and leave fenced examples, inline examples and external images alone" {
+    let content = "# 图片\n![1](a(1).png)\n就绪\n`![2](b.png)`\n~~~\n![3](3.png)\n~~~\n![4](https://example.com/4.png)\n[表格](table.csv)"
+    let parts = markdown(content)
+    assert parts[0].kind == "heading" && parts[1].kind == "image" && parts[2].value == "就绪"
+    assert parts[4].kind == "code" && parts[6].kind == "file"
+    let pictures = picture_paths(content)
+    assert pictures.len() == 1 && pictures[0] == "a(1).png"
+}

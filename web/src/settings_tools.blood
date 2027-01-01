@@ -1,0 +1,323 @@
+namespace bloodhand_web
+
+priv fn skill_metadata(text:str,key:str) -> str {
+    for line in text.lines() {
+        if !line.starts_with("$key:") {continue}
+        let value=line[key.len()+1..].trim()
+        if value.len()>1 && (value.starts_with("\"") && value.ends_with("\"") || value.starts_with("'") && value.ends_with("'")) {
+            return value[1..value.len()-1].clone()
+        }
+        return value
+    }
+    ""
+}
+
+priv fn tool_settings_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if s.prefs.tab!="skills" && s.prefs.tab!="mcp" {return false}
+    if !name.starts_with("tools-") {return false}
+    if s.prefs.load!=0 || s.form.waiting || s.form_id!=0 {return true}
+    s.form.notice=""
+    match name {
+        "tools-import"=>{
+            leave_upload(mut s)
+            s.upload.skill=true
+            s.upload.request=send_to(mut s,mut cmds,"upload-begin",obj([("skill",bit(true))]),"")
+        }
+        "tools-cancel-import"=>leave_upload(mut s)
+        "tools-edit"=>{
+            leave_upload(mut s)
+            s.prefs.replacement=""
+            if arg.is_empty() {form_clicked(mut s,"form-add","",mut cmds);cmds.focus_sel("#skill-name")}
+            else {form_clicked(mut s,"form-edit",arg,mut cmds);cmds.focus_sel("#skill-source")}
+        }
+        "tools-save"=>{
+            let title=s.form.field("name").trim()
+            let content=s.form.field("content")
+            let items=Value {raw:s.form.data.clone()}.children("items")
+            let mutating=s.form.mode=="edit"
+            let key=""
+            for i in 0..items.len() {if items[i].s("name")==title {key="$i";break}}
+            if !key.is_empty() && (!mutating || key!=s.form.target) {
+                if arg!="replace" || s.prefs.replacement!=title {s.prefs.replacement=title;return true}
+                let _=s.form.act("edit",key)
+                s.form.edit("content",content)
+            } else if mutating && key.is_empty() {
+                let _=s.form.act("add","")
+                s.form.edit("content",content)
+            }
+            s.prefs.replacement=""
+            s.form.edit("name",title)
+            form_clicked(mut s,"form-apply","",mut cmds)
+        }
+        "tools-keep"=>s.prefs.replacement=""
+        "tools-server"=>submit_server(mut s,arg=="replace",mut cmds)
+        "tools-inspect"=>{s.prefs.inspected=arg.clone();s.form.detail=.Null;form_clicked(mut s,"form-tools",arg,mut cmds)}
+        _=>return false
+    }
+    true
+}
+
+priv fn submit_server(mut s:State,confirmed:bool,mut cmds:web.Cmds<u32>) {
+    let address=s.form.field("command_line").trim()
+    let server=s.form.field("name").trim()
+    let http=address.starts_with("https://") || address.starts_with("http://")
+    let windows= !s.home.starts_with("/")
+    let words=handui.command_words(address,windows)
+    let values=handui.command_words(s.form.field("pairs_line"),windows)
+    if server.is_empty() || address.is_empty() || words.is_none() || values.is_none() {
+        s.form.notice=page_label(s,"请填写名称和命令或地址，并检查引号。","Check the server name, target and quotes.")
+        return
+    }
+    let args:Vec<str>=[]
+    for entry in values ?? [] {
+        if entry.starts_with("=") || !entry.contains("=") {s.form.notice=page_label(s,"请使用 NAME=VALUE 格式。","Use NAME=VALUE pairs.");return}
+        args.push(if http {"--header"} else {"--env"})
+        args.push(entry.clone())
+    }
+    if http {args.push("--url");args.push(address)}
+    else {args.push("--");args.append_cloned(words ?? [])}
+    let existing=Value {raw:s.form.data.clone()}.lookup("items","name",server)
+    let replace= !existing.raw.is_null()
+    if replace && (!confirmed || s.prefs.replacement!=server) {s.prefs.replacement=server;return}
+    s.prefs.replacement=""
+    let body=obj([("action",val("save")),("name",val(server)),("replace",bit(replace)),("args",strings(args))])
+    s.form.waiting=true
+    form_request(mut s,mut cmds,handui.Request {op:"servers",body:move body.raw})
+}
+
+priv fn imported_skill(mut s:State,data:Value,mut cmds:web.Cmds<u32>) {
+    let rows=data.children("items")
+    let issue=first(data.s("problem"),data.s("error"))
+    if rows.len()==1 {issue=first(rows[0].s("problem"),issue)}
+    if !issue.is_empty() || rows.len()!=1 || !rows[0].has("text") {
+        s.upload.issue=first(issue,page_label(s,"请选择一个 Markdown 技能文件。","Choose one Markdown skill file."))
+        return
+    }
+    let filename=rows[0].s("name")
+    let text=rows[0].s("text")
+    let name=skill_metadata(text,"name")
+    if name.is_empty() && std.text.lower(filename).ends_with(".md") && std.text.lower(filename)!="skill.md" {name=filename[0..filename.len()-3].clone()}
+    let _=s.form.act("add","")
+    s.form.edit("name",name)
+    s.form.edit("content",text)
+    s.prefs.replacement=""
+    leave_upload(mut s)
+    cmds.focus_sel("#skill-name")
+}
+
+priv fn skill_import(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("card skill-import")
+        if !s.upload.issue.is_empty() {
+            small_text(mut v,"bad",s.upload.issue)
+            button(mut v,"soft",binding("tools-import",""),"",page_label(s,"重试","Retry"))
+        } else if s.upload.key.is_empty() {v.text(locale_text(s,"加载中…"))}
+        else {
+            v.form {v=>
+                v.key(s.upload.key)
+                v.attr("action","/upload/${s.upload.key}")
+                v.attr("method","post")
+                v.attr("enctype","multipart/form-data")
+                v.input {v=>
+                    v.type_attr("file")
+                    v.attr("name","files")
+                    v.attr("accept",".md,text/markdown")
+                    v.attr("required","")
+                    v.attr("aria-label",page_label(s,"导入 SKILL.md","Import SKILL.md"))
+                }
+                v.button {v=>v.type_attr("submit");v.class("soft");v.text(page_label(s,"读取","Read"))}
+            }
+        }
+        button(mut v,"soft",binding("tools-cancel-import",""),"",locale_text(s,"取消"))
+    }
+}
+
+priv struct ToolField {
+    priv label:str
+    priv note:str
+    priv placeholder:str
+}
+
+priv fn tool_text_field(s:State,mut v:web.View<Msg>,key:str,field:ToolField) {
+    v.label {v=>
+        v.class("card tool-field")
+        settings_label(mut v,field.label,field.note)
+        v.input {v=>
+            v.id(if key=="name" && s.prefs.tab=="skills" {"skill-name"} else {"mcp-$key"})
+            v.type_attr("text")
+            v.attr("autocomplete","off")
+            v.attr("spellcheck","false")
+            v.attr("aria-label",field.label)
+            v.attr("placeholder",field.placeholder)
+            v.on_input(.Input("form-$key"))
+            v.value_prop(s.form.field(key))
+            v.disabled(s.form.waiting)
+        }
+    }
+}
+
+priv fn skill_editor(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("skill-editor")
+        settings_section(mut v,page_label(s,"编写技能","Write a skill"),"")
+        tool_text_field(s,mut v,"name",ToolField {label:page_label(s,"名称","Name"),note:page_label(s,"字母、数字和连字符","Letters, digits and dashes"),placeholder:"release-notes"})
+        v.label {v=>
+            v.class("skill-content")
+            v.text("SKILL.md")
+            v.textarea {v=>
+                v.id("skill-source")
+                v.attr("aria-label","SKILL.md")
+                v.attr("rows","14")
+                v.attr("placeholder","---\nname: release-notes\ndescription: Write release notes from the git log\n---\n")
+                v.value_prop(s.form.field("content"))
+                v.on_input(.Input("form-content"))
+                v.disabled(s.form.waiting)
+            }
+        }
+        v.div {v=>
+            v.class("tools-actions")
+            if !s.prefs.replacement.is_empty() {
+                small_text(mut v,"bad",page_label(s,"替换技能「${s.prefs.replacement}」？","Replace ${s.prefs.replacement}?"))
+                button(mut v,"soft",binding("tools-keep",""),"",locale_text(s,"取消"))
+                button(mut v,"soft warn",binding("tools-save","replace"),"",page_label(s,"替换","Replace"))
+            } else {
+                small_text(mut v,"muted",page_label(s,"请先检查技能内容。会话会遵循其中的指令。","Review a skill before you save it: conversations follow it."))
+                button(mut v,"soft",binding("form-cancel",""),"",locale_text(s,"取消"))
+                button(mut v,"solid save-skill",binding("tools-save",""),"",page_label(s,"保存技能","Save skill"))
+            }
+        }
+    }
+}
+
+priv fn settings_tools(s:State,mut v:web.View<Msg>) {
+    let skill=s.prefs.tab=="skills"
+    let data=Value {raw:s.form.data.clone()}
+    let items=data.children("items")
+    v.div {v=>
+        v.class("tools-heading")
+        v.h3 {v=>v.text(if skill {page_label(s,"你的技能","Your skills")} else {page_label(s,"服务器","Servers")})}
+        if skill {
+            button(mut v,"soft import-skill",binding("tools-import",""),"",page_label(s,"导入…","Import…"))
+            button(mut v,"soft new-skill",binding("tools-edit",""),"",page_label(s,"新建技能","New skill"))
+        }
+    }
+    v.div {v=>
+        v.class("settings-cards tool-rows")
+        if items.is_empty() {
+            v.div {v=>
+                v.class("card tool-empty")
+                v.text(if skill {page_label(s,"还没有技能。新建一个，或导入 SKILL.md。","No skills yet. Write one, or import a SKILL.md.")} else {page_label(s,"还没有 MCP 服务器。","No MCP servers yet.")})
+            }
+        }
+        for i in 0..items.len() {
+            let item=items[i]
+            v.div {v=>
+                v.class("card tool-row")
+                settings_label(mut v,item.s("name"),if skill {first(skill_metadata(item.s("text"),"description"),item.s("path"))} else {item.s("command")})
+                if skill {button(mut v,"soft",binding("tools-edit","$i"),"",page_label(s,"编辑","Edit"))}
+                else {button(mut v,"soft",binding("tools-inspect","$i"),"",page_label(s,"检查","Check"))}
+                button(mut v,"soft warn",binding("form-remove","$i"),"",page_label(s,"移除…","Remove…"))
+            }
+            if !skill && s.prefs.inspected=="$i" {
+                let details=Value {raw:s.form.detail.clone()}
+                if s.form.waiting {v.text(page_label(s,"正在查询…","Asking…"))}
+                else if details.has("tools") {
+                    let tools=details.children("tools")
+                    v.pre {v=>
+                        v.class("tool-replies")
+                        if tools.is_empty() {v.text(page_label(s,"连接正常，未提供工具。","It answers, and offers no tools."))}
+                        for tool in tools {v.text("${tool.s("name")}: ${tool.s("description").split("\n")[0]}\n")}
+                    }
+                }
+            }
+        }
+    }
+    if skill {
+        if s.upload.skill {skill_import(s,mut v)}
+        else if !s.form.mode.is_empty() {skill_editor(s,mut v)}
+        borrowed_skills(s,mut v)
+        settings_section(mut v,page_label(s,"每个会话的说明","Instructions for every conversation"),"")
+        let path=data.s("instructions")
+        let note=if data.yes("written") {page_label(s,"$path，每个会话开始时提供给模型。","$path, given to the model at the start of every conversation.")}
+            else {page_label(s,"尚未编写。写好 $path 后，模型会在每个会话开始时读取。","Not written yet. Write $path and the model reads it at the start of every conversation.")}
+        v.div {v=>
+            v.class("card instructions-location")
+            settings_label(mut v,"AGENTS.md",note)
+            if !path.is_empty() {button(mut v,"soft",binding("copy",path),"",page_label(s,"复制路径","Copy path"))}
+        }
+    } else {
+        settings_section(mut v,page_label(s,"添加服务","Add a server"),"")
+        v.div {v=>
+            v.class("settings-cards server-entry")
+            tool_text_field(s,mut v,"name",ToolField {label:page_label(s,"名称","Name"),note:page_label(s,"模型如何称呼它","How the model refers to it"),placeholder:"files"})
+            tool_text_field(s,mut v,"command_line",ToolField {label:page_label(s,"命令或地址","Command or address"),note:page_label(s,"启动它的命令，或它的 http(s) 地址","What starts it, or its http(s) address"),placeholder:"npx -y some-mcp-server ~/notes"})
+            tool_text_field(s,mut v,"pairs_line",ToolField {label:page_label(s,"环境变量","Environment"),note:page_label(s,"NAME=VALUE 格式（地址时为请求头）","NAME=VALUE pairs (headers, for an address)"),placeholder:"NAME=VALUE"})
+        }
+        v.div {v=>
+            v.class("tools-actions")
+            if !s.prefs.replacement.is_empty() {
+                small_text(mut v,"bad",page_label(s,"已存在同名服务，要替换「${s.prefs.replacement}」吗？","Replace the existing server ${s.prefs.replacement}?"))
+                button(mut v,"soft",binding("tools-keep",""),"",locale_text(s,"取消"))
+                button(mut v,"soft warn",binding("tools-server","replace"),"",page_label(s,"替换","Replace"))
+            } else {button(mut v,"solid save-server",binding("tools-server",""),"",page_label(s,"添加服务器","Add server"))}
+        }
+    }
+    if !s.form.notice.is_empty() {v.div {v=>v.role("alert");v.class("bad");v.text(s.form.notice)}}
+}
+
+priv fn borrowed_skills(s:State,mut v:web.View<Msg>) {
+    let skills=s.state.children("skills")
+    for source in ["shared","project"] {
+        let header=false
+        for skill in skills {
+            if skill.s("source")!=source {continue}
+            if !header {
+                let label=if source=="project" {page_label(s,"来自此项目","From this project")} else {page_label(s,"共享个人技能（只读）","Shared personal skills (read-only)")}
+                settings_section(mut v,label,"")
+                header=true
+            }
+            v.div {v=>
+                v.class("card readonly-skill")
+                settings_label(mut v,skill.s("name"),first(skill.s("description"),skill.s("path")))
+            }
+        }
+    }
+}
+
+priv fn workspace_settings(s:State,mut v:web.View<Msg>) {
+    let data=Value {raw:s.form.data.clone()}
+    let rows=data.children("items")
+    let used=0u64
+    let partial=false
+    for item in rows {used+=item.n("bytes");partial=partial || item.yes("partial")}
+    let free=if data.get("free").raw.is_null() {""} else {page_label(s,"磁盘剩余 ${file_bytes(data.n("free"))}","${file_bytes(data.n("free"))} free on disk")}
+    v.div {v=>
+        v.class("card space-meter")
+        settings_label(mut v,page_label(s,"已用空间","Space used"),free)
+        v.text(if partial {"≥ ${file_bytes(used)}"} else {file_bytes(used)})
+    }
+    settings_section(mut v,page_label(s,"目录","Folders"),"")
+    v.div {v=>
+        v.class("settings-cards")
+        if rows.is_empty() {v.div {v=>v.class("card tool-empty");v.text(page_label(s,"还没有工作空间。","No workspaces yet."))}}
+        for item in rows {
+            let owners=item.children("owners")
+            let path=item.s("path")
+            v.div {v=>
+                v.class("card space-row")
+                settings_label(mut v,item.s("id"),path)
+                let amount=file_bytes(item.n("bytes"))
+                v.text(if item.yes("partial") {"≥ $amount"} else {amount})
+                button(mut v,"soft",binding("copy",path),"copy",page_label(s,"复制路径","Copy path"))
+                if owners.is_empty() {button(mut v,"soft warn",binding("form-cleanup",item.s("id")),"",page_label(s,"清理…","Clean up…"))}
+                for owner in owners {
+                    let name=first(owner.s("title"),owner.s("id"))
+                    if owner.yes("trash") {small_text(mut v,"muted",page_label(s,"废纸篓 · $name","Trash · $name"))}
+                    else {button(mut v,"soft",binding("form-open",owner.s("id")),"",name)}
+                }
+            }
+        }
+    }
+    small_text(mut v,"section-note",page_label(s,"项目目录属于你，这里不会清理。废纸篓中会话的工作空间会保留，直到永久删除会话。","Project folders are yours and are never cleaned here. Conversations in Trash keep their workspaces until permanently deleted."))
+    if !s.form.notice.is_empty() {small_text(mut v,"muted",s.form.notice)}
+}

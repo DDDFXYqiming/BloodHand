@@ -1,0 +1,89 @@
+namespace handui
+
+pub struct AnswerDrafts {
+    priv saved:Map<str,Vec<str>>=Map.new()
+}
+
+pub fn AnswerDrafts.new() -> AnswerDrafts {AnswerDrafts {}}
+
+pub fn AnswerDrafts.update(mut drafts:AnswerDrafts,old:str,answers:Vec<str>,ids:[str],initial:Vec<str>,count:u64) -> Vec<str> {
+    let next:Map<str,Vec<str>>=Map.new()
+    if ids.len>0 {
+        for i in 1..ids.len {
+            let id=ids[i]
+            if id==old {
+                let copy:Vec<str>=[]
+                copy.append_cloned(answers)
+                let _=next.put(id.clone(),copy)
+            } else if drafts.saved.remove(id) is .Some(saved) {let _=next.put(id.clone(),saved)}
+        }
+    }
+    let current:Vec<str>=[]
+    if ids.len>0 {
+        if ids[0]==old {current.append_cloned(answers)}
+        else if drafts.saved.remove(ids[0]) is .Some(saved) {current=saved}
+        else {current.append_cloned(initial)}
+        if current.len()>count {current.truncate(count)}
+        current.reserve(count)
+        while current.len()<count {current.push("")}
+    }
+    drafts.saved=next
+    current
+}
+
+pub fn restore_returned(mut draft:str,mut images:Vec<str>,mut files:Vec<str>,batch:std.json.Value) {
+    let .List(messages)=batch else {return}
+    let labels:Vec<str>=[]
+    let pics:Vec<str>=[]
+    let docs:Vec<str>=[]
+    for i in 0..messages.len() {
+        let row=messages.get(i)
+        let line=prop(row,"draft_text").as_str() ?? string(row,"text")
+        if !line.is_empty() {labels.push(line)}
+        for image in rows(row,"images") {if image.is_str() {pics.push(image.as_str() ?? "")}}
+        for file in rows(row,"files") {if file.is_str() {docs.push(file.as_str() ?? "")}}
+    }
+    if !draft.is_empty() {labels.push(draft.clone())}
+    draft=std.text.join(labels,"\n\n")
+    pics.append_cloned(images)
+    docs.append_cloned(files)
+    images=pics
+    files=docs
+}
+
+pub fn question_changed(answers:[str]) -> bool {
+    for answer in answers {if !answer.trim().is_empty() {return true}}
+    false
+}
+
+pub fn global_option(key:str) -> bool {
+    key=="progress_updates" || key=="request_user_input" || key=="next_question"
+}
+
+pub fn toggle_value(choices:std.json.Value,active:std.json.Value,key:str,new_session:bool) -> bool {
+    if !new_session && !global_option(key) {
+        if choices.get_view(key) is .Some(p) && p.as_bool() is .Some(value) {return value}
+    }
+    if active.get_view(key) is .Some(setting) && setting.as_bool() is .Some(value) {return value}
+    key=="request_user_input" || key=="progress_updates"
+}
+
+test "conversation settings are global and display defaults even with a legacy session selected" {
+    let on=std.json.Value.parse(r#"{"progress_updates":true}"#)?
+    let off=std.json.Value.parse(r#"{"progress_updates":false}"#)?
+    assert toggle_value(off,on,"progress_updates",false)
+    assert !toggle_value(on,off,"progress_updates",false)
+    assert toggle_value(.Null,.Null,"progress_updates",false)
+    assert toggle_value(off,.Null,"progress_updates",true)
+    assert toggle_value(.Null,.Null,"request_user_input",false)
+    assert !toggle_value(.Null,.Null,"next_question",true)
+}
+
+test "returned drafts merge text and attachments without loss" {
+    let draft="local"
+    let images:Vec<str>=["existing"]
+    let rows=std.json.Value.parse(r#"[{"text":"first","images":["a"]},{"text":"second","images":["b"]}]"#)?
+    let files:Vec<str>=[]
+    restore_returned(mut draft,mut images,mut files,rows)
+    assert draft=="first\n\nsecond\n\nlocal" && images==["a","b","existing"]
+}

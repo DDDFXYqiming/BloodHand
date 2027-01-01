@@ -1,0 +1,140 @@
+namespace trials
+
+priv fn input_in_history(json:str,query:str) -> bool {
+    let items=parse(json).get("items") ?? .Null
+    for index in 0..items.len() {
+        let item=items.at(index) ?? .Null
+        if field(item,"role")!="user" {continue}
+        let content=item.get("content") ?? .Null
+        for i in 0..content.len() {
+            if field(content.at(i) ?? .Null,"text").contains(query.trim()) {return true}
+        }
+    }
+    false
+}
+
+priv fn handover_query() -> str {
+    let rows="city,station,service\n"
+    for n in 0..250u64 { rows.push("city$n,station$n,closed\n") }
+    "Remember the handover code ROSE-314 for my next message. The following is a historical inventory. Only acknowledge receipt.\n$rows"
+}
+
+priv fn continuation_test(root:str) needs {Host} fails {Fault} {
+    let box=launch_trial(root)?
+    let path=join(box.home,"config.json")
+    let config=read(path).trim()
+    if !config.ends_with("}") {fail bad("Invalid isolated profile")}
+    let overrides=r#""mid_turn_steering":"on","compaction":{"enabled":true,"threshold_tokens":1500,"keep_recent_tokens":0}"#
+    write(path,"${config[0..config.len()-1]},$overrides}")?
+    let query=handover_query()
+    let first=live_send(box,"",query)?
+    let id=field(first,"id")
+    let _=run_until(box,first,"")?
+    let run=join(box.home,"runs/$id/${field(first,"run")}")
+    let events=read(join(run,"events.jsonl"))
+    if events.is_empty() {fail bad("No worker event stream for the real session.")}
+    if events.contains("transport_fallback") {print_line("WebSocket mode was unavailable and the first live request completed via HTTP.")}
+    else { print_line("First live request completed without a transport fallback event.") }
+    let next=live_send(box,id,"What was the handover code? Reply with just the code.")?
+    let answer=run_until(box,next,"")?
+    let second=read(join(box.home,"runs/$id/${field(next,"run")}/events.jsonl"))
+    validate_handover(join(box.home,"sessions/$id"),[events,second],answer)?
+}
+
+priv fn validate_handover(archive:str,batches:Vec<str>,answer:str) needs {Host} fails {Fault} {
+    let query=handover_query()
+    let file=join(archive,"log/journal.jsonl")
+    let all=std.text.join(batches,"\n")
+    let (successful,skips)=compaction_events(all)?
+    if successful==0 {fail bad("No successful summary was announced.")}
+    let log=read(file)
+    let compactions=0u64
+    let failures=0u64
+    let calls=0u64
+    let original=false
+    for line in log.lines() {
+        let event=parse(line)
+        if field(event,"kind")=="compaction_failed" {failures+=1}
+        if field(event,"kind")=="model_call" {calls+=1}
+        if field(event,"kind")!="compaction" {continue}
+        if num(event,"estimated_tokens_after")>=num(event,"tokens_before") {fail bad("Compaction did not reduce the reported token estimate.")}
+        let name=field(event,"archive").replace("\\","/").split("/")
+        let leaf=name[name.len()-1]
+        if !leaf.starts_with("compaction-") || !leaf.ends_with(".json") {fail bad("Invalid archive name.")}
+        let saved=read(join(archive,"log/outputs/$leaf"))
+        if !(parse(saved).get("items") ?? .Null).is_array() {fail bad("Compaction archive is unreadable.")}
+        if input_in_history(saved,query) {original=true}
+        compactions+=1
+    }
+    if compactions!=successful || failures!=skips {fail bad("Notice count differs from the persisted history.")}
+    if !original {fail bad("Original inventory missing from the archive.")}
+    let transcript=read(join(archive,"transcript.json"))
+    if !answer.contains("ROSE-314") || input_in_history(transcript,query) || !transcript.contains("<summary>") {
+        fail bad("Missing handover code or inventory was not summarized.")
+    }
+    let meta=parse(read(join(archive,".state/meta.json")))
+    if meta.get_view("summary_archive").is_some() || num(meta,"model_calls")!=calls || calls<2+successful {fail bad("Summary not accepted or usage missing.")}
+    let point=meta.get("compaction_usage") ?? .Null
+    if num(point,"count")==0 || num(point,"tokens")==0 || num(point,"tokens")!=num(meta,"last_context_tokens") {
+        fail bad("Usage checkpoint must reflect the main request after compaction.")
+    }
+    print_line("Real summary, compacted continuation, preserved handover code, archive retirement and metering passed. Accepted $successful, skipped $skips, billed calls $calls.")
+}
+
+priv fn compaction_events(events:str) -> (u64,u64) fails {Fault} {
+    let summarizing=false
+    let announced=false
+    let active=false
+    let successful=0u64
+    let skips=0u64
+    for raw in events.lines() {
+        if raw.trim().is_empty() {continue}
+        let event=parse(raw)
+        let kind=field(event,"type")
+        if kind=="compaction_start" {
+            if summarizing || announced {fail bad("Repeated compaction before a main request.")}
+            summarizing=true
+            active=false
+        } else if kind=="compaction" {
+            if !summarizing {fail bad("Unpaired compaction notice.")}
+            let note=field(event,"note")
+            if note.contains("original transcript archived") {successful+=1}
+            else if note.starts_with("Context compaction skipped: ") {skips+=1}
+            else {fail bad("Unknown compaction outcome.")}
+            summarizing=false
+            announced=true
+        } else if kind=="model_call" {
+            if summarizing {fail bad("Main request preceded the compaction notice.")}
+            announced=false
+            active=true
+        } else if kind=="result" || kind=="session" {
+            if summarizing || announced {fail bad("Compaction did not return to the main request.")}
+            active=false
+        } else if !active && (kind=="text" || kind=="reasoning" || kind=="tool_start") {fail bad("Summary output reached the main event stream.")}
+    }
+    if summarizing || announced {fail bad("Incomplete compaction.")}
+    (successful,skips)
+}
+
+test "continuation checks each summary and tolerates real additional tools skips and subsequent compactions" {
+    let start=r#"{"type":"compaction_start"}"#
+    let note=r#"{"type":"compaction","note":"Context compacted: original transcript archived"}"#
+    let output=r#"{"type":"text","delta":"visible"}"#
+    let call=r#"{"type":"model_call"}"#
+    let skipped=r#"{"type":"compaction","note":"Context compaction skipped: The summary would not reduce context size."}"#
+    let pass="$start\n$note\n$call\n$output"
+    assert compaction_events(pass)?==(1u64,0u64)
+    assert compaction_events("$pass\n$call\n$start\n$skipped\n$call\n$output")?==(1u64,1u64)
+    assert compaction_events("$pass\n$pass")?==(2u64,0u64)
+    for invalid in ["$start\n$output\n$note\n$call","$start\n$call\n$note","$start\n$note\n$note\n$call",
+        "$pass\n$start\n$note","$pass\n$start\n$output\n$skipped\n$call","$start\n$start\n$note\n$call"] {
+        assert (try compaction_events(invalid)).is_err()
+    }
+}
+
+test "continuation checks the entire input within the environment wrapper not a single quoted row" {
+    let query="first\nlast\n"
+    let full=r#"{"items":[{"role":"user","content":[{"text":"<context>...</context>\n\nfirst\nlast"}]}]}"#
+    let concise=r#"{"items":[{"role":"user","content":[{"text":"<summary>example: last</summary>"}]}]}"#
+    assert input_in_history(full,query) && !input_in_history(concise,query)
+}

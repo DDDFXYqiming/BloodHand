@@ -1,0 +1,208 @@
+namespace bloodhand
+
+priv fn vendor_body(host:str,model:str,effort:str) -> J {
+    let cfg=obj([("model",js(model)),("provider",js(CHAT)),("api_base",js("https://$host")),("reasoning_effort",js(effort)),("send_reasoning",js("auto"))])
+    let call=parse(r#"{"call_id":"c1","name":"bash","arguments":"{}"}"#)
+    let items=[user_message(CHAT,"hi",[]),tool_item(CHAT,call),tool_result(CHAT,"c1","ok")]
+    chat_request(cfg,"sys",items,arr([]))
+}
+
+test "provider contract vendor thinking switches and optional effort fields follow the selected host and family" {
+    let ds=vendor_body("api.deepseek.com/v1","deepseek-v4-pro","medium")
+    assert ds.get("thinking").s("type")=="enabled" && ds.s("reasoning_effort")=="medium"
+    assert ds.get("messages").at(2).get("reasoning_content")==js("")
+    let kimi=vendor_body("api.moonshot.cn/v1","kimi-k3.1-pro","max")
+    assert !kimi.has("thinking") && kimi.s("reasoning_effort")=="max" && kimi.get("messages").at(2).get("reasoning_content")==js("")
+    assert vendor_body("api.moonshot.ai/v1","kimi-k2.7-code","none").get("thinking").s("type")=="enabled"
+    assert vendor_body("api.moonshot.ai/v1","kimi-k2.6","none").get("thinking").s("type")=="disabled"
+    assert vendor_body("api.minimax.cn/v1","MiniMax-M3","high").get("thinking").s("type")=="adaptive"
+    assert vendor_body("api.minimax.io/v1","MiniMax-M3","none").get("thinking").s("type")=="disabled"
+    let flash=vendor_body("api.minimax.io/v1","MiniMax-M3.1-Flash","none")
+    assert !flash.has("thinking") && !flash.has("reasoning_effort")
+    let on=vendor_body("dashscope.aliyuncs.com/compatible-mode/v1","qwen3.8-max","high")
+    assert on.flag("enable_thinking",false) && on.s("reasoning_effort")=="high"
+    let off=vendor_body("dashscope-intl.aliyuncs.com/compatible-mode/v1","qwen3.8-max","none")
+    assert !off.flag("enable_thinking",true) && !off.has("reasoning_effort")
+    assert vendor_body("open.bigmodel.cn/api/paas/v4","glm-5.3","low").s("reasoning_effort")=="low"
+    assert vendor_body("api.z.ai/api/paas/v4","glm-5","none").get("thinking").s("type")=="disabled"
+    for model in ["gemini-4-neon","gemini-4-carbon"] {
+        assert vendor_body("generativelanguage.googleapis.com/v1beta/openai",model,"xhigh").s("reasoning_effort")=="xhigh"
+    }
+    assert vendor_body("api.mistral.ai/v1","mistral-large-4","medium").s("reasoning_effort")=="medium"
+    assert vendor_body("api.groq.com/openai/v1","openai/gpt-oss-120b","low").s("reasoning_effort")=="low"
+    assert claude_system("claude-fable-5-2")
+}
+
+test "provider contract GLM always thinking starts at 5.3 while 5.2 can opt out and older models omit effort" {
+    let host="api.z.ai/api/paas/v4"
+    for model in ["glm-5.4","glm-5.3-flash","glm-5.3","glm-6"] {
+        let on=vendor_body("open.bigmodel.cn/api/paas/v4",model,"high")
+        let off=vendor_body(host,model,"none")
+        assert on.get("thinking").s("type")=="enabled" && on.s("reasoning_effort")=="high"
+        assert off.get("thinking").s("type")=="enabled" && !off.has("reasoning_effort")
+    }
+    let on=vendor_body(host,"glm-5.2","max")
+    let off=vendor_body(host,"glm-5.2","none")
+    assert on.get("thinking").s("type")=="enabled" && on.s("reasoning_effort")=="max"
+    assert off.get("thinking").s("type")=="disabled" && !off.has("reasoning_effort")
+    for model in ["glm-5.1","glm-5","glm-4.7"] {
+        let older=vendor_body(host,model,"high")
+        assert older.get("thinking").s("type")=="enabled" && !older.has("reasoning_effort")
+    }
+}
+
+test "provider contract new session defaults follow provider while keeping the chosen level" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route-default")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=parse(r#"{"model":"gpt-6.1-sol","reasoning_effort":"medium"}"#)
+        let dir=new_session(app,app.cwd,true,false,obj([("provider",js(CLAUDE))]))?
+        let cfg=load(join(dir,"config.json"))
+        assert cfg.s("provider")==CLAUDE && cfg.s("model")=="claude-opus-5-5"
+        assert cfg.s("api_base")=="https://api.anthropic.com" && cfg.s("api_key_env")=="ANTHROPIC_API_KEY"
+        assert cfg.n("context_window")==1000000 && cfg.s("reasoning_effort")=="medium"
+        let plain=load(join(new_session(app,app.cwd,true,false,J {})?,"config.json"))
+        assert plain.s("provider")==RESPONSES && plain.s("model")=="gpt-6.1-sol"
+    }
+}
+
+test "provider contract gateway routes Responses Chat and Claude and session model switches preserve tool history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route-switch")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=parse(r#"{"gateway":{"api_base":"http://127.0.0.1:4000/v1","api_key_env":"GW_KEY","accounts":{"gw-":"team-a"}},"model":"gw-gpt-6-astra"}"#)
+        save(join(app.home,"config.json"),app.settings)?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let s=open_session(dir,true,Output {})?
+        assert s.cfg.s("provider")==RESPONSES && s.cfg.s("api_base")=="http://127.0.0.1:4000/v1" && s.cfg.s("auth")=="api_key"
+        assert s.cfg.s("api_key_env")=="GW_KEY" && s.cfg.s("model")=="gw-gpt-6-astra" && s.cfg.get("accounts").s("gw-")=="team-a"
+        let gemini=new_config(app,app.cwd,true,parse(r#"{"model":"gw-gemini-4-carbon"}"#))?
+        assert gemini.s("provider")==CHAT && gemini.s("api_base")=="http://127.0.0.1:4000/v1"
+        let call=parse(r#"{"call_id":"call_bash_1","name":"bash","arguments":"{}"}"#)
+        s.items=[user_message(RESPONSES,"run something",[]),parse(r#"{"type":"reasoning","encrypted_content":"private"}"#),
+            tool_item(RESPONSES,call),tool_result(RESPONSES,"call_bash_1","hello"),assistant_message(RESPONSES,"first reply")]
+        checkpoint(mut s)?
+        switch_session(app,dir,parse(r#"{"model":"my-gateway-claude-opus-5-5"}"#))?
+        s=open_session(dir,true,Output {})?
+        assert s.cfg.s("provider")==CLAUDE && s.cfg.s("api_base")=="http://127.0.0.1:4000" && s.cfg.n("context_window")==1000000
+        let sent=claude_request(s.cfg,model_prompt(app,dir,s.cfg,false)?,s.items,arr([]))
+        assert sent.s("system").contains("add it as an image block to")
+        assert sent.get("messages").at(1).get("content").at(0).s("id")=="call_bash_1"
+        assert sent.json().contains("tool_result") && sent.json().contains("converted to the Anthropic Messages API format") && !sent.json().contains("encrypted_content")
+        s.items.push(assistant_message(CLAUDE,"Claude here."))
+        checkpoint(mut s)?
+        switch_session(app,dir,parse(r#"{"model":"gw-gpt-6-astra"}"#))?
+        s=open_session(dir,true,Output {})?
+        let body=request_body(s.cfg,model_prompt(app,dir,s.cfg,false)?,s.items,arr([]),"",false)
+        assert s.cfg.s("provider")==RESPONSES && body.contains("add it as an input_image part to")
+        assert body.contains("call_bash_1") && body.contains("Claude here.") && body.contains("converted to the OpenAI Responses API format")
+        assert repair_pairs(mut s.items,RESPONSES)==0
+    }
+}
+
+test "provider contract Claude notes respect end position model capabilities and adjacent notes without rewriting the transcript" {
+    let cfg=parse(r#"{"provider":"anthropic","model":"claude-opus-5-5","reasoning_effort":"high"}"#)
+    let rows:Vec<J>=[user_message(CLAUDE,"hi",[])]
+    add_note(mut rows,cfg,"one")
+    add_note(mut rows,cfg,"two")
+    assert rows.len()==2 && rows[1].s("role")=="system" && rows[1].s("content")=="one\ntwo"
+    rows.push(user_message(CLAUDE,"next",[]))
+    add_note(mut rows,cfg,"last")
+    let sent=claude_request(cfg,"p",rows,arr([])).get("messages")
+    assert sent.at(1).s("role")=="user" && sent.at(3).s("role")=="system" && rows[1].s("role")=="system"
+    rows.push(assistant_message(CLAUDE,"acknowledged"))
+    assert claude_request(cfg,"p",rows,arr([])).get("messages").at(3).s("role")=="system"
+    cfg.put("model",js("claude-sonnet-5"))
+    add_note(mut rows,cfg,"three")
+    assert rows[5]==user_message(CLAUDE,"three",[]) && claude_request(cfg,"p",rows,arr([])).get("messages").at(3).s("role")=="user"
+    cfg.put("model",js("claude-haiku-4-5"))
+    let old=claude_request(cfg,"p",rows,arr([]))
+    assert !old.has("thinking") && !old.has("output_config") && !old.has("betas") && old.n("max_tokens")==64000
+    for name in ["gw-claude-fable-5-2","claude-haiku-6","claude-sonnet-10","claude-mythos"] {assert claude_system(name)}
+    assert !claude_system("claude-sonnet-5") && !claude_system("claude-fable-4")
+}
+
+test "provider contract Chat and Claude strip nested images and reasoning without losing a pending tool result" {
+    let url="data:image/png;base64,QUJD"
+    assert user_message(CHAT,"hi",[])==message("user",js("hi"))
+    let chat=user_message(CHAT,"look",[url.clone()])
+    assert chat.get("content").at(1).get("image_url").s("url")==url
+    let calls=parse(r#"{"role":"assistant","content":null,"reasoning_content":"private","tool_calls":[{"id":"a","function":{}},{"id":"b","function":{}}]}"#)
+    let messages:Vec<J>=[calls,tool_result(CHAT,"a","ok"),chat]
+    assert remove_images(mut messages,CHAT)==1 && remove_reasoning(mut messages)
+    assert close_calls(mut messages,CHAT,"none")==1 && messages[1]==tool_result(CHAT,"b","none")
+    assert repair_pairs(mut messages,CHAT)==0
+    let claude=user_message(CLAUDE,"look",[url])
+    let picture=claude.get("content").at(1)
+    assert picture.s("type")=="image" && picture.get("source").s("media_type")=="image/png" && picture.get("source").s("data")=="QUJD"
+    let assistant=parse(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"s"},{"type":"tool_use","id":"a","name":"bash","input":{}},{"type":"tool_use","id":"b","name":"bash","input":{}}]}"#)
+    let nested=obj([("type",js("tool_result")),("tool_use_id",js("a")),("content",arr([picture]))])
+    let rows:Vec<J>=[claude,assistant,message("user",arr([nested]))]
+    assert remove_images(mut rows,CLAUDE)==2 && remove_reasoning(mut rows)
+    assert !arr(rows).json().contains("QUJD") && !arr(rows).json().contains("private")
+    assert close_calls(mut rows,CLAUDE,"none")==1 && rows[2].get("content").at(0).flag("is_error",false)
+    assert rows[2].get("content").at(0).s("tool_use_id")=="b" && repair_pairs(mut rows,CLAUDE)==0
+    let native:Vec<J>=[parse(r#"{"type":"function_call","call_id":"a"}"#),parse(r#"{"type":"function_call","call_id":"b"}"#),
+        tool_result(RESPONSES,"a","ok"),note(RESPONSES,"next")]
+    assert close_calls(mut native,RESPONSES,"none")==1 && native[3]==tool_result(RESPONSES,"b","none")
+    assert repair_pairs(mut native,RESPONSES)==0
+}
+
+test "provider contract split Claude results and missing results join immediately after their assistant only on the wire" {
+    for crashed in [false,true] {
+        let assistant=parse(r#"{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"bash","input":{}},{"type":"tool_use","id":"b","name":"bash","input":{}}]}"#)
+        let rows:Vec<J>=[assistant,tool_result(CLAUDE,"a","output a")]
+        if !crashed {rows.push(tool_result(CLAUDE,"b","output b"))}
+        assert repair_pairs(mut rows,CLAUDE)==if crashed {1u64} else {0u64}
+        let saved=arr(rows).json()
+        let wire=claude_request(parse(r#"{"model":"deepseek-v4-pro"}"#),"",rows,arr([])).get("messages")
+        assert wire.size()==2 && wire.at(0).s("role")=="assistant" && wire.at(1).s("role")=="user"
+        let results=result_pairs(wire.at(1))
+        assert results.len()==2 && results[0].0!=results[1].0
+        assert wire.json().contains("output a") && wire.json().contains("output b")==!crashed
+        assert arr(rows).json()==saved && rows.len()==3
+    }
+}
+
+test "provider contract Responses to Claude conversion preserves system roles images tool pairs and removes provider specific reasoning" {
+    let call=parse(r#"{"call_id":"call_1","name":"bash","arguments":"{\"command\":\"ls\"}"}"#)
+    let user=user_message(RESPONSES,"look",["data:image/png;base64,QUJD"])
+    let assistant=assistant_message(RESPONSES,"Checking.")
+    let status=note(RESPONSES,"[harness] turn 1")
+    let rows=[user.clone(),parse(r#"{"type":"reasoning","id":"rs","encrypted_content":"opaque"}"#),assistant.clone(),
+        tool_item(RESPONSES,call),tool_result(RESPONSES,"call_1","a.txt"),status.clone()]
+    let converted=convert_items(rows,RESPONSES,CLAUDE)
+    assert converted.len()==4 && converted[0].get("content").at(1).get("source").s("data")=="QUJD"
+    assert converted[1].get("content").at(1).get("input").s("command")=="ls" && converted[2].get("content").at(0).s("tool_use_id")=="call_1"
+    assert converted[3]==message("system",js("[harness] turn 1")) && !arr(converted).json().contains("opaque")
+    let back=convert_items(converted,CLAUDE,RESPONSES)
+    assert back.len()==5 && back[0]==user && back[1]==assistant && back[4]==status
+    assert back[2].s("call_id")=="call_1" && parse(back[2].s("arguments")).s("command")=="ls" && back[3].s("output")=="a.txt"
+}
+
+test "provider contract Claude breakpoints skip thinking the final message and preexisting markers and reconstruct the exact trace" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-request-marks")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let rows:Vec<J>=[user_message(CLAUDE,"a",[]),parse(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"}]}"#),
+            user_message(CLAUDE,"b",[]),user_message(CLAUDE,"c",[])]
+        assert claude_points([2,3,4],rows)==[0u64,2u64]
+        let trace=start_trace(app,"marks")?
+        for n in [1u64,2u64,3u64,4u64] {remember_request(mut trace.request_ends,n)}
+        assert trace.request_ends==[2u64,3u64,4u64]
+        let raw=claude_request(parse(r#"{"model":"claude-opus-5-5"}"#),"p",rows,arr([])).json()
+        let (wire,points,count)=request_marks(trace.request_ends,raw)?
+        assert count==4 && points==[0u64,2u64]
+        assert wire.split("cache_control").len()==4 && raw.split("cache_control").len()==2
+        trace_wire(mut trace,raw,"messages",1,wire,points)?
+        let record=parse(read(join(trace.dir,"requests.jsonl")).trim())
+        assert record.get("cache_points")==parse("[0,2]")
+        assert trace_body(record,trace_blobs(trace.dir)?,trace.last)?==wire
+        let marked=parse(wire).get("messages").list()
+        assert claude_points([2,3,4],marked).is_empty()
+        assert !arr(rows).json().contains("cache_control")
+    }
+}

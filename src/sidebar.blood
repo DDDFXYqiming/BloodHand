@@ -1,0 +1,105 @@
+namespace bloodhand
+
+priv const PAGE_ROWS: u64=60
+
+priv fn session_age(row:J,clock:f64) -> str needs {std.sys.Clock} {
+    let at=row.num("asked")
+    if row.flag("busy",false) {at=std.f64.max(at,row.num("since"))}
+    if at<=0.0 {at=row.num("updated")}
+    if at<=0.0 {return ""}
+    let seconds=std.f64.max(0.0,clock-at).to_u64()
+    if seconds<60 {return "now"}
+    if seconds<3600 {return "${seconds/60}m"}
+    if seconds<86400 {return "${seconds/3600}h"}
+    if seconds<604800 {return "${seconds/86400}d"}
+    let time=std.time.Timestamp {ns:(at*1000000000.0).to_i64()}
+    if (try std.time.local(time)) is .Ok(day) {std.time.format_civil(day,"%m-%d")} else {""}
+}
+
+priv fn page_index(query: J, key: str) -> u64 {
+    if query.get(key).raw.is_str() { return std.num.parse_u64(query.s(key)) ?? 0 }
+    query.n(key)
+}
+
+priv fn list_page(query: J, groups: J, sessions: [J]) -> J fails { Problem } {
+    let kind=query.s("kind")
+    let project=query.s("path")
+    let needle=std.text.lower(query.s("q").trim())
+    let matches:Vec<J>=[]
+    let start=page_index(query,"offset")
+    let requested=or_num(page_index(query,"pages"),1)
+    let count:u64=0
+    let total:u64=0
+    if kind=="projects" {
+        total=groups.size()
+        for group in groups.list() {
+            if needle.is_empty() || std.text.lower(group.s("name")).contains(needle) || std.text.lower(leaf(group.s("path"))).contains(needle) {
+                if count>=start && (count-start)/PAGE_ROWS<requested { matches.push(group.omit(["ids"])) }
+                count+=1
+            }
+        }
+    } else if kind=="conversations" || kind=="sessions" && !project.is_empty() {
+        for pinned in [true,false] {
+            for row in sessions {
+                if row.flag("archived",false) || !row.flag("interactive",false) || row.flag("pinned",false)!=pinned { continue }
+                if kind=="conversations" && !row.string_view("project").is_empty() || kind=="sessions" && row.string_view("project")!=project { continue }
+                total+=1
+                if needle.is_empty() || std.text.lower(row.string_view("title")).contains(needle) {
+                    if count>=start && (count-start)/PAGE_ROWS<requested { matches.push(row.clone()) }
+                    count+=1
+                }
+            }
+        }
+    } else { fail problem("Choose a sidebar list.") }
+    let offset=std.num.min<u64>(start,count)
+    let pages=std.num.min<u64>(requested,count/PAGE_ROWS+1)
+    let result=obj([("rows",J {}),("total",jn(total)),("matches",jn(count)),("kind",js(kind)),
+        ("path",js(project)),("q",query.get("q")),("offset",jn(offset)),("pages",jn(pages))])
+    result.put("rows",take_rows(move matches))
+    result
+}
+
+priv fn sidebar_response(app: App, body: J) -> J needs { Local } fails { Problem } {
+    sidebar_page(app,body,overview(app,false,""))?
+}
+
+priv fn sidebar_page(app:App,body:J,sessions:[J]) -> J needs {Local} fails {Problem} {
+    let groups=if body.s("kind")=="projects" { project_list(app,body,sessions) } else { J {} }
+    let page=list_page(body,groups,sessions)?
+    if body.s("kind")=="projects" { return page }
+    let items=into_rows(page.take_field("rows"))
+    let clock=now()
+    let runs=indexed_names(join(app.home,"runs"))
+    let locks:Option<Set<str>>=if windows() {indexed_names(join(app.home,"locks"))} else {.None}
+    for row in mut items {
+        let id=row.s("id")
+        let running=indexed_name(runs,id) && job_busy(current_run(app,id)) ||
+            indexed_name(locks,"$id.lock") && (try session_lock_probe(join(app.home,"sessions/$id"))) is .Err(_)
+        row.put("busy",jb(running))
+        let age=session_age(row,clock)
+        row.put("age",js(age))
+    }
+    page.put("rows",take_rows(move items))
+    page
+}
+
+test "sidebar filters by exact project and title before paging, skips archives and lists pinned first" {
+    let sessions:Vec<J>=[]
+    for i in 0..135 {
+        sessions.push(obj([("interactive",jb(true)),("id",js("s$i")),("title",js("Session $i")),
+            ("archived",jb(i==2)),("pinned",jb(i==132)),("project",js(if i==1 { "q" } else { "p" }))]))
+    }
+    let query=parse(r#"{"kind":"sessions","path":"p"}"#)
+    let first_page=list_page(query,J {},sessions)?
+    assert first_page.n("total")==133 && first_page.get("rows").size()==60 && first_page.get("rows").at(0).s("id")=="s132"
+    query.put("offset",js("120"))
+    assert list_page(query,J {},sessions)?.get("rows").size()==13
+    query.put("offset",jn(0))
+    query.put("q",js("sESSION 134"))
+    let filtered=list_page(query,J {},sessions)?
+    assert filtered.n("matches")==1 && filtered.get("rows").at(0).s("id")=="s134"
+    query.put("q",js(""))
+    query.put("pages",jn(2))
+    assert list_page(query,J {},sessions)?.get("rows").size()==120
+    assert (try list_page(J {},J {},sessions)).is_err()
+}

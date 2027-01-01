@@ -1,0 +1,115 @@
+namespace bloodhand
+
+priv fn scan_trial(root: str, ids: [str], pooled: bool) -> (J, u64) needs { Local } {
+    let start = std.sys.Clock.now()
+    let data = if pooled { history_groups(root, ids, false, "") } else { collect_rows(root, ids, false, "") }
+    let elapsed = (std.sys.Clock.now() - start) / 1000
+    (arr(data), elapsed)
+}
+
+test "parallel and sequential scans agree on every session and every field" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-session-order")?
+        defer tmp.close_quiet()
+        let dest = env("BLOODHAND_HISTORY_REPORT")
+        let total: u64 = if dest.is_empty() { 99 } else { 1000 }
+        let repeats: u64 = if dest.is_empty() { 1 } else { 22 }
+        let ids: Vec<str> = []
+        for i in 0..total {
+            let id = "trial-${100000 + i}"
+            let dir = join(tmp.path(), id)
+            mkdir(join(dir, ".state"))?
+            save(join(dir, "session.json"), obj([("id", js(id)), ("title", js("会话 $i")), ("cwd", js(tmp.path()))]))?
+            write(join(dir, ".state/meta.json"), r#"{"turn":3,"model_calls":3,"tool_calls":2,"status":"done","input_tokens":23500,"output_tokens":1278}"#)?
+            save(join(dir, "messages.json"), arr([obj([("items", jn(0)), ("text", js("Inspect the records")), ("time", jn(1794585600 + i))])]))?
+            ids.push(id)
+        }
+        let rows: Vec<J> = []
+        let a: Vec<u64> = []
+        let b: Vec<u64> = []
+        for i in 0..repeats {
+            let first = i % 2 == 0
+            let (x, left) = scan_trial(tmp.path(), ids, first)
+            let (y, right) = scan_trial(tmp.path(), ids, !first)
+            assert x == y
+            assert x.size() == total
+            if i > 0 {
+                let serial = if first { right } else { left }
+                let pooled = if first { left } else { right }
+                rows.push(obj([("parallel_first", jb(first)), ("serial_us", jn(serial)), ("parallel_us", jn(pooled))]))
+                a.push(serial)
+                b.push(pooled)
+            }
+        }
+        if !dest.is_empty() {
+            a.sort()
+            b.sort()
+            save(dest, obj([("sessions", jn(total)), ("median_serial_us", jn(a[a.len() / 2])),
+                ("median_parallel_us", jn(b[b.len() / 2])), ("samples", arr(rows))]))?
+        }
+    }
+}
+
+test "order is the last user message even when an older session finishes later" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-sidebar")?
+        defer tmp.close_quiet()
+        let app = sample_app()
+        app.home = tmp.path().clone()
+        app.cwd = tmp.path().clone()
+        for pair in [("a", 99u64), ("b", 80u64), ("z", 0u64)] {
+            let dir = join(app.home, "sessions/${pair.0}")
+            create_layout(dir)?
+            save(join(dir, "session.json"), obj([("id", js("spoof")), ("cwd", js(app.cwd))]))?
+            if pair.1 > 0 {
+                save(join(dir, "messages.json"), arr([obj([("time", jn(pair.1))])]))?
+                write(join(dir, "transcript.json"), r#"[{"role":"user","content":"<context>internal</context>\n\n你好\nsecond"}]"#)?
+            }
+        }
+        let rows = overview(app, false, "")
+        assert rows.len() == 2
+        assert rows[0].s("title") == "你好"
+        assert rows[0].s("id") == "a" && rows[1].s("id") == "b"
+        assert leaf(lookup(app, "", true)?) == "a"
+        assert leaf(lookup(app, "z", false)?) == "z"
+    }
+}
+
+test "multilingual titles are clipped at a word boundary or a whole Unicode scalar" {
+    assert clip_title("甲".repeat(80)) == "甲".repeat(80)
+    assert clip_title("甲".repeat(100)) == "${"甲".repeat(79)}…"
+    assert clip_title("${"x".repeat(58)} : ${"y".repeat(30)}") == "${"x".repeat(58)}…"
+}
+
+test "Windows task files do not export global or project instructions" {
+    provide { std.sys.MemFs } {
+        mkdir("session")?
+        write("session/task.md", "<context>\r\nuser instructions\r\n</context>\r\n\r\nActual request\r\n")?
+        assert task_text("session") == "Actual request"
+    }
+}
+
+test "unknown session metadata passes through import and the source stays byte-identical" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-history")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let app = sample_app()
+        app.home = join(root, "target")
+        let source = join(root, "example")
+        create_layout(source)?
+        save(join(source,".state/workbench.json"),obj([("outcome",js("interrupted"))]))?
+        let raw = r#"{"items":[{"role":"user","content":"test"}],"future":{"flag":7}}"#
+        write(join(source, "transcript.json"), raw)?
+        save(join(source, "session.json"), obj([("id", js("example")), ("extra", js("retained")), ("cwd", js(root))]))?
+        save(join(source, "config.json"), obj([("workdir", js(root)), ("project_instructions", jb(true))]))?
+        let new = transfer_session(app, source, true)?
+        assert !file(join(new,".state/workbench.json")) && file(join(source,".state/workbench.json"))
+        let s = open_session(new, false, Output {})?
+        assert !s.cfg.flag("project_instructions", true)
+        assert s.info.s("extra") == "retained"
+        checkpoint(mut s)?
+        assert load(join(new, "transcript.json")).get("future").n("flag") == 7
+        assert read(join(source, "transcript.json")) == raw
+    }
+}

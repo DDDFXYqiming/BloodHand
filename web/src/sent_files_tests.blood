@@ -1,0 +1,68 @@
+namespace bloodhand_web
+
+test "sent files preserve prose shell code fences whitespace and malformed quoted paths" {
+    for text in ["A paragraph\n\n\n\nAnother paragraph","Please read /data/report.xls","/usr/bin/python /data/task.py",
+        "!cat /data/task.py","/data/report.xls; echo ok","/data/report.xls | cat",r#"/data/$(whoami).xls"#,
+        "\"/data/a.xls\"\"/data/b.xls\"","\"/data/a.xls","/data/no-extension","https://example.test/a.xls",
+        "file:///data/a.xls","./report.xls","```sh\n\n/data/report.xls\n\n```","~~~~\n\n/data/report.xls\n\n~~~\n\n/data/also.xls",
+        "    /data/report.xls","\t/data/report.xls","```\n/data/report.xls\n```","notes.txt:\n````txt\n```\n\n/data/report.xls\n\n```\n````",
+        "The path is:\n/data/report.xls\nDo not change this paragraph.",std.json.encode("/data/control\ncharacter.xls"),"\"".repeat(10000)] {
+        let result=sent_message(text,false)
+        assert result.text==text && result.files.is_empty()
+    }
+}
+
+test "sent files detect separate paths beside paragraphs and decode Windows UNC and quoted names" {
+    for (source,text,name) in [("Before\n\n/data/a.xls\n\nAfter","Before\n\nAfter","/data/a.xls"),
+        ("```sh\n\n/data/code.xls\n\n```\n\n/data/real.xls","```sh\n\n/data/code.xls\n\n```","/data/real.xls"),
+        ("~~~\n\n/data/code.xls\n\n~~~\n\n/data/real.xls","~~~\n\n/data/code.xls\n\n~~~","/data/real.xls"),
+        ("Question\r\n\r\n/data/a.xls","Question","/data/a.xls"),
+        ("C:\\reports\\a.xls","","C:\\reports\\a.xls")] {
+        let result=sent_message(source,false)
+        assert result.text==text && result.files.len()==1
+        assert handui.attachment_path(result.files[0])==name
+    }
+    for name in ["/data/space  and \"quotes\".xlsx","/data/a\\b.xls","\\\\server\\share\\a b.xls"] {
+        let result=sent_message(std.json.encode(name),false)
+        assert result.files.len()==1 && handui.attachment_path(result.files[0])==name
+    }
+    for sep in [" ","\n","\n\n"] {
+        let result=sent_message("/data/a.xls${sep}/data/b.pdf",false)
+        assert result.text.is_empty() && result.files.len()==2
+        assert handui.attachment_path(result.files[1])=="/data/b.pdf"
+    }
+}
+
+test "sent files restore old references once before an untouched draft" {
+    let s=State.open("local")
+    s.composer="Keep this draft"
+    restore_messages(mut s,parse(r#"[{"text":"先前的问题\n\n/data/表.xls"}]"#))
+    restore_messages(mut s,parse(r#"[{"text":"/data/表.xls"}]"#))
+    assert s.composer=="先前的问题\n\nKeep this draft"
+    assert s.files.len()==1 && handui.attachment_path(s.files[0])=="/data/表.xls"
+}
+
+test "sent messages show pictures files and prose in order with no placeholder or empty text" {
+    let s=State.open("local")
+    let data=obj([("text",val("read\n\n/data/a.xls /data/b.txt"))])
+    record_sent(mut s,data,["data:image/png;base64,A","data:image/png;base64,B"])
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let html=v.render_html(.Static)
+    let photos=html.find("sent-images")?
+    let cards=html.find("sent-files")?
+    let prose=html.find("sent-text")?
+    assert photos<cards && cards<prose
+    assert html.contains("复制消息") && html.contains("回到这条消息之前") && !html.contains("编辑消息")
+    assert html.contains("a.xls") && html.contains("b.txt") && html.contains(">read<")
+    for row in [r#"{"text":"(see the image)","images":["bloodhand-image:one"]}"#,r#"{"text":"/data/a.pdf"}"#] {
+        let card=web.View.new<Msg>()
+        sent_article(State.open("local"),mut card,parse(row),0)
+        let markup=card.render_html(.Static)
+        assert !markup.contains("sent-text") && !markup.contains("(see the image)")
+    }
+    let malicious=web.View.new<Msg>()
+    sent_article(State.open("local"),mut malicious,obj([("text",val(std.json.encode("/data/<img src=x onerror=alert(1)>.xls")))]),0)
+    let safe=malicious.render_html(.Static)
+    assert !safe.contains("<img") && !safe.contains("<a ") && safe.contains("&lt;img")
+}

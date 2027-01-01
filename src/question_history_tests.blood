@@ -1,0 +1,51 @@
+namespace bloodhand
+
+test "question history exposes only valid pending ids and answered pairs" {
+    for raw in ["not json","[]",r#"{"status":"skipped","request_id":"x"}"#,r#"{"status":"answered","request_id":"x","answers":[]}"#] {
+        let result=parse(raw)
+        assert pending_id(result).is_empty() && answer_pairs(result).is_empty()
+    }
+    let pending=parse(r#"{"status":"pending","request_id":"0123456789ab"}"#)
+    assert pending_id(pending)=="0123456789ab" && answer_pairs(pending).is_empty()
+    let answer=parse(r#"{"status":"answered","request_id":"k","answers":[{"question":"Format?","answer":"CSV"}]}"#)
+    assert pending_id(answer).is_empty() && answer_pairs(answer).len()==1
+    assert question_text(obj([]),answer)=="已提问 1 个问题\nFormat?\n› CSV"
+}
+
+test "question history restores titles for waits by id and separates visible late replies from raw input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-question-history")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=tool_session(app)?
+        let args=parse(r#"{"questions":[{"title":"Format?"},{"title":"File?"}]}"#)
+        let pending=parse(r#"{"status":"pending","request_id":"0123456789ab"}"#)
+        let id=pending_id(pending)
+        journal(s.dir,1,"question",obj([("args",args.clone()),("result",js(pending.json()))]))?
+        journal(s.dir,1,"question",obj([("args",args.clone()),("result",js(r#"{"status":"already_pending"}"#))]))?
+        let original="Reply to $id:\nFormat?\nCSV\nFile?\nreport.csv"
+        journal(s.dir,2,"user",obj([("text",js(original))]))?
+        let wait=obj([("request_id",js(id)),("wait",jb(true))])
+        journal(s.dir,3,"question",obj([("args",wait),("result",js(r#"{"status":"skipped"}"#))]))?
+        let rows=timeline(s.dir)
+        assert rows.len()==4 && rows[0].s("request")==id && rows[0].s("status")=="Asked"
+        assert rows[0].s("text")=="已提问 2 个问题\nFormat?\nFile?"
+        assert rows[1].s("status")=="Pending" && rows[1].s("request").is_empty()
+        assert rows[2].s("text")==original && rows[2].s("display")=="Format?\n› CSV\nFile?\n› report.csv"
+        assert rows[3].s("text")=="已提问 2 个问题\nFormat?\nFile?\n› 已跳过"
+        let messages=ui_session(app,s.dir)?.get("messages")
+        assert messages.at(2).s("text")==rows[2].s("display")
+        assert asked(s.dir)[0].s("text")==original
+        assert !export_conversation(s.dir,false).contains(id)
+    }
+}
+
+test "question history only formats a matching late answer and preserves multiline input" {
+    let groups=parse(r#"{"id":{"id":"id","questions":[{"title":"Format?"},{"title":"Why?"}]}}"#)
+    assert late_reply("Reply to other:\nSkipped.",groups)==""
+    assert late_reply("Reply to id:\nWrong?\nCSV",groups)==""
+    assert late_reply("Reply to id:\nSkipped.",groups)=="Format?\nWhy?\n› 已跳过"
+    let text="Reply to id:\nFormat?\nCSV\nWhy?\nline1\nline2"
+    assert late_reply(text,groups)=="Format?\n› CSV\nWhy?\n› line1\nline2"
+    assert delivered_view(obj([("text",js(text)),("reply_group",groups.get("id"))]))==late_reply(text,groups)
+}

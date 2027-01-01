@@ -1,0 +1,34 @@
+namespace bloodhand_web
+
+test "settings layout folded command and network options send no model secrets or unrelated configuration" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","defaults",mut cmds)
+    let page=rendered_preferences(s)
+    assert page.contains("more-settings") && !page.contains("details open") && s.prefs.runtime.request==0
+    click(mut s,"runtime-load","",mut cmds)
+    let load=s.prefs.runtime.request
+    assert load!=0
+    accept(mut s,load,parse(r#"{"values":{"model":"protected","api_key_env":"ENV_KEY","bash_timeout_s":57}}"#),mut cmds)
+    let controls=rendered_preferences(s)
+    assert controls.contains("Shell 环境策略") && controls.contains("请求重试次数")
+    assert preference_input(mut s,"settings-run-bash_timeout_s","77",mut cmds)
+    assert preference_input(mut s,"settings-run-shell_environment_policy","{",mut cmds)
+    click(mut s,"runtime-save","",mut cmds)
+    assert !s.prefs.runtime.issue.is_empty() && s.prefs.runtime.request==0
+    assert preference_input(mut s,"settings-run-shell_environment_policy",r#"{"inherit":"none"}"#,mut cmds)
+    click(mut s,"runtime-network","",mut cmds)
+    let values=run_values(s.prefs.runtime)
+    assert !values.has("model") && !values.has("api_key_env") && values.raw.len()==7
+    assert values.n("bash_timeout_s")==77 && values.n("stream_idle_timeout_ms")==300000
+    assert values.get("shell_environment_policy").s("inherit")=="none"
+    assert !values.yes("unbounded_connection_retries") && values.get("retry_budget_s").raw.is_null()
+    click(mut s,"runtime-save","",mut cmds)
+    let submit=s.prefs.runtime.request
+    assert submit>load && s.prefs.runtime.saving
+    click(mut s,"runtime-save","",mut cmds)
+    assert s.prefs.runtime.request==submit
+    click(mut s,"settings-tab","account",mut cmds)
+    accept(mut s,submit,obj([("values",values)]),mut cmds)
+    assert s.prefs.tab=="account" && !s.prefs.runtime.loaded && !s.prefs.runtime.saved
+}

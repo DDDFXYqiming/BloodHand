@@ -1,0 +1,74 @@
+namespace bloodhand_web
+
+priv fn search_scope_entries(s:State) -> Vec<MenuEntry> {
+    [MenuEntry {choice:true,checked:!s.reading.work,..menu_entry(page_label(s,"对话","Conversation"),binding("log-scope","messages"),"chat")},
+        MenuEntry {choice:true,checked:s.reading.work,..menu_entry(page_label(s,"包含执行过程","Include agent work"),binding("log-scope","work"),"terminal")}]
+}
+
+priv fn search_scope_menu(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("popup find-scopes")
+        popup_attrs(s,mut v,page_label(s,"搜索范围","Search scope"))
+        v.on_keydown(.MenuKey(2,2))
+        let rows=search_scope_entries(s)
+        menu_items(rows,mut v)
+    }
+}
+
+priv fn find_bar(s:State,mut v:web.View<Msg>) {
+    let r=s.reading
+    let count=r.hits.len()
+    let loading=r.searching!=0 && r.searching==s.earlier_request
+    let number=if count==0 {0u64} else {r.index+1}
+    let scope=if r.work {page_label(s,"搜索范围：包含执行过程","Search scope: Include agent work")} else {page_label(s,"搜索范围：对话","Search scope: Conversation")}
+    v.div {v=>
+        v.id("findbar")
+        v.role("search")
+        v.input {v=>
+            v.id("log-query")
+            v.type_attr("search")
+            v.attr("autocomplete","off")
+            v.attr("spellcheck","false")
+            v.on_keydown(.FindKey)
+            v.attr("aria-label",locale_text(s,"查找当前对话"))
+            v.attr("placeholder",locale_text(s,"查找当前对话"))
+            v.value_prop(r.query)
+            v.on_input(.Input("log-query"))
+        }
+        v.span {v=>
+            v.id("findcount")
+            v.role("status")
+            if loading {v.text(locale_text(s,"加载中…"))}
+            else if count>0 {v.text(page_label(s,"$number / $count","$number of $count"))}
+            else if !r.query.trim().is_empty() {v.text(page_label(s,"没有匹配项","No matches"))}
+        }
+        action(mut v,binding("log-prev",""),"chev-up",page_label(s,"上一处","Previous match"))
+        action(mut v,binding("log-next",""),"down",page_label(s,"下一处","Next match"))
+        v.button {v=>
+            v.id("findscope")
+            v.type_attr("button")
+            v.class(if r.work {"iconbtn on"} else {"iconbtn"})
+            v.attr("title",scope)
+            v.attr("aria-label",scope)
+            menu_trigger(mut v,s.menu=="find-scope")
+            v.on_click(.Click("menu","find-scope"))
+            v.on_keydown(.OpenMenuKey("menu","find-scope"))
+            icon(mut v,"filter")
+        }
+        action(mut v,binding("log-close",""),"close",page_label(s,"关闭","Close"))
+        if r.work_hit && !r.work && !loading && count==0 {
+            button(mut v,"find-work",binding("log-scope","work"),"",page_label(s,"搜索执行过程 →","Search agent work →"))
+        }
+        if r.index<count {
+            let hit=r.hits[r.index]
+            v.div {v=>
+                v.class("log-match")
+                v.attr("aria-live","polite")
+                let from=hit.line.floor_char_boundary(if hit.start>48 {hit.start-48} else {0u64})
+                v.text(hit.line[from..hit.start].clone())
+                v.custom("mark") {v=>v.text(hit.line[hit.start..hit.end].clone())}
+                v.text(snippet(hit.line[hit.end..].clone(),72))
+            }
+        }
+    }
+}

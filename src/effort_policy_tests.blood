@@ -1,0 +1,184 @@
+namespace bloodhand
+
+test "pending effort changing to a limited model fits an earlier choice before consuming the next queued turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-next-model")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=kimi_settings()
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let original=read(join(dir,"config.json"))
+        defer_settings(app,dir,job,parse(r#"{"reasoning_effort":"max"}"#))?
+        defer_settings(app,dir,job,parse(r#"{"model":"kimi-k2.6"}"#))?
+        let path=join(job,"pending.json")
+        let stored=read_object(path)?
+        assert stored.s("reasoning_effort")=="high" && !stored.has("efforts")
+        let view=pending_view(app,dir,stored)
+        assert view.get("efforts")==strings(["none","high"]) && view.s("reasoning_effort")=="high"
+        assert (try defer_settings(app,dir,job,parse(r#"{"reasoning_effort":"max"}"#))).is_err()
+        assert read_object(path)?==stored && read(join(dir,"config.json"))==original
+        let _=queue_message(job,parse(r#"{"queued":true,"text":"next"}"#))?
+        let turn=next_task(app,dir,Output {control:job.clone(),session:leaf(dir)},true)?
+        assert turn.s("text")=="next" && !file(path)
+        let cfg=read_object(join(dir,"config.json"))?
+        assert cfg.s("model")=="kimi-k2.6" && cfg.s("reasoning_effort")=="high"
+    }
+}
+
+priv fn kimi_settings() -> J {
+    parse(r#"{"provider":"openai-chat","api_base":"https://api.moonshot.ai/v1","api_key_env":"MOONSHOT_API_KEY","model":"kimi-k3.1-pro","reasoning_effort":"medium"}"#)
+}
+
+test "effort policy keeps service specific levels and intersects two catalogs sharing a host" {
+    let catalog=parse(r#"{
+        "moonshotai":{"api":"https://api.moonshot.ai/v1","models":{"kimi-k3":{"reasoning_options":[{"type":"effort","values":["low","high","max"]}]}}},
+        "resale":{"api":"https://resale.example/v1","models":{"kimi-k3":{"reasoning_options":[{"type":"toggle"}]}}},
+        "anthropic":{"models":{"claude-x":{"reasoning_options":[{"type":"effort","values":["low","max"]}]}}},
+        "google-vertex":{"models":{"claude-x@default":{"reasoning_options":[]}}},
+        "one":{"api":"https://twins.example/a","models":{"m":{"reasoning_options":[{"type":"effort","values":["low","high"]}]}}},
+        "two":{"api":"https://twins.example/b","models":{"m":{"reasoning_options":[{"type":"effort","values":["high","max"]}]}}},
+        "budget":{"api":"https://budget.example","models":{"m":{"reasoning_options":[{"type":"budget_tokens"}]}}},"broken":null
+    }"#)
+    let levels=catalog_entries(catalog).get("efforts")
+    assert levels.size()==5 && levels.get("twins.example").s("m")=="high"
+    let cfg=kimi_settings()
+    cfg.put("model",js("kimi-k3"))
+    assert (published_efforts(levels,cfg) ?? [])==["low","high","max"]
+    cfg.put("model",js("moonshotai/kimi-k3"))
+    cfg.put("api_base",js("https://resale.example/v1"))
+    assert (published_efforts(levels,cfg) ?? [])==["none","high"]
+    cfg.put("model",js("claude-x"))
+    cfg.put("api_base",js("https://api.anthropic.com"))
+    assert (published_efforts(levels,cfg) ?? [])==["low","max"]
+    cfg.put("api_base",js("https://aiplatform.googleapis.com/v1/projects/p/locations/global"))
+    assert (published_efforts(levels,cfg) ?? ["unexpected"]).is_empty()
+    for host in ["http://127.0.0.1:4000/v1",""] {
+        cfg.put("api_base",js(host))
+        assert published_efforts(levels,cfg).is_none()
+    }
+}
+
+test "effort policy catalog toggle fixed budget and malformed options stay distinct" {
+    assert (catalog_levels(parse(r#"[{"type":"effort","values":["low","high","max"]}]"#)) ?? "")=="low high max"
+    assert (catalog_levels(parse(r#"[{"type":"toggle"}]"#)) ?? "")=="none high"
+    assert (catalog_levels(parse(r#"[{"type":"toggle"},{"type":"effort","values":["max","minimal","high"]}]"#)) ?? "")=="none high max"
+    assert (catalog_levels(parse(r#"[{"type":"effort","values":["max","none","low"]}]"#)) ?? "")=="none low max"
+    assert (catalog_levels(parse("[]")) ?? "unexpected")==""
+    for text in [r#"[{"type":"budget_tokens","min":1024}]"#,"null",r#""toggle""#,r#"[{"type":"effort","values":"low"}]"#] {
+        assert catalog_levels(parse(text)).is_none()
+    }
+}
+
+test "effort policy bundled levels and nearest effort with no implicit off or Persistent" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-effort-catalog")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=kimi_settings()
+        for (host,model,offered) in [("api.moonshot.ai","kimi-k3.1-pro","low high max"),("open.bigmodel.cn","glm-5.2","none high max"),
+            ("api.minimax.io","MiniMax-M3","none high"),("api.minimax.cn","MiniMax-M4","low medium high xhigh max")] {
+            cfg.put("api_base",js("https://$host/v1"))
+            cfg.put("model",js(model))
+            assert std.text.join(model_efforts(app,cfg)," ")==offered
+        }
+        let offered=["low","high","max"]
+        assert fit_effort("medium",offered)=="high" && fit_effort("xhigh",offered)=="max"
+        assert fit_effort("low",["none","high"])=="high" && fit_effort("none",offered)=="low"
+        assert fit_effort("max",["none","low","medium","high","xhigh"])=="xhigh"
+        assert fit_effort("high",["low","high"])=="high" && fit_effort("high",[])=="high"
+    }
+}
+
+test "effort policy CLI rejects unsupported new requests before credentials but preserves resumed effort" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-effort-cli")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=kimi_settings()
+        let cfg=new_config(app,app.cwd,false,J {})?
+        assert cfg.s("reasoning_effort")=="high" && model_efforts(app,cfg)==["low","high","max"]
+        cfg.put("reasoning_effort",js("xhigh"))
+        apply_model(app,mut cfg,"kimi-k3.1-pro")
+        assert cfg.s("reasoning_effort")=="max"
+        apply_model(app,mut cfg,"kimi-k2.7-code")
+        assert model_efforts(app,cfg).is_empty() && cfg.s("reasoning_effort")=="max"
+        let .Err(unsupported)=try check_run_options(app,options(["--effort","medium","-p","hi"])?) else {assert false;return}
+        assert unsupported.status==2 && unsupported.code=="invalid_request"
+        assert unsupported.message=="kimi-k3.1-pro takes the reasoning effort low, high, max."
+        let .Err(fixed)=try check_run_options(app,options(["--model","kimi-k2.7-code","--effort","high","-p","hi"])?) else {assert false;return}
+        assert fixed.message.contains("cannot be set")
+        check_run_options(app,options(["--resume","old","--effort","medium","-p","hi"])?)?
+        assert !directory(join(app.home,"sessions"))
+    }
+}
+
+test "effort policy Mistral medium 3.5 explicit levels reach Chat unchanged and stay service specific" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-effort-mistral")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let base=options(["--provider","openai-chat","--api-base","https://api.mistral.ai/v1","--model","mistral-medium-3.5"])?
+        assert new_config(app,app.cwd,false,base.overrides)?.s("reasoning_effort")=="high"
+        for effort in ["none","high","low","medium","xhigh","max"] {
+            let opt=base.clone()
+            opt.overrides.put("reasoning_effort",js(effort))
+            let result=try check_run_options(app,opt)
+            if effort=="none" || effort=="high" {
+                assert result.is_ok()
+                let cfg=new_config(app,app.cwd,false,opt.overrides)?
+                assert cfg.s("reasoning_effort")==effort && model_efforts(app,cfg)==["none","high"]
+                assert chat_request(cfg,"",[],arr([])).s("reasoning_effort")==effort
+                cfg.put("api_base",js("https://gateway.example/v1"))
+                assert model_efforts(app,cfg)==["low","medium","high","xhigh","max"]
+                cfg.put("api_base",js("https://api.cortecs.ai/v1"))
+                assert model_efforts(app,cfg).is_empty()
+            } else {
+                let .Err(e)=result else {assert false;return}
+                assert e.message.contains("takes the reasoning effort none, high")
+            }
+        }
+    }
+}
+
+test "effort policy session API and queued choices reject incompatible levels before writing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-effort-update")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=kimi_settings()
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let cfg=ui_session(app,dir)?.get("config")
+        assert cfg.get("efforts")==strings(["low","high","max"]) && cfg.s("reasoning_effort")=="high"
+        let path=join(dir,"config.json")
+        let before=read(path)
+        let update=parse(r#"{"op":"update","patch":{"reasoning_effort":"medium"}}"#)
+        update.put("id",js(leaf(dir)))
+        let .Err(e)=try api(app,update) else {assert false;return}
+        assert e.message.contains("low, high or max") && read(path)==before
+        update.put("patch",parse(r#"{"reasoning_effort":"max"}"#))
+        assert api(app,update)?.get("config").s("reasoning_effort")=="max"
+        update.put("patch",parse(r#"{"model":"kimi-k2.6"}"#))
+        let next=api(app,update)?.get("config")
+        assert next.get("efforts")==strings(["none","high"]) && next.s("reasoning_effort")=="high"
+        let job=boundary_job(app,dir)?
+        defer_settings(app,dir,job,parse(r#"{"model":"kimi-k3.1-pro"}"#))?
+        let pending=join(job,"pending.json")
+        let saved=read(pending)
+        assert (try defer_settings(app,dir,job,parse(r#"{"reasoning_effort":"none"}"#))).is_err()
+        assert read(pending)==saved
+        defer_settings(app,dir,job,parse(r#"{"reasoning_effort":"max"}"#))?
+        assert load(pending).s("reasoning_effort")=="max"
+    }
+}
+
+test "effort policy terminal effort labels and Claude disabled thinking do not send a rejected level" {
+    assert effort_label("none",["none","high"])=="off" && effort_label("high",["none","high"])=="on"
+    assert effort_label("high",["none","high","max"])=="high"
+    assert efforts_text(["low","high","max"])=="low, high or max"
+    for model in ["claude-opus-5-5","claude-haiku-5-5"] {
+        let cfg=obj([("model",js(model)),("reasoning_effort",js("none"))])
+        let body=claude_request(cfg,"",[],arr([]))
+        assert body.get("thinking").s("type")=="disabled" && !body.has("output_config")
+    }
+}

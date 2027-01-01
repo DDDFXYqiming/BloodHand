@@ -1,0 +1,137 @@
+namespace bloodhand_web
+
+priv struct ProjectOption {
+    priv path:str
+    priv title:str
+    priv detail:str
+}
+
+priv fn project_options(s:State,raw:str) -> Vec<ProjectOption> {
+    let q=std.text.lower(raw.trim())
+    let options:Vec<ProjectOption>=[]
+    let loose=page_label(s,"对话","Conversation")
+    let hint=page_label(s,"独立工作区","Its own folder")
+    if q.is_empty() || quick_matches(q,"Conversation No project","$loose $hint") {
+        options.push(ProjectOption {path:"@",title:loose,detail:hint})
+    }
+    for item in s.state.get("projects").entries() {
+        let path=item.s("path")
+        let name=first(item.s("name"),basename(path))
+        if path.is_empty() || item.yes("missing") || !q.is_empty() && !std.text.lower("$name $path").contains(q) {continue}
+        options.push(ProjectOption {path:path.clone(),title:name,detail:path})
+    }
+    options
+}
+
+priv fn project_option_id(path:str) -> str {
+    let code=std.enc.hex_str(path)
+    "option-$code"
+}
+
+priv fn project_picker_filter(mut s:State,mut cmds:web.Cmds<u32>) {
+    let options=project_options(s,s.input)
+    let current=project_current(s)
+    let shown=if options.is_empty() {""} else if !s.input.trim().is_empty() {options[0].path.clone()}
+        else {for item in options {if item.path==current {break current.clone()}} else {""}}
+    s.project_rail.highlighted=shown.clone()
+    if !shown.is_empty() {
+        let id=project_option_id(shown)
+        cmds.scroll_to_sel("#$id",false)
+    }
+}
+
+priv fn project_picker_focus(mut s:State,mut cmds:web.Cmds<u32>) {
+    project_picker_filter(mut s,mut cmds)
+    cmds.focus_sel(if project_options(s,"").len()>6 {"#project-search"} else {"#picker-popup"})
+}
+
+priv fn project_pick_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || s.menu!="project" {return false}
+    if key.key!="ArrowUp" && key.key!="ArrowDown" && key.key!="Enter" {return global_key(mut s,key,mut cmds)}
+    let options=project_options(s,s.input)
+    let n=options.len()
+    cmds.prevent_default()
+    if n==0 {return false}
+    let at=for i in 0..n {if options[i].path==s.project_rail.highlighted {break i}} else {n}
+    if key.key=="Enter" {
+        if at>=n || key.repeat {return false}
+        click(mut s,"project",options[at].path,mut cmds)
+        return true
+    }
+    let next=if key.key=="ArrowDown" {if at==n {0u64} else {(at+1)%n}} else {(at+n-1)%n}
+    s.project_rail.highlighted=options[next].path.clone()
+    let id=project_option_id(options[next].path)
+    cmds.scroll_to_sel("#$id",false)
+    true
+}
+
+priv fn project_picker_add(mut v:web.View<Msg>,event:Binding,pic:str,label:str) {
+    v.button {v=>
+        v.type_attr("button")
+        v.class("choice project-add")
+        v.on_keydown(.GlobalKey)
+        v.on_click(.Click(event.name.to_owned(),event.arg.to_owned()))
+        icon(mut v,pic)
+        v.span {v=>v.text(label)}
+    }
+}
+
+priv fn project_menu(s:State,mut v:web.View<Msg>) {
+    let options=project_options(s,s.input)
+    let current=project_current(s)
+    let cursor=s.project_rail.highlighted
+    let searchable=project_options(s,"").len()>6
+    v.div {v=>
+        v.class("popup projects-menu")
+        popup_attrs(s,mut v,page_label(s,"选择项目","Choose a project"))
+        v.on_keydown(.ProjectPickKey)
+        if searchable {
+            let prompt=page_label(s,"搜索项目","Search projects")
+            v.input {v=>
+                v.id("project-search")
+                v.type_attr("search")
+                v.attr("placeholder",prompt)
+                v.attr("aria-label",prompt)
+                v.attr("autocomplete","off")
+                v.role("combobox")
+                v.attr("aria-expanded","true")
+                v.attr("aria-controls","project-options")
+                if !cursor.is_empty() {v.attr("aria-activedescendant",project_option_id(cursor))}
+                v.value_prop(s.input)
+                v.on_input(.Input("input"))
+            }
+        }
+        v.div {v=>
+            v.id("project-options")
+            v.class("project-list")
+            v.role("listbox")
+            v.attr("aria-label",page_label(s,"项目","Projects"))
+            if !cursor.is_empty() {v.attr("aria-activedescendant",project_option_id(cursor))}
+            if options.is_empty() {v.p {v=>v.class("muted");v.text(page_label(s,"没有匹配的项目","No project matches"))}}
+            for item in options {
+                let path=item.path
+                v.button {v=>
+                    v.id(project_option_id(path))
+                    v.type_attr("button")
+                    v.class(if cursor==path {"choice project-item on"} else {"choice project-item"})
+                    v.attr("tabindex","-1")
+                    v.role("option")
+                    v.attr("aria-selected",if current==path {"true"} else {"false"})
+                    v.attr("title",if path=="@" {page_label(s,"每个会话都有独立的本地目录","Each conversation has its own local folder")} else {path.clone()})
+                    v.on_click(.Click("project",path.clone()))
+                    v.on_pointer_move(.ProjectHover(path.clone()))
+                    icon(mut v,"folder")
+                    v.span {v=>
+                        v.span {v=>v.class("ellipsis");v.text(item.title)}
+                        small_text(mut v,"path",item.detail)
+                    }
+                    if current==path {icon(mut v,"check")}
+                }
+            }
+        }
+        project_picker_add(mut v,binding("add-project",""),"plus",page_label(s,"添加项目…","Add a project…"))
+        if !s.standalone && !s.cwd.is_empty() {
+            project_picker_add(mut v,binding("panel","search-dirs"),"folder",page_label(s,"附加目录…","Additional folders…"))
+        }
+    }
+}

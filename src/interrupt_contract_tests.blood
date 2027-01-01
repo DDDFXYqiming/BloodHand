@@ -1,0 +1,113 @@
+namespace bloodhand
+
+priv fn stop_from_console(app:App,dir:str,control:str,ctrl:bool,started:str) -> u64 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem} {
+    let c=Console {app:app.clone(),dir:dir.clone(),job:control.clone(),overrides:J {},terminal:true}
+    let end=ticks()+9500
+    while !started.is_empty() && read(started).trim().is_empty() && ticks()<end {pause(10)}
+    if !started.is_empty() && read(started).trim().is_empty() {fail problem("No start marker recorded.")}
+    if started.is_empty() {pause(140)}
+    let stamp=ticks()
+    let sent=if ctrl {stop_console_job(mut c,99,terminal.MOD_CTRL)?} else {stop_console_job(mut c,terminal.KEY_ESCAPE,0)?}
+    if !sent {fail problem("The running console ignored a stop key.")}
+    if c.done || c.status!="正在停止" || !file(join(control,"interrupt")) {fail problem("The interrupt did not reach the worker.")}
+    stamp
+}
+
+test "terminal interrupt Ctrl C and Escape cancel an active shell group and preserve the next turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        for ctrl in [true,false] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-stop-group")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let s=tool_session(app)?
+            let dir=s.dir.clone()
+            let control=boundary_job(app,dir)?
+            let guard=acquire(join(control,"active.lock"),false)?
+            defer close_file(move guard)
+            s.out.control=control.clone()
+            s.out.path=join(control,"events.jsonl")
+            submit(app,mut s,"cancel the command",[])?
+            let started=join(app.cwd,"begun")
+            let script="(sleep 1.5; printf child > late) & printf ready > begun; wait; printf parent > done"
+            let call=tool_input("bash",obj([("command",js(script)),("timeout_s",jn(8))]).json())
+            s.items.push(tool_item(RESPONSES,call))
+            let (worker,cancel)=scope {
+                let person=fork {try stop_from_console(app,dir,control,ctrl,started)}
+                let result=try run_call(app,mut s,call,1)
+                (result,person.join_ok())
+            }
+            let when=cancel?
+            let .Err(e)=worker else {fail problem("Interrupted command returned a normal result.")}
+            assert e.status==130 && ticks()-when<5000 && read(started)=="ready"
+            keep_interrupted(mut s)?
+            checkpoint(mut s)?
+            finish(mut s,"interrupted","Interrupted")?
+            write(join(control,"complete"),"130")?
+            let next=open_session(dir,true,Output {turn:2})?
+            assert next.meta.s("status")=="idle" && repair_pairs(mut next.items,RESPONSES)==0
+            assert next.items[next.items.len()-1].s("output").contains("interrupted by the user")
+            begin_turn_input(app,mut next,"go on",[],.None)?
+            assert !file(join(dir,".state/notes.json"))
+            let wire=arr(next.items).json()
+            assert wire.contains("go on") && wire.split("interrupted your previous turn").len()==2
+            let c=Console {app:app.clone(),dir:dir.clone(),job:control.clone(),overrides:J {},terminal:true}
+            assert console_poll(mut c)? && c.job.is_empty() && !c.done
+            let until=when+1800
+            while ticks()<until {pause(20)}
+            assert !file(join(app.cwd,"late")) && !file(join(app.cwd,"done"))
+        }
+    }
+}
+
+test "terminal interrupt Ctrl C terminates a pending stream before its read timeout" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stop-receive")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let control=boundary_job(app,dir)?
+        let out=Output {control:control.clone(),watch_stream:true}
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port=std.sys.Net.local_port(listener)?
+        let socket=std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec {sec:3,nsec:0}))?
+        defer std.sys.Net.close_quiet(move socket)
+        let peer=editor_accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        nonblock(socket)?
+        let (pending,cancel)=scope {
+            let person=fork {try stop_from_console(app,dir,control,true,"")}
+            let response=try receive_packet(socket,out,10000)
+            (response,person.join_ok())
+        }
+        let when=cancel?
+        let .Err(e)=pending else {fail problem("Empty socket returned a complete reply.")}
+        assert e.status==130 && e.message=="Interrupted" && ticks()-when<5000
+        let retry=RetryState {}
+        assert next_retry(mut retry,J {},e,1.0).is_none()
+    }
+}
+
+test "terminal interrupt pending reminders survive a stale retry and reach the next valid attempt once" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pending-retry")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        submit(app,mut s,"original",[])?
+        s.meta.put("turn",jn(3))
+        finish(mut s,"error","No response")?
+        queue_note(s.dir,"[harness] pending reminder")?
+        let path=join(s.dir,".state/notes.json")
+        let transcript=join(s.dir,"transcript.json")
+        let original=read(transcript)
+        let before=arr(s.items).json()
+        let .Err(e)=try begin_turn_input(app,mut s,"",[],.Some(2)) else {fail problem("Stale retry accepted.")}
+        assert e.code=="stale_retry" && file(path) && read(transcript)==original && arr(s.items).json()==before
+        begin_turn_input(app,mut s,"",[],.Some(3))?
+        assert !file(path) && read(transcript).split("pending reminder").len()==2
+        let next=open_session(s.dir,true,Output {})?
+        begin_turn_input(app,mut next,"new turn",[],.None)?
+        assert arr(next.items).json().split("pending reminder").len()==2
+    }
+}

@@ -1,0 +1,166 @@
+namespace trials
+
+priv struct Sandbox {
+    priv work: str
+    priv home: str
+}
+
+priv fn launch_trial(root: str) -> Sandbox needs { Host } fails { Fault } {
+    let home = join(root, "home")
+    let work = join(root, "work")
+    if std.sys.Fs.exists(root) ?? false { fail bad("Trial directory already exists.") }
+    make(home)?
+    make(work)?
+    let _=git(work,["init","-q"])?
+    let cfg = ROUTE[0..ROUTE.len() - 1]
+    let location = std.sys.Fs.resolve(work) catch { _ => fail bad("No project path.") }
+    write(join(home, "config.json"), "$cfg,\"session_titles\":\"off\",\"projects\":{${std.json.encode(location)}:\"untrusted\"}}")?
+    print_line("Isolated trial $root")
+    Sandbox { work, home }
+}
+
+priv fn control(box: Sandbox, op: str, id: str, extra: str) -> std.json.Value needs { Host } fails { Fault } {
+    let cmd = process(false, box.home, box.work, ["control"])?
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = std.os.target() is .Windows
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail bad("Control process failed to start: ${e.kind}") }
+    let suffix = if extra.is_empty() { "" } else { ",$extra" }
+    let line = "{\"op\":\"$op\",\"id\":${std.json.encode(id)}$suffix}\n"
+    if (try child.write_all(line)).is_err() { child.abort(); fail bad("Control input refused.") }
+    let result = child.close() catch { _ => fail bad("Could not collect control output.") }
+    let value = parse(result.stdout.trim())
+    if !(result.status is .Code(0)) || !value.is_object() { fail bad("$op failed: ${result.stderr}") }
+    if value.get_view("error").is_some() { fail bad("$op: ${field(value, "error")}") }
+    value
+}
+
+priv fn run_until(box: Sandbox, request: std.json.Value, action: str) -> str needs { Host } fails { Fault } {
+    let id = field(request, "id")
+    let run = field(request, "run")
+    let folder = join(box.home, "runs/$id/$run")
+    if id.is_empty() || run.is_empty() { fail bad("No active session.") }
+    let seen: u64 = 0
+    let applied = false
+    let result = ""
+    let now = std.sys.Clock.now()
+    while std.sys.Clock.now() - now < 300000000000u64 {
+        let body = "\"run\":${std.json.encode(run)},\"offset\":$seen"
+        let poll = control(box, "poll", id, body)?
+        let next = num(poll, "next")
+        if next < seen { fail bad("Event cursor moved backwards.") }
+        seen = next
+        if (poll.get("events") ?? .Null) is .List(events) {
+            for i in 0..events.len() {
+                let entry = events.get(i)
+                let kind = field(entry, "type")
+                if kind == "snapshot_warning" { fail bad("No checkpoint: ${field(entry, "text")}") }
+                if kind == "result" {
+                    let expected = if action == "stop" || action=="stop-return" { "interrupted" } else { "replied" }
+                    if field(entry, "status") != expected { fail bad("Unexpected worker status: ${field(entry, "summary")}") }
+                    result = field(entry, "summary")
+                }
+                if applied { continue }
+                if kind=="tool_start" && field(entry,"name")=="bash" && action=="boundaries" {
+                    let _=control(box,"queue",id,r#""text":"只回复四个金额的最小值。","queued":true"#)?
+                    let _=control(box,"queue",id,r#""text":"只回复四个金额的最大值。","queued":true"#)?
+                    let current=control(box,"update",id,r#""patch":{"progress_updates":false}"#)?
+                    let global=parse(read(join(box.home,"config.json")))
+                    if !(((current.get("config") ?? .Null).get("progress_updates") ?? .Null).as_bool() ?? false) ||
+                        (current.get("pending") ?? .Null).len()!=0 || ((global.get("progress_updates") ?? .Null).as_bool() ?? true) {
+                        fail bad("The active turn must keep its prompt and the global preference must change without a pending session patch.")
+                    }
+                    applied=true
+                }
+                if kind=="tool_start" && field(entry,"name")=="bash" && action=="stop-return" {
+                    let _=control(box,"queue",id,r#""text":"keep this unsent","queued":true"#)?
+                    let _=control(box,"stop",id,"")?
+                    applied=true
+                }
+                if kind == "model_call" && action == "queue" {
+                    let _ = control(box, "queue", id, r#""text":"只回复 input.csv 数据行的总数量","queued":true"#)?
+                    applied = true
+                }
+                if kind == "tool_start" && field(entry, "name") == "bash" && action == "stop" {
+                    let _ = control(box, "stop", id, "")?
+                    applied = true
+                }
+                if kind=="questions" && action=="draft" {
+                    let group=(entry.get("requests") ?? .Null).at(0) ?? .Null
+                    let key=field(group,"id")
+                    if !key.is_empty() {
+                        if (group.get("wait") ?? .Null).as_bool() ?? false {
+                            let _=control(box,"stop",id,"")?
+                            fail bad("The model chose a waiting question.")
+                        }
+                        let _=control(box,"question-draft",id,"\"response\":{\"id\":${std.json.encode(key)},\"draft\":true}")?
+                        applied=true
+                    }
+                }
+                if kind == "questions" && action == "question" {
+                    let key = field((entry.get("requests") ?? .Null).at(0) ?? .Null, "id")
+                    if !key.is_empty() {
+                        let _ = control(box, "answer", id, "\"response\":{\"id\":${std.json.encode(key)},\"answers\":[\"west\"]}")?
+                        applied = true
+                    }
+                }
+            }
+        }
+        if (poll.get("done") ?? .Null).as_bool() ?? false {
+            if result.is_empty() { fail bad("Job had no final response. ${read(join(folder, "worker.log"))}") }
+            if !applied && !action.is_empty() { fail bad("Expected interaction absent: $action") }
+            return result
+        }
+        std.sys.Clock.sleep(std.time.millis(350))
+    }
+    let _ = control(box, "stop", id, "")?
+    fail bad("Timed out waiting for a real model.")
+}
+
+priv fn live_send(box: Sandbox, id: str, task: str) -> std.json.Value needs { Host } fails { Fault } {
+    control(box, "send", id, "\"text\":${std.json.encode(task)}")?
+}
+
+priv fn live_test(root: str) needs { Host } fails { Fault } {
+    let box = launch_trial(root)?
+    let input = "area,amount\neast,17\nwest,23\neast,31\nwest,4\n"
+    write(join(box.work, "input.csv"), input)?
+    let response = live_send(box, "", "读取当前项目的 input.csv，把所有金额的合计数字写到 total.txt，只有数字。检查输出。")?
+    let id = field(response, "id")
+    let summary = run_until(box, response, "queue")?
+    let total = join(box.work, "total.txt")
+    if read(total).trim() != "75" || !summary.contains("4") { fail bad("Incorrect result or missing queued response.") }
+    let history=join(box.home,"sessions/$id/snapshots.json")
+    let until=std.sys.Clock.now()+15000000000
+    loop {
+        let rows=parse(read(history))
+        if rows.len()==2 && !field(rows.at(1) ?? .Null,"end").is_empty() {break}
+        if std.sys.Clock.now()>=until {fail bad("The queued question did not receive an independent checkpoint.")}
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let latest=control(box,"undo",id,r#""preview":true"#)?
+    if (latest.get("files") ?? .Null).len()!=0 {fail bad("The read-only follow-up claimed the preceding turn's file edits.")}
+    let _=control(box,"undo",id,"\"hash\":${std.json.encode(field(latest,"hash"))}")?
+    if read(total).trim()!="75" || read(join(box.work,"input.csv"))!=input {fail bad("Undoing the follow-up changed the first turn.")}
+    let diff = control(box, "changes", id, "")?
+    if !field(diff, "patch").contains("total.txt") { fail bad("Snapshot does not contain total.txt.") }
+    let preview = control(box, "undo", id, r#""preview":true"#)?
+    if (preview.get("files") ?? .Null).len() != 1 || !field(preview, "listing").contains("total.txt") { fail bad("Unexpected undo preview.") }
+    let _ = control(box, "undo", id, "\"hash\":${std.json.encode(field(preview, "hash"))}")?
+    if (std.sys.Fs.exists(total) ?? true) || read(join(box.work, "input.csv")) != input { fail bad("Undo changed unrelated files.") }
+    print_line("Passed queue, output, file snapshots, diff and undo")
+    let question = live_send(box, id, "请使用 request_user_input 让我选 east 或 west，等待我选择后，只回复选择地区的金额合计。")?
+    let choice = run_until(box, question, "question")?
+    if !choice.contains("27") { fail bad("Answer did not use the selected region.") }
+    print_line("Passed real question and choice")
+    let wait = live_send(box, id, "在前台执行 sleep 20，成功后回复完成。")?
+    let _ = run_until(box, wait, "stop")?
+    let dir = join(box.home, "sessions/$id")
+    if !read(join(dir, "transcript.json")).contains("[interrupted by the user before this finished]") { fail bad("Tool call left open after interruption.") }
+    let done = live_send(box, id, "请读一下 input.csv，告诉我金额的总计是多少？")?
+    if !run_until(box, done, "")?.contains("75") { fail bad("Unexpected answer after interrupt.") }
+    let records = read(join(dir, "log/journal.jsonl"))
+    if !records.contains("\"kind\":\"interrupt\"") || records.contains("\"kind\":\"tool_result_repair\"") {
+        fail bad("Interrupted turn was reported as a crash.")
+    }
+    print_line("Passed stop, tool result closure and resume")
+}

@@ -1,0 +1,120 @@
+namespace bloodhand_web
+
+priv fn tex_radicand(mut p:Tex,depth:u64) -> str fails {BadMath} {
+    if peek_tex(mut p)!="[" {return ""}
+    let index=body_tex(mut p,"[","]")?
+    let parsed=tex_body(index,false,depth+1)?
+    "<mrow>$parsed</mrow>"
+}
+
+priv fn tex_atom(mut p:Tex,display:bool,depth:u64) -> str fails {BadMath} {
+    if depth>24 {fail BadMath {}}
+    let op=take_tex(mut p)?
+    if op=="{" {
+        let body=tex_seq(mut p,display,depth+1,"}")?
+        need_tex(mut p,"}")?
+        return "<mrow>$body</mrow>"
+    }
+    if op=="}" || op=="^" || op=="_" || op=="'" || op=="&" || op=="$$" || op=="\\\\" {fail BadMath {}}
+    if op=="\\begin" {
+        let env=body_tex(mut p,"{","}")?
+        return tex_table(mut p,env,depth+1,"\\end")?
+    }
+    if op=="\\substack" {
+        need_tex(mut p,"{")?
+        return tex_table(mut p,"substack",depth+1,"}")?
+    }
+    if op=="\\text" {return tex_text(mut p,depth+1)?}
+    if op=="\\operatorname" || op=="\\tag" || op=="\\label" {
+        let name=body_tex(mut p,"{","}")?
+        if op=="\\label" {return ""}
+        if op=="\\tag" && name.contains("\\") {fail BadMath {}}
+        let t=tex_plain(name)
+        if op=="\\tag" {return "<mspace width=\"2em\"></mspace><mtext>($t)</mtext>"}
+        return "<mo>$t</mo>"
+    }
+    if op=="\\nonumber" || op=="\\notag" || op=="\\!" {return ""}
+    if op=="\\frac" || op=="\\cfrac" || op=="\\dfrac" || op=="\\tfrac" || op=="\\binom" {
+        let a=tex_atom(mut p,false,depth+1)?
+        let b=tex_atom(mut p,false,depth+1)?
+        if op=="\\binom" {return "<mrow>${math_fence("(")}<mfrac linethickness=\"0\">$a$b</mfrac>${math_fence(")")}</mrow>"}
+        let frac="<mfrac>$a$b</mfrac>"
+        if op=="\\frac" {return frac}
+        let style=if op=="\\tfrac" {"false"} else {"true"}
+        return "<mstyle displaystyle=\"$style\">$frac</mstyle>"
+    }
+    if op=="\\sqrt" {
+        let index=tex_radicand(mut p,depth)?
+        let arg=tex_atom(mut p,display,depth+1)?
+        if index.is_empty() {return "<msqrt>$arg</msqrt>"}
+        return "<mroot>$arg$index</mroot>"
+    }
+    if op=="\\mathbb" || op=="\\mathcal" || op=="\\mathfrak" {
+        let text=body_tex(mut p,"{","}")?
+        return tex_font(op,text)?
+    }
+    if op=="\\mathbf" || op=="\\mathrm" || op=="\\mathit" || op=="\\boxed" || op=="\\phantom" || op=="\\pmod" {
+        let arg=tex_atom(mut p,display,depth+1)?
+        if op=="\\phantom" {return "<mphantom>$arg</mphantom>"}
+        if op=="\\pmod" {return "<mspace width=\".444em\"></mspace><mo>(</mo><mi>mod</mi><mspace width=\".333em\"></mspace>$arg<mo>)</mo>"}
+        let cls=op[1..op.len()].clone()
+        return "<mrow class=\"m-$cls\">$arg</mrow>"
+    }
+    if op=="\\overline" || op=="\\underline" || op=="\\vec" || op=="\\hat" || op=="\\widehat" ||
+        op=="\\overrightarrow" || op=="\\underbrace" || op=="\\overbrace" || op=="\\bar" || op=="\\tilde" || op=="\\dot" {
+        let tag=if op.starts_with("\\under") {"munder"} else {"mover"}
+        let mark=match op {
+            "\\underline"=>"_", "\\vec"=>"→", "\\hat"|"\\widehat"=>"̂", "\\overrightarrow"=>"⃗", "\\underbrace"=>"⏟"
+            "\\overbrace"=>"⏞", "\\tilde"=>"˜", "\\dot"=>"˙", _=>"‾"
+        }
+        let arg=tex_atom(mut p,display,depth+1)?
+        return "<$tag>$arg<mo stretchy=\"true\">$mark</mo></$tag>"
+    }
+    if op=="\\overset" || op=="\\underset" {
+        let tag=if op=="\\overset" {"mover"} else {"munder"}
+        let label=tex_atom(mut p,false,depth+1)?
+        let base=tex_atom(mut p,display,depth+1)?
+        return "<$tag>$base$label</$tag>"
+    }
+    if op=="\\xrightarrow" || op=="\\xLeftarrow" || op=="\\xleftarrow" || op=="\\xRightarrow" {
+        let arrow=match op {"\\xrightarrow"=>"⟶", "\\xLeftarrow"=>"⟸", "\\xleftarrow"=>"⟵",_=>"⟹"}
+        let label=tex_radicand(mut p,depth)?
+        let top=tex_atom(mut p,false,depth+1)?
+        let base="<mi mathvariant=\"normal\">$arrow</mi>"
+        if label.is_empty() {return "<mover>$base$top</mover>"}
+        return "<munderover>$base$label$top</munderover>"
+    }
+    if op=="\\left" {
+        let l=take_tex(mut p)?
+        let value=tex_seq(mut p,display,depth+1,"\\right")?
+        need_tex(mut p,"\\right")?
+        let r=take_tex(mut p)?
+        let a=if l=="<" {"⟨"} else {tex_symbol(l)}
+        let b=if r==">" {"⟩"} else {tex_symbol(r)}
+        if a.is_empty() || b.is_empty() {fail BadMath {}}
+        return "<mrow>${math_fence(a)}$value${math_fence(b)}</mrow>"
+    }
+    if op=="\\lvert" || op=="\\rvert" || op=="\\lVert" || op=="\\rVert" {
+        let form=if op.starts_with("\\l") {"prefix"} else {"postfix"}
+        let bar=if op.contains("V") {"‖"} else {"|"}
+        return "<mo form=\"$form\" stretchy=\"false\">$bar</mo>"
+    }
+    if op=="\\not" {
+        let arg=take_tex(mut p)?
+        let text=tex_symbol(arg)
+        if arg=="{" || arg=="}" || text.is_empty() {fail BadMath {}}
+        let neg=match text {"⊂"=>"⊄", "="=>"≠", "⊢"=>"⊬", "∈"=>"∉", _=>"$text̸"}
+        return "<mo>${math_escape(neg)}</mo>"
+    }
+    if op=="\\top" {return "<mo lspace=\"0\" rspace=\"0\">⊤</mo>"}
+    if op=="\\sin" || op=="\\cos" || op=="\\tan" || op=="\\lim" || op=="\\log" || op=="\\exp" || op=="\\ln" || op=="\\max" || op=="\\min" {
+        return "<mo>${op[1..op.len()]}</mo>"
+    }
+    let sym=tex_symbol(op)
+    if sym.is_empty() {fail BadMath {}}
+    let text=math_escape(sym)
+    if sym.len()==1 && sym.byte(0)>='0' && sym.byte(0)<='9' {return "<mn>$text</mn>"}
+    if math_letter(sym.byte(0)) || sym.byte(0)==206 || sym.byte(0)==207 {return "<mi>$text</mi>"}
+    if sym=="(" || sym==")" || sym=="[" || sym=="]" {return "<mo stretchy=\"false\">$text</mo>"}
+    "<mo>$text</mo>"
+}

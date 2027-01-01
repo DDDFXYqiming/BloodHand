@@ -1,0 +1,219 @@
+namespace bloodhand
+
+test "message path stale page pick cannot override a new default before creation or alter an existing session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-scope")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        set_trust(app,app.cwd,false)?
+        let a=named_profile(mut app,"First",parse(r#"{"provider":"openai-chat","model":"old","api_base":"https://first.example/v1","auth":"none"}"#),"",true)?
+        let b=named_profile(mut app,"Second",parse(r#"{"provider":"openai-chat","model":"fresh","api_base":"https://second.example/v1","auth":"none"}"#),"",false)?
+        let overrides=obj([("connection_id",js(a)),("model",js("picked")),("reasoning_effort",js("high"))])
+        let req=obj([("op",js("new")),("expected_default",js(a)),("overrides",overrides)])
+        let one=api(app,req)?.get("info").s("id")
+        select_profile(mut app,b)?
+        let two=api(app,req)?.get("info").s("id")
+        let old=read_object(join(session_dir(app,one)?,"config.json"))?
+        let fresh=read_object(join(session_dir(app,two)?,"config.json"))?
+        assert old.s("model")=="picked" && old.s("connection_id")==a
+        assert fresh.s("connection_id")==b && fresh.s("model")=="fresh"
+        assert fresh.s("reasoning_effort")=="high" && req.get("overrides").s("model")=="picked"
+        req.put("id",js(one))
+        req.put("op",js("send"))
+        assert check_new_route(app,req)?==req
+    }
+}
+
+test "route scope edits in place invalidate first sends terminal creation and shell overrides without touching existing chats" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        set_trust(app,app.cwd,false)?
+        let id=named_profile(mut app,"First",parse(r#"{"provider":"openai-chat","model":"base","api_base":"https://one.example/v1","auth":"none"}"#),"",true)?
+        let key=ui_state(app,J {})?.s("models_scope")
+        assert key.len()==64 && !key.contains("example")
+        let overrides=obj([("connection_id",js(id)),("model",js("picked")),("reasoning_effort",js("high"))])
+        let req=obj([("op",js("new")),("expected_default",js(id)),("expected_scope",js(key)),("overrides",overrides)])
+        assert check_new_route(app,req)?==req
+        app.settings.put("api_base",js("https://two.example/v1"))
+        assert ui_state(app,J {})?.s("models_scope")!=key
+        for op in ["new","send","shell-start","terminal"] {
+            req.put("op",js(op))
+            let next=check_new_route(app,req)?
+            assert next.get("overrides")==req.get("overrides").pick(["reasoning_effort"])
+            let opened=req.clone()
+            opened.put("id",js("existing"))
+            assert check_new_route(app,opened)?==opened
+        }
+    }
+}
+
+test "message path web commands expand once for steering and queuing while ordinary prose stays literal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-cmd-delivery")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        mkdir(join(app.home,"commands"))?
+        write(join(app.home,"commands/hello.md"),"---\ndescription: greeting\n---\n/review $$ARGUMENTS")?
+        create_skill(join(app.home,"skills"),"deploy")?
+        let s=opening_session(app)?
+        let id=leaf(s.dir)
+        for mode in ["queue","steer"] {
+            let req=obj([("op",js("send")),("id",js(id)),("text",js("/hello world")),("mode",js(mode))])
+            let item=api(app,req)?
+            assert item.s("text")=="/review world" && item.s("mode")==mode
+        }
+        assert deliver_inbox(mut s)?
+        assert content_text(s.items[s.items.len()-1].get("content"))=="/review world"
+        let next=next_task(app,s.dir,s.out,true)?
+        assert next.s("text")=="/review world"
+        s.out.resolved_input=true
+        submit(app,mut s,next.s("text"),[])?
+        assert content_text(s.items[s.items.len()-1].get("content"))=="/review world"
+        s.out.resolved_input=false
+        s.out.page_input=true
+        submit(app,mut s,"mention /deploy in prose",[])?
+        assert content_text(s.items[s.items.len()-1].get("content"))=="mention /deploy in prose"
+        let unknown="/not-registered stays as written"
+        submit(app,mut s,unknown,[])?
+        assert content_text(s.items[s.items.len()-1].get("content"))==unknown
+    }
+}
+
+test "message path terminal MCP selection lists every tool without starting or altering a model session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_MCP").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-terminal-mcp")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings.put("mcp_servers",obj([("example",counter_server("fifty"))]))
+        let c=Console {app,terminal:true,overrides:J {}}
+        run_input(mut c,"/mcp",false)?
+        assert c.mode=="mcp" && c.values==["example"] && c.job.is_empty()
+        run_input(mut c,"1",false)?
+        assert c.mode.is_empty() && c.dir.is_empty() && c.job.is_empty()
+        assert c.log.len()==2 && c.log[0].s("kind")=="command" && c.log[0].s("text")=="› /mcp"
+        assert c.log[1].s("kind")=="meta" && c.log[1].s("text").contains("counter-50")
+        assert (try run_input(mut c,"/mcp unknown",false)).is_err()
+        assert c.job.is_empty() && c.dir.is_empty()
+    }
+}
+
+test "message path terminal second credential keeps existing sessions and needs a decision for new sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for response in ["yes","no","escape"] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-auth-choice")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            set_key(app,"OPENAI_API_KEY","existing-local-key")?
+            let dir=new_session(app,app.cwd,true,false,J {})?
+            let c=Console {app,terminal:true,overrides:J {}}
+            resume_console(mut c,dir)?
+            set_key(c.app,"ANTHROPIC_API_KEY","second-local-key")?
+            c.auth_args=["anthropic"]
+            offer_new_default(mut c,"anthropic")
+            assert c.mode=="signin-default" && !c.info.contains("second-local-key")
+            if response=="escape" {cancel_input(mut c,false)?} else {console_choose(mut c,response)?}
+            assert c.mode.is_empty() && c.dir==dir && c.job.is_empty()
+            assert read_object(join(dir,"config.json"))?.s("provider")==RESPONSES
+            let cfg=new_config(c.app,c.app.cwd,true,J {})?
+            assert cfg.s("provider")==if response=="yes" {CLAUDE} else {RESPONSES}
+            assert auth_store(c.app)?.get("api_keys").s("ANTHROPIC_API_KEY")=="second-local-key"
+        }
+    }
+}
+
+test "message path terminal reserved attachment slots precede named images and invalid files never attach" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-image-slots")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=attachment_console(app)?
+        for _ in 0..6 {c.images.push("data:image/png;base64,$PHOTO_PNG")}
+        for i in 0..3 {sample_attachment(join(app.cwd,"$i.png"))?}
+        let picked=console_images(c,"0.png 1.png 2.png")?
+        assert picked.urls.len()==8 && picked.urls[5].ends_with(PHOTO_PNG)
+        assert picked.labels.len()==2 && picked.labels[0].contains("0.png") && picked.labels[1].contains("1.png")
+        assert picked.problems.len()==1 && picked.problems[0].contains("8 images")
+        c.images.clear()
+        write(join(app.cwd,"broken.png"),"x".repeat(4000001))?
+        write(join(app.cwd,"huge.png"),"x".repeat(20000001))?
+        let skipped=console_images(c,"broken.png huge.png")?
+        assert skipped.urls.is_empty() && skipped.problems.len()==2 && skipped.problems[1].contains("20 MB")
+    }
+}
+
+test "message path literal terminal slash and shell prefixes stay literal through the provider request" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-literal-msg")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let s=open_session(dir,true,Output {})?
+        for input in [" /review something"," /quit"," /unknown arg"," !printf ignored","/usr/local/bin is not on my PATH"] {
+            submit(app,mut s,input,[])?
+            let wire=parse(request_with_images(dir,s.cfg,"",s.items,arr([]),"",false))
+            let last=wire.get("input").at(wire.get("input").size()-1)
+            assert content_text(last.get("content")).ends_with(input)
+        }
+        submit(app,mut s,"/review something",[])?
+        assert content_text(s.items[s.items.len()-1].get("content")).contains("Do not change any file.")
+    }
+}
+
+test "message path rewind keeps only the selected picture after a gap and resends the original bytes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-rewind-picture")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let s=open_session(dir,true,Output {})?
+        for label in ["Missing","Selected","Later"] {
+            let png=if label=="Selected" {PHOTO_PNG} else {TINY_PNG}
+            submit(app,mut s,label,["data:image/png;base64,$png"])?
+            s.meta.bump("turn",1)
+            checkpoint(mut s)?
+        }
+        erase_file(join(dir,"images/0001.png"))
+        let data=rewind_session(app,dir,parse(r#"{"index":1,"what":"conversation"}"#))?
+        assert data.s("text")=="Selected" && data.get("pictures")==strings(["0002.png"])
+        assert data.get("images").size()==1 && !data.json().contains(PHOTO_PNG)
+        let after=open_session(dir,true,Output {})?
+        assert asked(dir).len()==1
+        submit(app,mut after,data.s("text"),image_inputs(data))?
+        let wire=parse(request_with_images(dir,after.cfg,"",after.items,arr([]),"",false))
+        let rows=wire.get("input")
+        let last=rows.at(rows.size()-1).get("content")
+        assert last.size()==2 && image_url(last.at(1))=="data:image/png;base64,$PHOTO_PNG"
+        assert !wire.json().contains("Later")
+        for name in ["../0002.png","0001.png","0002.exe"] {
+            let row=obj([("pictures",strings([name.clone()]))])
+            assert rewind_images(dir,row).get("images").size()==0
+        }
+    }
+}
+
+test "release 022 first send pins the displayed connection and rejects a changed service while preserving the new default" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-022-select")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        set_trust(app,app.cwd,false)?
+        let a=named_profile(mut app,"First",parse(r#"{"provider":"openai-chat","model":"old","api_base":"https://first.example/v1","auth":"none"}"#),"",true)?
+        let b=named_profile(mut app,"Second",parse(r#"{"provider":"openai-chat","model":"fresh","api_base":"https://second.example/v1","auth":"none"}"#),"",false)?
+        let picker=obj([("connection",js(a)),("model",js("picked")),("models_scope",js(models_scope(connection_picker(app,a,"old")?)))])
+        select_profile(mut app,b)?
+        let req=obj([("op",js("new")),("picker",picker.clone())])
+        let sid=api(app,req)?.get("info").s("id")
+        let saved=read_object(join(session_dir(app,sid)?,"config.json"))?
+        assert saved.s("model")=="picked" && saved.s("connection_id")==a && app.settings.s("active_connection")==b
+        picker.put("models_scope",js("stale"))
+        req.put("picker",picker)
+        assert (try api(app,req)).is_err()
+        assert provider_domain("api.deepseek.com","deepseek.com") && !provider_domain("otherdeepseek.com","deepseek.com")
+        assert !provider_domain("generativelanguage.googleapis.com.example","generativelanguage.googleapis.com")
+        let term="编程".repeat(64)
+        assert search_excerpt("some $term",term).contains(term)
+    }
+}

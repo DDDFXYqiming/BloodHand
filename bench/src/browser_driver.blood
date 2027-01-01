@@ -1,0 +1,229 @@
+namespace trials
+
+priv bundle BrowserIO = {Host,std.sys.Net,std.sys.Poll}
+
+priv struct BrowserPage {
+    priv session:str=""
+    priv seq:u64=0
+    priv screen_w:u64=0
+    priv screen_h:u64=0
+    priv log:Vec<str>=[]
+    priv plan:ComparisonPage=ComparisonPage {}
+    priv root:str
+}
+
+priv fn browser_request(mut page:BrowserPage,mut link:http.WsConn,method:str,params:str) -> std.json.Value needs {BrowserIO} fails {Fault} {
+    page.seq+=1
+    let seq=page.seq
+    let suffix=if page.session.is_empty() {""} else {",\"sessionId\":${std.json.encode(page.session)}"}
+    let request="{\"id\":$seq,\"method\":\"$method\",\"params\":$params$suffix}"
+    let deadline=std.sys.Clock.now()+8000000000
+    link.send_text(request,deadline) catch {_=>fail bad("Cannot send $method to the test browser")}
+    loop {
+        let event=link.next_event(deadline) catch {_=>fail bad("Test browser lost while waiting for $method")}
+        let .Some(frame)=event else {fail bad("Browser closed during $method")}
+        let .Message(.Text(raw))=frame else {continue}
+        let message=parse(raw)
+        if field(message,"method")=="Runtime.exceptionThrown" {fail bad("Uncaught exception in the test page during $method")}
+        if num(message,"id")!=seq {continue}
+        if message.get_view("error") is .Some(error) {
+            if method=="DOM.getBoxModel" || method=="DOM.querySelectorAll" || method=="DOM.scrollIntoViewIfNeeded" {return .Null}
+            fail bad("Browser refused $method: ${field(error,"message")}")
+        }
+        return message.get("result") ?? .Null
+    }
+}
+
+priv fn browser_size(mut page:BrowserPage,mut link:http.WsConn,width:u64,height:u64) needs {BrowserIO} fails {Fault} {
+    let body="{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}"
+    let _=browser_request(mut page,mut link,"Emulation.setDeviceMetricsOverride",body)?
+    page.screen_w=width
+    page.screen_h=height
+    std.sys.Clock.sleep(std.time.millis(90))
+}
+
+priv fn browser_nodes(mut page:BrowserPage,mut link:http.WsConn,selector:str) -> std.json.Value needs {BrowserIO} fails {Fault} {
+    let doc=browser_request(mut page,mut link,"DOM.getDocument",r#"{"depth":0}"#)?
+    let node=num(doc.get("root") ?? .Null,"nodeId")
+    let body="{\"nodeId\":$node,\"selector\":${std.json.encode(selector)}}"
+    let found=browser_request(mut page,mut link,"DOM.querySelectorAll",body)?
+    found.get("nodeIds") ?? .Null
+}
+
+priv fn browser_expect(mut page:BrowserPage,mut link:http.WsConn,selector:str,count:u64) -> u64 needs {BrowserIO} fails {Fault} {
+    let start=std.sys.Clock.now()
+    loop {
+        let nodes=browser_nodes(mut page,mut link,selector)?
+        if !nodes.is_null() && nodes.len()==count {return (nodes.at(0) ?? .Null).as_u64() ?? 0}
+        if std.sys.Clock.now()-start>6500000000 {fail bad("Expected $count matches for $selector, found ${nodes.len()}")}
+        std.sys.Clock.sleep(std.time.millis(65))
+    }
+}
+
+@derive(Copy)
+priv struct BoxRect {
+    priv x:f64
+    priv y:f64
+    priv right:f64
+    priv bottom:f64
+}
+
+priv fn browser_bounds(mut page:BrowserPage,mut link:http.WsConn,selector:str,scroll:bool) -> BoxRect needs {BrowserIO} fails {Fault} {
+    inspect_box(mut page,mut link,selector,scroll,false)?
+}
+
+priv fn inspect_box(mut page:BrowserPage,mut link:http.WsConn,selector:str,scroll:bool,allow_clip:bool) -> BoxRect needs {BrowserIO} fails {Fault} {
+    let start=std.sys.Clock.now()
+    loop {
+        let node=browser_expect(mut page,mut link,selector,1)?
+        let params="{\"nodeId\":$node}"
+        if scroll {let _=browser_request(mut page,mut link,"DOM.scrollIntoViewIfNeeded",params)?}
+        let data=browser_request(mut page,mut link,"DOM.getBoxModel",params)?
+        let quad=(data.get("model") ?? .Null).get("border") ?? .Null
+        if quad.len()==8 {
+            let rect=BoxRect {x:(quad.at(0) ?? .Null).as_f64() ?? -1.0,y:(quad.at(1) ?? .Null).as_f64() ?? -1.0,
+                right:(quad.at(4) ?? .Null).as_f64() ?? -1.0,bottom:(quad.at(5) ?? .Null).as_f64() ?? -1.0}
+            if rect.x>= -0.5 && rect.y>= -0.5 && (allow_clip || rect.right<=page.screen_w.to_f64()+0.5) && rect.bottom<=page.screen_h.to_f64()+0.5 && rect.right>rect.x && rect.bottom>rect.y {return rect}
+        }
+        if std.sys.Clock.now()-start>2500000000 {fail bad("Invisible or outside ${page.screen_w} x ${page.screen_h}: $selector ${quad.encode()}")}
+        std.sys.Clock.sleep(std.time.millis(35))
+    }
+}
+
+priv fn browser_click(mut page:BrowserPage,mut link:http.WsConn,selector:str) needs {BrowserIO} fails {Fault} {
+    let r=browser_bounds(mut page,mut link,selector,true)?
+    let x=(r.x+r.right)*0.5
+    let y=(r.y+r.bottom)*0.5
+    for kind in ["mouseMoved","mousePressed","mouseReleased"] {
+        let click=if kind=="mouseMoved" {""} else {",\"button\":\"left\",\"clickCount\":1"}
+        let args="{\"type\":\"$kind\",\"x\":$x,\"y\":$y$click}"
+        let _=browser_request(mut page,mut link,"Input.dispatchMouseEvent",args)?
+    }
+}
+
+priv fn browser_key(mut page:BrowserPage,mut link:http.WsConn,key:str,code:u64,mods:u64) needs {BrowserIO} fails {Fault} {
+    let name=if key.len()==1 && key.byte(0)>='0' && key.byte(0)<='9' {"Digit$key"} else if key.len()==1 {"Key${std.text.upper(key)}"} else {key.clone()}
+    for kind in ["rawKeyDown","keyUp"] {
+        let body="{\"type\":\"$kind\",\"key\":\"$key\",\"code\":\"$name\",\"windowsVirtualKeyCode\":$code,\"modifiers\":$mods}"
+        let _=browser_request(mut page,mut link,"Input.dispatchKeyEvent",body)?
+    }
+}
+
+priv fn browser_type(mut page:BrowserPage,mut link:http.WsConn,text:str) needs {BrowserIO} fails {Fault} {
+    let _=browser_request(mut page,mut link,"Input.insertText","{\"text\":${std.json.encode(text)}}")?
+}
+
+priv fn browser_snapshot(mut page:BrowserPage,mut link:http.WsConn,name:str) needs {BrowserIO} fails {Fault} {
+    let data=browser_request(mut page,mut link,"Page.captureScreenshot",r#"{"format":"png","fromSurface":true}"#)?
+    let png=std.enc.base64_decode_vec(field(data,"data"),.Standard) ?? []
+    if png.len()<1000 {fail bad("Missing screenshot: $name")}
+    std.sys.Fs.write_atomic(join(page.root,"$name.png"),png) catch {_=>fail bad("Could not save screenshot: $name")}
+}
+
+priv fn browser_pass(mut page:BrowserPage,stage:str) needs {Host} fails {Fault} {
+    page.log.push(stage.clone())
+    write(join(page.root,"passed.json"),std.json.encode(page.log))?
+    print_line("Passed $stage")
+}
+
+priv fn devtools_endpoint(profile:str) -> str needs {Host} fails {Fault} {
+    let start=std.sys.Clock.now()
+    let file=join(profile,"DevToolsActivePort")
+    while std.sys.Clock.now()-start<15000000000 {
+        let data=read(file).trim().split("\n")
+        if data.len()>=2 {
+            let port=std.num.parse_u64(data[0].trim()) ?? 0
+            let path=data[1].trim()
+            if port>0 && port<=65535 && path.starts_with("/devtools/browser/") {return "ws://127.0.0.1:$port$path"}
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail bad("Test browser did not expose its loopback DevTools port")
+}
+
+priv fn browser_session(root:str,box:Sandbox,url:str,plan:ComparisonPage) needs {BrowserIO,std.sys.TlsRoots,http.HostLookup} fails {Fault} {
+    let browser=env("BLOODHAND_BROWSER")
+    if browser.is_empty() {fail bad("Set BLOODHAND_BROWSER to an Edge or Chromium executable")}
+    let profile=join(root,"browser-profile")
+    let args=["--user-data-dir=$profile","--remote-debugging-address=127.0.0.1","--remote-debugging-port=0","--headless=new","--disable-background-networking","--disable-extensions","--disable-component-update","--no-first-run","--no-default-browser-check","--lang=zh-CN","about:blank"]
+    let cmd=program(browser,args,box.work,420)
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) catch {e=>fail bad("Browser unavailable: ${e.kind}")}
+    defer child.abort()
+    let endpoint=devtools_endpoint(profile)?
+    let link=http.WsConn.connect(endpoint,[],.None,http.WsDialConfig {allow_private_ips:true,allow_insecure:true}) catch {e=>fail bad("Cannot connect to the isolated browser: $e")}
+    defer link.abort()
+    let page=BrowserPage {root:root.clone(),plan:plan.clone()}
+    let target=browser_request(mut page,mut link,"Target.createTarget",r#"{"url":"about:blank"}"#)?
+    let tab=browser_request(mut page,mut link,"Target.attachToTarget","{\"targetId\":${std.json.encode(field(target,"targetId"))},\"flatten\":true}")?
+    page.session=field(tab,"sessionId")
+    let _=browser_request(mut page,mut link,"Runtime.enable","{}")?
+    browser_size(mut page,mut link,1440,900)?
+    let _=browser_request(mut page,mut link,"Page.navigate","{\"url\":${std.json.encode(url)}}")?
+    let result=if plan.file.is_empty() {try browser_scenarios(mut page,mut link,box)} else {try paired_steps(mut page,mut link,box)}
+    if result.is_err() {browser_snapshot(mut page,mut link,"failed") ?? ()}
+    page.session=""
+    let closing=try browser_request(mut page,mut link,"Browser.close","{}")
+    (move result)?
+    let stop_at=std.sys.Clock.now()+8000000000
+    while std.sys.Clock.now()<stop_at {
+        let status=child.try_wait() catch {_=>fail bad("Unable to check isolated browser shutdown")}
+        if status is .Some(.Code(0)) {return}
+        if status.is_some() {fail bad("The isolated browser exited abnormally")}
+        std.sys.Clock.sleep(std.time.millis(60))
+    }
+    if closing.is_err() {fail bad("Browser did not acknowledge the close request")}
+    fail bad("Timeout waiting for the isolated browser to close")
+}
+
+priv fn browser_value(mut page:BrowserPage,mut link:http.WsConn,selector:str,expected:str) needs {BrowserIO} fails {Fault} {
+    let start=std.sys.Clock.now()
+    loop {
+        let node=browser_expect(mut page,mut link,selector,1)?
+        let result=browser_request(mut page,mut link,"Accessibility.getPartialAXTree","{\"nodeId\":$node,\"fetchRelatives\":false}")?
+        let tree=result.get("nodes") ?? .Null
+        let entry=tree.at(0) ?? .Null
+        if field(entry.get("value") ?? .Null,"value")==expected {return}
+        if std.sys.Clock.now()-start>5500000000 {fail bad("Incorrect accessible value for $selector")}
+        std.sys.Clock.sleep(std.time.millis(95))
+    }
+}
+
+priv fn browser_width(mut page:BrowserPage,mut link:http.WsConn) needs {BrowserIO} fails {Fault} {
+    let data=browser_request(mut page,mut link,"Page.getLayoutMetrics","{}")?
+    let size=data.get("cssContentSize") ?? .Null
+    let width=(size.get("width") ?? .Null).as_f64() ?? 0.0
+    if width<1.0 || width>page.screen_w.to_f64()+1.0 {fail bad("Page width $width exceeds ${page.screen_w}")}
+}
+
+priv fn browser_wheel(mut page:BrowserPage,mut link:http.WsConn,dy:i64) needs {BrowserIO} fails {Fault} {
+    let r=browser_bounds(mut page,mut link,"#conversation-log",false)?
+    let x=(r.x+r.right)*0.5
+    let y=r.y+50.0
+    let _=browser_request(mut page,mut link,"Input.dispatchMouseEvent","{\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"deltaY\":$dy,\"deltaX\":0}")?
+}
+
+priv fn browser_end_visible(mut page:BrowserPage,mut link:http.WsConn) needs {BrowserIO} fails {Fault} {
+    let start=std.sys.Clock.now()
+    loop {
+        let footer=browser_bounds(mut page,mut link,".answer:last-of-type .reply-actions",false)?
+        let input=browser_bounds(mut page,mut link,".compose",false)?
+        let thread=browser_bounds(mut page,mut link,"#conversation-log",false)?
+        if footer.bottom<=input.y+0.5 && footer.bottom<=thread.bottom+0.5 && footer.y>=thread.y-0.5 {return}
+        if std.sys.Clock.now()-start>1800000000 {fail bad("Last reply controls clipped in ${page.screen_w} x ${page.screen_h}")}
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn browser_attach(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox) needs {BrowserIO} fails {Fault} {
+    browser_click(mut page,mut link,".compose .tools>.iconbtn:first-child")?
+    let node=browser_expect(mut page,mut link,".upload-zone input[type=file]",1)?
+    let file=std.json.encode(join(box.work,"notes.md"))
+    let _=browser_request(mut page,mut link,"DOM.setFileInputFiles","{\"nodeId\":$node,\"files\":[$file]}")?
+    browser_click(mut page,mut link,".upload-form button[type=submit]")?
+    let _=browser_expect(mut page,mut link,".compose .file-card",1)?
+    browser_value(mut page,mut link,"#composer","保留草稿")?
+    browser_click(mut page,mut link,".compose .file-card")?
+    let _=browser_expect(mut page,mut link,".compose .file-card",0)?
+    browser_value(mut page,mut link,"#composer","保留草稿")?
+    browser_pass(mut page,"attach and remove a real local Markdown file without sending the draft")?
+}

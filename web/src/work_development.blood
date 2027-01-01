@@ -1,0 +1,222 @@
+namespace bloodhand_web
+
+priv struct Development {
+    priv session:str=""
+    priv address:str=""
+    priv active:str=""
+    priv issue:bool=false
+    priv revision:u64=0
+    priv phone:bool=false
+    priv port:u64=0
+    priv edited:bool=false
+    priv saved:Value=Value {}
+}
+
+priv fn clear_development(mut s:State) {
+    s.development.session=""
+    s.development.address=""
+    s.development.active=""
+    s.development.issue=false
+    s.development.edited=false
+}
+
+priv fn development_bookmark(address:str,service:u64) -> str {
+    if development_url(address,service).is_empty() {return ""}
+    let raw=address.trim()
+    let end=std.num.min<u64>(raw.find("?") ?? raw.len(),raw.find("#") ?? raw.len())
+    raw[0..end].clone()
+}
+
+priv fn development_history(previous:Value,service:u64,session:str,address:str) -> Value {
+    let rows:Vec<(str,Value)>=[]
+    let current=development_bookmark(address,service)
+    if !session.is_empty() && !current.is_empty() {rows.push((session.clone(),val(current)))}
+    if previous.raw is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if rows.len()>=24 {break}
+            let key=keys.get(i)
+            if key==session || key.is_empty() || key.len()>160 {continue}
+            let old=development_bookmark(values.get(i).as_str() ?? "",service)
+            if !old.is_empty() {rows.push((key.clone(),val(old)))}
+        }
+    }
+    obj(rows)
+}
+
+priv fn save_development(s:State,mut cmds:web.Cmds<u32>) {
+    let saved=obj([("port",num(s.development.port)),("urls",s.development.saved.clone())])
+    cmds.storage_set("bloodhand.previewURLs",saved.raw.encode())
+}
+
+priv fn resume_development(mut s:State) {
+    if s.chosen.is_empty() || s.development.port!=s.state.n("service_port") {return}
+    let address=s.development.saved.s(s.chosen)
+    let target=development_url(address,s.development.port)
+    if target.is_empty() {return}
+    s.development.address=address
+    s.development.active=target
+    s.development.revision+=1
+}
+
+priv fn restore_development(mut s:State,value:str,mut cmds:web.Cmds<u32>) {
+    let port=s.development.port
+    if port==0 || port!=s.state.n("service_port") || !s.development.saved.raw.is_null() {return}
+    let data=parse(value)
+    let prior=if data.n("port")==port {data.get("urls")} else {Value {}}
+    s.development.saved=development_history(prior,port,"","")
+    if !value.is_empty() {save_development(s,mut cmds)}
+    if s.panel=="dev-preview" && s.development.session==s.chosen && !s.development.edited && s.development.active.is_empty() {
+        resume_development(mut s)
+    }
+}
+
+priv fn development_url(input:str,service:u64) -> str {
+    if service==0 || service>65535 || input.len()>8192 {return ""}
+    let raw=input.trim()
+    for i in 0..raw.len() {
+        let b=raw.byte(i)
+        if b<=32 || b==127 || b=='\\' {return ""}
+    }
+    let lower=std.text.lower(raw)
+    let secure=lower.starts_with("https://")
+    let offset=if secure {8u64} else if lower.starts_with("http://") {7u64} else {0u64}
+    let tail=raw.len()
+    for i in offset..raw.len() {
+        let c=raw.byte(i)
+        if c=='/' || c=='?' || c=='#' {tail=i;break}
+    }
+    let authority=std.text.lower(raw[offset..tail])
+    if !authority.starts_with("127.0.0.1:") && !authority.starts_with("localhost:") {return ""}
+    let digits=authority[10..]
+    for i in 0..digits.len() {
+        if digits.byte(i)<'0' || digits.byte(i)>'9' {return ""}
+    }
+    let port=std.num.parse_u64(digits) ?? 0
+    if port==0 || port>65535 || port==service || secure && port==443 || !secure && port==80 {return ""}
+    let scheme=if secure {"https"} else {"http"}
+    let slash=if tail<raw.len() && raw.byte(tail)=='/' {""} else {"/"}
+    "$scheme://localhost:$port$slash${raw[tail..]}"
+}
+
+priv fn development_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="dev-preview" || name=="panel" && arg=="dev-preview" {
+        cancel_document(mut s,mut cmds)
+        drop_read(mut s,mut cmds)
+        invalidate_form(mut s)
+        dismiss(mut s)
+        s.panel="dev-preview"
+        s.area=""
+        s.filename=""
+        s.work=Value {}
+        s.last_save=0
+        clear_development(mut s)
+        s.development.session=s.chosen.clone()
+        let port=s.state.n("service_port")
+        if s.development.port!=port {
+            s.development.port=port
+            s.development.saved=Value {}
+            if port!=0 {cmds.storage_get(47,"bloodhand.previewURLs")}
+        }
+        resume_development(mut s)
+        return true
+    }
+    if s.panel!="dev-preview" {return false}
+    if name=="panel" || name=="close" || name=="toggle-workbench" {clear_development(mut s);return false}
+    if s.chosen.is_empty() || s.development.session!=s.chosen {return false}
+    if name=="dev-terminal" {
+        let action=if s.term.open {"tty-focus"} else {"tty-toggle"}
+        terminal_action(mut s,action,"",mut cmds)
+        return true
+    }
+    if name=="dev-size" {
+        s.development.phone=arg=="phone"
+        cmds.storage_set("bloodhand.previewPhone",if s.development.phone {"phone"} else {"wide"})
+        return true
+    }
+    if name!="dev-connect" {return false}
+    let address=first(s.development.address.trim(),"localhost:3000")
+    let port=s.state.n("service_port")
+    let target=development_url(address,port)
+    s.development.issue=target.is_empty()
+    if s.development.issue {cmds.focus_sel("#dev-address");return true}
+    s.development.address=address.clone()
+    s.development.active=target
+    s.development.revision+=1
+    if s.development.port!=port {s.development.port=port;s.development.saved=Value {}}
+    s.development.saved=development_history(s.development.saved,port,s.chosen,address)
+    save_development(s,mut cmds)
+    true
+}
+
+priv fn development_view(s:State,mut v:web.View<Msg>) {
+    if s.chosen.is_empty() {empty_workspace(s,mut v);return}
+    if s.development.session!=s.chosen {return}
+    let service=s.state.n("service_port")
+    let valid=development_url(first(s.development.address.trim(),"localhost:3000"),service)
+    let loaded=if s.development.port==service {development_url(s.development.active,service)} else {""}
+    v.form {v=>
+        v.class("dev-bar")
+        v.on_submit(.Click("dev-connect",""))
+        action(mut v,binding("dev-connect",""),"refresh",page_label(s,"重新加载","Load again"))
+        v.input {v=>
+            v.id("dev-address")
+            v.type_attr("text")
+            v.attr("aria-label",page_label(s,"开发服务器地址","Development server URL"))
+            v.attr("placeholder","localhost:3000")
+            v.attr("autocomplete","off")
+            v.attr("spellcheck","false")
+            v.value_prop(s.development.address)
+            v.on_input(.Input("dev-address"))
+        }
+        for (mode,label) in [("wide",page_label(s,"宽屏","Wide")),("phone",page_label(s,"手机","Phone"))] {
+            v.button {v=>
+                v.type_attr("button")
+                v.class("soft")
+                v.attr("aria-label",label)
+                v.attr("title",label)
+                v.on_click(.Click("dev-size",mode.clone()))
+                v.attr("aria-pressed",if (mode=="phone")==s.development.phone {"true"} else {"false"})
+                icon(mut v,if mode=="wide" {"monitor"} else {"phone"})
+            }
+        }
+        if !valid.is_empty() {
+            v.a(valid) {v=>
+                v.class("iconbtn")
+                v.attr("target","_blank")
+                v.attr("rel","noopener noreferrer")
+                v.attr("referrerpolicy","no-referrer")
+                let label=page_label(s,"在浏览器中打开","Open in your browser")
+                v.attr("aria-label",label)
+                v.attr("title",label)
+                icon(mut v,"outside")
+            }
+        }
+    }
+    v.div {v=>
+        v.class(if s.development.phone {"dev-stage phone"} else {"dev-stage"})
+        if !loaded.is_empty() {
+            v.custom("iframe") {v=>
+                v.key("dev-${s.development.revision}")
+                v.class("dev-preview")
+                v.attr("title",page_label(s,"本地开发服务器","Local development server"))
+                v.attr("sandbox","allow-scripts allow-forms allow-same-origin allow-modals allow-downloads")
+                v.attr("referrerpolicy","no-referrer")
+                v.attr("src",loaded)
+            }
+        } else {
+            v.div {v=>
+                v.class("panel-empty dev-empty")
+                v.span {v=>v.class("empty-mark");icon(mut v,"globe")}
+                v.h3 {v=>v.text(page_label(s,"预览本地网站","Preview a local site"))}
+                v.p {v=>v.text(page_label(s,"先在终端启动开发服务器，再在上方输入地址。这里只能打开本机地址。","Start your dev server in a terminal, then type its address above. Only addresses on this computer open here."))}
+                v.div {v=>
+                    v.class("tools")
+                    button(mut v,"empty-action",binding("dev-terminal",""),"terminal",page_label(s,"打开终端","Open a terminal"))
+                    button(mut v,"empty-action ink",binding("dev-connect",""),"",page_label(s,"打开","Open"))
+                }
+            }
+        }
+    }
+    if s.development.issue {small_text(mut v,"warning",page_label(s,"请输入其他本地开发端口，如 http://localhost:3000。","Use a different local development port, such as http://localhost:3000."))}
+    else if !loaded.is_empty() {small_text(mut v,"muted",page_label(s,"页面空白？服务器可能禁止嵌入，请在浏览器中打开。","A blank page? The server may refuse to be framed. Open it in your browser."))}
+}

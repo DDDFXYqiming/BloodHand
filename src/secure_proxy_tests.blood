@@ -1,0 +1,37 @@
+namespace bloodhand
+
+test "HTTPS proxy keeps the proxy identity and credentials separate from the requested host" {
+    let (host,port,credentials)=proxy_authority("https://user:p%40ss@proxy.example:9443")?
+    assert host=="proxy.example" && port==9443 && credentials=="user:p%40ss"
+    assert proxy_authority("https://proxy.example")?.1==443
+    for bad in ["http://proxy.example","socks5://127.0.0.1:1080","https://","https://proxy.example:0"] {
+        assert (try proxy_authority(bad)).is_err()
+    }
+}
+
+test "HTTPS proxy parses CONNECT on a buffered channel leaving target handshake bytes intact and refuses a proxy challenge" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for accepted in [true,false] {
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1})?
+            defer std.sys.Net.close_quiet(move listener)
+            let deadline=http.read_deadline(std.sys.Clock.now(),4000)
+            let fd=dial_tcp([std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)],Output {},deadline)?
+            let socket=http.Socket.from_fd(move fd)?
+            defer socket.close_before(0)
+            let peer=std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let raw=if accepted {"HTTP/1.1 200 Connection established\r\nVia: local\r\n\r\nNEXT"} else {"HTTP/1.1 407 Authentication required\r\n\r\n"}
+            std.sys.Net.send(peer,raw)?
+            let header=tunnel_request("origin.example",443,"user:p%40ss")?
+            let result=try proxy_connect(mut socket,header,deadline)
+            assert result.is_ok()==accepted
+            if accepted {
+                let next=std.bytes.Bytes.new()
+                assert socket.read(mut next,4,deadline)?==4 && next.into_str_lossy()=="NEXT"
+            }
+            let received=std.bytes.Bytes.new()
+            let _=std.sys.Net.recv(peer,mut received)?
+            assert received.into_str_lossy()==header
+        }
+    }
+}

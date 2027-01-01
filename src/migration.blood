@@ -1,0 +1,142 @@
+namespace bloodhand
+
+priv struct ImportPlan {
+    priv root: str
+    priv settings: J = J {}
+    priv inactive: J = J {}
+    priv folders: Vec<str> = []
+    priv sessions: Vec<J> = []
+    priv skipped: Vec<str> = []
+    priv batch: str
+    priv include: bool = false
+}
+
+priv fn imported_secret(data: J, depth: u64) -> bool {
+    if depth > 64 { return true }
+    for field in data.keys() {
+        let val = data.get(field)
+        if val.raw.is_null() || val.raw.is_str() && val.text().is_empty() { continue }
+        let lower = std.text.lower(field).replace("-","_")
+        if member(["api_key","access_token","refresh_token","id_token","password","private_key","api_keys","credentials",
+            "client_secret","token","x_api_key","authorization","proxy_authorization","cookie","set_cookie"],lower) ||
+            lower.ends_with("_api_key") || lower.ends_with("_access_token") {
+            if val.text().starts_with(r#"${"#) && val.text().ends_with("}") && val.text().len() > 3 &&
+                valid_env(val.text()[2..val.text().len()-1].clone()) { continue }
+            return true
+        }
+        if imported_secret(val,depth+1) { return true }
+    }
+    if data.raw.is_array() { for value in data.list() { if imported_secret(value,depth+1) { return true } } }
+    false
+}
+
+priv fn import_settings(original: J, args: [str], mut plan: ImportPlan) fails { Problem } {
+    if member(args,"--settings") {
+        plan.settings = original.pick(["theme","editor_mode","show_thinking","mouse","notify","language","web_language",
+            "web_sidebar_limits","font_size","bash_timeout_s","compaction","instruction_fallbacks","connections","active_connection",
+            "progress_updates","request_user_input","next_question","stream_idle_timeout_ms","retry_budget_s",
+            "max_turns","max_cost_usd","request_max_retries","stream_max_retries","status_line","cache_keepalive_s","cache_keepalive_max"])
+        plan.settings.merge(connection_settings(original))
+    }
+    for what in ["hooks","mcp_servers"] {
+        let flag = if what == "hooks" { "--hooks" } else { "--mcp" }
+        if !member(args,flag) || !original.has(what) { continue }
+        if member(args,"--activate") { plan.settings.put(what,original.get(what)) }
+        else { plan.inactive.put(what,original.get(what)) }
+    }
+    if imported_secret(plan.settings,0) || imported_secret(plan.inactive,0) {
+        fail invalid("sensitive_settings","Selected settings include embedded credentials. Replace them with environment references before importing.")
+    }
+    let _ = compaction_settings(plan.settings)?
+}
+
+priv fn import_origin(root: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = join(root,name)
+    if !exists(path) || folded(real(path)) != folded(path) { fail problem("Source not found or linked outside the selected profile: $name") }
+    path
+}
+
+priv fn import_identity(root: str, id: str, hash: str) -> str {
+    fingerprint("${folded(root)}\0$id\0$hash")
+}
+
+priv fn plan_sessions(app: App, mut plan: ImportPlan, pick: str) needs { Local } fails { Problem } {
+    let all = import_origin(plan.root,"sessions")?
+    let known: Set<str> = Set.new()
+    for bucket in ["sessions","trash"] {
+        let folder = join(app.home,bucket)
+        for entry in entries(folder) {
+            if !(entry.kind is .Dir) || !simple_name(entry.name) { continue }
+            let id = load(join(join(folder,entry.name),"session.json")).s("import_identity")
+            if !id.is_empty() { let _ = known.insert(id) }
+        }
+    }
+    let ids: Vec<str> = []
+    if pick.is_empty() {
+        let rows = std.sys.Fs.list(all) catch { _ => fail problem("Cannot read source sessions.") }
+        for row in rows { if row.kind is .Dir && simple_name(row.name) { ids.push(row.name.clone()) } }
+    } else {
+        if !simple_name(pick) { fail problem("Invalid session name.") }
+        ids.push(pick.clone())
+    }
+    ids.sort()
+    for name in ids {
+        let dir = import_origin(all,name)?
+        let info = read_object(import_origin(dir,"session.json")?)?
+        let config = read_object(import_origin(dir,"config.json")?)?
+        if imported_secret(config,0) || config.has("hooks") || config.has("mcp_servers") {
+            fail invalid("sensitive_settings","Session $name contains credential or executable settings.")
+        }
+        let before = fingerprint(required(import_origin(dir,"transcript.json")?)?)
+        let identity = import_identity(plan.root,name,before)
+        if known.contains(identity) { plan.skipped.push(name.clone()); continue }
+        if load(join(dir,".state/meta.json")).s("status") == "running" { fail invalid("session_busy","Session $name is running.") }
+        let cwd = first(config.s("workdir"),info.s("cwd"))
+        let outside = first(real(cwd),cwd)
+        let private_dir = info.has("project") && info.get("project").raw.is_null() || inside(plan.root,outside)
+        let private_source = ""
+        if private_dir && !cwd.is_empty() && directory(cwd) {
+            let workspaces = join(plan.root,"workspaces")
+            if !inside(workspaces,outside) || folded(parent(outside)) != folded(workspaces) || !simple_name(leaf(outside)) {
+                fail problem("Session $name points into a different private directory.")
+            }
+            private_source = outside.clone()
+        }
+        plan.sessions.push(obj([("name",js(name)),("hash",js(before)),("identity",js(identity)),("standalone",jb(private_dir)),
+            ("workspace",js(private_source)),("created",info.get("created")),("updated",info.get("updated"))]))
+    }
+}
+
+priv fn plan_import(app: App, args: [str]) -> ImportPlan needs { Local } fails { Problem } {
+    let source = arg_at(args,0)
+    if source.is_empty() { fail problem("Usage: bloodhand import PROFILE [--settings] [--sessions | --session ID] [--instructions] [--skills] [--commands] [--hooks] [--mcp] [--activate] [--dry-run]") }
+    let root = real(absolute_input(app,source))
+    let home = real(app.home)
+    if !directory(root) || inside(root,home) || inside(home,root) { fail problem("Choose a separate source profile.") }
+    let plan = ImportPlan { root:root.clone(),batch:random_id(12)?,settings:obj([]),inactive:obj([]) }
+    let selected = ["--settings","--instructions","--skills","--commands","--hooks","--mcp","--sessions","--session"]
+    for flag in selected { if member(args,flag) { plan.include = true } }
+    if !plan.include { fail problem("Select what to import, for example --sessions --dry-run.") }
+    if member(args,"--settings") || member(args,"--hooks") || member(args,"--mcp") {
+        let original = read_object(import_origin(root,"config.json")?)?
+        import_settings(original,args,mut plan)?
+    }
+    for folder in ["skills","commands","AGENTS.md"] {
+        let flag = if folder == "AGENTS.md" { "--instructions" } else { "--$folder" }
+        if !member(args,flag) { continue }
+        let _ = import_origin(root,folder)?
+        if exists(join(app.home,folder)) { fail problem("Destination already exists: $folder") }
+        plan.folders.push(folder.clone())
+    }
+    let pick = flag_value(args,"--session")
+    if member(args,"--session") && (pick.is_empty() || member(args,"--sessions")) { fail problem("Choose one --session ID or all --sessions.") }
+    if member(args,"--sessions") || !pick.is_empty() { plan_sessions(app,mut plan,pick)? }
+    plan
+}
+
+priv fn migration_report(plan: ImportPlan) -> J {
+    let ids: Vec<str> = []
+    for src in plan.sessions { ids.push(src.s("name")) }
+    obj([("settings",strings(plan.settings.keys())),("inactive",strings(plan.inactive.keys())),("resources",strings(plan.folders)),
+        ("sessions",strings(ids)),("already_imported",strings(plan.skipped)),("credentials_imported",jb(false)),("trust_imported",jb(false))])
+}

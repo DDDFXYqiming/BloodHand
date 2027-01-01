@@ -1,0 +1,78 @@
+namespace bloodhand
+
+priv fn rewind_label(text:str) -> str {
+    prefix_chars(first(cut(text.trim(),"\n").0,"[图片]"),60)
+}
+
+priv fn menu_rewind(mut c:Console) needs {std.sys.Fs} {
+    let messages:Vec<J> = if c.dir.is_empty() {[]} else {asked(c.dir)}
+    if messages.is_empty() {c.info="还没有可回退的消息";return}
+    console_menu(mut c,"rewind")
+    c.info="选择消息后预览文件变更"
+    for i in 0..messages.len() {
+        let text=messages[i].s("text")
+        let item=obj([("index",jn(i)),("expected_text",js(text))])
+        pick_option(mut c,rewind_label(text),item.json())
+    }
+    c.selected=c.choices.len()-1
+}
+
+priv fn choose_rewind(mut c:Console,item:J) needs {Local} fails {Problem} {
+    let query=item.clone()
+    query.put("preview",jb(true))
+    query.put("what",js("code"))
+    let files=rewind_session(c.app,c.dir,query)?
+    let count=files.get("files").size()
+    let code=count>0 && !files.flag("blocked",false) && files.has("hash")
+    query.put("what",js("conversation"))
+    let talk=rewind_session(c.app,c.dir,query) catch {e=>{
+        if e.code!="rewind_context" {fail e.clone()}
+        J {}
+    }}
+    if !code && !talk.has("hash") {c.info="这条消息已不在上下文中，也没有能恢复的文件";return}
+    console_menu(mut c,"restore")
+    let label=rewind_label(item.s("expected_text"))
+    c.info="回到“$label”之前    ${first(files.s("listing"),files.s("off"))}"
+    for what in ["both","conversation","code"] {
+        if (what!="code" && !talk.has("hash")) || (what!="conversation" && !code) {continue}
+        let choice=item.clone()
+        choice.put("what",js(what))
+        choice.put("listing",files.get("listing"))
+        choice.put("hash",if what=="conversation" {talk.get("hash")} else {files.get("hash")})
+        choice.put("conflict",jb(what!="conversation" && files.flag("conflict",false)))
+        let caption=match what {
+            "both"=>"恢复 $count 个文件和对话"
+            "conversation"=>"只恢复对话，保留文件"
+            _=>"只恢复 $count 个文件，保留对话"
+        }
+        pick_option(mut c,caption,choice.json())
+    }
+    pick_option(mut c,"取消","")
+}
+
+priv fn apply_rewind(mut c:Console,choice:J) needs {Local} fails {Problem} {
+    if !choice.has("hash") {return}
+    if choice.flag("conflict",false) && !choice.flag("force",false) {
+        console_menu(mut c,"overwrite")
+        c.info=choice.s("listing")
+        pick_option(mut c,"保留当前文件","")
+        let confirmed=choice.clone()
+        confirmed.put("force",jb(true))
+        pick_option(mut c,"覆盖修改并保留副本",confirmed.json())
+        return
+    }
+    let result=rewind_with_listing(c.app,c.dir,choice,choice.s("listing"))?
+    let dir=c.dir.clone()
+    resume_console(mut c,dir)?
+    if result.flag("conversation",false) {
+        clear_pastes(mut c)
+        c.images=image_inputs(result)
+        fill_draft(mut c,result.s("text"))
+    }
+    let label=rewind_label(choice.s("expected_text"))
+    c.info=match choice.s("what") {
+        "conversation"=>"已回退到“$label”之前，保留文件"
+        "code"=>"已将 ${result.n("files")} 个文件恢复到“$label”之前，保留对话"
+        _=>"已回退到“$label”之前，恢复了 ${result.n("files")} 个文件"
+    }
+}

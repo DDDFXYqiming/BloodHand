@@ -1,0 +1,139 @@
+namespace bloodhand
+
+priv const CHECK_TASK:str="This is a connectivity check of the BloodHand harness. Call the bash tool with command 'echo bloodhand-check && cat check_token.txt' right now, then reply with its output."
+
+priv fn proxy_display(value:str) -> str {
+    let .Ok(at)=try value.rfind("@") else {return value.clone()}
+    let start=0u64
+    if (try value.find("://")) is .Ok(end) && end>0 && end+3<=at {
+        let valid=for i in 0..end {
+            let b=value.byte(i)
+            if b>='a' && b<='z' || b>='A' && b<='Z' || i>0 && (b>='0' && b<='9' || b=='+' || b=='.' || b=='-') {continue}
+            break false
+        } else {true}
+        if valid {start=end+3}
+    }
+    "${value[0..start]}***${value[at..]}"
+}
+
+priv fn doctor_proxies(values:J) -> Vec<str> {
+    let rows:Vec<str>=[]
+    for name in ["HTTPS_PROXY","HTTP_PROXY","ALL_PROXY","NO_PROXY"] {
+        let value=values.s(name)
+        if !value.is_empty() {rows.push("$name=${proxy_display(value)}")}
+    }
+    rows
+}
+
+priv fn offline_credentials(cfg:J,data:J) -> bool needs {std.sys.Fs,std.sys.Env} {
+    let mode=first(cfg.s("auth"),"auto")
+    let provider=first(cfg.s("provider"),RESPONSES)
+    if provider==COPILOT {return sdk_signed_in(data)}
+    if mode=="google" {return google_problem().is_empty()}
+    if mode=="none" || provider==CHAT {return true}
+    let own=endpoint(provider)
+    if first(untrail(cfg.s("api_base"),"/"),own)!=own {return true}
+    if use_plan(cfg,active_account(data)) {return true}
+    let name=key_name(cfg)
+    member(["api_key","auto"],mode) && !name.is_empty() && !first(env(name),data.get("api_keys").s(name)).trim().is_empty()
+}
+
+priv fn runtime_doctor(app:App) -> J needs {Local} {
+    let bash=find_bash()
+    let git=std.sys.which("git",.BinaryOnly) ?? ""
+    let curl=curl_program() ?? ""
+    let problems:Vec<str>=[]
+    let notices:Vec<str>=[]
+    if git.is_empty() { notices.push("Git is missing. Snapshots and Git project features are unavailable.") }
+    if bash.is_empty() { problems.push("Bash is missing.") }
+    if curl.is_empty() { notices.push("curl is unavailable for remote HTTPS services.") }
+    if !app.config_error.is_empty() { problems.push("Check config.json in Service health.") }
+    if !file(join(app.assets,"prompt.md")) { problems.push("Missing prompt.md.") }
+    let auth=auth_store(app) catch {Problem {..}=>{problems.push("Cannot read auth.json.");J {}}}
+    let config=new_config(app,app.cwd,true,J {}) ?? J {}
+    let configured=offline_credentials(config,auth)
+    if !configured {problems.push("Credentials not configured. Run `bloodhand login` or set an API key.")}
+    for name in ["auth.json","config.json","mcp-oauth.json","web.json"] {
+        let path=join(app.home,name)
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+            if !(st.kind is .File) || folded(real(path))!=folded(join(real(app.home),name)) { problems.push("Unexpected link or file type: $name") }
+            else if !windows() && st.mode!=0 && st.mode&63!=0 {
+                if name=="auth.json" || name=="web.json" {problems.push("$name is too open. Restrict it to its owner with chmod 600.")}
+                else {notices.push("Group or other users can access $name.")}
+            }
+        }
+    }
+    let proxy=obj([])
+    for key in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"] {
+        proxy.put(key,js(first(env(key),env(std.text.lower(key)))))
+    }
+    let proxies=doctor_proxies(proxy)
+    let disk=workspace_inventory(real(app.home))
+    if disk.n("bytes")>1000000000 {notices.push("Review disk usage with `bloodhand gc --dry-run`.")}
+    obj([("product",js("BloodHand")),("version",js(VERSION)),("home",js(app.home)),("cwd",js(app.cwd)),("exe",js(std.sys.Process.self_path() ?? "")),
+        ("bash",js(bash)),("git",js(git)),("http",js(curl)),("assets",js(app.assets)),("trust",js(trust(app,app.cwd))),
+        ("credentials",jb(configured)),("proxy_configured",jb(!proxies.is_empty())),("proxy",strings(proxies)),
+        ("storage",disk),("disk_free",available_space(app.home)),("warnings",strings(notices)),
+        ("problems",strings(problems)),("ok",jb(problems.is_empty()))])
+}
+
+priv fn diagnostic_options(app:App,opt:Options) -> J needs {std.sys.Env,std.sys.Stdio} fails {Problem} {
+    let args=opt.args
+    let name=arg_at(args,0)
+    let changes=opt.overrides.clone()
+    if !name.is_empty() && !name.starts_with("-") {
+        let preset=app.catalog.get("services").get(name)
+        if !preset.raw.is_object() { fail problem("Unknown service: $name") }
+        changes.merge(preset.pick(["provider","api_key_env","model","auth"]))
+        if flag_value(args,"--api-base").is_empty() { changes.merge(service_fields(preset,args)?) }
+    }
+    for key in ["model","api-base","provider","api-key-env"] {
+        let value=flag_value(args,"--$key")
+        if !value.is_empty() { changes.put(key.replace("-","_"),js(value)) }
+    }
+    if changes.has("api_base") && untrail(changes.s("api_base"),"/")!=untrail(app.settings.s("api_base"),"/") {
+        if !changes.has("api_key_env") { changes.put("api_key_env",J {}) }
+        if !changes.has("auth") { changes.put("auth",js("auto")) }
+        changes.put("gateway",J {})
+    }
+    let effort=first(flag_value(args,"--effort"),first(opt.overrides.s("reasoning_effort"),"low"))
+    if !member(["low","medium","high"],effort) { fail problem("Expected --effort low, medium or high.") }
+    changes.put("reasoning_effort",js(effort))
+    changes.put("max_turns",jn(6))
+    changes
+}
+
+priv fn diagnostic_run(app:App,opt:Options) -> u8 needs {Local} fails {Problem} {
+    let changes=diagnostic_options(app,opt)?
+    let cfg=new_config(app,app.cwd,false,changes)?
+    verify_endpoint(cfg)?
+    let _=credentials(app,cfg,false)?
+    let listed=try discover(app,cfg)
+    let count=if listed is .Ok(items) { items.len() } else { 0 }
+    let root=join(app.home,"diagnostic-${random_id(12)?}")
+    std.sys.Fs.create_dir_mode(root,448) catch { _=>fail problem("Could not create an isolated diagnostic folder.") }
+    defer { remove_tree(app.home,root) ?? () }
+    let sandbox=app.clone()
+    sandbox.home=root.clone()
+    let work=safe_folder(root,"work")?
+    write(join(work,"check_token.txt"),"ok\n")?
+    let dir=new_session(sandbox,work,false,false,changes)?
+    let run=cfg.clone()
+    run.put("workdir",js(work))
+    run.put("project_instructions",jb(false))
+    save(join(dir,"config.json"),run)?
+    let rc=execute(app,dir,J {},CHECK_TASK,[],Output {diagnostic:true},false,false)?
+    let meta=read_object(join(dir,".state/meta.json"))?
+    let bash=false
+    for item in load(join(dir,"transcript.json")).get("items").list() {
+        for (_,text) in result_pairs(item) {
+            if text.contains("bloodhand-check") && text.contains("ok") && text.contains("[exit 0,") { bash=true }
+        }
+    }
+    let ok=rc==0 && meta.s("status")=="done" && meta.n("model_calls")>=2 && bash && meta.n("stream_events")>0
+    let report=obj([("ok",jb(ok)),("model",cfg.get("model")),("effort",cfg.get("reasoning_effort")),("models_listed",jn(count)),
+        ("list_skipped",jb(listed.is_err())),("status",meta.get("status")),("bash",jb(bash)),("stream_events",meta.get("stream_events")),
+        ("calls",meta.get("model_calls")),("input_tokens",meta.get("input_tokens")),("output_tokens",meta.get("output_tokens"))])
+    line(report.pretty())
+    if ok { 0 } else { 1 }
+}

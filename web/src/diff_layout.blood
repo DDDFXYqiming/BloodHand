@@ -1,0 +1,139 @@
+namespace bloodhand_web
+
+priv struct DiffCell {
+    priv n:u64=0
+    priv text:str=""
+    priv tone:str=""
+}
+
+priv fn split_files(patch:str) -> Vec<str> {
+    let result:Vec<str>=[]
+    let part=""
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") && !part.is_empty() {result.push(std.mem.replace(mut part,""))}
+        part.push(line)
+        part.push("\n")
+    }
+    if !part.is_empty() {result.push(move part)}
+    result
+}
+
+priv fn diff_cell(mut v:web.View<Msg>,cell:DiffCell,path:str,language:str) {
+    v.span {v=>
+        v.class("d-cell ${cell.tone}")
+        if cell.n!=0 {
+            let line=cell.n
+            let label="$path:$line"
+            v.button {v=>
+                v.type_attr("button")
+                v.class("d-num")
+                v.attr("data-line","$line")
+                v.attr("aria-label","引用 $label")
+                v.on_click(.Click("insert-path",label.clone()))
+                v.text("$line")
+            }
+            v.span {v=>
+                v.class("d-text")
+                for piece in color_code(cell.text,language) {
+                    if piece.kind.is_empty() {v.text(piece.label)}
+                    else {small_text(mut v,"t-${piece.kind}",piece.label)}
+                }
+            }
+        }
+    }
+}
+
+priv fn diff_pair(mut v:web.View<Msg>,path:str,language:str,left:DiffCell,right:DiffCell) {
+    v.span {v=>
+        v.class("d-pair")
+        diff_cell(mut v,left,path,language)
+        diff_cell(mut v,right,path,language)
+    }
+}
+
+priv fn flush_pair(mut v:web.View<Msg>,path:str,language:str,mut gone:Vec<DiffCell>,mut next:u64) {
+    while next<gone.len() {diff_pair(mut v,path,language,gone[next],DiffCell {});next+=1}
+    gone.clear()
+    next=0
+}
+
+priv fn paired_patch(mut v:web.View<Msg>,patch:str,path:str) {
+    let state=DiffLine {}
+    let language=handui.file_language(path)
+    let gone:Vec<DiffCell>=[]
+    let next=0u64
+    v.pre {v=>
+        v.class("patch split")
+        for line in patch.lines() {
+            let old=state.left
+            let n=advance_diff(mut state,line)
+            if n>0 && line.starts_with("-") {
+                gone.push(DiffCell {n,text:line[1..].clone(),tone:"d-del deletion"})
+                continue
+            }
+            if n>0 && line.starts_with("+") {
+                let before=if next<gone.len() {gone[next].clone()} else {DiffCell {}}
+                if next<gone.len() {next+=1}
+                diff_pair(mut v,path,language,before,DiffCell {n,text:line[1..].clone(),tone:"d-add addition"})
+                continue
+            }
+            flush_pair(mut v,path,language,mut gone,mut next)
+            if n==0 {small_text(mut v,"chunk","$line\n");continue}
+            let text=line[1..].clone()
+            diff_pair(mut v,path,language,DiffCell {n:old,text:text.clone(),tone:"d-ctx"},DiffCell {n,text:text.clone(),tone:"d-ctx"})
+        }
+        flush_pair(mut v,path,language,mut gone,mut next)
+    }
+}
+
+priv fn diff_toolbar(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("tools diff-tools")
+        for (key,label,on) in [("inline","统一",!s.diff_ui.split),("split","并排",s.diff_ui.split),("wrap","自动换行",s.diff_ui.wrap)] {
+            v.button {v=>
+                v.type_attr("button")
+                v.class(if on {"tab selected"} else {"tab"})
+                v.attr("aria-pressed",if on {"true"} else {"false"})
+                v.on_click(.Click(if key=="wrap" {"diff-wrap"} else {"diff-mode"},key.clone()))
+                v.text(label)
+            }
+        }
+    }
+}
+
+priv fn diff_content(s:State,mut v:web.View<Msg>,patch:str,files:[Value]) {
+    let parts=split_files(patch)
+    v.div {v=>
+        v.class(if s.diff_ui.wrap {"diff wrap"} else {"diff"})
+        for i in 0..std.num.max<u64>(files.len,parts.len()) {
+            let data=if i<parts.len() {parts[i].clone()} else {""}
+            let path=if i<files.len {files[i].s("path")} else {diff_filename(data)}
+            let visible= !s.diff_ui.folded.contains(path)
+            v.details {v=>
+                v.key("d-$path-$i")
+                v.id("diff-file-$i")
+                v.class("d-file")
+                v.attr("data-path",path)
+                if visible {v.attr("open","")}
+                v.summary {v=>
+                    v.on_click(.Click("diff-fold",path.clone()))
+                    v.text(path)
+                }
+                if visible {
+                    if data.is_empty() {small_text(mut v,"muted","没有可显示的文本差异")}
+                    else if s.diff_ui.split {paired_patch(mut v,data,path)}
+                    else {patch_preview(mut v,data)}
+                }
+            }
+        }
+    }
+}
+
+priv fn diff_filename(data:str) -> str {
+    let info=DiffLine {}
+    for line in data.lines() {
+        let _=advance_diff(mut info,line)
+        if info.hunk {break}
+    }
+    first(info.path,"差异")
+}

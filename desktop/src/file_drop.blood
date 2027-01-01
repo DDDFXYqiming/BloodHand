@@ -1,0 +1,170 @@
+namespace bloodhand_desktop
+
+priv fn register_files(hwnd:u64,controller:u64) -> u64 needs {WebWin,WebCall,std.Unsafe} {
+    let newer=0u64
+    let guid:[u64;2]=[0x4e49a42697d418d5,0x9e7d320fa1e151a1]
+    if WebCall.find_interface(wv_method(controller,0),controller,guid,mut newer)<0 || newer==0 {return 0}
+    defer wv_drop(newer)
+    if WebCall.set(wv_method(newer,37),newer,0)<0 {return 0}
+    let raw=WebWin.alloc(112)
+    if raw==0 {return 0}
+    let h=std.ffi.MutPtr.from_raw<u64>(raw)
+    h.write(raw+48)
+    h.write_at(1,1)
+    h.write_at(2,DROP_TARGET)
+    h.write_at(3,0)
+    h.write_at(4,0)
+    h.write_at(5,0)
+    h.write_at(6,WebWin.query().raw())
+    h.write_at(7,WebWin.add().raw())
+    h.write_at(8,WebWin.release().raw())
+    h.write_at(9,WebWin.drag_enter().raw())
+    h.write_at(10,WebWin.drag_over().raw())
+    h.write_at(11,WebWin.drag_leave().raw())
+    h.write_at(12,WebWin.drag_finish().raw())
+    if WebWin.register_drop(hwnd,raw)<0 {wv_drop(raw);return 0}
+    raw
+}
+
+priv fn file_format() -> [u64;4] {[15,0,0xffffffff00000001,1]}
+
+priv fn copy_effect(effect:u64,accept:bool) -> bool needs {std.Unsafe} {
+    if effect==0 {return false}
+    let out=std.ffi.MutPtr.from_raw<u32>(effect)
+    let copy=accept && (out.read() & 1)!=0
+    out.write(if copy {1} else {0})
+    copy
+}
+
+@c_fn("bh_drag_enter")
+pub fn bh_drag_enter(obj:u64,data:u64,keys:u32,point:u64,effect:u64) -> i32 {
+    provide {std.Unsafe} {
+        provide {WebCall} {
+            let h=std.ffi.MutPtr.from_raw<u64>(obj)
+            let accepted=h.read_at(5)==0 && data!=0 && WebCall.accepts(wv_method(data,5),data,file_format())==0
+            h.write_at(3,if accepted {1} else {0})
+            let _=copy_effect(effect,accepted)
+        }
+    }
+    0
+}
+
+@c_fn("bh_drag_over")
+pub fn bh_drag_over(obj:u64,keys:u32,point:u64,effect:u64) -> i32 {
+    provide {std.Unsafe} {
+        let _=copy_effect(effect,std.ffi.Ptr.from_raw<u64>(obj).read_at(3)==1)
+    }
+    0
+}
+
+@c_fn("bh_drag_leave")
+pub fn bh_drag_leave(obj:u64) -> i32 {
+    provide {std.Unsafe} {std.ffi.MutPtr.from_raw<u64>(obj).write_at(3,0)}
+    0
+}
+
+@c_fn("bh_drag_finish")
+pub fn bh_drag_finish(obj:u64,data:u64,keys:u32,point:u64,effect:u64) -> i32 {
+    if !(std.os.target() is .Windows) {return 0}
+    provide {std.Unsafe} {
+        provide {WebCall,WebWin} {
+            let h=std.ffi.MutPtr.from_raw<u64>(obj)
+            let accepted=h.read_at(3)==1 && data!=0 && h.read_at(5)==0
+            h.write_at(3,0)
+            if !copy_effect(effect,accepted) {return 0}
+            let medium:[u64;3]=[0;3]
+            if WebCall.medium(wv_method(data,3),data,file_format(),mut medium)<0 {
+                let _=copy_effect(effect,false)
+                return 0
+            }
+            if (medium[0] & 0xffffffff)!=1 || medium[1]==0 {
+                WebWin.release_medium(mut medium)
+                let _=copy_effect(effect,false)
+                return 0
+            }
+            h.write_at(4,keys.to_u64())
+            h.write_at(5,medium[1])
+            h.write_at(13,medium[2])
+        }
+    }
+    0
+}
+
+priv fn clear_drop(raw:u64) needs {WebWin,std.Unsafe} {
+    let h=std.ffi.MutPtr.from_raw<u64>(raw)
+    if h.read_at(5)==0 {return}
+    let medium:[u64;3]=[1,h.read_at(5),h.read_at(13)]
+    h.write_at(5,0)
+    h.write_at(3,0)
+    WebWin.release_medium(mut medium)
+}
+
+priv fn dropped_files(handle:u64,editable:bool) -> Data needs {ThumbnailWin,WebCall,WebWin,std.sys.Fs,std.Unsafe} {
+    let buffer:Vec<u16>=[]
+    buffer.reserve(32768)
+    for i in 0..32768u64 {buffer.push(0)}
+    let count=WebWin.drag_file(handle,0xffffffff,mut buffer,32768)
+    if count>64 {return object([("error",text("每次最多选择 64 个文件"))])}
+    let paths:Vec<str>=[]
+    for i in 0..count {
+        let size=WebWin.drag_file(handle,i,mut buffer,32768).to_u64()
+        if size==0 || size>=32768 {return object([("error",text("无法读取拖入的文件路径"))])}
+        let path=std.utf16.utf16_to_utf8_strict(buffer[..size]) ?? ""
+        if path.is_empty() {return object([("error",text("拖入的路径无效"))])}
+        paths.push(path)
+    }
+    native_batch(paths,editable)
+}
+
+priv fn finish_wait(wait:u64,args:u64) needs {WebCall,std.Unsafe} {
+    if wait!=0 {let _=WebCall.close(wv_method(wait,3),wait)}
+    wv_drop(wait)
+    wv_drop(args)
+}
+
+priv fn send_drop(mut frame:WebFrame,env:u64) needs {ThumbnailWin,WebCall,WebWin,std.Unsafe,std.sys.Fs,std.sys.Clock} {
+    if frame.drop_wait==0 || frame.drop_target==0 {return}
+    let h=std.ffi.Ptr.from_raw<u64>(frame.drop_target)
+    let handle=h.read_at(5)
+    let active=handle==0 && h.read_at(3)==1
+    if handle==0 && active==frame.drag_visible && std.sys.Clock.now()<frame.drop_until {return}
+    let shift=(h.read_at(4)&4)!=0
+    let payload=if handle!=0 {dropped_files(handle,shift)} else {Data {}}
+    if handle!=0 {clear_drop(frame.drop_target)}
+    frame.drag_visible=active
+    bridge_return(env,frame.drop_args,object([("dragging",flag(active)),("editable",flag(shift)),("files",payload)]))
+    finish_wait(frame.drop_wait,frame.drop_args)
+    frame.drop_wait=0
+    frame.drop_args=0
+}
+
+priv fn start_file_drag(child:u64,pressed:bool,shown:bool,x:i32,y:i32,w:i32,h:i32) -> bool {
+    if !pressed || w<=0 || h<=0 {return false}
+    if child!=0 && shown {return true}
+    x<0 || y<0 || x>=w || y>=h
+}
+
+priv fn drop_surface(parent:u64,target:u64) -> u64 needs {WebWin} {
+    let child=WebWin.create_surface(0x08080000,std.sys.utf8_to_utf16_nul("STATIC"),0,0x44000100,0,0,1,1,parent,0,0,0)
+    if child==0 {return 0}
+    if WebWin.alpha(child,0,1,2)==0 || WebWin.register_drop(child,target)<0 {
+        let _=WebWin.destroy_surface(child)
+        return 0
+    }
+    child
+}
+
+priv fn track_file_drag(mut frame:WebFrame,visible:bool) needs {WebWin,TraySys,std.Unsafe} {
+    let pressed=visible && WebWin.down(1)<0
+    if frame.mouse_down==pressed {return}
+    frame.mouse_down=pressed
+    if !pressed {
+        if frame.drop_visible {let _=TraySys.show(frame.drop_child,0);frame.drop_visible=false}
+        return
+    }
+    let pos:[i32;2]=[0,0]
+    if TraySys.cursor(mut pos)==0 || WebWin.client_point(frame.hwnd,mut pos)==0 {return}
+    if !start_file_drag(frame.drop_child,pressed,frame.drop_visible,pos[0],pos[1],frame.width,frame.height) {return}
+    if frame.drop_child==0 {frame.drop_child=drop_surface(frame.hwnd,frame.drop_target)}
+    if frame.drop_child!=0 {frame.drop_visible=WebWin.position(frame.drop_child,0,0,0,frame.width,frame.height,0x0050)!=0}
+}

@@ -1,0 +1,101 @@
+namespace bloodhand
+
+priv fn update_enabled(app: App) -> bool needs { std.sys.Env } {
+    env("BLOODHAND_NO_UPDATE_CHECK").is_empty() && app.settings.flag("update_check",true)
+}
+
+priv fn checked_today(state: J) -> bool needs { std.sys.Clock } {
+    let elapsed = now() - state.num("checked")
+    state.get("checked").raw.is_number() && elapsed >= 0.0 && elapsed < 86400.0
+}
+
+priv fn update_notice(app: App) -> str needs { Local } {
+    if !update_enabled(app) || active_install().is_empty() { return "" }
+    let status = load(join(app.home,"update.json"))
+    if !checked_today(status) {
+        let exe = std.sys.Process.self_path() ?? ""
+        if !exe.is_empty() {
+            let cmd = command(exe,["update","--background"],parent(exe),0)
+            if (try launch_detached(cmd,"")).is_err() {warn("Could not start the update check. Using the last known version.")}
+        }
+    }
+    version_notice(status)
+}
+
+priv fn version_notice(status:J) -> str {
+    let latest = status.s("latest")
+    if newer_version(latest,VERSION) { "BloodHand $latest is available: bloodhand update" } else { "" }
+}
+
+priv fn claim_update(app:App) -> bool needs {Local} fails {Problem} {
+    if !update_enabled(app) {return false}
+    let cache=join(app.home,"update.json")
+    let claim=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move claim)
+    let status=read_object(cache) ?? obj([])
+    if checked_today(status) {return false}
+    status.put("checked",jf(now()))
+    save(cache,status)?
+    true
+}
+
+priv fn permit_install(auto:bool,settings:J) -> bool {
+    !auto || settings.flag("update_check",true) && settings.flag("auto_update",true)
+}
+
+priv fn release_manifest(app: App, args: [str]) needs { Local } fails { Problem } {
+    let path = arg_at(args,1)
+    if path.is_empty() || std.sys.Stdio.is_tty(0) { fail problem("Usage: bloodhand update sign RELEASE_DIR < PRIVATE_SEED_HEX") }
+    let hex = read_all()?.trim()
+    if hex.len() != 64 || !std.enc.is_lower_hex(hex) { fail problem("Expected a 32-byte signing seed in hexadecimal.") }
+    let seed: [u8;32] = [0u8;32]
+    let _ = std.enc.hex_decode(hex,mut seed) catch { _ => fail problem("Bad signing seed.") }
+    let dir = real(absolute_input(app,path))
+    if !directory(dir) { fail problem("Release directory not found.") }
+    let version = first(flag_value(args,"--version"),VERSION)
+    let manifest = make_release(dir,version,seed)?
+    let public_key = std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let _ = release_payload(manifest.json(),public_key)?
+    warn("Public key: $public_key")
+    line(manifest.pretty())
+}
+
+priv fn update_cli(app: App, args: [str], rollback: bool) needs { Local } fails { Problem } {
+    if !rollback && arg_at(args,0) == "sign" { release_manifest(app,args)?; return }
+    let auto = member(args,"--background")
+    let check = member(args,"--check")
+    let prefix = active_install()
+    if prefix.is_empty() {
+        if auto { return }
+        fail invalid("unmanaged","This is a development checkout or inactive version. Updates and rollback require an active managed installation.")
+    }
+    let lock = acquire(join(prefix,"update.lock"),false)?
+    defer close_file(move lock)
+    if active_install() != prefix { fail problem("Another installation became active.") }
+    let state = read_object(join(prefix,INSTALL_MARKER))?
+    if rollback {
+        if state.s("previous").is_empty() { fail problem("No previous version to restore.") }
+        let active = publish_version(prefix,state,state.s("previous"))?
+        line("Restored BloodHand ${active.s("version")}.")
+        return
+    }
+    let cache = join(app.home,"update.json")
+    if auto && !claim_update(app)? {return}
+    let source = state.s("source")
+    let key = state.s("key")
+    let (data,signed) = update_catalog(app,source,key)?
+    let latest = data.s("version")
+    let newer = newer_version(latest,VERSION)
+    let status = obj([("checked",jf(now())),("latest",js(latest)),("installed",js(VERSION)),("available",jb(newer))])
+    save(cache,status)?
+    if check { line(status.pretty()); return }
+    if !newer { if !auto { line("BloodHand $VERSION is up to date.") }; return }
+    if !permit_install(auto,app.settings) {return}
+    let tag = stage_install(app,prefix,ReleaseSource {url:source,key:key},signed)?
+    if auto {
+        let current = read_object(join(app.home,"config.json"))?
+        if !permit_install(auto,current) {return}
+    }
+    let _ = publish_version(prefix,state,tag)?
+    line("Updated BloodHand to $latest. Existing sessions keep running on $VERSION.")
+}

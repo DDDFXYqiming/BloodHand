@@ -1,0 +1,9 @@
+version FreeHand: median 1094011.0us, p95 1513626us
+version BloodHand: median 88839.0us, p95 116366us
+list-1000 FreeHand: median 1717186.0us, p95 2436875us
+list-1000 BloodHand: median 181891.0us, p95 281394us
+{"harness":"FreeHand","memory":{"processes":1,"working_set":48545792,"private_bytes":38088704}}
+{"harness":"BloodHand","memory":{"processes":1,"working_set":5709824,"private_bytes":3629056}}
+{"harness":"FreeHand","memory":{"processes":6,"working_set":290996224,"private_bytes":224129024}}
+{"harness":"BloodHand","memory":{"processes":6,"working_set":34242560,"private_bytes":21786624}}
+Processes have not stabilized

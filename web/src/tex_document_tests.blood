@@ -1,0 +1,99 @@
+namespace bloodhand_web
+
+priv fn math_nodes(v:web.View<Msg>) -> str {
+    let result=""
+    for node in v.nodes {if node.kind is .RawHtml {result.push(node.value)}}
+    result
+}
+
+test "native MathML inline limits preserve the original copy actions of code and the whole message" {
+    let source=r#"Inline $\sum\limits_{i=1}^n x_i$ and $\displaystyle\sum_{i=1}^n x_i$."#
+    let code="\\section{Related Work}\n$$\\frac{x}{y}$$ % source"
+    let message="$source\n\n```latex\n$code\n```"
+    let v=web.View.new<Msg>()
+    reply(State.open("local"),1,mut v,message)
+    let html=math_nodes(v)
+    assert html.split("<munderover>").len()==3 && html.split("movablelimits=\"false\"").len()==3
+    let content:Vec<str>=[]
+    for binding in v.bindings {if binding.msg is .Click(op,arg) && op=="copy" {content.push(arg.clone())}}
+    assert content==[code,message]
+}
+
+test "native MathML in a document preview preserves untranslated text and does not request resources" {
+    let s=State.open("local")
+    s.panel="markdown"
+    s.filename="formula.md"
+    s.draft=r#"$\text{Settings}$"#
+    let v=web.View.new<Msg>()
+    document_preview(s,mut v)
+    assert math_nodes(v).contains(r#"<annotation encoding="application/x-tex">\text{Settings}</annotation>"#)
+    let literal=false
+    for a in v.attrs {
+        if a.name=="translate" && a.val=="no" {literal=true}
+        assert a.name!="src"
+    }
+    assert literal
+}
+
+test "native MathML layout separates highlighted source fractions matrices limits and aligned cases" {
+    let v=web.View.new<Msg>()
+    let message=r#"```latex
+\section{Related Work}
+Since SWE-agent's interface is not new % source
+$\frac{a}{b}$
+```
+
+Inline $x_i^2 + \alpha$; $\mathcal{L}$.
+$$\sum_{i=1}^{n} x_i = \frac{n(n+1)}{2},\qquad \int_0^1 x^2\,dx = \frac13$$
+$$A = \begin{pmatrix}a & b \\ c & d\end{pmatrix},\qquad
+f(x) = \begin{cases}x^2 & \text{if } x \ge 0 \\ -x & \text{otherwise}\end{cases}$$
+$$\begin{aligned}(a+b)^2 &= a^2 + 2ab + b^2 \\ \sqrt{x^2+y^2} &= r\end{aligned}$$"#
+    markdown(State.open("local"),1,mut v,message)
+    let body=math_nodes(v)
+    assert body.split("<math ").len()==6 && body.split("<mfrac>").len()==3
+    assert body.split("<mtable").len()==4 && body.contains("<munderover>") && body.contains("<msqrt>")
+    assert body.contains("columnalign=\"right left\"") && body.contains("columnalign=\"left left\"")
+    assert body.contains(r#"<mo stretchy="true" fence="true">(</mo><mtable"#)
+    let highlighted=false
+    for a in v.attrs {
+        if a.name=="class" && a.val=="t-kw" {highlighted=true}
+        assert a.name!="src" && a.name!="style" && !a.val.contains("m-src")
+    }
+    assert highlighted
+}
+
+test "native MathML reported formulas keep matrix rules alignment and prices separate from math" {
+    let message=r#"Short formulas $f(x)$, $O(n)$, $f'(x)$, $(a, b)$, $x, y, z$, $-x$, $n!$ and $0$.
+Prices cost $5 or $10.
+
+- First item
+  $$
+  E = mc^2 \tag{1}
+  $$
+- Next item
+
+| quantity | formula |
+|---|---|
+| absolute value | $|x|$ |
+| conditional | $P(A | B)$ |
+| norm | $\|x\|$ |
+
+$$\begin{aligned} a &= 1 \\[6pt] b + c + d + e &= 2 \end{aligned}$$
+$$\begin{cases} 1 & \text{if $x > 0$} \\ 0 & \text{otherwise} \end{cases} \qquad
+\begin{array}{c|cc} \hline a & b & c \\ \hline 1 & 2 & 3 \\ \hline \end{array}$$"#
+    let v=web.View.new<Msg>()
+    markdown(State.open("local"),1,mut v,message)
+    let body=math_nodes(v)
+    assert body.split("<math ").len()==15
+    assert body.contains("<mo>|</mo><mi>x</mi><mo>|</mo>") && body.contains("<mo>‖</mo><mi>x</mi><mo>‖</mo>")
+    assert body.contains("m-aligned") && body.contains("m-rule-l m-rule-t m-rule-b")
+    let prices=false
+    let cells=0u64
+    let bullets=0u64
+    for node in v.nodes {
+        if node.value=="td" {cells+=1}
+        if node.value=="li" {bullets+=1}
+        if node.value.contains("$$5 or $$10") {prices=true}
+    }
+    assert prices && cells==6 && bullets==2
+}

@@ -1,0 +1,102 @@
+namespace bloodhand
+
+priv fn adc_path() -> str needs { std.sys.Env } {
+    let explicit = env("GOOGLE_APPLICATION_CREDENTIALS")
+    if !explicit.is_empty() {
+        if explicit.starts_with("~/") { return join(user_home(),without(explicit,"~/")) }
+        return explicit
+    }
+    let fallback = if windows() { join(first(env("APPDATA"),join(user_home(),"AppData/Roaming")),"gcloud") }
+        else { join(user_home(),".config/gcloud") }
+    join(first(env("CLOUDSDK_CONFIG"),fallback),"application_default_credentials.json")
+}
+
+priv fn vertex_endpoint(base: str) -> bool {
+    if !base.starts_with("https://") || !valid_base(base) { return false }
+    let (host,path) = cut(without(base,"https://"),"/")
+    if host != "aiplatform.googleapis.com" && !host.ends_with("-aiplatform.googleapis.com") { return false }
+    let parts = path.split("/")
+    if parts.len() < 5 || parts[0] != "v1" || parts[1] != "projects" || parts[3] != "locations" { return false }
+    if !command_chars(parts[2]) || !command_chars(parts[4]) { return false }
+    parts.len() == 5 || parts.len() == 7 && parts[5] == "endpoints" && parts[6] == "openapi"
+}
+
+priv fn google_cli() -> str needs { std.sys.Env, std.sys.Fs } {
+    let which = std.sys.which("gcloud",.BinaryOnly) ?? ""
+    if !which.is_empty() { return which }
+    if windows() {
+        for parent in [env("LOCALAPPDATA"),env("ProgramFiles"),env("ProgramFiles(x86)")] {
+            if !absolute(parent) { continue }
+            let path = join(parent,"Google/Cloud SDK/google-cloud-sdk/bin/gcloud.cmd")
+            if file(path) { return path }
+        }
+    }
+    ""
+}
+
+priv const GOOGLE_LOGIN:str="Not signed in to Google Cloud. Run `gcloud auth application-default login`."
+
+priv struct CloudTicket {
+    priv token:str=""
+    priv file:str=""
+    priv stamp:Option<std.sys.Stat>=.None
+    priv expires:f64=0.0
+}
+
+priv fn google_problem() -> str needs {std.sys.Fs,std.sys.Env} {
+    if !first(env("GOOGLE_OAUTH_ACCESS_TOKEN"),env("CLOUDSDK_AUTH_ACCESS_TOKEN")).trim().is_empty() {return ""}
+    let path=adc_path()
+    if file(path) {return ""}
+    if !env("GOOGLE_APPLICATION_CREDENTIALS").is_empty() {return "GOOGLE_APPLICATION_CREDENTIALS names $path, which does not exist."}
+    GOOGLE_LOGIN
+}
+
+priv fn cloud_refresh(reply:Reply,path:str,stamp:Option<std.sys.Stat>,time:f64) -> CloudTicket fails {Problem} {
+    if reply.status==429 || reply.status>=500 {
+        fail invalid("http_${reply.status}","Google's sign-in service could not be reached.")
+    }
+    let data=parse(reply.body)
+    let key=data.s("access_token")
+    if reply.status<200 || reply.status>=300 || data.has("error") || key.is_empty() || !safe_header(key) {
+        fail invalid("credentials","The Google sign-in could not be refreshed. Run `gcloud auth application-default login`.")
+    }
+    CloudTicket {token:key,file:path.clone(),stamp,expires:time+data.num("expires_in")}
+}
+
+priv fn reuse_ticket(ticket:CloudTicket,path:str,stamp:Option<std.sys.Stat>,time:f64,force:bool) -> bool {
+    !force && ticket.file==path && stamp.is_some() && ticket.stamp==stamp && !ticket.token.is_empty() && ticket.expires>time+225.0
+}
+
+priv fn cloud_token(app: App, cfg: J, force:bool, mut ticket:CloudTicket) -> str needs { Local } fails { Problem } {
+    if !vertex_endpoint(untrail(cfg.s("api_base"),"/")) { fail problem("Google sign-in requires a Vertex AI endpoint.") }
+    let preset = first(env("GOOGLE_OAUTH_ACCESS_TOKEN"),env("CLOUDSDK_AUTH_ACCESS_TOKEN")).trim()
+    if !preset.is_empty() {
+        ticket=CloudTicket {}
+        if !safe_header(preset) { fail problem("Invalid Google access token.") }
+        return preset
+    }
+    let path = adc_path()
+    let stamp=model_stamp(path)
+    if reuse_ticket(ticket,path,stamp,now(),force) {return ticket.token.clone()}
+    ticket=CloudTicket {}
+    if stamp.is_none() && !env("GOOGLE_APPLICATION_CREDENTIALS").is_empty() {fail invalid("credentials",google_problem())}
+    let login = if absolute(path) && file(path) { read_object(path)? } else { J {} }
+    if login.s("type") == "authorized_user" && !login.s("client_id").is_empty() && !login.s("refresh_token").is_empty() {
+        let body = login.pick(["client_id","client_secret","refresh_token"])
+        body.put("grant_type",js("refresh_token"))
+        let response=oauth_fetch(app,"https://oauth2.googleapis.com/token",body,false)?
+        ticket=cloud_refresh(response,path,stamp,now())?
+        return ticket.token.clone()
+    }
+    let cli = google_cli()
+    if !cli.is_empty() {
+        let shell = windows() && std.text.lower(cli).ends_with(".cmd")
+        let cmd = if shell { join(env("SystemRoot"),"System32/cmd.exe") } else { cli.clone() }
+        let args: Vec<str> = if shell { ["/d","/c",cli.clone(),"auth","application-default","print-access-token","--quiet"] }
+            else { ["auth","application-default","print-access-token","--quiet"] }
+        let result = capture(cmd,args,app.home,60)?
+        let value = result.stdout.trim()
+        if result.status is .Code(0) && !value.is_empty() && safe_header(value) { return value }
+    }
+    fail invalid("credentials",GOOGLE_LOGIN)
+}

@@ -1,0 +1,68 @@
+namespace trials
+
+@derive(std.Json)
+priv struct LocalCost {
+    priv version:Timings
+    priv shell:Timings
+    priv memory:Memory
+    priv shell_cpu_us:u64
+}
+
+priv fn probe_local_version(edition:Edition,box:Sandbox) -> i64 needs {Host} fails {Fault} {
+    let cmd=edition_command(edition,box.home,box.work,["--version"])?
+    let t=std.sys.Clock.now()
+    let result=std.sys.Process.run_status(cmd) catch {e=>fail bad(e.kind.message())}
+    let elapsed=((std.sys.Clock.now()-t)/1000).to_i64()
+    if !(result.status is .Code(0)) || !result.stdout.starts_with("bloodhand ") {fail bad("Version probe failed")}
+    elapsed
+}
+
+priv fn local_shell(mut child:std.sys.IoChild) -> i64 needs {Host} fails {Fault} {
+    let (elapsed,wire)=measure_controller(mut child,r#"{"op":"shell","id":"20261112-184211-100001","command":"printf local-bash-739","share":false}"#)?
+    let reply=parse(wire)
+    if field(reply,"text")!="local-bash-739" || !((reply.get("code") ?? .Null).as_u64() is .Some(0)) || reply.get_view("error").is_some() {
+        fail bad("Invalid local shell reply ${field(reply,"error")}")
+    }
+    elapsed
+}
+
+priv fn local_cost(path:str,n:u64,dest:str) needs {Host,ProcessMemory} fails {Fault} {
+    if n<3 || n>101 {fail bad("Choose 3–101 samples")}
+    let box=launch_trial(path)?
+    let folder=join(box.home,"sessions/20261112-184211-100001")
+    make(join(folder,".state"))?
+    let cwd=std.json.encode(box.work)
+    write(join(folder,"session.json"),"{\"id\":\"20261112-184211-100001\",\"cwd\":$cwd,\"interactive\":true}")?
+    write(join(folder,"config.json"),"{\"workdir\":$cwd}")?
+    write(join(folder,".state/meta.json"),"{}")?
+    let spawn=std.sys.SpawnOptions.piped()
+    spawn.detached=std.os.target() is .Windows
+    let old_cmd=edition_command(.Previous,box.home,box.work,["control"])?
+    let old=std.sys.spawn_io(old_cmd,spawn) catch {e=>fail bad(e.kind.message())}
+    defer old.abort()
+    let new_cmd=edition_command(.Candidate,box.home,box.work,["control"])?
+    let new=std.sys.spawn_io(new_cmd,spawn) catch {e=>fail bad(e.kind.message())}
+    defer new.abort()
+    let old_starts:Vec<i64>=[]
+    let new_starts:Vec<i64>=[]
+    let old_shell:Vec<i64>=[]
+    let new_shell:Vec<i64>=[]
+    let old_cpu=0u64
+    let new_cpu=0u64
+    for i in 0..n+1 {
+        if i==1 {old_cpu=process_cpu(old.pid())?;new_cpu=process_cpu(new.pid())?}
+        for j in 0..2u64 {
+            let before=(i+j)%2==0
+            let t=probe_local_version(if before {.Previous} else {.Candidate},box)?
+            let elapsed=if before {local_shell(mut old)?} else {local_shell(mut new)?}
+            if i==0 {continue}
+            if before {old_starts.push(t);old_shell.push(elapsed)} else {new_starts.push(t);new_shell.push(elapsed)}
+        }
+    }
+    let prior=LocalCost {version:timings("version","before",old_starts),shell:timings("Bash","before",old_shell),memory:memory([old.pid()])?,shell_cpu_us:process_cpu(old.pid())?-old_cpu}
+    let after=LocalCost {version:timings("version","after",new_starts),shell:timings("Bash","after",new_shell),memory:memory([new.pid()])?,shell_cpu_us:process_cpu(new.pid())?-new_cpu}
+    let rows:Vec<LocalCost>=[prior,after]
+    let raw=std.json.encode(rows)
+    write(dest,"${std.json.format_pretty(raw) ?? raw}\n")?
+    print_line("Verified $n paired version and Bash invocations")
+}

@@ -1,0 +1,16 @@
+namespace bloodhand
+
+priv fn requires_setup(cfg:J,store:J) -> bool needs {std.sys.Fs,std.sys.Env} {
+    cfg.s("provider")!=CHAT && !connection_credential(cfg,store).flag("ready",false)
+}
+
+priv fn picker_sources(app:App,store:J) -> J needs {std.sys.Fs,std.sys.Env} {
+    let sources=public_connections(app)
+    let profiles=app.settings.get("connections")
+    for item in mut sources {
+        let id=item.s("id")
+        let setup=if item.flag("active",false) {false} else if profiles.has(id) {requires_setup(profiles.get(id).get("config"),store)} else {requires_setup(app.settings,store)}
+        item.put("setup",jb(setup))
+    }
+    take_rows(move sources)
+}

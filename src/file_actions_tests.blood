@@ -1,0 +1,68 @@
+namespace bloodhand
+
+test "file actions distinguish browser editor and default applications without running a command" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-open-types")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        for name in ["report.HTML","a space.py","run.sh","Makefile","manual.pdf","x.cmd","archive.zip","note.json"] {
+            write(join(app.cwd,name),"hello")?
+            let data=obj([("op",js("file-info")),("id",js(leaf(dir))),("path",js(name))])
+            let info=api(app,data)?
+            assert info.flag("can_browse",false)==(name=="report.HTML")
+            assert info.flag("can_open",false)==member(["manual.pdf","note.json"],name)
+            assert info.flag("can_preview",false)==(name=="manual.pdf" && std.os.target() is .MacOs)
+            for editor in ["code","cursor","windsurf","zed"] {
+                assert (try validate_document(info,"editor",editor)).is_ok()==member(["report.HTML","a space.py","run.sh","Makefile","note.json"],name)
+            }
+            data.put("op",js("file-action"))
+            data.put("action",js("editor"))
+            data.put("editor",js("sh"))
+            let .Err(denied)=try api(app,data) else {assert false;return}
+            assert request_status(denied.code)=="415 Unsupported Media Type"
+        }
+        assert editor_target("code","a space.py",7,true,false)?==["--goto","a space.py:7"]
+        assert editor_target("code","a space.py",7,false,false)?==["a space.py"]
+        assert (try editor_target("code","100%.py",1,true,true)).is_err()
+    }
+}
+
+test "file actions only permit revealing exact external paths and do not follow relative escapes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-open-external")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let file=join(tmp.path(),"outside folder.zip")
+        write(file,"zip")?
+        let data=obj([("op",js("file-info")),("id",js(leaf(dir))),("path",js(real(file)))])
+        let info=api(app,data)?
+        assert info.flag("external",false) && !info.has("can_open") && !info.has("size")
+        assert info.s("name")=="outside folder.zip" && !info.s("reveal_label").is_empty()
+        validate_document(info,"reveal","")?
+        data.put("op",js("file-action"))
+        for action in ["open","preview","editor","browser"] {
+            data.put("action",js(action))
+            assert (try document_location(dir,data)).is_err()
+        }
+        data.put("action",js("reveal"))
+        assert document_location(dir,data)?.flag("external",false)
+        for bad in ["../outside folder.zip","file://bad/test","//server/share","https://example.org","a%00b","${app.cwd}/../outside folder.zip"] {
+            data.put("path",js(bad))
+            assert (try document_location(dir,data)).is_err()
+        }
+    }
+}
+
+test "file actions opening settings creates once and preserves malformed content" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-open-settings")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=settings_document(app)?
+        assert read(path)=="{}\n"
+        write(path,"{broken")?
+        assert read(settings_document(app)?)=="{broken"
+    }
+}

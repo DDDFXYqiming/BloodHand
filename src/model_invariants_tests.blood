@@ -1,0 +1,71 @@
+namespace bloodhand
+
+test "model invariant rejected service tier is terminal for both credential sources without degradation or retries" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-tier-rejected")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for mode in ["api_key","chatgpt"] {
+            let s=tool_session(app)?
+            s.cfg=transport_config()
+            s.cfg.put("auth",js(mode))
+            s.cfg.put("service_tier",js("priority"))
+            s.cfg.put("reasoning_effort",js("high"))
+            let path=join(s.dir,"config.json")
+            save(path,s.cfg)?
+            let stored=read(path)
+            let trace=Trace {}
+            let cred=Credential {kind:mode.clone(),token:"local-$mode"}
+            let req=parse(request_body(s.cfg,"prompt",s.items,arr([]),"s",mode=="chatgpt"))
+            assert req.s("service_tier")=="priority" && req.get("reasoning").s("effort")=="high"
+            assert model_headers(s.cfg,cred.token,"s").s("Authorization")=="Bearer local-$mode"
+            let detail=r#"{"error":{"type":"invalid_request_error","param":"service_tier","message":"service_tier priority is not supported"}}"#
+            let error=service_problem(Reply {status:400,body:detail},cred)
+            let refreshed=false
+            let retries=RetryState {}
+            assert error.auth_kind==mode && !refresh_signin(error,mut refreshed) && !retry_chat_options(s.cfg,error,mut trace)
+            assert next_retry(mut retries,s.cfg,error,1.0).is_none() && !exhausted_socket(trace,s.cfg,Output {steerable:true},retries,error)
+            let .Err(stop)=try recover_failure(app,mut s,"prompt",arr([]),error) else {fail problem("Rejected service tier was retried.")}
+            assert stop.message.contains("service_tier priority is not supported")
+            finish(mut s,"error",stop.message)?
+            assert read(path)==stored && s.cfg.s("service_tier")=="priority" && s.cfg.s("auth")==mode
+            assert read_object(join(s.dir,".state/meta.json"))?.s("finish_summary").contains("service_tier priority is not supported")
+        }
+    }
+}
+
+test "model invariant catalog levels survive a service refresh and all 51 choices use a single preloaded directory" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-catalog-many")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"models.json")
+        let data=catalog_entries(parse(r#"{"svc":{"api":"https://svc.example/v1","models":{"m":{"limit":{"context":1000,"output":100},"reasoning_options":[{"type":"toggle"}]}}}}"#))
+        assert persist_catalog(app,data)?==1
+        app.settings=parse(r#"{"provider":"openai-chat","api_base":"https://svc.example/v1","auth":"none","model":"m"}"#)
+        assert model_efforts(app,app.settings)==["none","high"]
+        let _=persist_listing(app,discovered_records(parse(r#"{"data":[{"id":"m"}]}"#)))?
+        assert refresh_directory(mut app)
+        let names:Vec<str>=["m"]
+        for i in 0..50 {names.push("other-$i")}
+        let profiles=materialize(app,app.settings)?
+        let connections=profiles.get("connections")
+        let item=connections.get("current")
+        item.put("models",strings(names))
+        connections.put("current",item)
+        profiles.put("connections",connections)
+        app.settings=move profiles
+        let reply=provide {CatalogNoRead(path)} {
+            let opened=new_config(app,app.cwd,true,J {})?
+            assert opened.n("context_window")==1000 && model_efforts(app,opened)==["none","high"]
+            available_models(app,opened,false)?
+        }
+        let levels=reply.get("efforts")
+        assert levels.size()==51 && levels.get("m")==strings(["none","high"])
+        for name in names {
+            let cfg=app.settings.clone()
+            cfg.put("model",js(name))
+            assert levels.get(name)==strings(model_efforts(app,cfg))
+        }
+    }
+}

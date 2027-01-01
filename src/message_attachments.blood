@@ -1,0 +1,45 @@
+namespace bloodhand
+
+priv fn numbered_picture(name:str) -> bool {
+    let (stem,extension)=cut(name,".")
+    if stem.is_empty() || !member(["png","jpg","webp","gif"],extension) {return false}
+    for i in 0..stem.len() {if stem.byte(i)<'0' || stem.byte(i)>'9' {return false}}
+    true
+}
+
+priv fn message_attachments(dir:str,input:J) -> (Vec<str>,Vec<str>) needs {std.sys.Fs} fails {Problem} {
+    let images=input.get("images")
+    let old=input.get("pictures")
+    if images.size()>0 && !images.raw.is_array() || old.size()>0 && !old.raw.is_array() {fail problem("Expected image attachments.")}
+    if images.size()+old.size()>8 {fail problem("Attach up to eight images per message.")}
+    let names=input.get("image_labels")
+    let paths:Vec<str>=[]
+    let labels:Vec<str>=[]
+    for i in 0..images.size() {
+        let entry=images.at(i)
+        if !entry.text().is_empty() {
+            paths.push(entry.text())
+            labels.push(prefix_chars(names.at(i).text(),512))
+            continue
+        }
+        let name=first(prefix_chars(entry.s("name"),512),"image")
+        let encoded=entry.s("data")
+        if encoded.is_empty() {fail problem("An image could not be read.")}
+        if encoded.len()>5333336 {fail invalid("image_too_large","$name is larger than 4 MB.")}
+        let blob=std.enc.base64_decode_vec(encoded,.Standard) catch {_=>fail problem("An image could not be read.")}
+        if blob.len()>4000000 {fail invalid("image_too_large","$name is larger than 4 MB.")}
+        if !complete_image(blob) {fail problem("An image could not be read.")}
+        paths.push("data:${image_mime(blob)};base64,$encoded")
+        labels.push(name)
+    }
+    for picture in old.list() {
+        let name=picture.text()
+        if !numbered_picture(name) {fail problem("Unknown saved picture.")}
+        let folder=safe_folder(dir,"images")?
+        let path=join(folder,name)
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,MAX_IMAGE) catch {_=>fail problem("Unknown saved picture.")}
+        paths.push(store_image(dir,bytes.view_of())?)
+        labels.push(name)
+    }
+    (paths,labels)
+}

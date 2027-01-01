@@ -1,0 +1,120 @@
+namespace bloodhand_web
+
+priv fn touch(x:u64,y:u64,id:u64) -> web.PointerEvent {
+    web.PointerEvent.parse("$x,$y,$x,$y,900,600,$id,1,0")
+}
+
+priv fn pictures() -> State {
+    let s=State.open("local")
+    s.attachments=["data:image/png;base64,YQ==","data:image/png;base64,Yg==","data:image/png;base64,Yw=="]
+    s.composer="draft"
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"draft-picture","0",mut cmds)
+    s
+}
+
+test "picture zoom pans at actual size follows keyboard and resets on reopen without removing the draft" {
+    let s=pictures()
+    let cmds=web.Cmds.new<u32>()
+    assert picture_input(mut s,"+",mut cmds) && s.pic.lens.scale==1.25
+    assert picture_input(mut s,"-",mut cmds) && s.pic.lens.scale==1.0
+    assert picture_input(mut s,"actual",mut cmds) && s.pic.lens.actual
+    let _=gesture(mut s.pic.lens,"start",touch(450,380,0))
+    let _=gesture(mut s.pic.lens,"move",touch(530,440,0))
+    let _=gesture(mut s.pic.lens,"end",touch(530,440,0))
+    assert s.pic.lens.x==80.0 && s.pic.lens.y==60.0 && !s.pic.lens.a.active
+    assert global_key(mut s,web.KeyEvent.parse("ArrowRight\tArrowRight\t0\t0\t0"),mut cmds)
+    assert s.pic.index==0 && s.pic.lens.x==40.0
+    assert picture_input(mut s,"Escape",mut cmds) && s.pic.sources.is_empty()
+    click(mut s,"draft-picture","0",mut cmds)
+    assert s.pic.lens.x==0.0 && !s.pic.lens.actual && s.attachments.len()==3 && s.composer=="draft"
+}
+
+test "picture zoom arrow keys and buttons stop at each end of a single reply and can pass unavailable images" {
+    let s=State.open("local")
+    s.chosen="one"
+    s.records=[parse(r#"{"kind":"assistant","turn":1,"text":"![a](a) ![b](b)\n![c](c)"}"#),
+        parse(r#"{"kind":"assistant","turn":2,"text":"![d](d)"}"#)]
+    let _=s.media.put("one/1/a","/resource/a")
+    let _=s.media.put("one/1/b","unavailable")
+    let _=s.media.put("one/1/c","/resource/c")
+    let _=s.media.put("one/2/d","/resource/d")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"reply-media","one/1/a",mut cmds)
+    assert s.pic.sources.len()==3 && s.pic.url=="/resource/a"
+    assert picture_input(mut s,"ArrowLeft",mut cmds) && s.pic.index==0
+    assert picture_input(mut s,"ArrowRight",mut cmds) && s.pic.index==1 && s.pic.url.is_empty()
+    assert picture_input(mut s,"next",mut cmds) && s.pic.url=="/resource/c"
+    assert picture_input(mut s,"next",mut cmds) && s.pic.index==2
+    assert picture_input(mut s,"prev",mut cmds) && s.pic.index==1
+    assert picture_input(mut s,"Escape",mut cmds) && s.pic.sources.is_empty()
+}
+
+test "picture zoom keeps the pointer anchored during wheel updates and clamps the scale" {
+    let s=pictures()
+    let cmds=web.Cmds.new<u32>()
+    let _=gesture(mut s.pic.lens,"move",touch(650,380,1))
+    assert on(mut s,.PictureWheel,web.Event.text(web.EVENT_WHEEL,"0,-80,0,0"),mut cmds)
+    assert s.pic.lens.scale==1.25 && s.pic.lens.x == -50.0 && s.pic.lens.y == -20.0
+    for i in 0..30 {let _=picture_input(mut s,"+",mut cmds)}
+    assert s.pic.lens.scale==8.0
+    for i in 0..60 {let _=picture_input(mut s,"-",mut cmds)}
+    assert s.pic.lens.scale==0.05
+    let v=web.View.new<Msg>()
+    picture_view(s,mut v)
+    let label=false
+    for a in v.attrs {if a.name=="aria-label" && a.val=="放大" {label=true}}
+    assert label
+}
+
+test "picture zoom pinch and cancel keep the viewer open and swipes only step when fitted" {
+    let s=pictures()
+    let cmds=web.Cmds.new<u32>()
+    let _=gesture(mut s.pic.lens,"start",touch(350,300,1))
+    let _=gesture(mut s.pic.lens,"start",touch(550,300,2))
+    let _=gesture(mut s.pic.lens,"move",touch(750,300,2))
+    assert s.pic.lens.scale==2.0
+    assert gesture(mut s.pic.lens,"cancel",touch(750,300,2)).is_empty()
+    assert gesture(mut s.pic.lens,"end",touch(190,300,1)).is_empty()
+    assert !s.pic.sources.is_empty() && !s.pic.lens.a.active && !s.pic.lens.b.active
+    for fit in [false,true] {
+        if fit {let _=picture_input(mut s,"fit",mut cmds)}
+        let _=gesture(mut s.pic.lens,"start",touch(530,300,3))
+        let _=gesture(mut s.pic.lens,"move",touch(390,300,3))
+        let result=gesture(mut s.pic.lens,"end",touch(390,300,3))
+        if fit {assert result=="next" && s.pic.lens.x==0.0}
+        else {assert result.is_empty() && s.pic.lens.x<0.0}
+    }
+}
+
+test "picture zoom ignores late responses and cannot move across user messages" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.records=[parse(r#"{"kind":"user","images":["a","b"]}"#),parse(r#"{"kind":"user","images":["c"]}"#)]
+    click(mut s,"past-picture",r#"{"i":0,"j":0}"#,mut cmds)
+    let old=s.pic.request
+    assert old!=0 && picture_input(mut s,"next",mut cmds)
+    let current=s.pic.request
+    assert current!=old && s.old_reads.contains(old)
+    let data=parse(r#"{"url":"/resource/b"}"#)
+    assert !picture_loaded(mut s,old,data) && picture_loaded(mut s,current,data)
+    assert picture_input(mut s,"next",mut cmds) && s.pic.index==1 && s.pic.url=="/resource/b"
+    click(mut s,"past-picture",r#"{"i":1,"j":0}"#,mut cmds)
+    assert picture_input(mut s,"next",mut cmds) && s.pic.index==0 && s.pic.sources.len()==1
+}
+
+test "raster uploads have a real image candidate, local history keeps its URL and untrusted data never adds candidates" {
+    let s=pictures()
+    let v=web.View.new<Msg>()
+    photo_strip(s,mut v)
+    picture_view(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.split("srcset=\"data:image/png;base64,YQ==\"").len()==3
+    let history=web.View.new<Msg>()
+    raster_view(mut history,"/resource/local","history") {v=>v.class("preview")}
+    assert history.render_html(.Static).contains("src=\"/resource/local\"")
+    assert !inline_raster("data:image/svg+xml;base64,QUJD")
+    assert !inline_raster("data:image/png;base64,YQ== 1x,more 2x")
+    assert !inline_raster("data:image/png;base64,YQ==,abc")
+    assert !inline_raster("data:image/png;base64,==ab")
+}

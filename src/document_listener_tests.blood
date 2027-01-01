@@ -1,0 +1,23 @@
+namespace bloodhand
+
+test "document service reserves a CSP address without opening the listener until a preview request" {
+    provide {std.sys.Host} {
+        let req=Request {verb:"POST",path:"/api",body:r#"{"op":"file-info"}"#,headers:J {},query:J {}}
+        assert !needs_document_server(req)
+        req.body=r#"{"op":"preview"}"#
+        assert needs_document_server(req)
+        req.body=r#"{"op":"file-action","action":"browser"}"#
+        assert needs_document_server(req)
+        req.verb="GET"
+        assert !needs_document_server(req)
+        let port=document_port()?
+        let poll=std.sys.Poll.open()?
+        defer {std.sys.Poll.close(mut poll) ?? ()}
+        for _ in 0..2 {
+            let server=start_documents(mut poll,port)?
+            defer std.sys.Net.close_quiet(move server)
+            assert std.sys.Net.local_port(server)?==port
+            std.sys.Poll.deregister_fd(mut poll,server.borrow())?
+        }
+    }
+}

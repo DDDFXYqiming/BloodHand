@@ -1,0 +1,163 @@
+namespace bloodhand
+
+@derive(Eq)
+priv struct SummaryStamp {
+    priv session:std.sys.Stat
+    priv meta:std.sys.Stat
+    priv messages:std.sys.Stat
+}
+
+priv struct SummarySlot {
+    priv id:str
+    priv stamp:Option<SummaryStamp>=.None
+    priv position:u64=0
+}
+
+priv struct SummaryUpdate {
+    priv stamp:Option<SummaryStamp>=.None
+    priv previous:Option<u64>=.None
+    priv value:J=J {}
+}
+
+priv struct SummaryIndex {
+    priv root:str=""
+    priv slots:Vec<SummarySlot>=[]
+    priv rows:Vec<J>=[]
+}
+
+priv fn prior_summary(old:[SummarySlot],at:u64,id:str) -> Option<u64> {
+    if at<old.len && old[at].id==id {return .Some(at)}
+    let start=0u64
+    let end=old.len
+    while start<end {
+        let mid=start+(end-start)/2
+        if old[mid].id<id {start=mid+1} else {end=mid}
+    }
+    if start<old.len && old[start].id==id {.Some(start)} else {.None}
+}
+
+priv fn summary_stamp(dir:str) -> Option<SummaryStamp> needs {std.sys.Fs} {
+    let .Ok(session)=try std.sys.Fs.stat(join(dir,"session.json")) else {return .None}
+    let .Ok(meta)=try std.sys.Fs.stat(join(dir,".state/meta.json")) else {return .None}
+    let .Ok(messages)=try std.sys.Fs.stat(join(dir,"messages.json")) else {return .None}
+    if !(session.kind is .File && meta.kind is .File && messages.kind is .File) {return .None}
+    if session.changed.ns==0 || meta.changed.ns==0 || messages.changed.ns==0 {return .None}
+    if session.len>8192 || meta.len>65536 {return .None}
+    .Some(SummaryStamp {session,meta,messages})
+}
+
+priv fn summary_batch(root:str,ids:[str],old:[SummarySlot],offset:u64) -> Vec<SummaryUpdate> needs {std.sys.Fs} {
+    let batch:Vec<SummaryUpdate>=[]
+    batch.reserve(ids.len)
+    for i in 0..ids.len {
+        let id=ids[i]
+        let dir=join(root,id)
+        let stamp=summary_stamp(dir)
+        if stamp.is_some() && prior_summary(old,offset+i,id) is .Some(slot) && old[slot].stamp==stamp {
+            batch.push(SummaryUpdate {previous:.Some(slot)})
+            continue
+        }
+        let value=summary_entry(dir)
+        let reusable=value.raw.is_object() && !value.string_view("title").is_empty() && value.flag("has_messages",false) && value.has("turn")
+        batch.push(SummaryUpdate {stamp:if reusable {stamp} else {.None},value})
+    }
+    batch
+}
+
+priv fn append_batch(mut dest:Vec<SummaryUpdate>,move extra:Vec<SummaryUpdate>) {
+    for item in move extra {dest.push(move item)}
+}
+
+priv fn indexed_quarters(root:str,ids:[str],old:[SummarySlot],offset:u64) -> Vec<SummaryUpdate> needs {std.sys.Fs,std.tasks.Tasks} {
+    let n=ids.len/4
+    let (a,b,c,d)=all {
+        summary_batch(root,ids[0..n],old,offset),
+        summary_batch(root,ids[n..2*n],old,offset+n),
+        summary_batch(root,ids[2*n..3*n],old,offset+2*n),
+        summary_batch(root,ids[3*n..ids.len],old,offset+3*n),
+    }
+    a.reserve(ids.len-a.len())
+    append_batch(mut a,move b)
+    append_batch(mut a,move c)
+    append_batch(mut a,move d)
+    a
+}
+
+priv fn refresh_summaries(root:str,ids:[str],old:[SummarySlot]) -> Vec<SummaryUpdate> needs {std.sys.Fs,std.tasks.Tasks} {
+    if ids.len<96 {return summary_batch(root,ids,old,0)}
+    if ids.len<512 {return indexed_quarters(root,ids,old,0)}
+    let mid=ids.len/2
+    let (a,b)=all {
+        indexed_quarters(root,ids[0..mid],old,0),
+        indexed_quarters(root,ids[mid..ids.len],old,mid),
+    }
+    a.reserve(b.len())
+    append_batch(mut a,move b)
+    a
+}
+
+priv fn update_summaries(app:App,mut index:SummaryIndex) -> Option<Vec<J>> needs {std.sys.Fs,std.tasks.Tasks} {
+    let root=join(app.home,"sessions")
+    let ids:Vec<str>=[]
+    for entry in move entries(root) {
+        if entry.kind is .Dir && simple_name(entry.name) {ids.push(entry.name)}
+    }
+    ids.sort()
+    if index.root!=root || ids.len()>4096 {index=SummaryIndex {root:root.clone()}}
+    if ids.len()>4096 {return .Some(ordered_rows(history_groups(root,ids,false,"")))}
+    let changes=refresh_summaries(root,ids,index.slots)
+    if changes.len()==index.slots.len() {
+        let changed=for i in 0..changes.len() {if changes[i].previous!=.Some(i) {break true}} else {false}
+        if !changed {return .None}
+    }
+    let slots:Vec<SummarySlot>=[]
+    let order:Vec<u64>=[]
+    let source:Vec<J>=[]
+    slots.reserve(ids.len())
+    order.reserve(ids.len())
+    source.reserve(ids.len())
+    let i=0u64
+    for change in move changes {
+        let id=std.mem.take(mut ids[i])
+        let stamp=change.stamp
+        let row=if change.previous is .Some(k) {
+            stamp=index.slots[k].stamp.clone()
+            std.mem.replace(mut index.rows[index.slots[k].position],J {})
+        } else {change.value}
+        if visible_summary(row,false) {
+            if row.string_view("title").is_empty() {row.put("title",js(first_user_text(join(root,id))))}
+            order.push(i)
+        } else {stamp=.None}
+        slots.push(SummarySlot {id,stamp})
+        source.push(move row)
+        i+=1
+    }
+    order.sort_by_key(|at| -(source[at].num("asked")*1000000.0).to_i64())
+    index.rows.clear()
+    index.rows.reserve(order.len())
+    for at in order {
+        slots[at].position=index.rows.len()
+        index.rows.push(std.mem.replace(mut source[at],J {}))
+    }
+    index.slots=move slots
+    .None
+}
+
+priv fn current_summaries(app:App,mut index:SummaryIndex) -> Vec<J> needs {std.sys.Fs,std.tasks.Tasks} {
+    if update_summaries(app,mut index) is .Some(many) {return many}
+    index.rows.clone()
+}
+
+priv fn indexed_request(app:App,body:J,mut index:SummaryIndex) -> J needs {Local} fails {Problem} {
+    let op=body.s("op")
+    if op=="sidebar" {
+        if update_summaries(app,mut index) is .Some(many) {return sidebar_page(app,body,many)?}
+        return sidebar_page(app,body,index.rows)?
+    }
+    if op=="state" && !body.flag("trash",false) && body.s("query").is_empty() {
+        let config=new_config(app,app.cwd,true,J {})?
+        config.merge(global_flags(app,config))
+        return render_ui_state(app,body,config,current_summaries(app,mut index))?
+    }
+    api(app,body)?
+}

@@ -1,0 +1,278 @@
+namespace handui
+
+pub fn title(screen: str) -> str {
+    match screen {
+        "health" => "服务健康"
+        "tasks" => "活动"
+        "limits" => "订阅用量"
+        "workspaces" => "独立工作区"
+        "trash-list" => "回收站管理"
+        "advanced" => "高级设置"
+        "skills" => "个人技能"
+        "servers" => "MCP 服务"
+        "connections" => "模型连接"
+        "scripts" => "项目脚本"
+        "search-dirs" => "文件搜索目录"
+        "status" => "Git 状态"
+        _ => ""
+    }
+}
+
+pub fn management() -> Vec<str> {
+    ["connections","search-dirs","tasks","limits","workspaces","trash-list","skills","servers","advanced","health"]
+}
+
+priv fn multiline(key: str, name: str) -> Row { Row { kind:"multiline",label:name.clone(),key:key.clone() } }
+
+priv fn short_number(n: u64) -> str {
+    if n<1024 { "$n B" } else if n<1048576 { "${n/1024} KiB" } else { "${n/1048576} MiB" }
+}
+
+priv fn info_rows(form: Form) -> Vec<Row> {
+    let page=form.data
+    let screen=form.screen
+    let result: Vec<Row>=[]
+    if !form.mode.is_empty() { return edit_rows(form) }
+    if screen=="search-dirs" {
+        if string(page,"project").is_empty() { return [caption("选择项目后可添加搜索目录。")] }
+        result.push(heading(string(page,"project")))
+        result.push(caption("额外目录仅用于 @ 文件补全，不会加载项目指令。移除目录不会删除文件。"))
+        for value in rows(page,"items") {
+            let path=value.as_str() ?? ""
+            result.push(label(path))
+            result.push(buttons([action("remove","从搜索中移除",path)]))
+        }
+        result.push(field("folder","额外目录路径"))
+        result.push(buttons([primary("add","加入搜索","")]))
+    }
+    if screen=="health" {
+        result.push(heading("BloodHand ${string(page,"version")}"))
+        result.push(caption("进程 ${count(page,"pid")}"))
+        if !prop(page,"disk_free").is_null() { result.push(label("可用空间 ${short_number(count(page,"disk_free"))}")) }
+        result.push(caption(string(page,"home")))
+        result.push(label(if yes(page,"busy") { "有任务运行中" } else { "服务空闲" }))
+        result.push(label(if yes(page,"git") { "Git 可用" } else { "Git 不可用" }))
+        result.push(label("终端 ${count(page,"terminals")}   ·   界面存储 ${short_number(count(page,"ui_bytes"))}"))
+        if yes(page,"config_ok") { result.push(caption("配置正常")) }
+        else {
+            result.push(label(string(page,"config_error")))
+            result.push(buttons([danger("repair-config","备份并重置配置","")]))
+        }
+        result.push(buttons([action("copy","复制诊断信息",page.encode())]))
+    }
+    if screen=="advanced" {
+        if first(string(prop(page,"values"),"provider"),"openai-responses")=="openai-responses" {
+            result.push(buttons([action("tier-edit","处理档位","")]))
+        }
+        result.push(caption("仅修改默认设置。清空某项可使用 null，已有会话保留自己的配置。"))
+        result.push(Row {kind:"code",label:string(page,"text")})
+        result.push(buttons([action("edit","编辑设置","")]))
+    }
+    if screen=="servers" {
+        result.push(buttons([action("add","添加 MCP 服务","")]))
+        if prop(form.detail,"tools").is_array() {
+            result.push(heading("可用工具"))
+            for tool in rows(form.detail,"tools") {
+                result.push(label(string(tool,"name")))
+                result.push(caption(string(tool,"description")))
+            }
+        }
+    }
+    if screen=="skills" { result.push(buttons([action("add","创建个人技能","")])) }
+    if screen=="connections" { result.push(buttons([action("add","添加模型连接","")])) }
+    if screen=="tasks" { result.push(caption("用量为本地会话估算，实际费用以供应商账单为准。")) }
+    if screen=="limits" { result.push(caption("只显示已登录且能报告额度的服务。ChatGPT 额度由本机 Codex CLI 提供。")) }
+    if screen=="workspaces" && !prop(page,"free").is_null() { result.push(caption("可用空间 ${short_number(count(page,"free"))}")) }
+    let items=rows(page,"items")
+    if items.is_empty() && prop(page,"items").is_array() { result.push(caption("暂无记录")) }
+    for i in 0..items.len() {
+        let item=items[i]
+        let id=string(item,"id")
+        let name=string(item,"name")
+        let text=first(string(item,"title"),id)
+        match screen {
+            "limits" => {
+                result.push(heading("$name  ${string(item,"plan")}"))
+                let state=string(item,"state")
+                if state!="ok" {
+                    result.push(label(match state { "missing"=>"未找到本机 Codex CLI", "signed_out"=>"请先登录 Codex", _=>"无法读取订阅用量" }))
+                    if !string(item,"login").is_empty() {result.push(Row {kind:"code",label:string(item,"login")})}
+                    if state=="missing" {
+                        result.push(Row {kind:"code",label:string(item,"install")})
+                        if yes(item,"can_install") {result.push(buttons([action("install-cli","安装 Codex CLI","chatgpt")]))}
+                    }
+                }
+                if !string(item,"manage").is_empty() {result.push(Row {kind:"link",label:string(item,"manage")})}
+                for w in rows(item,"windows") {
+                    let duration=if count(w,"minutes")>0 { "${count(w,"minutes")} 分钟" } else { string(w,"id") }
+                    result.push(label("$duration · 已使用 ${prop(w,"used_percent").encode()}%"))
+                }
+            }
+            "tasks" => {
+                result.push(heading(text))
+                result.push(caption("${string(item,"model")}  ·  ${string(item,"status")}"))
+                if !string(item,"service").is_empty() {result.push(caption("${string(item,"service")}  ·  ${if yes(item,"plan") {"订阅"} else {"API"}}"))}
+                result.push(caption("${count(item,"input")} 输入  ·  ${count(item,"output")} 输出  ·  ${count(item,"commands")} 条命令"))
+                if yes(item,"busy") { result.push(label(first(string(item,"doing"),"执行中…"))) }
+                else if !string(item,"summary").is_empty() { result.push(label(string(item,"summary"))) }
+                result.push(buttons([action("open","查看会话",id)]))
+            }
+            "workspaces" => {
+                result.push(heading(id))
+                result.push(caption(string(item,"path")))
+                result.push(caption("${count(item,"files")} 个文件  ·  ${short_number(count(item,"bytes"))}${if yes(item,"partial") { "  · 部分统计" } else { "" }}"))
+                let owners=rows(item,"owners")
+                for owner in owners {
+                    let key=string(owner,"id")
+                    let title=first(string(owner,"title"),key)
+                    if yes(owner,"trash") { result.push(caption("回收站 · $title")) }
+                    else { result.push(buttons([action("open",title,key)])) }
+                }
+                if owners.is_empty() { result.push(buttons([danger("cleanup","清理未使用的工作区",id)])) }
+            }
+            "trash-list" => {
+                result.push(heading(text))
+                result.push(caption(string(item,"cwd")))
+                result.push(buttons([action("restore","还原",id),danger("purge","永久删除",id)]))
+            }
+            "skills" => {
+                result.push(heading(name))
+                result.push(caption(string(item,"path")))
+                result.push(buttons([action("edit","查看与编辑","$i"),danger("remove","移除","$i")]))
+            }
+            "servers" => {
+                result.push(heading(name))
+                result.push(caption(string(item,"command")))
+                result.push(buttons([action("tools","查看工具","$i"),danger("remove","移除","$i")]))
+            }
+            "connections" => {
+                result.push(Row {kind:"connection",key:"$i",label:if yes(item,"active") { "✓  $name" } else { name.clone() }})
+                result.push(caption("${string(item,"provider")} · ${string(item,"model")}"))
+                result.push(caption(string(item,"api_base")))
+                result.push(caption(credential_caption(item)))
+                result.push(buttons([action("select","用于此会话",id),action("models","编辑模型列表","$i")]))
+                result.push(buttons([action("icon","连接图标","$i")]))
+                let actions:Vec<Action>=[action("edit","编辑连接","$i")]
+                if !yes(item,"active") {actions.push(action("activate","设为默认","$i"));actions.push(danger("remove","移除","$i"))}
+                result.push(buttons(actions))
+            }
+            _ => ()
+        }
+    }
+    result.push(buttons([action("refresh","刷新","")]))
+    result
+}
+
+priv fn edit_rows(form: Form) -> Vec<Row> {
+    let screen=form.screen
+    let mode=form.mode
+    let result: Vec<Row>=[]
+    if mode=="install-cli" {
+        result.push(heading("确认全局安装 Codex CLI"))
+        result.push(caption("将使用本机 npm 安装，供订阅用量页读取 Codex 账户的额度。"))
+        result.push(Row {kind:"code",label:"npm install -g @openai/codex"})
+        result.push(buttons([action("cancel","取消",""),primary("apply","确认安装","")]))
+        return result
+    } else if mode=="cleanup" || mode=="purge" {
+        result.push(heading("此操作无法撤销"))
+        result.push(label(form.target))
+        result.push(field("confirm","输入完整 ID 确认永久删除"))
+    } else if mode=="repair-config" {
+        result.push(label("将保留原始配置文件，重置为默认配置。"))
+    } else if mode=="remove" || mode=="activate" {
+        result.push(label("${if mode=="remove" { "确认移除" } else { "确认设为默认" }} ${form.field("name")}？"))
+    } else if screen=="advanced" && mode=="tier-edit" {
+        tier_rows(form,mut result)
+    } else if screen=="advanced" {
+        result.push(multiline("values","设置 JSON"))
+    } else if screen=="skills" {
+        if mode=="add" { result.push(field("name","技能名称")) } else { result.push(heading(form.field("name"))) }
+        result.push(multiline("content","SKILL.md"))
+    } else if screen=="servers" {
+        result.push(field("name","服务名称"))
+        result.push(caption("使用 JSON 数组填写命令参数，例如 [\"--url\", \"https://example.org/mcp\"] 或 [\"--\", \"程序名\", \"参数\"]。"))
+        result.push(multiline("args","MCP 参数"))
+    } else if screen=="connections" {
+        connection_rows(form,mut result)
+        if mode=="templates" {result.push(buttons([action("cancel","取消","")]));return result}
+    }
+    result.push(buttons([action("cancel","取消",""),if mode=="remove" || mode=="purge" || mode=="cleanup" || mode=="repair-config" {
+        danger("apply","确认","") } else { primary("apply","保存","") }]))
+    result
+}
+
+priv fn info_act(mut form: Form, op: str, key: str) -> Request {
+    if form.screen=="limits" && op=="refresh" { return Request {op:"limits",body:object([("fresh",.Bool(true))])} }
+    if form.screen=="limits" && op=="install-cli" {
+        if key=="chatgpt" {change_mode(mut form,op,key)}
+        return Request {}
+    }
+    if form.screen=="limits" && form.mode=="install-cli" && form.target=="chatgpt" && op=="apply" {
+        return Request {op:"limits-install",body:object([("service",text("chatgpt")),("confirm",.Bool(true))])}
+    }
+    if form.screen=="search-dirs" && (op=="add" || op=="remove") {
+        let target=if op=="add" { form.field("folder") } else { key.clone() }
+        return Request { op:"search-dirs",body:object([("path",text(target)),("action",text(op)),("cwd",prop(form.data,"project"))]) }
+    }
+    if op=="cancel" { change_mode(mut form,"",""); return Request {} }
+    if form.screen=="advanced" && (op=="tier-edit" || form.mode=="tier-edit") {return tier_act(mut form,op,key)}
+    if op=="refresh" { return Request { op:form.screen.clone() } }
+    if op=="restore" { return Request { op:"restore",body:object([("entry",text(key))]) } }
+    let index=std.num.parse_u64(if op=="apply" || op=="auto-icon" { form.target.clone() } else { key.clone() }) ?? 0
+    let item=prop(form.data,"items").at(index) ?? .Null
+    if form.screen=="connections" && (op=="icon" || form.mode=="icon" && (op=="swatch" || op=="auto-icon" || op=="apply")) {
+        return icon_request(mut form,op,key,item)
+    }
+    let connection_op=match op {"edit"|"add"|"templates"|"preset"|"toggle-default"|"discover"|"remove-key"|"retain-key"=>true,_=>false}
+    if form.screen=="connections" && (connection_op ||
+        op=="apply" && (form.mode=="add" || form.mode=="edit")) {
+        return connection_act(mut form,op,key,item)
+    }
+    if op=="tools" { return Request { op:"servers",body:object([("action",text("tools")),("name",prop(item,"name"))]) } }
+    if op!="apply" {
+        change_mode(mut form,op,key)
+        if op!="add" {
+            form.edit("name",string(item,"name"))
+            form.edit("content",string(item,"text"))
+            let val=string(form.data,"text")
+            form.edit("values",val)
+            let models: Vec<str>=[]
+            for value in rows(item,"models") { models.push(value.as_str() ?? "") }
+            form.edit("models",std.text.join(models,"\n"))
+        }
+        return Request {}
+    }
+    let mode=form.mode
+    let remove=mode=="remove"
+    if mode=="purge" || mode=="cleanup" {
+        return Request { op:mode.clone(),body:object([("entry",text(form.target)),("confirm",text(form.field("confirm")))]) }
+    }
+    if mode=="repair-config" { return Request { op:mode.clone(),body:object([("confirm",.Bool(true))]) } }
+    if form.screen=="skills" {
+        let name=form.field("name")
+        let fields=std.json.object()
+        fields.push("name",text(name))
+        fields.push("text",text(form.field("content")))
+        fields.push("replace",.Bool(mode=="edit"))
+        fields.push("remove",.Bool(remove))
+        fields.push("confirm",.Bool(remove))
+        if mode!="add" { fields.push("hash",prop(item,"hash")) }
+        return Request { op:"skill",body:fields.finish() }
+    }
+    if form.screen=="connections" && mode!="add" {
+        let ids: Vec<str>=[]
+        for line in form.field("models").lines() { ids.push(line.trim()) }
+        let req=object([("operation",text(if remove { "delete" } else { mode.clone() })),("id",prop(item,"id")),("confirm",.Bool(remove)),("models",strings(ids))])
+        return Request { op:"connection",body:object([("request",req)]) }
+    }
+    if form.screen=="servers" && remove { return Request { op:"servers",body:object([("name",prop(item,"name")),("action",text("remove")),("confirm",.Bool(true))]) } }
+    let name=if form.screen=="advanced" { "values" } else if form.screen=="servers" { "args" } else { "config" }
+    let .Ok(value)=try std.json.Value.parse(form.field(name)) else { form.notice="无法解析 JSON，请检查格式。"; return Request {} }
+    if form.screen=="advanced" {
+        return Request { op:"advanced",body:object([("values",value),("hash",prop(form.data,"hash")),("replace",.Bool(true))]) }
+    }
+    if form.screen=="servers" {
+        return Request { op:"servers",body:object([("name",text(form.field("name"))),("action",text("save")),("args",value)]) }
+    }
+    Request {}
+}

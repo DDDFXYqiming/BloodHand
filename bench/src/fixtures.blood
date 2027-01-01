@@ -1,0 +1,154 @@
+namespace trials
+
+priv const FIX_GIT: str = "fix-git"
+priv const LOGS: str = "log-summary-date-ranges"
+priv const BASE_COMMIT: str = "d7d3e4ba9350f634d92d39ace2b471433ee57d50"
+
+priv struct Case {
+    priv name: str
+    priv prompt: str
+    priv expected: str
+    priv before: str
+}
+
+priv fn program(name: str, args: [str], cwd: str, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(name)
+    cmd.cwd = cwd.clone()
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = seconds * 1000000000
+    cmd
+}
+
+priv fn shell_env() -> Vec<str> needs { std.sys.Env } {
+    let selected: Vec<str> = ["PATH", "WINDIR", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "SYSTEMDRIVE", "PATHEXT",
+        "COMSPEC", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "LANG", "LC_ALL", "TERM", "TZ"]
+    let lines: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "GIT_MERGE_AUTOEDIT=no"]
+    for pair in std.sys.Env.vars() {
+        if selected.contains(std.text.upper(pair.0)) { lines.push("${pair.0}=${pair.1}") }
+    }
+    lines
+}
+
+priv fn git(cwd: str, args: [str]) -> str needs { Host } fails { Fault } {
+    let exe = std.sys.which("git", .BinaryOnly) ?? ""
+    if exe.is_empty() { fail bad("Git is required for the repository fixture") }
+    let cmd = program(exe, args, cwd, 55)
+    let base = shell_env()
+    base.push("GIT_AUTHOR_DATE=2025-08-12T14:00:00Z")
+    base.push("GIT_COMMITTER_DATE=2025-08-12T14:00:00Z")
+    base.push(if std.os.target() is .Windows { "GIT_CONFIG_GLOBAL=NUL" } else { "GIT_CONFIG_GLOBAL=/dev/null" })
+    cmd.env = .Some(base)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail bad("Cannot run git: ${e.kind}") }
+    if !(out.status is .Code(0)) { fail bad("Git ${args[0]} failed: ${out.stderr}") }
+    out.stdout.trim()
+}
+
+priv fn setup_git(box:Sandbox,src:str,repo:str) -> str needs {Host} fails {Fault} {
+    let dir=box.work
+    let about = data(join(src, "environment/resources/patch_files/about.md"), "2e09260b011012f9f7f491cd02809903449924cf8f825acd369fb8990b04e768")?
+    let layout = data(join(src, "environment/resources/patch_files/default.html"), "fb3fad17b83338002f5fd6a99ea1ec3a662cea570f9fff9240b8abc1861be655")?
+    let _ = git(box.home, ["clone", "--no-hardlinks", "--no-checkout", "--no-tags", "--single-branch", "--", repo.clone(), dir.clone()])?
+    let _ = git(dir, ["remote", "remove", "origin"])?
+    for pair in [("user.name", "Test User"), ("user.email", "test@example.com"), ("core.autocrlf", "false"),
+        ("core.editor", "true"), ("commit.gpgsign", "false")] {
+        let _ = git(dir, ["config", "--local", pair.0.clone(), pair.1.clone()])?
+    }
+    let _ = git(dir, ["checkout", "-B", "master", BASE_COMMIT])?
+    let _ = git(dir, ["checkout", "--detach", "HEAD~1"])?
+    write(join(dir, "_includes/about.md"), about)?
+    write(join(dir, "_layouts/default.html"), layout)?
+    let _ = git(dir, ["add", "-A"])?
+    let _ = git(dir, ["commit", "-m", "Move to Stanford"])?
+    let lost = git(dir, ["rev-parse", "HEAD"])?
+    let _ = git(dir, ["checkout", "master"])?
+    if !git(dir, ["status", "--porcelain"])?.is_empty() || git(dir, ["rev-parse", "HEAD"])? != BASE_COMMIT ||
+        !git(dir, ["remote"])?.is_empty() { fail bad("Unexpected Git fixture state") }
+    lost
+}
+
+priv fn legacy_checksum(path: str) -> str needs { std.sys.Fs } {
+    std.enc.hex_str(std.crypto.md5(read(path).trim()))
+}
+
+priv fn prepare(name:str,root:str,box:Sandbox) -> Case needs {Host} fails {Fault} {
+    let dir=box.work
+    let src = join(root, name)
+    let prompt = ""
+    let expected = ""
+    let initial = ""
+    if name == FIX_GIT {
+        prompt = data(join(src, "instruction.md"), "f98174e47ba5ce040f6fad22ef3cbca4dd27b3192868ea5d082077222c3ec4e8")?
+        let _ = data(join(src, "tests/test_outputs.py"), "6ae4dd70595cf7d1eb81bc342be319de338dc0e7fd67aab8645700047e31fb37")?
+        expected = setup_git(box,src,join(root,"site"))?
+        initial = digest("$BASE_COMMIT $expected")
+    } else if name == LOGS {
+        prompt = data(join(src, "instruction.md"), "c1d4516ad4ec2238209740eaf01291df9ab48b0028a3fc5df383c6f831453484")?.replace("/app/", "./")
+        make(dir)?
+        expected = log_cases(dir, src)?
+        initial = input_hash(dir)?
+    } else if name == SCHEDULE {
+        prompt = data(join(src, "instruction.md"), TASK_ICS)?.replace("/app", ".")
+        let _ = data(join(src, "tests/test_outputs.py"), TEST_ICS)?
+        make(dir)?
+        initial = calendar_data(dir, src)?
+    } else if name == RECOVER {
+        make(dir)?
+        prompt = data(join(src, "instruction.md"), SQLITE_TASK)?.replace("/app/", "./")
+        expected = recovery_targets(src)?
+        let target = join(dir, "trunc.db")
+        let _ = std.sys.Fs.copy_file(join(src, "environment/trunc.db"), target) catch { _ => fail bad("Missing SQLite fixture.") }
+        initial = file_digest(target)
+        if initial != SQLITE_DATA { fail bad("Unexpected database contents.") }
+    } else { fail bad("Unknown trial $name") }
+    Case { name: name.clone(), prompt, expected, before: initial }
+}
+
+priv fn input_hash(dir: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let folder = join(dir, "logs")
+    let entries = std.sys.Fs.list(folder) catch { _ => fail bad("Missing log files") }
+    let rows: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { fail bad("Invalid log entry") }
+        rows.push("${entry.name} ${digest(read(join(folder, entry.name)))}")
+    }
+    if rows.len() != 164 { fail bad("Expected 164 log files.") }
+    rows.sort()
+    digest(std.text.join(rows, "\n"))
+}
+
+priv fn verify(case: Case, dir: str) -> (bool, bool, str) needs { Host } fails { Fault } {
+    if case.name == RECOVER {
+        let raw = read(join(dir, "recover.json"))
+        let n = count_records(case.expected, raw)
+        return (n > 6, file_digest(join(dir, "trunc.db")) == case.before, digest(raw))
+    }
+    if case.name == SCHEDULE {
+        let input_ok = (calendar_data(dir, "") ?? "") == case.before
+        let calendar = read(join(dir, "meeting_scheduled.ics"))
+        return (input_ok && calendar_ok(dir, calendar), input_ok, digest(calendar))
+    }
+    if case.name == FIX_GIT {
+        let a = legacy_checksum(join(dir, "_includes/about.md"))
+        let b = legacy_checksum(join(dir, "_layouts/default.html"))
+        let files = a == "0273104059c6bf524e767b8847b22946" && b == "0f879389f66640f45316e393a71c5f2f"
+        let tree = git(dir, ["rev-parse", "HEAD^{tree}"])?
+        let merged = git(dir, ["branch", "--show-current"])? == "master" && git(dir, ["status", "--porcelain"])?.is_empty() &&
+            (try git(dir, ["merge-base", "--is-ancestor", BASE_COMMIT, "HEAD"])).is_ok() &&
+            git(dir, ["diff", "--name-only", BASE_COMMIT, "HEAD"])?.replace("\r\n", "\n") == "_includes/about.md\n_layouts/default.html"
+        return (files, merged, tree)
+    }
+    let csv = read(join(dir, "summary.csv")).replace("\r\n", "\n")
+    let intact = (input_hash(dir) ?? "") == case.before
+    let parsed: Vec<str> = []
+    for line in csv.lines() {
+        let parts = line.split(",")
+        if parts.len() != 3 { return (false, intact, digest(csv)) }
+        let cells: Vec<str> = []
+        for cell in parts {
+            if cell.starts_with("\"") && cell.ends_with("\"") && cell.len() >= 2 { cells.push(cell[1..cell.len() - 1].clone()) }
+            else { cells.push(cell.clone()) }
+        }
+        parsed.push(std.text.join(cells, ","))
+    }
+    (std.text.join(parsed, "\n") == case.expected.trim(), intact, digest(csv))
+}

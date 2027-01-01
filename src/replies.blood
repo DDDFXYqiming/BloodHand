@@ -1,0 +1,428 @@
+namespace bloodhand
+
+priv struct Answer {
+    priv trace_fields:J=J {}
+    priv request_number:u64=0
+    priv auth_kind:str=""
+    priv earlier:Vec<J>=[]
+    priv steered:Vec<J>=[]
+    priv summaries: Vec<str> = []
+    priv cached_wire: str = ""
+    priv sent_at: u64 = 0
+    priv items: Vec<J> = []
+    priv calls: Vec<J> = []
+    priv text: str = ""
+    priv usage: J = J {}
+    priv model: str = ""
+    priv incomplete: bool = false
+    priv details: J = J {}
+    priv reason: str = ""
+    priv streamed: bool = false
+    priv stream_events:u64=0
+    priv window: u64 = 0
+    priv context: u64 = 0
+    priv refusal: J = J {}
+    priv discarded: u64 = 0
+    priv transformations: J = J {}
+}
+
+priv fn stream_error(value: J) -> Problem {
+    let error = if value.has("error") { value.get("error") } else { value.clone() }
+    let message = first(error.s("message"), first(error.text(), first(value.s("message"), "The model stream reported a failure")))
+    let advice: Option<u64> = if error.has("retry_after_ms") { milliseconds(error.num("retry_after_ms")) } else { .None }
+    let remote=first(value.s("code"),first(error.s("code"),if value.has("error") {error.s("type")} else {""}))
+    Problem { message: head(message, 1500), code: first(remote, "stream_failure"), remote,
+        advice, detail: head(error.json(), 4096), status: 1 }
+}
+
+priv fn sse_frames(body:str) -> Vec<J> fails {Problem} {
+    let frames:Vec<J>=[]
+    let kind=""
+    let buffer=""
+    let cursor=0u64
+    let first=0u64
+    let last=0u64
+    while cursor<=body.len() {
+        let next=std.bytes.find_byte(body,cursor,body.len(),'\n')
+        let end=next
+        if end>cursor && body.byte(end-1)=='\r' {end-=1}
+        if end>cursor && body.byte(end-1)=='\r' {end-=1}
+        let row=body[cursor..end]
+        if row.starts_with("data:") {
+            let from=cursor+5
+            if from<end && body.byte(from)==' ' {from+=1}
+            if first==last {first=from;last=end}
+            else {
+                if buffer.is_empty() {buffer.push(body[first..last])}
+                buffer.push("\n")
+                buffer.push(body[from..end])
+            }
+        } else if row.starts_with("event:") {kind=row[6..].trim()}
+        cursor=next+1
+        if !row.is_empty() && cursor<=body.len() {continue}
+        if first==last {kind="";continue}
+        let value=J {}
+        if buffer.is_empty() {
+            if body[first..last].trim()=="[DONE]" {break}
+            value=parse(body[first..last])
+        } else {
+            if buffer.trim()=="[DONE]" {break}
+            value=parse(buffer)
+            buffer=""
+        }
+        first=0
+        last=0
+        if value.raw.is_object() {
+            let tag=value.s("type")
+            if tag.is_empty() && !kind.is_empty() {tag=kind.clone();value.put("type",js(tag))}
+            if tag=="error" || value.is_object_field("error") {fail stream_error(value)}
+            if tag=="response.failed" {fail stream_error(value.get("response"))}
+            frames.push(move value)
+            if tag=="response.completed" || tag=="response.incomplete" {break}
+        }
+        kind=""
+    }
+    frames
+}
+
+priv fn interrupted_stream() -> Problem {
+    Problem { message: "The response ended before its final event.", status: 1, code: "stream_interrupted" }
+}
+
+priv fn set_part(mut parts: Vec<J>, index: u64, value: J) fails { Problem } {
+    if index > 16384 { fail problem("Unexpected output index") }
+    if index >= parts.len() {
+        parts.reserve(index + 1 - parts.len())
+        while parts.len() <= index { parts.push(J {}) }
+    }
+    parts[index] = value.clone()
+}
+
+priv struct CompletedItem {
+    priv position:i64
+    priv value:J
+}
+
+priv fn completed_position(index:J) -> i64 fails {Problem} {
+    if index.raw.as_i64() is .Some(n) {return n}
+    std.num.parse_i64(index.text().trim()) catch {_=>fail invalid("invalid_json","Unexpected output index.")}
+}
+
+priv fn assemble_responses(frames: [J]) -> J fails { Problem } {
+    let parts: Vec<CompletedItem> = []
+    let slots:Map<i64,u64>=Map.new()
+    for frame in frames {
+        let kind = frame.string_view("type")
+        if kind == "response.output_item.done" {
+            let item=frame.get("item")
+            if !item.raw.is_object() {continue}
+            let index=frame.get("output_index")
+            let position=parts.len().to_i64()
+            if !index.raw.is_null() {
+                position=completed_position(index)?
+                if (try slots.get(position)) is .Ok(at) {
+                    parts[at].value=item
+                    continue
+                }
+                let _=slots.put(position,parts.len())
+            }
+            parts.push(CompletedItem {position,value:item})
+        } else if member(["response.completed", "response.incomplete"], kind) {
+            let reply = if frame.is_object_field("response") {frame.get("response")} else {obj([])}
+            if !parts.is_empty() {
+                let output: Vec<J> = []
+                parts.sort_by_key(|part:CompletedItem| -> i64 {part.position})
+                output.reserve(parts.len())
+                for part in parts {output.push(part.value.clone())}
+                reply.put("output", arr(output))
+            }
+            return reply
+        }
+    }
+    fail interrupted_stream()
+}
+
+priv fn add_string(mut item:J,key:str,chunk:str) {
+    if chunk.is_empty() {return}
+    let raw=std.mem.replace(mut item.raw,.Null)
+    if raw is .Object {keys,values} {
+        let i=keys.len()
+        while i>0 {
+            i-=1
+            if keys.get(i)!=key {continue}
+            let field=values.slice_mut(i,i+1)
+            let current=std.mem.replace(mut field[0],.Null)
+            if current is .Str(text) {
+                text.push(chunk)
+                field[0]=.Str(move text)
+            } else {field[0]=.Str(chunk.clone())}
+            item.raw=.Object {keys,values}
+            return
+        }
+        keys.push(key.clone())
+        values.push(.Str(chunk.clone()))
+        item.raw=.Object {keys,values}
+    } else {item.put(key,js(chunk))}
+}
+
+priv fn assemble_chat(frames: [J]) -> J fails { Problem } {
+    assemble_chat_history(frames,[])?
+}
+
+priv fn assemble_chat_history(frames:[J],history:[J]) -> J fails {Problem} {
+    let calls=ChatCalls {}
+    let msg = message("assistant", js(""))
+    let text = ""
+    let thinking = ""
+    let details: Vec<J> = []
+    let finish = ""
+    let usage = J {}
+    let model = ""
+    for frame in frames {
+        let received=frame.string_view("model")
+        if !received.is_empty() && model!=received {model=received.to_owned()}
+        if frame.is_object_field("usage") { usage = frame.get("usage") }
+        let .Some(choices)=frame.raw.get_view("choices") else {continue}
+        let .Some(choice)=choices.at_view(0) else {continue}
+        if choice.get_view("finish_reason") is .Some(reason) {
+            if reason.as_str_view() is .Some(code) && !code.is_empty() {finish=code.to_owned()}
+        }
+        let .Some(delta)=choice.get_view("delta") else {continue}
+        let d=J {raw:delta.to_owned()}
+        if !d.s("refusal").is_empty() { msg.put("refusal", d.get("refusal")) }
+        if d.raw.get_view("content") is .Some(content) {
+            if content.as_str_view() is .Some(chunk) {text.push(chunk)}
+            else {text.push(content_text(J {raw:content.to_owned()}))}
+        }
+        let thought=d.string_view("reasoning_content")
+        thinking.push(if thought.is_empty() {d.string_view("reasoning")} else {thought})
+        if d.has("reasoning_details") {for entry in d.get("reasoning_details").list() {merge_details(mut details,entry)}}
+        if d.has("tool_calls") {for fragment in d.get("tool_calls").list() {chat_fragment(mut calls,fragment)?}}
+    }
+    if finish.is_empty() { fail interrupted_stream() }
+    if !thinking.is_empty() { msg.put("reasoning_content", J {raw:.Str(move thinking)}) }
+    if !details.is_empty() { msg.put("reasoning_details", take_rows(move details)) }
+    msg.put("content", J {raw:.Str(move text)})
+    if !calls.slots.is_empty() { msg.put("tool_calls",chat_output(mut calls,history)) }
+    let choice = obj([("message", msg), ("finish_reason", js(finish))])
+    obj([("model", js(model)), ("choices", arr([choice])), ("usage", usage)])
+}
+
+priv fn assemble_claude(frames: [J]) -> J fails { Problem } {
+    let reply = J {}
+    let blocks: Vec<J> = []
+    let usage = J {}
+    for frame in frames {
+        let kind = frame.string_view("type")
+        let index = frame.n("index")
+        if kind == "message_start" {
+            reply = frame.get("message")
+            usage = reply.get("usage")
+        } else if kind == "content_block_start" {
+            set_part(mut blocks, index, frame.get("content_block"))?
+        } else if kind == "content_block_delta" {
+            if index >= blocks.len() { fail interrupted_stream() }
+            let d = frame.get("delta")
+            for key in ["text", "thinking", "signature", "partial_json"] {
+                add_string(mut blocks[index],key,d.s(key))
+            }
+        } else if kind == "content_block_stop" {
+            if index >= blocks.len() { fail interrupted_stream() }
+            if blocks[index].has("partial_json") {
+                let parsed = parse(blocks[index].s("partial_json"))
+                if !parsed.raw.is_object() { fail interrupted_stream() }
+                let block = blocks[index].omit(["partial_json"])
+                block.put("input", move parsed)
+                blocks[index] = block
+            }
+        } else if kind == "message_delta" {
+            usage.merge(frame.get("usage"))
+            reply.merge(frame.get("delta"))
+        } else if kind == "message_stop" {
+            if reply.s("stop_reason").is_empty() {fail interrupted_stream()}
+            for block in blocks { if block.has("partial_json") { fail interrupted_stream() } }
+            reply.put("usage", move usage)
+            reply.put("content", take_rows(move blocks))
+            return reply
+        }
+    }
+    fail interrupted_stream()
+}
+
+priv fn normalize_usage(u: J, provider: str) -> J {
+    let used = u.n("input_tokens")
+    let cached = u.get("input_tokens_details").n("cached_tokens")
+    let written = u.get("input_tokens_details").n("cache_write_tokens")
+    let generated = u.n("output_tokens")
+    let reasoning = u.get("output_tokens_details").n("reasoning_tokens")
+    if provider == CHAT {
+        used = u.n("prompt_tokens")
+        cached = or_num(u.get("prompt_tokens_details").n("cached_tokens"), u.n("prompt_cache_hit_tokens"))
+        written=u.get("prompt_tokens_details").n("cache_write_tokens")
+        generated = u.n("completion_tokens")
+        reasoning = u.get("completion_tokens_details").n("reasoning_tokens")
+    } else if provider == CLAUDE {
+        cached = u.n("cache_read_input_tokens")
+        written = u.n("cache_creation_input_tokens")
+        used += cached + written
+    }
+    let totals=obj([("input_tokens", jn(used)), ("cached_tokens", jn(cached)), ("cache_write_tokens", jn(written)),
+        ("output_tokens", jn(generated)), ("reasoning_tokens", jn(reasoning))])
+    if provider==CHAT && u.get("cost").raw.is_number() { totals.put("cost_usd",u.get("cost")) }
+    if provider==CHAT && u.get("is_byok").raw.as_bool() is .Some(true) {
+        let upstream=u.get("cost_details").get("upstream_inference_cost")
+        let cost=upstream.raw.as_f64() ?? -1.0
+        let total=totals.num("cost_usd")+cost
+        totals.put("byok_cost_usd",if upstream.raw.is_number() && cost>=0.0 && total.is_finite() {jf(total)} else {J {}})
+    }
+    totals
+}
+
+priv fn digest(provider: str, reply: J, keep: bool) -> Answer fails { Problem } {
+    let answer = Answer { usage: normalize_usage(reply.get("usage"), provider), model: reply.s("model") }
+    if reply.get("error").raw.is_object() || reply.s("status") == "failed" { fail stream_error(reply) }
+    if provider==RESPONSES {answer.trace_fields=reply.pick(["output","usage","status","incomplete_details"])}
+    if provider==CLAUDE {answer.trace_fields=reply.pick(["stop_reason"])}
+    answer.refusal = refused(provider, reply)
+    if !answer.refusal.raw.is_null() {
+        answer.reason = "refusal"
+        answer.discarded = reply.get("output").size()
+        return answer
+    }
+    answer.transformations = reply.get("input_transformations")
+    if provider == CHAT {
+        let choice = reply.get("choices").at(0)
+        let msg = choice.get("message")
+        if !msg.raw.is_object() { fail interrupted_stream() }
+        answer.reason = choice.s("finish_reason")
+        answer.incomplete = answer.reason == "length"
+        answer.text = content_text(msg.get("content"))
+        answer.items.push(msg.clone())
+    } else if provider == CLAUDE {
+        if !reply.array_field("content") { fail interrupted_stream() }
+        let parts: Vec<J> = []
+        for block in reply.get("content").list() {
+            if keep || !member(["thinking", "redacted_thinking"], block.s("type")) { parts.push(block.clone()) }
+        }
+        answer.text = content_text(arr(parts))
+        answer.items.push(message("assistant", arr(parts)))
+        answer.reason = reply.s("stop_reason")
+        answer.incomplete = member(["max_tokens", "model_context_window_exceeded"], answer.reason)
+    } else {
+        if !reply.array_field("output") { fail interrupted_stream() }
+        for it in reply.get("output").list() {
+            let kind = it.s("type")
+            if kind == "reasoning" {
+                if keep && !it.s("encrypted_content").is_empty() {
+                    answer.items.push(it.pick(["type", "id", "summary", "encrypted_content", "content"]))
+                }
+            } else if kind == "function_call" {
+                answer.items.push(it.pick(["type", "id", "call_id", "name", "arguments"]))
+            } else if kind == "message" && it.s("role") == "user" {
+                answer.items.push(it.clone())
+            } else if kind == "message" {
+                let msg = it.pick(["type", "role", "content", "id"])
+                if !it.s("phase").is_empty() { msg.put("phase", it.get("phase")) }
+                if !msg.has("id") { msg.put("id", J {}) }
+                if !msg.has("content") { msg.put("content", arr([])) }
+                if !msg.has("role") { msg.put("role", js("assistant")) }
+                answer.text.push(content_text(msg.get("content")))
+                answer.items.push(move msg)
+            } else if it.raw.is_object() { answer.items.push(it.clone()) }
+        }
+        answer.incomplete = reply.s("status") == "incomplete"
+        answer.reason = reply.get("incomplete_details").s("reason")
+    }
+    if answer.incomplete {
+        answer.details = if provider == RESPONSES { reply.get("incomplete_details") } else { obj([("reason", js(answer.reason))]) }
+        if provider == CLAUDE && reply.has("stop_details") && !reply.get("stop_details").raw.is_null() {
+            answer.details.put("stop_details", reply.get("stop_details"))
+        }
+    }
+    for item in answer.items {
+        for call in tool_calls(item) {
+            let entry = call.clone()
+            if (answer.incomplete && provider != RESPONSES) || answer.reason == "refusal" {
+                entry.put("invalid", js("The response was cut off before this call was complete; it was not run."))
+            }
+            answer.calls.push(move entry)
+        }
+    }
+    answer
+}
+
+priv fn visible_summaries(frames: [J]) -> Vec<str> {
+    let saved:Vec<str>=[]
+    let summary=""
+    for frame in frames {
+        if frame.s("type")=="response.reasoning_summary_text.delta" { summary.push(frame.s("delta")) }
+        if frame.s("type")=="response.reasoning_summary_part.done" && !summary.is_empty() {
+            saved.push(prefix_chars(summary,20000))
+            summary=""
+        }
+    }
+    saved
+}
+
+priv fn read_response(cfg:J,body:str,stream:bool) -> Answer fails {Problem} {
+    read_response_history(cfg,body,stream,[])?
+}
+
+priv fn read_response_history(cfg:J,body:str,stream:bool,history:[J]) -> Answer fails {Problem} {
+    let provider = cfg.s("provider")
+    let raw = J {}
+    let summaries:Vec<str>=[]
+    let count:u64=0
+    if stream {
+        let frames = sse_frames(body)?
+        count=frames.len()
+        if provider == CHAT { raw = assemble_chat_history(frames,history)? }
+        else if provider == CLAUDE { raw = assemble_claude(frames)? }
+        else {
+            raw = assemble_responses(frames)?
+            if !cfg.flag("_compacting",false) { summaries=visible_summaries(frames) }
+        }
+    } else {
+        let data=std.json.Value.parse(body) catch {_=>fail invalid("invalid_json","the API returned a response that could not be parsed")}
+        if !data.is_object() {fail interrupted_stream()}
+        raw=J {raw:data}
+    }
+    if !raw.get("error").raw.is_null() || raw.s("status")=="failed" {fail stream_error(raw)}
+    if provider==CHAT {
+        let choice=raw.get("choices").at(0)
+        if !choice.get("message").raw.is_object() || choice.get("finish_reason").raw.is_null() {fail interrupted_stream()}
+        if !stream && choice.get("message").has("tool_calls") {
+            let message=choice.get("message")
+            let calls=message.get("tool_calls").list()
+            if !calls.is_empty() {
+                fill_chat_ids(mut calls,history)
+                message.put("tool_calls",take_rows(move calls))
+                choice.put("message",move message)
+                let rows=raw.get("choices").list()
+                rows[0]=choice
+                raw.put("choices",take_rows(move rows))
+            }
+        }
+    } else if provider==CLAUDE {
+        if raw.s("stop_reason").is_empty() {fail interrupted_stream()}
+    } else {
+        if !member(["completed","incomplete"],raw.s("status")) {fail interrupted_stream()}
+        if !raw.has("output") {raw.put("output",arr([]))}
+        if !raw.array_field("output") {fail interrupted_stream()}
+    }
+    let answer = digest(provider, raw, cfg.s("reasoning_effort") == "persistent" || cfg.flag("keep_reasoning_items", true))?
+    answer.streamed = stream
+    answer.stream_events=count
+    answer.summaries=move summaries
+    answer
+}
+
+test "only explicitly completed public summaries are retained separately from model input" {
+    let fragments:Vec<J>=[
+        obj([("type",js("response.reasoning_summary_text.delta")),("delta",js("A"))]),
+        obj([("type",js("response.reasoning_summary_text.delta")),("delta",js("B"))]),
+        obj([("type",js("response.reasoning_summary_part.done"))]),
+        obj([("type",js("response.reasoning_summary_text.delta")),("delta",js("unfinished"))])
+    ]
+    assert visible_summaries(fragments)==["AB"]
+}

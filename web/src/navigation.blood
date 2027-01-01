@@ -1,0 +1,133 @@
+namespace bloodhand_web
+
+priv struct Navigation {
+    priv address:str=""
+    priv initial:bool=true
+    priv history:u32=0
+    priv target:str=""
+    priv folder:u32=0
+    priv previous:str=""
+    priv standalone:bool=false
+    priv waiting:bool=false
+    priv queued:bool=false
+    priv draft:Value=Value {}
+}
+
+priv fn cancel_history(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.navigation.history==0 {return}
+    let _=s.old_reads.insert(s.navigation.history)
+    cmds.fetch_abort(s.navigation.history)
+    s.navigation.history=0
+    s.navigation.target=""
+}
+
+priv fn cancel_folder(mut s:State) {
+    if s.navigation.folder==0 {return}
+    let _=s.old_reads.insert(s.navigation.folder)
+    s.cwd=s.navigation.previous.clone()
+    s.standalone=s.navigation.standalone
+    s.navigation.folder=0
+    s.navigation.waiting=false
+    s.navigation.draft=Value {}
+    read_draft(mut s)
+}
+
+priv fn browse_session(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
+    if id.is_empty() || s.navigation.target==id {return}
+    cancel_history(mut s,mut cmds)
+    if id==s.chosen {
+        select_session(mut s,mut cmds,id)
+        s.reopen=s.last_open
+        return
+    }
+    s.menu=""
+    s.modal=""
+    s.error=""
+    s.navigation.target=id.clone()
+    s.navigation.history=send_to(mut s,mut cmds,"open",obj([("history",val("recent"))]),id)
+}
+
+priv fn open_folder(mut s:State,path:str,mut cmds:web.Cmds<u32>) {
+    if path.trim().is_empty() {return}
+    reset(mut s,mut cmds)
+    s.navigation.previous=s.cwd.clone()
+    s.navigation.standalone=s.standalone
+    s.standalone=path=="@"
+    s.cwd=if s.standalone {s.home.clone()} else {path.clone()}
+    if !s.standalone {
+        s.navigation.folder=send(mut s,mut cmds,"project",obj([("action",val("add")),("path",val(path))]))
+    }
+    read_draft(mut s)
+    reread_draft(mut s,mut cmds)
+    refresh(mut s,mut cmds)
+    cmds.focus_sel("#composer")
+}
+
+priv fn navigation_failed(mut s:State,id:u32,mut cmds:web.Cmds<u32>) {
+    if id==0 {return}
+    if id==s.navigation.history {s.navigation.history=0;s.navigation.target="";restore_address(mut s,mut cmds)}
+    if id==s.navigation.folder {
+        save_draft(mut s)
+        s.navigation.folder=0
+        s.cwd=s.navigation.previous.clone()
+        s.standalone=s.navigation.standalone
+        s.navigation.waiting=false
+        s.navigation.draft=Value {}
+        read_draft(mut s)
+        refresh(mut s,mut cmds)
+    }
+}
+
+priv fn navigated(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 {return false}
+    if id==s.navigation.history {
+        s.navigation.history=0
+        let target=std.mem.take(mut s.navigation.target)
+        if data.get("info").s("id")!=target {restore_address(mut s,mut cmds);s.error="会话读取失败，请重试。";return true}
+        if s.last_open!=0 {let _=s.old_reads.insert(s.last_open);cmds.fetch_abort(s.last_open);s.last_open=0}
+        if s.last_poll!=0 {let _=s.old_reads.insert(s.last_poll);cmds.fetch_abort(s.last_poll);s.last_poll=0}
+        cancel_trust(mut s,mut cmds)
+        s.last_submit=0
+        s.sending=false
+        s.queue.clear()
+        s.questions.clear()
+        s.error=""
+        accept_session(mut s,data,mut cmds)
+        activity_request(mut s,mut cmds,"open","")
+        return true
+    }
+    if id!=s.navigation.folder {return false}
+    if data.s("action")!="add" || data.s("path").is_empty() {
+        navigation_failed(mut s,id,mut cmds)
+        s.error="无法打开项目，消息未发送。"
+        return true
+    }
+    s.navigation.folder=0
+    let resolved=data.s("path")
+    if !s.standalone && resolved!=s.cwd {
+        let old=draft_key(s)
+        save_draft(mut s)
+        let previous=s.unsent.remove(old)
+        s.cwd=resolved
+        if previous.is_some() {
+            mark_draft(mut s,old)
+            draft_changed(mut s,mut cmds,false)
+        } else {
+            read_draft(mut s)
+            reread_draft(mut s,mut cmds)
+        }
+    }
+    let waiting=s.navigation.waiting
+    s.navigation.waiting=false
+    let request=s.navigation.draft.clone()
+    s.navigation.draft=Value {}
+    let _=send(mut s,mut cmds,"warm-snapshot",obj([("cwd",val(s.cwd))]))
+    refresh(mut s,mut cmds)
+    if waiting {
+        save_draft(mut s)
+        let queued=s.navigation.queued
+        if request==(s.unsent.get(draft_key(s)) ?? Value {}) && s.navigation.history==0 {submit(mut s,mut cmds,queued)}
+        else {s.error="输入或会话已更改，消息未发送。"}
+    }
+    true
+}

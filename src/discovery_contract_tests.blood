@@ -1,0 +1,106 @@
+namespace bloodhand
+
+priv fn discovery_probe(app:App,exe:str,query:J,listener:std.os.Fd,path:str,status:str,body:J) -> std.sys.Output needs {Local} fails {Problem} {
+    let args=if query.has("op") {["control"]} else {["models"]}
+    let cmd=command(exe,args,app.cwd,14)
+    let vars=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),vars))
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) catch {e=>fail problem(e.kind.message())}
+    let incoming=answer_discovery(mut child,query,listener,path,status,body) catch {e=>{child.abort();fail e.clone()}}
+    defer std.sys.Net.close_quiet(move incoming)
+    let start=ticks()
+    let outcome=child.close() catch {e=>fail problem(e.kind.message())}
+    let waited=ticks()-start
+    if status.is_empty() && (waited<4000 || waited>=10000) {fail problem("Discovery used ${waited}ms after arrival.")}
+    let poll=watch(listener,false)?
+    defer {std.sys.Poll.close(mut poll) ?? ()}
+    if ready(mut poll,20)? {fail problem("Discovery retried or followed a second page.")}
+    outcome
+}
+
+priv fn answer_discovery(mut child:std.sys.IoChild,query:J,listener:std.os.Fd,path:str,status:str,body:J) -> std.os.Fd needs {Local} fails {Problem} {
+    if query.has("op") {
+        child.write_all("${query.json()}\n") catch {e=>fail problem(e.kind.message())}
+    }
+    child.close_stdin()
+    let incoming=editor_accept(listener)?
+    errdefer std.sys.Net.close_quiet(move incoming)
+    let request=read_request(incoming)?
+    if request.verb!="GET" || request.path!=cut(path,"?").0 {fail problem("Incorrect discovery request: ${request.verb} ${request.path}")}
+    if path.contains("limit=") {
+        if request.query.s("limit")!="1000" {fail problem("Unexpected discovery page size.")}
+        if request.headers.s("x-api-key")!="isolated-test" || request.headers.has("authorization") {fail problem("Incorrect Messages headers.")}
+    } else if request.headers.has("authorization") || request.headers.has("x-api-key") {fail problem("Unexpected credential.")}
+    if !status.is_empty() {json_response(incoming,status,body)?}
+    move incoming
+}
+
+priv fn discovery_fixture(mut app:App,port:u16,provider:str) -> str needs {Local} fails {Problem} {
+    update_settings(app,parse(r#"{"model_catalog_url":null}"#))?
+    let base=if provider==CLAUDE {"http://127.0.0.1:$port"} else {"http://127.0.0.1:$port/v1"}
+    let cfg=obj([("provider",js(provider)),("auth",js("api_key")),("api_base",js(base)),("model",js("custom"))])
+    named_profile(mut app,"Probe",cfg,if provider==CLAUDE {"isolated-test"} else {""},true)?
+}
+
+test "model discovery keeps service order listed plan slugs only and API key metadata without false model names" {
+    let plans=discovered_records(parse(r#"{"models":[{"slug":"a","visibility":"hide"},{"slug":"b","display_name":"Bee"},{"slug":"a","visibility":"list","input_modalities":["text","image"]},{"slug":"b"},{"id":"not a slug"}]}"#))
+    assert plans.len()==2 && plans[0].s("id")=="b" && plans[0].s("display_name")=="Bee" && plans[1].s("id")=="a"
+    assert plans[1].get("input_modalities")==strings(["text","image"])
+    let records=discovered_records(parse(r#"{"data":[{"id":"q","name":"Q","input_token_limit":8},{"id":"p","top_provider":{"context_length":64}},{"id":"r","max_model_len":9},{"id":"z","max_input_tokens":16},{"name":"not an ID"},{"id":"x\ny"}]}"#))
+    assert records.len()==4 && records[0].s("display_name")=="Q"
+    let expected=[8u64,64u64,9u64,16u64]
+    for i in 0..records.len() {assert records[i].n("context_window")==expected[i]}
+    assert discovered_records(parse(r#"{"models":[]}"#)).is_empty() && discovered_records(parse(r#"{"data":[]}"#)).is_empty()
+}
+
+test "model discovery gateway lists its main route independently of the selected protocol and authentication time" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-discovery-scope")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let gateway=parse(r#"{"api_base":"https://gateway.example/v1/","api_key_env":"BH_DISCOVERY_336_GATEWAY","anthropic_api_base":"https://messages.example"}"#)
+        set_key(app,"BH_DISCOVERY_336_GATEWAY","isolated-test")?
+        for name in ["claude-one","gemini-two","model"] {
+            let cfg=select_gateway(name,gateway)
+            cfg.put("gateway",gateway.clone())
+            let route=discovery_route(cfg)
+            assert discovery_url(route)=="https://gateway.example/v1/models"
+            let headers=discovery_headers(app,route)?
+            assert headers.s("Authorization")=="Bearer isolated-test" && !headers.has("x-api-key")
+        }
+        assert MODEL_LIST_MS==5000 && TOKEN_REFRESH_MS==60000
+        for url in ["https://messages.example","https://messages.example/v1/"] {
+            assert discovery_url(obj([("provider",js(CLAUDE)),("api_base",js(url))]))=="https://messages.example/v1/models?limit=1000"
+        }
+    }
+}
+
+test "model discovery a keyless Chat picker lists without becoming ready and saved choices never replace a live check" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-discovery-keyless")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let cid=discovery_fixture(mut app,std.sys.Net.local_port(listener)?,CHAT)?
+        let query=obj([("op",js("models")),("connection_id",js(cid))])
+        let cfg=connection_picker(app,cid,"")?
+        assert !profile_row(app,cid)?.get("credential").flag("ready",true)
+        assert credentials(app,cfg,false)?.token.is_empty()
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {return}
+        let body=parse(r#"{"data":[{"id":"alpha"},{"id":"zeta"},{"id":"alpha"}]}"#)
+        let initial=discovery_probe(app,exe,query,listener,"/v1/models","200 OK",body)?
+        let result=parse(initial.stdout)
+        assert result.get("models")==strings(["alpha","zeta"]) && result.s("current")=="custom"
+        assert result.s("models_scope")==models_scope(cfg)
+        let active=discovery_probe(app,exe,parse(r#"{"op":"models"}"#),listener,"/v1/models","200 OK",body)?
+        assert parse(active.stdout)==result
+        let _=change_profile(mut app,model_op(cid,strings(["chosen"])))?
+        assert api(app,query)?.get("models")==strings(["chosen"])
+        let check=obj([("op",js("connection-models")),("id",js(cid))])
+        let empty=discovery_probe(app,exe,check,listener,"/v1/models","200 OK",parse(r#"{"data":[]}"#))?
+        assert parse(empty.stdout)==parse(r#"{"current":"custom","models":[],"metadata":{}}"#)
+        assert api(app,query)?.get("models")==strings(["chosen"]) && !file(join(app.home,"models.json"))
+    }
+}

@@ -1,0 +1,94 @@
+namespace bloodhand_web
+
+priv fn context_label(s:State,kind:str) -> (str,str) {
+    match kind {
+        "user"=>(page_label(s,"你","You"),"#3a78ff")
+        "assistant"=>(page_label(s,"模型","The model"),"#7a4dff")
+        "reasoning"=>(page_label(s,"思考","Thinking"),"#d43dd0")
+        "call"=>(page_label(s,"命令","Commands"),"#ff4d8d")
+        "result"=>(page_label(s,"输出","Output"),"#ff8a2a")
+        _=>(page_label(s,"备注","Notes"),"#9aa0a8")
+    }
+}
+
+priv fn context_table(s:State,mut v:web.View<Msg>) {
+    let items=s.work.get("items").entries()
+    let sums:Map<str,u64>=Map.new()
+    let total=0u64
+    for item in items {
+        let key=item.s("kind")
+        let value=item.n("tokens")
+        let subtotal=sums.get(key) ?? 0
+        let _=sums.put(key,subtotal+value)
+        total+=value
+    }
+    let used=if s.work.n("tokens")>0 {s.work.n("tokens")} else {total}
+    let window=s.work.n("window")
+    let size=if window>0 {"${short_tokens(used)} / ${short_tokens(window)}"} else {short_tokens(used)}
+    let n=items.len()
+    v.p {v=>
+        v.class("context-note")
+        v.text(page_label(s,"这是模型每一步都会读取、也会自行编辑的记录。内容不再需要时，模型会把它移出上下文，省得一遍遍读它。这里会随着编辑而变短；会话历史始终保留全部内容。","This is the transcript the model reads on every step and edits itself: when something's no longer needed it drops it from context, so it isn't read over and over. This gets shorter as the model edits; your history keeps everything."))
+    }
+    v.p {v=>
+        v.class("context-count")
+        v.text(page_label(s,"$n 条记录，约 $size 个 token。分项按内容大小估算。","$n items, about $size tokens. Item counts are estimated from their size."))
+    }
+    v.div {v=>
+        v.class("context-strip")
+        let i=0u64
+        while i<n {
+            let kind=items[i].s("kind")
+            let count=items[i].n("tokens")
+            i+=1
+            if n>160 {
+                while i<n && items[i].s("kind")==kind {count+=items[i].n("tokens");i+=1}
+            }
+            let (label,color)=context_label(s,kind)
+            let width=std.num.max<u64>(count,1)
+            v.span {v=>
+                v.attr("style","background:$color;flex-grow:$width")
+                v.attr("title","$label · $count")
+            }
+        }
+    }
+    v.div {v=>
+        v.class("context-legend")
+        for kind in ["user","assistant","reasoning","call","result","note"] {
+            let tokens=sums.get(kind) ?? 0
+            if tokens==0 {continue}
+            let (label,color)=context_label(s,kind)
+            v.span {v=>
+                v.span {v=>v.attr("style","background:$color")}
+                v.text("$label ${short_tokens(tokens)}")
+            }
+        }
+    }
+    v.table {v=>
+        v.class("items")
+        v.tbody {v=>
+            for item in items {
+                let (name,color)=context_label(s,item.s("kind"))
+                let tokens=item.n("tokens")
+                let images=item.n("images")
+                let text=item.s("preview")
+                v.tr {v=>
+                    v.td {v=>v.class("kind");v.attr("style","color:$color");v.text(name)}
+                    v.td {v=>v.class("size");v.text(short_tokens(tokens))}
+                    v.td {v=>v.class("prev");v.text(text);if images>0 {v.text(page_label(s,"  [$images 张图片]","  [$images images]"))}}
+                }
+            }
+        }
+    }
+}
+
+test "context table displays per item estimates as native rows and keeps image content out of the view" {
+    let s=State.open("local")
+    s.state=parse(r#"{"settings":{"web_language":"en"}}"#)
+    s.work=parse(r#"{"items":[{"kind":"user","preview":"one","tokens":3},{"kind":"user","preview":"two","tokens":3},{"kind":"result","preview":"three","tokens":4,"images":1}],"window":200}"#)
+    let v=web.View.new<Msg>()
+    context_table(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("10 / 200") && page.contains("You 6") && page.contains("Output 4")
+    assert page.split("<tr>").len()==4 && page.contains(">You</td>") && page.contains(">two</td>") && !page.contains("<img")
+}

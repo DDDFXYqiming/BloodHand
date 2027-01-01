@@ -1,0 +1,135 @@
+namespace trials
+
+priv struct EditorProbe {
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv started: u64 = 0
+    priv completed: u64 = 0
+    priv cancelled: bool = false
+    priv thoughts: bool = false
+    priv user: str = ""
+    priv output: str = ""
+    priv active: str = ""
+    priv events: str = ""
+}
+
+priv fn editor_send(mut child: std.sys.IoChild, method: str, id: u64, params: str) fails { Fault } {
+    let request = if id == 0 { "" } else { ",\"id\":$id" }
+    let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"$method\"$request,\"params\":$params}\n"
+    child.write_all(msg) catch { _ => fail bad("ACP write failed.") }
+}
+
+priv fn editor_frame(mut child:std.sys.IoChild,mut probe:EditorProbe,start:u64) -> std.json.Value
+    needs { Host } fails { Fault } {
+    loop {
+        if std.sys.Clock.now() - start > 240000000000 { fail bad("ACP request timed out.") }
+        let end: u64 = 0
+        while end < probe.input.len() && probe.input.view_of()[end] != '\n' { end += 1 }
+        if end >= probe.input.len() {
+            let n = child.read_stdout_within(mut probe.input, 200000000) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue
+                _ => fail bad("ACP transport failed")
+            }
+            if n == 0 { fail bad("Unexpected ACP EOF") }
+            continue
+        }
+        let raw = probe.input.to_str_range(0, end) ?? ""
+        let frame = parse(raw)
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(probe.input.view_of()[end + 1..probe.input.len()])
+        probe.input = rest
+        probe.events.push("$raw\n")
+        if field(frame, "jsonrpc") != "2.0" { fail bad("Invalid ACP response") }
+        return frame
+    }
+}
+
+priv fn editor_await(mut child: std.sys.IoChild, mut probe: EditorProbe, wanted: u64, cancel: bool) -> std.json.Value
+    needs { Host } fails { Fault } {
+    let start = std.sys.Clock.now()
+    loop {
+        let frame=editor_frame(mut child,mut probe,start)?
+        if frame.get_view("error").is_some() { fail bad("ACP error at request $wanted.") }
+        if num(frame,"id") == wanted { return frame.get("result") ?? .Null }
+        if field(frame,"method") != "session/update" { fail bad("Unknown ACP message") }
+        let params = frame.get("params") ?? .Null
+        let update = params.get("update") ?? .Null
+        let text = field(update.get("content") ?? .Null, "text")
+        match field(update,"sessionUpdate") {
+            "agent_message_chunk" => probe.output.push(text)
+            "agent_thought_chunk" => probe.thoughts = true
+            "user_message_chunk" => probe.user.push(text)
+            "tool_call" => {
+                if !probe.active.is_empty() {fail bad("Previous tool did not finish.")}
+                probe.active=field(update,"toolCallId")
+                if probe.active.is_empty() { fail bad("Missing toolCallId") }
+                probe.output=""
+                probe.started += 1
+                if cancel && !probe.cancelled {
+                    let sid = field(params,"sessionId")
+                    editor_send(mut child, "session/cancel", 0, "{\"sessionId\":\"$sid\"}")?
+                    probe.cancelled = true
+                }
+            }
+            "tool_call_update" => {
+                if probe.active.is_empty() || field(update,"toolCallId")!=probe.active {fail bad("Wrong ACP tool identifier.")}
+                if field(update,"status") == "completed" || field(update,"status") == "failed" {
+                    probe.completed += 1
+                    probe.active=""
+                }
+            }
+            _ => fail bad("Unexpected ACP notification")
+        }
+    }
+}
+
+priv fn editor_request(mut child: std.sys.IoChild, mut probe: EditorProbe, method: str, id: u64, params: str)
+    -> std.json.Value needs { Host } fails { Fault } {
+    editor_send(mut child, method, id, params)?
+    editor_await(mut child, mut probe, id, false)?
+}
+
+priv fn editor_prompt(sid: str, task: str) -> str {
+    "{\"sessionId\":\"$sid\",\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(task)}}]}"
+}
+
+priv fn editor(root: str) needs { Host } fails { Fault } {
+    let box = launch_trial(root)?
+    write(join(box.work, "amounts.csv"), "area,amount\neast,17\nwest,23\neast,31\nwest,4\n")?
+    let cmd = process(false, box.home, box.work, ["acp"])?
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = std.os.target() is .Windows
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail bad(e.kind.message()) }
+    let probe = EditorProbe {}
+    defer {
+        child.close_stdin()
+        let _ = child.close_exit() ?? .Unknown
+        write(join(root,"wire.jsonl"), probe.events) ?? ()
+    }
+    let hi = editor_request(mut child, mut probe, "initialize", 1, r#"{"protocolVersion":1,"clientCapabilities":{}}"#)?
+    if num(hi,"protocolVersion") != 1 { fail bad("Bad handshake") }
+    let base = "\"cwd\":${std.json.encode(box.work)},\"mcpServers\":[]"
+    let made = editor_request(mut child, mut probe, "session/new", 2, "{$base}")?
+    let sid = field(made,"sessionId")
+    if sid.is_empty() { fail bad("Empty session id") }
+    print_line("ACP initialized and created $sid")
+    let task = "读取项目里的 amounts.csv，计算总金额，只回复数字。"
+    let reply = editor_request(mut child, mut probe, "session/prompt", 3, editor_prompt(sid, task))?
+    if field(reply,"stopReason") != "end_turn" || probe.output.trim() != "75" || probe.started == 0 || probe.started != probe.completed {
+        fail bad("Unexpected result or unmatched calls. ${probe.started}/${probe.completed}, ${probe.output}")
+    }
+    print_line("ACP delivered real model events and tool results. Total 75")
+    probe.output = ""
+    let _ = editor_request(mut child, mut probe, "session/load", 4, "{$base,\"sessionId\":\"$sid\"}")?
+    if !probe.user.contains("amounts.csv") || probe.output.trim()!="75" || probe.started!=probe.completed { fail bad("Replay missing messages.") }
+    print_line("ACP replay preserved user, tool and assistant messages.")
+    editor_send(mut child, "session/prompt", 5, editor_prompt(sid, "请执行前台命令 sleep 20，等结束后再回复。"))?
+    let stopped = editor_await(mut child, mut probe, 5, true)?
+    if field(stopped, "stopReason") != "cancelled" || !probe.cancelled || probe.started != probe.completed { fail bad("Cancellation did not complete") }
+    print_line("ACP cancelled active tools with balanced tool updates.")
+    probe.output=""
+    let resumed=editor_request(mut child,mut probe,"session/prompt",6,editor_prompt(sid,task))?
+    if field(resumed,"stopReason")!="end_turn" || probe.output.trim()!="75" || probe.started!=probe.completed {
+        fail bad("ACP did not continue after cancellation.")
+    }
+    print_line("The next task after cancellation returned 75 with matched tool ids.")
+}

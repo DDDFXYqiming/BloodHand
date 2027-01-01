@@ -1,0 +1,50 @@
+namespace bloodhand
+
+priv fn local_day() -> str needs {std.sys.Clock} {
+    let now=std.sys.Clock.wall()
+    std.time.format_civil(std.time.local(now) ?? std.time.utc(now),"%F")
+}
+
+priv fn present_messages(mut events:Vec<J>) needs {std.sys.Clock} {
+    for i in 0..events.len() {
+        if events[i].has("display") {let display=events[i].get("display");events[i].put("text",display)}
+        let kind=events[i].s("kind")
+        if kind=="tool_result" && i>0 && events[i-1].string_view("kind")=="tool_call" {
+            let command=events[i-1].s("text")
+            let body=events[i].string_view("text")
+            let prefix="$ $command\n"
+            if !command.is_empty() && body.starts_with(prefix) {
+                let clean=body[prefix.len()..].clone()
+                events[i].put("text",js(clean))
+            }
+        }
+        if kind!="assistant" {continue}
+        let ended=events[i].num("finished_at")
+        let seconds=if ended>0.0 {ended} else {events[i].num("ts")}
+        if seconds<=0.0 || seconds>9223372036.0 {continue}
+        let instant=std.time.Timestamp {ns:(seconds*1000000000.0).to_i64()}
+        let local=std.time.local(instant) ?? std.time.utc(instant)
+        events[i].put("wall",js(std.time.format_civil(local,"%F %H:%M:%S")))
+        events[i].put("instant",js(std.time.format_rfc3339(instant)))
+    }
+}
+
+test "UI derives the reply clock from completion without adding a journal row or duplicating a command" {
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.with_prefix("bh-end-time")?
+        defer temp.close_quiet()
+        let raw=r#"{"kind":"user","ts":1700000012,"text":"hey"}
+{"kind":"assistant","turn":1,"text":"wait","ts":1700000014}
+{"kind":"tool_call","turn":1,"call_id":"a","args":"{}"}
+{"kind":"assistant","turn":2,"text":"hi","ts":1700000023}
+{"kind":"changes","files":[]}
+{"kind":"finish","turn":2,"ts":1700000090,"status":"replied"}"#
+        let page=timeline_slice(temp.path(),raw,34,false)
+        assert page.len()==5 && page[0].n("n")==34 && !page[1].has("finished_at") && page[3].n("finished_at")==1700000090
+        page.push(parse(r#"{"kind":"tool_call","text":"echo ok"}"#))
+        page.push(parse(r#"{"kind":"tool_result","text":"$ echo ok\nok\n[exit 0, 0.1s]"}"#))
+        present_messages(mut page)
+        assert page[3].s("wall").len()==19 && page[3].s("instant").starts_with("2023-11-14T22:14:50")
+        assert page[6].s("text")=="ok\n[exit 0, 0.1s]"
+    }
+}

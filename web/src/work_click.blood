@@ -1,0 +1,194 @@
+namespace bloodhand_web
+
+priv struct FileInfo {
+    priv pending:u32=0
+    priv session:str=""
+    priv path:str=""
+    priv data:Value=Value {}
+    priv row:bool=false
+    priv source:str=""
+    priv feedback:bool=false
+    priv area:str=""
+    priv target:str=""
+    priv index:u64=0
+}
+
+priv fn accept_file_info(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.file_info.pending {return false}
+    s.file_info.pending=0
+    if s.menu!="file" && s.modal!="document-actions" {return true}
+    if !file_target_current(s) {
+        if s.menu=="file" {s.menu=""}
+        return true
+    }
+    s.file_info.data=data.clone()
+    if s.menu=="file" {
+        if s.popup.anchor.width>0.0 && s.popup.screen.width>0.0 {cmds.measure(82,"#picker-popup")}
+        else {measure_popup(mut s,mut cmds)}
+    }
+    true
+}
+
+priv fn work_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if workbench_action(mut s,name,arg,mut cmds) {return true}
+    if development_click(mut s,name,arg,mut cmds) {return true}
+    if name=="export-session" {
+        let session=s.chosen.clone()
+        export_session_file(mut s,session,arg,mut cmds)
+        return true
+    }
+    if branch_click(mut s,name,arg,mut cmds) {return true}
+    if reading_click(mut s,name,arg,mut cmds) {return true}
+    if diff_click(mut s,name,arg,mut cmds) {return true}
+    if undo_click(mut s,name,arg,mut cmds) {return true}
+    if document_click(mut s,name,arg,mut cmds) {return true}
+    if name=="stats-service" && s.panel=="stats" {
+        s.draft=arg.clone()
+        return true
+    }
+    if name=="open-settings" {
+        let _=send_to(mut s,mut cmds,name,obj([]),"")
+        return true
+    }
+    if name=="preview-command" {
+        if s.menu!="file" || s.file_info.source!="preview-more" {return true}
+        let target=s.file_info.path.clone()
+        let allowed=file_target_current(s) && s.file_info.pending==0 && s.file_info.area.is_empty() && !s.file_info.data.yes("external")
+        let _=close_popup(mut s,false,mut cmds)
+        if allowed {click(mut s,arg,target,mut cmds)}
+        return true
+    }
+    if open_item_menu(mut s,name,arg,mut cmds) {return true}
+    if picture_action(mut s,name,mut cmds) {return true}
+    if row_action(mut s,name,arg,mut cmds) {return true}
+    let area=if s.menu=="file" || s.modal=="document-actions" {s.file_info.area.clone()} else {s.area.clone()}
+    if (s.modal=="document-actions" || s.menu=="file") && (name=="download" || name=="copy" || name.starts_with("file-")) {
+        let current=file_target_current(s)
+        let path=s.file_info.path.clone()
+        let picture=s.file_info.source=="picture-context"
+        if s.menu=="file" {let _=close_popup(mut s,picture,mut cmds)}
+        else {dismiss(mut s)}
+        if !current {return true}
+        if name=="download" {download_file(mut s,mut cmds,path,area);return true}
+        if name=="file-pdf-controls" {
+            let i=tab_index(s,path)
+            if i<s.documents.tabs.len() && s.panel=="pdf" && s.filename==path {let _=document_click(mut s,"doc-controls","$i",mut cmds)}
+            return true
+        }
+        if name=="file-peek" && s.file_info.source=="image-context" {
+            let key=s.file_info.target.clone()
+            click(mut s,"reply-media",key,mut cmds)
+            return true
+        }
+    }
+    if name=="file-peek" || name=="reply-file" || name=="open-file" {
+        let previous=s.area.clone()
+        s.area=if name=="reply-file" {""} else {area.clone()}
+        choose_document(mut s,arg,mut cmds)
+        if !s.pic.sources.is_empty() {s.area=previous}
+        return true
+    }
+    if name=="file-open" || name=="file-reveal" || name=="file-preview" || name=="file-browser" || name=="file-editor" {
+        let action=name[5..].clone()
+        let path=if name=="file-editor" {s.file_info.path.clone()} else {arg.clone()}
+        let data=obj([("action",val(action)),("path",val(path)),("area",val(area)),("editor",val(if name=="file-editor" {arg.clone()} else {""}))])
+        let _=send(mut s,mut cmds,"file-action",data)
+        return true
+    }
+    if name=="refresh-file" {
+        let panel=s.panel.clone()
+        let active=tab_index(s,arg)
+        let source=panel=="preview" && active<s.documents.tabs.len() && s.documents.tabs[active].source
+        request_panel(mut s,mut cmds,panel,arg)
+        if source {let _=document_click(mut s,"doc-source","$active",mut cmds)}
+        return true
+    }
+    false
+}
+
+priv fn parent_folder(path:str) -> str {
+    let i=path.len()
+    while i>0 {
+        i-=1
+        if path.byte(i)=='/' || path.byte(i)=='\\' {
+            if i==0 || i==2 && path.byte(1)==':' {return path[0..i+1].clone()}
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn folder_steps(mut v:web.View<Msg>,path:str,panel:str) {
+    v.div {v=>
+        v.class("folder-steps")
+        v.attr("aria-label","目录导航")
+        let from=0u64
+        for i in 0..path.len()+1 {
+            if i<path.len() && path.byte(i)!='/' && path.byte(i)!='\\' {continue}
+            let root=i==0 && !path.is_empty() || i==2 && path.byte(1)==':' && i<path.len()
+            let end=if root {i+1} else {i}
+            if end>from {
+                let label=path[from..end].clone()
+                if from!=0 {small_text(mut v,"muted","›")}
+                button(mut v,"soft",binding(panel,path[0..end].clone()),"",label)
+            }
+            from=i+1
+        }
+    }
+}
+
+priv fn file_tag(path:str) -> str {std.enc.base64_str(path,.Standard)}
+
+priv fn file_anchor(s:State) -> str {
+    if s.file_info.source=="picture-context" {return "#picture-image"}
+    if s.file_info.source=="tab-context" {return "#file-tab-${s.file_info.index}"}
+    if s.file_info.source.ends_with("-context") {
+        return "[data-context-file='${file_tag(s.file_info.target)}'][data-context-source='${s.file_info.source}']"
+    }
+    ".file-more[data-source='${s.file_info.source}'][data-item='${file_tag(s.file_info.path)}']"
+}
+
+priv fn item_controls(s:State,mut v:web.View<Msg>,path:str,action_name:str) {
+    let title=basename(path)
+    v.button {v=>
+        v.type_attr("button")
+        v.class("file-more")
+        v.attr("data-item",file_tag(path))
+        v.attr("data-source",action_name)
+        menu_trigger(mut v,s.menu=="file" && s.file_info.source==action_name && s.file_info.path==path)
+        v.attr("aria-label",page_label(s,"更多文件操作 · $title","File actions for $title"))
+        v.on_click(.Click(action_name.clone(),path.clone()))
+        if action_name=="file-more" {context_trigger(mut v,action_name,path)}
+        v.text("⋯")
+    }
+}
+
+priv fn document_actions(s:State,mut v:web.View<Msg>) {
+    let info=s.file_info.data
+    if !file_target_current(s) {small_text(mut v,"muted",locale_text(s,"会话已切换"));return}
+    if s.file_info.feedback {small_text(mut v,"path",info.s("path"));file_feedback(s,mut v);return}
+    let rows=file_entries(s)
+    if rows.is_empty() {
+        if s.file_info.pending!=0 {small_text(mut v,"muted",locale_text(s,"正在读取文件信息…"))}
+        else {small_text(mut v,"warning",first(info.s("error"),locale_text(s,"无法读取文件信息")))}
+        return
+    }
+    if s.menu=="file" {v.on_keydown(.MenuKey(rows.len(),rows.len()))}
+    if s.file_info.source!="picture-context" {
+        v.span {v=>
+            v.class("menu-note")
+            v.attr("title",info.s("path"))
+            v.text(first(info.s("name"),basename(info.s("path"))))
+        }
+    }
+    menu_items(rows,mut v)
+}
+
+priv fn file_icon(path:str) -> str {
+    let kind=handui.file_view(path)
+    if kind=="image" {return "image"}
+    if kind=="preview" || kind=="file" && handui.text_name(basename(path)) {return "code"}
+    if kind=="csv" {return "table"}
+    if kind=="pdf" {return "pdf"}
+    "doc"
+}

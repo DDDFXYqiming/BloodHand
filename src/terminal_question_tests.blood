@@ -1,0 +1,137 @@
+namespace bloodhand
+
+test "question terminal expiration keeps only an active draft and restores the exact message editor on untouched groups" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-optional")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for scenario in ["untouched","cleared","choice","text"] {
+            let c=terminal_form(app)?
+            let out=Output {control:c.job.clone()}
+            write(join(c.job,"expire-form"),"")?
+            let optional=register_question(out,parse(r#"{"append":true,"questions":[{"title":"Optional?"}]}"#))?
+            assert load(question_state(out)).size()==2
+            focus_reply(mut c,0)
+            if scenario=="choice" {fill_draft(mut c,"CSV");focus_reply(mut c,1)}
+            else if scenario=="text" {fill_draft(mut c,"Custom");c.pos=5}
+            else if scenario=="cleared" {fill_draft(mut c,"x");save_answer_activity(mut c);fill_draft(mut c,"")}
+            save_answer_activity(mut c)
+            expire_questions(out)?
+            let pending=load(question_state(out))
+            console_questions(mut c,pending)
+            assert !pending.has(optional.s("id"))
+            if scenario=="text" || scenario=="choice" {
+                assert pending.size()==1 && c.mode=="answer" && c.question.s("id")=="form"
+                if scenario=="text" {assert c.pos==5 && c.draft=="Custom"}
+                else {assert c.answer_at==1 && c.replies[0]=="CSV" && c.draft.is_empty()}
+                leave_reply(mut c)
+            } else {assert pending.size()==0 && c.mode.is_empty()}
+            assert c.draft=="原对话草稿" && c.pos==3
+        }
+    }
+}
+
+test "question terminal Up takes a queued note back before browsing previous commands" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-take-note")?
+        defer temp.close_quiet()
+        let c=terminal_form(temporary_app(temp.path())?)?
+        c.history=["old"]
+        c.history_at=1
+        fill_draft(mut c,"")
+        c.queue=[queue_message(c.job,parse(r#"{"text":"first","queued":true}"#))?,queue_message(c.job,parse(r#"{"text":"撤回这条"}"#))?]
+        console_key(mut c,terminal.KEY_UP,0)?
+        assert c.draft=="撤回这条" && c.history_at==1 && c.pos==c.draft.len()
+        assert c.queue.len()==1 && inbox(c.job)==c.queue && c.queue[0].s("text")=="first"
+    }
+}
+
+test "question terminal elapsed time excludes only blocking waits and repeated polls" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-wait-elapsed")?
+        defer temp.close_quiet()
+        let c=terminal_form(temporary_app(temp.path())?)?
+        c.started=1000
+        let waiting=parse(r#"{"first":{"wait":false},"next":{"wait":true}}"#)
+        measure_wait(mut c,waiting,3000)
+        measure_wait(mut c,waiting,6000)
+        assert working_seconds(c,9000)==2
+        measure_wait(mut c,parse(r#"{"first":{"wait":false}}"#),10000)
+        assert working_seconds(c,12000)==4 && c.question_wait==7000
+        measure_wait(mut c,waiting,13000)
+        measure_wait(mut c,J {},15000)
+        assert working_seconds(c,16000)==6 && c.question_wait==9000
+    }
+}
+
+priv fn terminal_form(app:App) -> Console needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,true,J {})?
+    let job=boundary_job(app,dir)?
+    let c=Console {app:app.clone(),overrides:J {},dir,job,terminal:true}
+    fill_draft(mut c,"原对话草稿")
+    c.pos=3
+    let groups=parse(r#"{"form":{"id":"form","questions":[{"title":"Format?","options":["CSV","JSON"]},{"title":"Path?"}]}}"#)
+    save(join(c.job,"questions.json"),groups)?
+    console_questions(mut c,groups)
+    c
+}
+
+test "question terminal opens after typing pauses and reviews multiple answers before sending" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-answers")?
+        defer temp.close_quiet()
+        let c=terminal_form(temporary_app(temp.path())?)?
+        let screen=sample_screen(92,26)
+        c.last_edit=1000
+        assert !open_waiting_question(mut c,1999) && open_waiting_question(mut c,2000)
+        terminal_feed(mut c,mut screen,b"2report.csv")?
+        assert c.mode=="answer" && c.answer_at==1 && c.draft=="report.csv" && c.replies[0]=="JSON"
+        terminal_feed(mut c,mut screen,b"\x1b[D")?
+        assert c.answer_at==1 && c.pos==9
+        terminal_feed(mut c,mut screen,b"\x1b[Z")?
+        assert c.answer_at==0 && c.selected==1
+        terminal_feed(mut c,mut screen,b"\x1b[A\r")?
+        assert c.answer_at==1 && c.draft=="report.csv" && c.replies[0]=="CSV"
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.answer_at==2 && inbox(c.job).is_empty() && picker_lines(c,90,10).len()==4
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.mode.is_empty() && c.draft=="原对话草稿" && c.pos==3
+        assert inbox(c.job)[0].s("text")=="Reply to form:\nFormat?\nCSV\nPath?\nreport.csv"
+    }
+}
+
+test "question terminal F2 leaves a draft, clicks answer, F3 and Escape skip and review returns to missing fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-leave")?
+        defer temp.close_quiet()
+        let c=terminal_form(temporary_app(temp.path())?)?
+        let screen=sample_screen(90,24)
+        terminal_feed(mut c,mut screen,b"\x1bOQ\x1b[Cdemo.json\x1bOQ")?
+        assert c.draft=="原对话草稿" && c.mode.is_empty() && inbox(c.job).is_empty()
+        assert !open_waiting_question(mut c,10000)
+        terminal_feed(mut c,mut screen,b"\x1bOQ")?
+        assert c.draft=="demo.json"
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.answer_at==0 && c.draft.is_empty() && c.mode=="answer"
+        let base=24u64-2-editor_height(console_editor(c,90).len(),24)-footer_extra(c,24)-3
+        assert question_mouse(mut c,screen,terminal.MOUSE_PRESS,0,base)?
+        assert c.replies[0]=="CSV" && c.answer_at==1
+        terminal_feed(mut c,mut screen,b"\r\r")?
+        assert c.mode.is_empty() && inbox(c.job).len()==1
+        fill_draft(mut c,"")
+        console_key(mut c,terminal.KEY_UP,0)?
+        assert c.mode=="answer" && c.draft=="CSV" && c.replies[1]=="demo.json"
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert inbox(c.job)[0].s("text")=="Reply to form:\nSkipped."
+        assert answer_shortcut(js("Control-Y")).label=="Ctrl-Y" && answer_shortcut(js("f4")).code==terminal.KEY_F1+3
+        for key in ["Ctrl+D","f3","f25","ctrl+i","x"] {assert !answer_shortcut(js(key)).valid}
+    }
+}
+
+test "question terminal a stopped queue appends to the existing composer only once" {
+    let c=terminal_fixture()
+    fill_draft(mut c,"typed")
+    console_event(mut c,parse(r#"{"type":"returned","messages":[{"text":"first","images":["ref"]},{"text":"second"}]}"#))
+    assert c.draft.contains("typed") && c.draft.contains("first") && c.draft.contains("second") && c.images==["ref"]
+}

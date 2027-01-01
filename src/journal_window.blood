@@ -1,0 +1,42 @@
+namespace bloodhand
+
+priv fn journal_size(dir:str) -> u64 needs {std.sys.Fs} {
+    if (try std.sys.Fs.stat(join(dir,"log/journal.jsonl"))) is .Ok(info) {info.len} else {0}
+}
+
+priv fn complete_events(path:str) -> str needs {std.sys.Fs} {
+    let .Ok(bytes)=try std.sys.Fs.read(path) else {return ""}
+    let end=bytes.len()
+    while end>0 && bytes[end-1]!='\n' {end-=1}
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+priv fn written_reply(dir:str,start:u64,end:u64) -> bool needs {std.sys.Fs} {
+    if start>=end {return false}
+    let .Ok(fd)=try std.sys.Fs.open(join(dir,"log/journal.jsonl"),.Read) else {return false}
+    defer close_file(move fd)
+    let raw=std.bytes.Bytes.new()
+    let offset=start
+    while offset<end {
+        let n=std.sys.Fs.read_at(fd,offset,std.num.min<u64>(end-offset,1048576),mut raw) ?? 0
+        if n==0 {break}
+        offset+=n
+    }
+    let data=std.text.from_utf8_lossy(raw.view_of())
+    for row in std.text.lines_views(data) {
+        if row.contains("assistant") && parse(row).s("kind")=="assistant" {return true}
+    }
+    false
+}
+
+priv fn seal_branch_journal(dir:str) needs {std.sys.Fs} fails {Problem} {
+    let path=join(dir,"log/journal.jsonl")
+    if !file(path) {return}
+    let bytes=std.sys.Fs.read(path) catch {e=>fail problem(e.kind.message())}
+    let at=bytes.len()
+    if at==0 || bytes[at-1]=='\n' {return}
+    while at>0 && bytes[at-1]!='\n' {at-=1}
+    let last=std.text.from_utf8_lossy(bytes[at..bytes.len()])
+    if parse(last).raw.is_object() {append(path,"\n")?}
+    else {std.sys.Fs.write_atomic(path,bytes[0..at]) catch {e=>fail problem(e.kind.message())}}
+}

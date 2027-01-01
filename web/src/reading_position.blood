@@ -1,0 +1,37 @@
+namespace bloodhand_web
+
+priv fn watch_jump(mut s:State,anchor:str,mut cmds:web.Cmds<u32>) {
+    if s.media.is_empty() && s.pending_media.is_empty() {return}
+    s.reading.timeline.jump=anchor.clone()
+    s.reading.timeline.checks=0
+    s.reading.timeline.height=0.0
+    if !s.reading.timeline.settling {
+        s.reading.timeline.settling=true
+        cmds.measure(43,"#conversation-log .thread")
+    }
+}
+
+priv fn settle_jump(mut s:State,mut cmds:web.Cmds<u32>) -> bool {
+    if s.reading.timeline.jump.is_empty() || s.chosen.is_empty() {s.reading.timeline.settling=false;return false}
+    cmds.measure(43,"#conversation-log .thread")
+    false
+}
+
+priv fn measured_log(mut s:State,height:f64,mut cmds:web.Cmds<u32>) -> bool {
+    if s.reading.timeline.jump.is_empty() || height<=0.0 {s.reading.timeline.settling=false;return false}
+    let old=s.reading.timeline.height
+    if old>0.0 && old!=height {cmds.scroll_to_sel(s.reading.timeline.jump,false)}
+    s.reading.timeline.height=height
+    s.reading.timeline.checks+=1
+    if s.reading.timeline.checks>=12 {
+        s.reading.timeline.jump=""
+        s.reading.timeline.settling=false
+    } else {cmds.timeout(42,100)}
+    false
+}
+
+priv fn follow_resize(s:State,mut cmds:web.Cmds<u32>) {
+    if !s.chosen.is_empty() && s.reading.follow && !s.reading.open && s.navigation.history==0 && (!s.input_flow.phone || s.panel.is_empty()) && s.sizing.active.is_empty() {
+        cmds.scroll_to_sel("#end",false)
+    }
+}

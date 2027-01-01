@@ -1,0 +1,117 @@
+namespace bloodhand
+
+priv fn send_chat_content(part:J,router:bool) -> J {
+    let cfg=if router {parse(r#"{"model":"anthropic/claude-opus-5-5","api_base":"https://openrouter.ai/api/v1"}"#)}
+        else {parse(r#"{"model":"deepseek-v4-pro","api_base":"https://api.deepseek.com/v1"}"#)}
+    let item=message("user",arr([text_part("input_text","渲染检查"),part.clone()]))
+    chat_request(cfg,"test",[item],arr([])).get("messages").at(1).get("content")
+}
+
+test "image wire Chat accepts bare nested Responses and Claude shapes without changing the transcript" {
+    let url="data:image/png;base64,$TINY_PNG"
+    let native=image_part(CHAT,url)
+    let cache=parse(r#"{"type":"ephemeral"}"#)
+    for shape in [native.clone(),image_part(RESPONSES,url),image_part(CLAUDE,url),obj([("type",js("image_url")),("image_url",js(url))]),
+        obj([("type",js("image")),("source",obj([("type",js("url")),("url",js(url))]))])] {
+        let part=shape.clone()
+        for depth in 0..4 {
+            let before=part.json()
+            let sent=send_chat_content(part,false)
+            assert sent.at(0)==text_part("text","渲染检查")
+            assert sent.at(1)==native && part.json()==before && send_chat_content(part,false)==sent
+            let marked=send_chat_content(part,true).at(1)
+            assert marked.omit(["cache_control"])==native && marked.get("cache_control")==cache
+            if shape.s("type")!="image_url" {break}
+            part=obj([("type",js("image_url")),("image_url",part.clone())])
+        }
+    }
+}
+
+test "image wire Chat preserves native detail cache markers and the innermost detail on repaired image parts" {
+    let raw=parse(r#"{"type":"image_url","image_url":{"url":"https://example.invalid/a.png","detail":"low"},"cache_control":{"type":"ephemeral"}}"#)
+    assert send_chat_content(raw,false).at(1)==raw
+    let wrapped=obj([("type",js("image_url")),("image_url",raw.clone()),("detail",js("high")),("cache_control",raw.get("cache_control"))])
+    assert send_chat_content(wrapped,false).at(1)==raw
+    let item=parse(r#"{"type":"input_image","image_url":"https://example.invalid/a.png","detail":"low","cache_control":{"type":"ephemeral"}}"#)
+    assert send_chat_content(item,false).at(1)==raw
+    assert chat_content_block(text_part("output_text","result"))==text_part("text","result")
+}
+
+test "image wire invalid Chat shapes become one text part and keep unrelated tool arguments audio and signed reasoning" {
+    let cache=parse(r#"{"type":"ephemeral"}"#)
+    for raw in [r#"{"type":"image_url"}"#,r#"{"type":"image_url","image_url":{"url":42}}"#,
+        r#"{"type":"image_url","image_url":{"image_url":{"image_url":[]}}}"#,r#"{"type":"input_image","image_url":{}}"#,
+        r#"{"type":"image","source":null}"#,r#"{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"AAAA"}}"#,
+        r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":""}}"#,r#"{"type":"image","source":{"type":"url","url":42}}"#] {
+        let part=parse(raw)
+        part.put("cache_control",cache.clone())
+        let before=part.json()
+        let sent=send_chat_content(part,false).at(1)
+        assert sent.s("type")=="text" && sent.s("text")=="[harness] image not sent: missing or invalid image URL or source."
+        assert part.json()==before && sent.get("cache_control")==cache
+    }
+    let items=parse(r#"[{"role":"assistant","content":"","reasoning_content":"keep","tool_calls":[{"id":"call1","type":"function","function":{"name":"bash","arguments":"{\"type\":\"image_url\"}"}}]},{"role":"tool","tool_call_id":"call1","content":"{\"type\":\"image_url\"}"},{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]"#)
+    let body=chat_request(parse(r#"{"model":"deepseek-v4-pro","send_reasoning":true}"#),"prompt",items.list(),arr([]))
+    for i in 0..items.size() {assert body.get("messages").at(i+1)==items.at(i)}
+}
+
+priv fn claude_image_result(dir:str,part:J,nested:bool) -> J needs {std.sys.Fs,std.sys.Env} {
+    let parts=arr([text_part("text","keep"),part.clone()])
+    let items=if nested {arr([obj([("type",js("tool_result")),("tool_use_id",js("call")),("content",parts.clone()),("is_error",jb(true))])])} else {parts.clone()}
+    let user=message("user",items)
+    let cfg=obj([("provider",js(CLAUDE)),("model",js("claude-test")),("workdir",js(dir))])
+    let before=user.json()
+    let body=parse(request_with_images(dir,cfg,"prompt",[user.clone()],arr([]),"",false))
+    if user.json()!=before {return J {}}
+    let content=body.get("messages").at(0).get("content")
+    if nested {
+        if !content.at(0).flag("is_error",false) {return J {}}
+        content=content.at(0).get("content")
+    }
+    if content.at(0).s("text")!="keep" {return J {}}
+    content.at(1)
+}
+
+test "image wire Claude materializes paths in user and nested tool results despite malformed sources without editing history" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-native")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        let file=join(dir,"photo.jpg")
+        std.sys.Fs.write_atomic(file,std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        for nested in [false,true] {
+            let url=image_part(CLAUDE,"https://example.invalid/photo.png")
+            url.put("cache_control",parse(r#"{"type":"ephemeral"}"#))
+            assert claude_image_result(dir,url,nested)==url
+            let expected=image_part(CLAUDE,"data:image/png;base64,$TINY_PNG")
+            assert claude_image_result(dir,expected,nested)==expected
+            for source in [J {},arr([]),parse(r#"{"type":"url","url":42}"#),parse(r#"{"type":"base64","media_type":"image/png","data":""}"#)] {
+                let part=obj([("type",js("image")),("source",source.clone())])
+                let missing=claude_image_result(dir,part,nested)
+                assert missing.s("type")=="text" && missing.s("text").contains("source and no local image path")
+                for path in ["photo.jpg",file.clone()] {
+                    part.put("path",js(path))
+                    assert claude_image_result(dir,part,nested)==expected
+                }
+            }
+        }
+    }
+}
+
+test "image wire Claude unusable paths explain what happened and preserve the cache marker" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-path")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        write(join(dir,"broken.png"),"broken")?
+        write(join(dir,"empty.png"),"")?
+        for (path,reason) in [("missing.png","does not exist"),("broken.png","not a supported"),("empty.png","not a supported"),(".","not a regular file"),("\0","NUL")] {
+            let part=obj([("type",js("image")),("path",js(path)),("cache_control",parse(r#"{"type":"ephemeral"}"#))])
+            for nested in [false,true] {
+                let result=claude_image_result(dir,part,nested)
+                assert result.s("type")=="text" && result.s("text").contains(reason)
+                assert result.get("cache_control")==part.get("cache_control")
+            }
+        }
+    }
+}

@@ -1,0 +1,59 @@
+namespace bloodhand
+
+priv fn chat_content_block(block:J) -> J {
+    let kind=block.s("type")
+    let cache=block.pick(["cache_control"])
+    if member(["input_text","output_text"],kind) && block.get("text").raw.is_str() {
+        let text=text_part("text",block.s("text"))
+        text.merge(cache)
+        return text
+    }
+    if !member(["image","image_url","input_image"],kind) {return block.clone()}
+    if kind=="image_url" && !block.get("image_url").s("url").is_empty() {return block.clone()}
+    let (url,detail)=image_fields(block.omit(["url","path"]))
+    let replacement=if url.is_empty() {
+        text_part("text","[harness] image not sent: missing or invalid image URL or source.")
+    } else {
+        let image=obj([("url",js(url))])
+        if member(["auto","low","high"],detail) {image.put("detail",js(detail))}
+        obj([("type",js("image_url")),("image_url",image)])
+    }
+    replacement.merge(cache)
+    replacement
+}
+
+priv fn chat_parts(mut msg:J) {
+    if msg.raw.get_view("content") is .Some(data) && data.is_array() {
+        let parts=msg.get("content").list()
+        for block in mut parts {block=chat_content_block(block)}
+        msg.put("content",take_rows(move parts))
+    }
+}
+
+priv fn read_attachment(dir:str,cfg:J,url:str) -> std.bytes.Bytes needs {std.sys.Fs,std.sys.Env} fails {Problem} {
+    let limit=std.num.min<u64>(MAX_IMAGE,or_num(cfg.n("image_max_bytes"),MAX_IMAGE))
+    let path=local_image(dir,cfg.s("workdir"),url)?
+    let stat=std.sys.Fs.stat(path) catch {e=>fail problem(e.kind.message())}
+    if stat.len>limit {fail problem("image is too large.")}
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,limit) catch {e=>{
+        if e.kind is .Denied || e.kind is .NotPermitted {fail problem("Permission denied")}
+        fail problem(e.kind.message())
+    }}
+    if !complete_image(data.view_of()) {fail problem("not a supported PNG, JPEG, GIF or WEBP image.")}
+    move data
+}
+
+@derive(Copy)
+priv enum ImageStep { Capture, History, Send }
+
+priv fn wire_attachment(dir:str,cfg:J,part:J,url:str,step:ImageStep) -> str needs {std.sys.Fs,std.sys.Env} fails {Problem} {
+    if step is .History && (url.starts_with("data:") || url.starts_with(BLOB) || url.starts_with("freehand-image:")) {return ""}
+    if !(step is .Send) || url.starts_with(BLOB) || url.starts_with("freehand-image:") {return transform_url(dir,cfg,url,step is .Send)?}
+    if cfg.s("provider")==CLAUDE && part.s("type")=="image" {
+        if !image_source_value(part.get("source")).is_empty() {return ""}
+        if part.s("path").is_empty() {fail problem("missing or invalid source and no local image path.")}
+        let data=read_attachment(dir,cfg,part.s("path"))?
+        return "data:${image_mime(data.view_of())};base64,${std.enc.base64_str(data.view_of(),.Standard)}"
+    }
+    ""
+}

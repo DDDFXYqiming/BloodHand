@@ -1,0 +1,102 @@
+namespace bloodhand
+
+priv fn signin_running(state:J) -> bool needs {std.sys.Clock} {
+    state.has("flow") && !state.flag("done",false) && state.s("error").is_empty() && state.n("until")>ticks()
+}
+
+priv fn signin_public(state:J) -> J {
+    state.pick(["service","url","code","error","done","consent","attempt"])
+}
+
+priv fn web_signin(mut web:WebService,app:App,request:J) -> J needs {Local} fails {Problem} {
+    let service=request.s("service")
+    if !member(["chatgpt","copilot"],service) {fail problem("Choose a supported sign-in service.")}
+    let state=web.signins.get(service)
+    let op=request.s("op")
+    if op=="signin-update" {
+        if !signin_running(state) || request.s("flow")!=state.s("flow") {fail problem("Expired sign-in.")}
+        let update=request.get("update")
+        let url=update.s("url")
+        if !url.is_empty() && (service=="chatgpt" && !url.starts_with("$AUTH_ORIGIN/api/accounts/authorize?") ||
+            service=="copilot" && url!="https://github.com/login/device") {fail problem("Invalid sign-in address.")}
+        state.merge(update.pick(["url","code","error","done"]))
+        if state.flag("done",false) || !state.s("error").is_empty() {state=state.omit(["url","code","flow"])}
+        web.signins.put(service,state)
+        return obj([("ok",jb(true))])
+    }
+    if op=="signin-status" {
+        if state.s("attempt").is_empty() || state.s("attempt")!=request.s("attempt") || state.has("flow") && !signin_running(state) {fail problem("This sign-in has expired. Try again.")}
+        return signin_public(state)
+    }
+    if service=="copilot" && !request.flag("consent",false) {return obj([("service",js(service)),("consent",js(sdk_storage_notice(app)))])}
+    if signin_running(state) {return signin_public(state)}
+    let flow=random_id(32)?
+    let id=random_id(12)?
+    let core=std.sys.Process.self_path() catch {_=>fail problem("Cannot start the sign-in process.")}
+    let cmd=command(core,["signin-worker"],app.cwd,0)
+    let channel=obj([("op",js("signin-update")),("flow",js(flow)),("service",js(service))])
+    start_channel(cmd,channel)?
+    state=obj([("service",js(service)),("attempt",js(id)),("flow",js(flow)),("until",jn(ticks()+610000)),("done",jb(false))])
+    web.signins.put(service,state.clone())
+    signin_public(state)
+}
+
+priv fn send_signin(app:App,channel:J,update:J) needs {Local} fails {Problem} {
+    let body=channel.clone()
+    body.put("update",update.clone())
+    let _=web_client(app,body)?
+}
+
+priv fn signin_worker(app:App) needs {Local} fails {Problem} {
+    let channel=decode_object(read_all()?,"Sign-in request")?
+    let service=channel.s("service")
+    if channel.s("op")!="signin-update" || channel.s("flow").len()!=64 || !member(["copilot","chatgpt"],service) {fail problem("Invalid sign-in request.")}
+    let result=try finish_signin(app,channel)
+    let update=obj([("done",jb(result.is_ok()))])
+    if result is .Err(e) {
+        let message=if e.message.contains("http") || e.message.contains("token") {"Sign-in failed. Check the service and try again."} else {head(e.message,380)}
+        update.put("error",js(message))
+    }
+    send_signin(app,channel,update)?
+}
+
+priv fn finish_signin(app:App,channel:J) needs {Local} fails {Problem} {
+    send_signin(app,channel,obj([]))?
+    if channel.s("service")=="copilot" {
+        let c=CopilotClient {deadline:ticks()+600000}
+        let child=copilot_open(app)?
+        defer sdk_close(mut c,move child)
+        sdk_connect(mut c,mut child)?
+        copilot_signin(app,mut c,mut child,["--no-browser"],true,channel)?
+        let status=copilot_account(mut c,mut child)?
+        if !status.flag("isAuthenticated",false) {fail problem("Sign-in did not complete.")}
+        remember_copilot(app,status)?
+    } else {
+        let account=plan_login_channel(app,["--no-browser"],channel)?
+        if !account.flag("plan_usage",false) {fail problem("Plan usage was not granted.")}
+    }
+}
+
+priv fn ensure_signin_profile(app:App,service:str) -> J needs {Local} fails {Problem} {
+    if !member(["copilot","chatgpt"],service) {fail problem("Unknown sign-in service.")}
+    let github=service=="copilot"
+    let store=auth_store(app)?
+    if !(if github {sdk_signed_in(store)} else {active_account(store).flag("plan_usage",false)}) {fail problem("Sign-in has not been saved.")}
+    let cfg=if github {obj([("provider",js(COPILOT))])} else {obj([("provider",js(RESPONSES)),("auth",js("chatgpt"))])}
+    let lock=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let path=join(app.home,"config.json")
+    let settings=materialize(app,read_object(path)?)?
+    let rows=settings.get("connections")
+    for id in rows.keys() {
+        let saved=rows.get(id).get("config")
+        if same_endpoint(cfg,saved) || !github && use_plan(saved,active_account(store)) {return obj([("ok",jb(true)),("id",js(id))])}
+    }
+    if rows.size()>=100 {fail problem("At most 100 connections may be saved.")}
+    let id=random_id(6)?
+    rows.put(id,obj([("config",cfg),("name",js(if github {"GitHub Copilot"} else {"ChatGPT"}))]))
+    settings.put("connections",rows)
+    if !provider_ready(settings,store) {activate(mut settings,id)?}
+    save(path,settings)?
+    obj([("ok",jb(true)),("id",js(id))])
+}

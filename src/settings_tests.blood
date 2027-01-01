@@ -1,0 +1,43 @@
+namespace bloodhand
+
+priv fn sample_app() -> App {
+    App { cwd: "work", home: "profile", assets: "assets", settings: obj([]),
+        catalog: obj([("defaults", obj([(RESPONSES, js("gpt-test")), (CLAUDE, js("claude-test"))]))]) }
+}
+
+test "custom base never picks a default OpenAI key or a subscription" {
+    provide { std.sys.MemFs } {
+        let app = sample_app()
+        let endpoint = obj([("api_base", js("http://localhost:9999/v1"))])
+        let cfg = new_config(app, "work", false, endpoint)?
+        assert key_name(cfg) == ""
+        cfg.put("auth", js("chatgpt"))
+        assert (try verify_endpoint(cfg)).is_err()
+        assert !valid_base("https://example.net/\nX")
+        assert !valid_base("https://test@example.net")
+        assert key_name(new_config(app, "work", false, J {})?) == "OPENAI_API_KEY"
+    }
+}
+
+test "explicit provider overrides saved endpoint and gateway" {
+    provide { std.sys.MemFs } {
+        let app = sample_app()
+        app.settings = obj([("api_base", js("https://other/v1")), ("model", js("gw-other")),
+            ("gateway", obj([("api_base", js("https://gw/v1"))]))])
+        let cfg = new_config(app, "work", true, obj([("provider", js(CLAUDE))]))?
+        assert cfg.s("api_base") == ANTHROPIC_URL
+        assert cfg.s("model") == "claude-test"
+        assert cfg.s("api_key_env") == "ANTHROPIC_API_KEY"
+    }
+}
+
+test "gateway routes by model and preserves logical names" {
+    let gw = obj([("api_base", js("http://localhost/v1/")), ("accounts", obj([("gw-", js("a"))]))])
+    let cfg = select_gateway("gw-claude-test", gw)
+    assert cfg.s("api_base") == "http://localhost"
+    assert cfg.s("provider") == CLAUDE
+    cfg.put("model", js("gw-claude-test"))
+    assert deployment(cfg) == "gw/claude-test@a"
+    assert base_model(cfg.s("model")) == "claude-test"
+    assert select_gateway("gemini-test", gw).s("provider") == CHAT
+}

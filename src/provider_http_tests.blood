@@ -1,0 +1,152 @@
+namespace bloodhand
+
+test "provider http default version and caller headers survive both transports exactly once and input stays unchanged" {
+    for key in ["","User-Agent","user-agent","USER-AGENT","uSeR-aGeNt"] {
+        let headers=obj([("Content-Type",js("application/json")),("X-Test-Header",js("unchanged"))])
+        if !key.is_empty() {headers.put(key,js("custom-client/1.0"))}
+        let expected=if key.is_empty() {"bloodhand/$VERSION"} else {"custom-client/1.0"}
+        let before=headers.clone()
+        let head=local_headers("POST","localhost:3044","v1/responses",headers,2)?
+        let (req,size)=header_data(untrail(head,"\r\n\r\n"))?
+        assert size==2 && req.headers.s("user-agent")==expected
+        assert req.headers.s("content-type")=="application/json" && req.headers.s("x-test-header")=="unchanged"
+        let config=wire_config("POST","https://example.invalid/v1/responses",headers,"{}",false)?
+        for text in [head,config] {
+            assert std.text.lower(text).split("user-agent: ").len()==2 && text.contains(expected)
+        }
+        assert headers==before
+    }
+}
+
+test "provider http both API paths use the running client identity in streaming and plain requests" {
+    for (provider,path) in [(CHAT,"/v1/chat/completions"),(RESPONSES,"/v1/responses")] {
+        for stream in [false,true] {
+            let cfg=obj([("provider",js(provider)),("api_base",js("http://127.0.0.1:4310/v1")),("stream",jb(stream)),("model",js("x"))])
+            let url=request_url(cfg)
+            let headers=model_headers(cfg,"","")
+            let raw=request_body(cfg,"test",[],arr([]),"sid",false)
+            let head=local_headers("POST","127.0.0.1:4310",without(url,"http://127.0.0.1:4310/"),headers,raw.len())?
+            let (req,size)=header_data(untrail(head,"\r\n\r\n"))?
+            assert size==raw.len() && req.verb=="POST" && req.path==path && parse(raw).get("stream")==jb(stream)
+            assert req.headers.s("content-type")=="application/json" && req.headers.s("user-agent")=="bloodhand/$VERSION"
+        }
+    }
+}
+
+test "provider http discovery and refresh carry the version along with their distinct content types" {
+    let get=local_headers("GET","localhost:6000","v1/models",obj([("Authorization",js("Bearer test-only"))]),0)?
+    let body=form(refresh_fields(parse(r#"{"client_id":"test","refresh_token":"local"}"#)))
+    let post=local_headers("POST","localhost:6000","oauth/token",obj([("Content-Type",js("application/x-www-form-urlencoded"))]),body.len())?
+    let (discovery,n)=header_data(untrail(get,"\r\n\r\n"))?
+    let (refresh,m)=header_data(untrail(post,"\r\n\r\n"))?
+    assert n==0 && discovery.path=="/v1/models" && discovery.verb=="GET"
+    assert m==body.len() && refresh.path=="/oauth/token" && refresh.verb=="POST"
+    assert discovery.headers.s("user-agent")=="bloodhand/$VERSION" && refresh.headers.s("user-agent")=="bloodhand/$VERSION"
+    assert refresh.headers.s("content-type")=="application/x-www-form-urlencoded"
+}
+
+test "provider http forbidden response is preserved even with valid client identity" {
+    provide {std.sys.Host} {
+        let err=service_problem(Reply {status:403,body:r#"{"error":{"message":"permission denied"}}"#},Credential {})
+        let state=RetryState {}
+        assert err.message.contains("permission denied") && err.code=="http_403"
+        assert next_retry(mut state,obj([]),err,1.0).is_none()
+        let state_trace=Trace {}
+        assert !retry_chat_options(obj([("provider",js(CHAT))]),err,mut state_trace)
+    }
+}
+
+test "provider http Mistral DeepSeek accepts the strict effort fields and keeps the executed Bash call paired" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-strict-chat")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for effort in ["none","low"] {
+            let s=tool_session(app)?
+            s.cfg=parse(r#"{"provider":"openai-chat","model":"deepseek-v4-1-flash-1017","api_base":"https://api.mistral.ai/v1"}"#)
+            s.cfg.put("reasoning_effort",js(effort))
+            let tools=model_tools(app,CHAT,false,false)
+            let body=chat_request(s.cfg,"test",[],tools)
+            assert request_url(s.cfg)=="https://api.mistral.ai/v1/chat/completions"
+            let call=tool_input("bash",r#"{"command":"echo bloodhand-check","description":"Check echo"}"#)
+            s.items.push(tool_item(CHAT,call))
+            run_call(app,mut s,call,1)?
+            let next=chat_request(s.cfg,"test",s.items,tools)
+            for req in [body,next.clone()] {
+                assert req.s("reasoning_effort")==effort && !req.has("thinking")
+            }
+            let sent=next.get("messages")
+            let id=sent.at(1).get("tool_calls").at(0).s("id")
+            assert id.len()==9 && sent.at(2).s("role")=="tool" && sent.at(2).s("tool_call_id")==id
+            assert sent.at(2).s("content").contains("bloodhand-check")
+        }
+    }
+}
+
+test "provider http stream options rejection is remembered across calls until a new session and scoped to Chat" {
+    let cfg=parse(r#"{"provider":"openai-chat","api_base":"https://openrouter.ai/api/v1","model":"mistralai/devstral-2512"}"#)
+    let trace=Trace {}
+    let route=request_route(cfg,trace)
+    assert chat_request(route,"",[],arr([])).get("stream_options").flag("include_usage",false)
+    let error=invalid("http_400","Unknown parameter: stream_options")
+    let plain=cfg.clone()
+    plain.put("stream",jb(false))
+    assert !retry_chat_options(plain,error,mut trace)
+    assert !retry_chat_options(route,invalid("http_400","Unknown model"),mut trace)
+    assert retry_chat_options(route,error,mut trace)
+    for _ in 0..2 {
+        let follow=request_route(cfg,trace)
+        let body=chat_request(follow,"",[],arr([]))
+        assert !body.has("stream_options") && body.flag("stream",false)
+        assert !retry_chat_options(follow,error,mut trace)
+        assert !cfg.has("no_stream_options")
+    }
+    assert chat_request(request_route(cfg,Trace {}),"",[],arr([])).has("stream_options")
+    let id="57361234567812349876123456781234"
+    assert model_headers(cfg,"",id).s("x-session-id")=="57361234-5678-1234-9876-123456781234"
+    assert !model_headers(transport_config(),"",id).has("x-session-id")
+}
+
+test "provider http Chat streams keep reasoning in history and send the exact tool only once on the next request" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-chat-turn")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.cfg=parse(r#"{"provider":"openai-chat","api_base":"http://localhost:8021/v1","model":"plain"}"#)
+        let tools=model_tools(app,CHAT,false,false)
+        s.items.push(user_message(CHAT,"go",[]))
+        let request=chat_request(s.cfg,"test",s.items,tools)
+        let schema=request.get("tools").at(0)
+        assert request.get("messages").at(0).s("role")=="system"
+        assert schema.s("type")=="function" && schema.get("function").s("name")=="bash"
+        assert schema.get("function").has("parameters") && schema.get("function").has("description")
+        let frames=parse(r#"[{"choices":[{"delta":{"reasoning":"stored","content":"Checking.","tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":"}}]}}]},
+        {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"echo hi\"}"}}]},"finish_reason":"tool_calls"}]},
+        {"choices":[],"usage":{"prompt_tokens":1800,"prompt_tokens_details":{"cached_tokens":1600},"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":10}}}]"#).list()
+        let answer=read_response(s.cfg,response_events(frames),true)?
+        account(mut s,answer,0.5)?
+        s.items.append_cloned(answer.items)
+        assert answer.calls.len()==1
+        run_call(app,mut s,answer.calls[0],1)?
+        let sent=chat_request(s.cfg,"test",s.items,tools).get("messages")
+        assert sent.size()==4 && sent.at(2).s("content")=="Checking." && !sent.at(2).has("reasoning_content")
+        assert s.items[1].s("reasoning_content")=="stored"
+        let executed=sent.at(2).get("tool_calls").at(0)
+        assert parse(executed.get("function").s("arguments")).s("command")=="echo hi"
+        assert sent.at(3).s("role")=="tool" && sent.at(3).s("tool_call_id")==executed.s("id") && sent.at(3).s("content").contains("hi")
+        assert s.meta.n("cached_tokens")==1600 && s.meta.n("reasoning_tokens")==10
+    }
+}
+
+test "provider http requested Chat stream accepts JSON and preserves extra reasoning settings" {
+    provide {std.sys.Host} {
+        let cfg=parse(r#"{"provider":"openai-chat","model":"plain","request_extra":{"reasoning":{"effort":"low"}}}"#)
+        let req=chat_request(cfg,"",[],arr([]))
+        assert req.get("reasoning").s("effort")=="low" && req.flag("stream",false)
+        let body=r#"{"choices":[{"message":{"role":"assistant","content":"json ok"},"finish_reason":"stop"}]}"#
+        let reply=Reply {status:200,body,headers:http_headers(["Content-Type: application/json"])}
+        let answer=response_payload(cfg,reply,true)?
+        assert answer.text=="json ok" && !answer.streamed && final_reply(answer)
+    }
+}

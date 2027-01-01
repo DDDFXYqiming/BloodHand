@@ -1,0 +1,105 @@
+namespace bloodhand
+
+test "metadata contract mixed host capacities take minima and exact names outrank aliases in either order" {
+    let first=parse(r#"{"models":{"same":{"limit":{"context":96000,"output":12000},"modalities":{"input":["text","image"]},"reasoning":true},"maker/same":{"limit":{"context":64000,"output":8000}},"maker/other":{"limit":{"context":72000,"output":9000}}}}"#)
+    let second=parse(r#"{"models":{"same":{"limit":{"context":48000,"output":16000},"modalities":{"input":["text"]},"reasoning":false}}}"#)
+    let a=catalog_entries(obj([("a",first.clone()),("b",second.clone())])).get("models")
+    let b=catalog_entries(obj([("b",second),("a",first)])).get("models")
+    assert a==b
+    let same=a.get("same")
+    assert same.n("context_window")==48000 && same.n("max_output_tokens")==12000
+    assert same.get("input_modalities")==strings(["text"]) && !same.flag("reasoning",true)
+    assert a.get("maker/same").n("context_window")==64000 && a.get("other")==a.get("maker/other")
+}
+
+test "metadata contract invalid limits do not become model suggestions or contaminate sessions" {
+    for value in ["null",r#""unknown""#,"true","0","-1","1.5","100000001","NaN"] {
+        let limits=obj([("context",parse(value)),("output",parse(value))])
+        let models=obj([("m",obj([("limit",limits)]))])
+        let catalog=obj([("p",obj([("models",models)]))])
+        assert catalog_entries(catalog).get("models").size()==0
+        let raw=obj([("context_window",parse(value)),("max_output_tokens",parse(value))])
+        assert capability_fields(raw).size()==0
+        assert merged_capabilities("m",J {},J {},obj([("m",raw)])).size()==0
+    }
+}
+
+test "metadata contract malformed and private catalog fields are absent from discovery" {
+    let catalog=parse(r#"{"broken":null,"no-models":{"models":[]},"p":{"models":{"invalid":"bad","empty":{"limit":[],"modalities":[],"reasoning":"true"},"good":{"api_key":"not-metadata","pricing":{"input":42},"limit":{"context":96000,"output":12000},"modalities":{"input":["text","image"]},"reasoning":true}}}}"#)
+    let models=catalog_entries(catalog).get("models")
+    assert models.size()==1 && models.has("good")
+    let result=models.get("good")
+    assert result.size()==4 && result==capability_fields(result)
+    assert !result.has("api_key") && !result.has("pricing")
+}
+
+test "metadata contract exact cache builtin windows bundle and explicit session values stay in order" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-metadata-priority")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.assets=join(tmp.path(),"assets")
+        mkdir(app.assets)?
+        let path=join(app.assets,"model-metadata.json")
+        let source=parse(r#"{"models":{"catalog-coder":{"context_window":96000,"max_output_tokens":12000,"reasoning":true,"input_modalities":["text"]},"gpt-6-astra":{"context_window":999999}}}"#)
+        save(path,source)?
+        assert model_info(app,"catalog-coder").n("context_window")==96000
+        assert model_info(app,"vendor/catalog-coder").n("context_window")==96000
+        assert model_info(app,"gpt-6-astra").n("context_window")==272000
+        assert model_capabilities(app,"catalog-coder").n("max_output_tokens")==12000
+        let cache=join(app.home,"models.json")
+        save(cache,parse(r#"{"models":{"catalog-coder":{"context_window":42000,"max_output_tokens":4000,"reasoning":false,"secret":"omit"},"gpt-6-astra":{"context_window":100000001}}}"#))?
+        let local=model_capabilities(app,"catalog-coder")
+        assert local.n("max_output_tokens")==4000 && !local.flag("reasoning",true) && !local.has("secret")
+        assert local.n("context_window")==42000 && local.get("input_modalities")==strings(["text"])
+        assert model_info(app,"gpt-6-astra").n("context_window")==272000
+        assert model_info(app,"vendor/catalog-coder").n("context_window")==96000
+        let options=obj([("model",js("catalog-coder"))])
+        assert new_config(app,app.cwd,true,options)?.n("context_window")==42000
+        options.put("context_window",jn(20000))
+        assert new_config(app,app.cwd,true,options)?.n("context_window")==20000
+        local.put("input_modalities",strings(["audio"]))
+        assert model_capabilities(app,"catalog-coder").get("input_modalities")==strings(["text"])
+        assert load(path)==source
+        erase_file(path)
+        assert model_capabilities(app,"unknown").size()==0
+        assert model_capabilities(app,"catalog-coder").n("context_window")==42000
+    }
+}
+
+test "metadata contract synchronized pricing and levels coexist with read only API and ordered discovery" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-metadata-api")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=kimi_settings()
+        app.settings.put("model",js("catalog-coder"))
+        let config=join(app.home,"config.json")
+        save(config,app.settings)?
+        let catalog=parse(r#"{"p":{"api":"https://api.moonshot.ai/v1","models":{"catalog-coder":{"cost":{"input":2.0,"output":8.0},"limit":{"context":96000,"output":12000},"reasoning":true,"modalities":{"input":["text","image"]},"reasoning_options":[{"type":"toggle"}]}}}}"#)
+        assert persist_catalog(app,catalog_entries(catalog))?==1
+        let path=join(app.home,"models.json")
+        let known=load(path)
+        assert known.get("models").get("catalog-coder").get("pricing").num("input")==0.000002
+        let before=read(path)
+        let cfg=new_config(app,app.cwd,true,J {})?
+        let names=strings(["catalog-coder","unknown-model","kimi-k2.7-code","kimi-k3.1-pro"])
+        let choices=catalog_choices(app,cfg,names,known)
+        let entry=choices.get("metadata").get("catalog-coder")
+        assert entry.size()==4 && entry.n("context_window")==96000 && entry.n("max_output_tokens")==12000
+        assert entry.get("input_modalities")==strings(["image","text"]) && entry.flag("reasoning",false)
+        assert choices.get("metadata").get("unknown-model").size()==0
+        assert choices.get("efforts").get("catalog-coder")==strings(["none","high"])
+        assert choices.get("efforts").get("kimi-k2.7-code")==strings([])
+        assert choices.get("efforts").get("kimi-k3.1-pro")==strings(["low","high","max"])
+        let query=parse(r#"{"op":"model-metadata","model":"catalog-coder"}"#)
+        assert api(app,query)?.get("metadata")==entry
+        query.put("model",js("unknown-model"))
+        assert api(app,query)?.get("metadata").size()==0
+        let name=""
+        for _ in 0..501u64 {name.push("x")}
+        query.put("model",js(name))
+        assert (try api(app,query)).is_err()
+        assert read(path)==before && load(config)==app.settings
+    }
+}

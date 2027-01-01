@@ -1,0 +1,85 @@
+namespace bloodhand_web
+
+test "workspace resize keeps pointer ownership clamps to visible bounds and supports keyboard steps and reset" {
+    let p=PanelSize {drawer:500,screen:1700.0}
+    let cmds=web.Cmds.new<u32>()
+    let down=web.PointerEvent.parse("4,120,1200,120,10,900,7,1,0")
+    assert panel_pointer(mut p,"drawer","down",down,mut cmds)
+    assert !panel_pointer(mut p,"drawer","move",web.PointerEvent.parse("4,120,1100,120,10,900,8,1,0"),mut cmds)
+    let moved=web.PointerEvent.parse("4,120,1130,120,10,900,7,1,0")
+    assert panel_pointer(mut p,"drawer","move",moved,mut cmds) && p.drawer==570
+    assert panel_pointer(mut p,"drawer","up",moved,mut cmds) && p.active.is_empty()
+    let home_bounds=panel_limits(p,"drawer")
+    assert panel_key_from(mut p,"drawer",home_bounds,web.KeyEvent.parse("Home\tHome\t0\t0\t0"),mut cmds)
+    assert p.drawer==340
+    p.screen=1040.0
+    let end_bounds=panel_limits(p,"drawer")
+    assert panel_key_from(mut p,"drawer",end_bounds,web.KeyEvent.parse("End\tEnd\t0\t0\t0"),mut cmds)
+    assert p.drawer==690
+    let side_bounds=panel_limits(p,"side")
+    assert panel_key_from(mut p,"side",side_bounds,web.KeyEvent.parse("ArrowRight\tArrowRight\t0\t0\t0"),mut cmds)
+    assert p.side==284
+    assert panel_pointer(mut p,"drawer","down",down,mut cmds)
+    assert panel_pointer(mut p,"drawer","up",down,mut cmds)
+    assert panel_pointer(mut p,"drawer","down",down,mut cmds)
+    assert p.drawer==0 && p.active.is_empty()
+}
+
+test "workspace TeX fences preserve original punctuation and source through an unfinished streamed command" {
+    let code=r#"\section{Report}
+$\frac{x}{y}$ % source"#
+    for text in [r#"\section{Rep"#,code] {
+        let rebuilt=""
+        let punct=false
+        for part in color_code(text,"latex") {
+            rebuilt.push(part.label)
+            if part.kind=="punct" {punct=true}
+        }
+        assert rebuilt==text && punct
+        let v=web.View.new<Msg>()
+        markdown(State.open("local"),1,mut v,"```latex\n$text")
+        let copied=false
+        for bound in v.bindings {
+            if bound.msg is .Click(name,value) && name=="copy" && value==text {copied=true}
+        }
+        assert copied && math_nodes(v).is_empty()
+    }
+}
+
+test "terminal grip tracks vertical movement, clamps to window space and preserves the horizontal drawer" {
+    let p=PanelSize {screen:1440.0,height:720.0,drawer:620,terminal:260}
+    let cmds=web.Cmds.new<u32>()
+    let a=web.PointerEvent.parse("4,120,100,460,1000,8,3,1,0")
+    let b=web.PointerEvent.parse("4,120,600,390,1000,8,3,1,0")
+    assert panel_pointer(mut p,"terminal","down",a,mut cmds)
+    assert panel_pointer(mut p,"terminal","move",b,mut cmds) && p.terminal==330 && p.drawer==620
+    assert panel_pointer(mut p,"terminal","up",b,mut cmds)
+    let bounds=panel_limits(p,"terminal")
+    assert panel_key_from(mut p,"terminal",bounds,web.KeyEvent.parse("End\tEnd\t0\t0\t0"),mut cmds) && p.terminal==520
+    let state=State.open("local")
+    layout_value(mut state,"bloodhand.termHeight","330")
+    layout_value(mut state,"bloodhand.termHeight","43")
+    assert state.sizing.terminal==330
+}
+
+test "resizing the PTY does not repeat unchanged requests and closing a background terminal keeps the selected one" {
+    let s=State.open("local")
+    s.chosen="project"
+    s.term.open=true
+    s.term.active="A"
+    s.term.tabs=parse(r#"[{"id":"A","cwd":"first"},{"id":"B","cwd":"second"}]"#).entries()
+    let cmds=web.Cmds.new<u32>()
+    let bounds=web.Rect {width:735.0,height:364.0,..web.Rect.parse("")}
+    resize_terminal(mut s,bounds,mut cmds)
+    let resize=s.seq
+    let req=workspace_request_body(cmds,resize)
+    assert req.s("action")=="resize" && req.n("rows")==20 && req.n("cols")==100
+    resize_terminal(mut s,bounds,mut cmds)
+    assert s.seq==resize
+    terminal_action(mut s,"tty-close","missing",mut cmds)
+    assert s.term.closing==0
+    terminal_action(mut s,"tty-close","B",mut cmds)
+    assert workspace_request_body(cmds,s.term.closing).s("terminal_id")=="B"
+    let closing=s.term.closing
+    assert terminal_received(mut s,closing,parse("{}"),mut cmds) && s.term.active=="A"
+}

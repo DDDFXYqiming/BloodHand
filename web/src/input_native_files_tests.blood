@@ -1,0 +1,36 @@
+namespace bloodhand_web
+
+test "native attachments Office and WeChat paths remain deduplicated removable ordered cards alongside text and images" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.composer="检查文档"
+    let files=parse(r#"{"items":[{"name":"notes.txt","text":"line"},{"name":"考勤.xls","path":"/Users/example/xwechat_files/temp/drag/考勤.xls","bytes":17},{"name":"one.png","bytes":20,"image":"data:image/png;base64,YQ=="},{"name":"文案.docx","path":"C:\\文档\\文案.docx"},{"name":"考勤.xls","path":"/Users/example/xwechat_files/temp/drag/考勤.xls","bytes":17},{"name":"two.png","image":"data:image/png;base64,Yg=="}]}"#)
+    desktop_files(mut s,files,false,mut cmds)
+    assert s.files.len()==3 && s.attachments.len()==2 && s.image_labels==["one.png · 20 B","two.png"]
+    assert handui.attachment_name(s.files[0])=="notes.txt" && handui.attachment_name(s.files[1])=="考勤.xls" && handui.attachment_name(s.files[2])=="文案.docx"
+    assert s.composer=="检查文档" && s.last_submit==0 && s.attaching==0
+    click(mut s,"remove-text","0",mut cmds)
+    submit(mut s,mut cmds,false)
+    assert s.pending_body.s("text")=="检查文档\n\n/Users/example/xwechat_files/temp/drag/考勤.xls\n\nC:\\文档\\文案.docx"
+    assert s.pending_body.get("images").texts()==["data:image/png;base64,YQ==","data:image/png;base64,Yg=="]
+}
+
+test "native attachments Shift inserts quoted editable paths and late file batches cannot cross drafts" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    s.composer="read"
+    let source=parse(r#"{"draft_key":"a","items":[{"name":"my paper.pdf","path":"C:\\Work\\my paper.pdf"},{"path":"/tmp/one.md"}]}"#)
+    desktop_files(mut s,source,true,mut cmds)
+    assert s.composer==r#"read "C:\\Work\\my paper.pdf" /tmp/one.md "# && s.files.is_empty() && s.attaching==0
+    select_session(mut s,mut cmds,"b")
+    desktop_files(mut s,source,false,mut cmds)
+    assert s.composer.is_empty() && s.files.is_empty()
+    desktop_files(mut s,parse(r#"{"items":[{"name":"ok","text":"readable"},{"name":"expired","error":"not found"}]}"#),false,mut cmds)
+    assert s.files.len()==1 && s.failed_files==["expired · not found"]
+    submit(mut s,mut cmds,false)
+    assert s.last_submit==0
+    click(mut s,"remove-failed","0",mut cmds)
+    submit(mut s,mut cmds,false)
+    assert s.last_submit!=0 && s.pending_files.len()==1
+}

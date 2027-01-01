@@ -1,0 +1,13 @@
+namespace bloodhand_web
+
+test "diff context additions and removals use their own numbered references and source highlighting" {
+    let patch="diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -3,2 +3,3 @@\n keep = 1\n-old = 2\n+new = 2  # changed\n+added = 3\n"
+    let v=web.View.new<Msg>()
+    patch_preview(mut v,patch)
+    let html=v.render_html(.Static)
+    assert html.contains("data-path=\"app.py\"") && html.contains("d-ctx")
+    assert html.contains("# changed") && !html.contains("data-line=\"0\"")
+    let refs:Vec<str>=[]
+    for binding in v.bindings {if binding.msg is .Click(name,path) && name=="insert-path" {refs.push(path.clone())}}
+    assert refs==["app.py:3","app.py:4","app.py:4","app.py:5"]
+}

@@ -1,0 +1,16 @@
+namespace bloodhand
+
+test "model picker setup markers permit keyless compatible endpoints and never serialize credentials" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-picker")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=parse(r#"{"active_connection":"local","connections":{"local":{"config":{"provider":"openai-responses","auth":"none"}},"chat":{"config":{"provider":"openai-chat","auth":"api_key","api_key_env":"BLOODHAND_INACTIVE_CHAT_TEST"}},"missing":{"config":{"provider":"openai-responses","auth":"api_key","api_key_env":"BLOODHAND_INACTIVE_MODEL_TEST"}},"signed":{"config":{"provider":"openai-responses","auth":"api_key","api_key_env":"BLOODHAND_TEST_KEY"}}}}"#)
+        let rows=picker_sources(app,parse(r#"{"api_keys":{"BLOODHAND_TEST_KEY":"test-only-secret"}}"#))
+        assert rows.size()==4 && !rows.json().contains("test-only-secret")
+        for row in rows.list() {
+            assert row.flag("setup",false)==(row.s("id")=="missing")
+            assert !row.has("credential") && !row.has("api_keys")
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace bloodhand
+
+priv struct ChatSlot {
+    priv order:i64
+    priv id:str=""
+    priv name:str=""
+    priv args:str=""
+    priv extra:J=J {}
+}
+
+priv struct ChatCalls {
+    priv slots:Vec<ChatSlot>=[]
+    priv positions:Map<i64,u64>=Map.new()
+    priv ids:Map<str,u64>=Map.new()
+    priv reused:Set<i64>=Set.new()
+    priv last:Option<u64>=.None
+    priv next:i64=0
+}
+
+priv fn chat_position(value:J) -> Option<i64> {
+    if value.raw.as_i64() is .Some(n) {return .Some(n)}
+    if value.raw.as_f64() is .Some(f) {return .Some(f.to_i64())}
+    let n:Option<i64>=try std.num.parse_i64(value.text().trim())
+    n
+}
+
+priv fn chat_complete(slot:ChatSlot) -> bool {
+    !slot.args.is_empty() && (try std.json.Value.parse(slot.args)).is_ok()
+}
+
+priv fn new_chat_slot(mut state:ChatCalls,index:Option<i64>) -> u64 {
+    let pos=state.slots.len()
+    let order=index ?? state.next
+    if (pos==0 || order>=state.next) && order<std.i64.MAX {state.next=order+1}
+    state.slots.push(ChatSlot {order})
+    pos
+}
+
+priv fn choose_chat_slot(mut state:ChatCalls,index:Option<i64>,id:str,name:str) -> u64 fails {Problem} {
+    if id.is_empty() && state.slots.len()>1 && (index.is_none() || state.reused.contains(index ?? 0)) {
+        let pending:Option<u64>=.None
+        for at in 0..state.slots.len() {
+            if index is .Some(i) && state.slots[at].order!=i {continue}
+            if chat_complete(state.slots[at]) {continue}
+            if pending.is_some() {
+                fail invalid("stream_interrupted","ambiguous tool-call continuation without a unique index or ID")
+            }
+            pending=.Some(at)
+        }
+        if pending is .Some(at) {return at}
+    }
+    if index is .Some(i) {
+        if (try state.positions.get(i)) is .Ok(at) {
+            if id.is_empty() || state.slots[at].id.is_empty() || id==state.slots[at].id {return at}
+            let _=state.reused.insert(i)
+        }
+        if !id.is_empty() && (try state.ids.get(id)) is .Ok(at) {return at}
+        return new_chat_slot(mut state,index)
+    }
+    if !id.is_empty() {
+        if (try state.ids.get(id)) is .Ok(at) {return at}
+        if state.last is .Some(at) && state.slots[at].id.is_empty() && name.is_empty() {return at}
+    } else if state.last is .Some(at) {
+        if name.is_empty() || state.slots[at].name.is_empty() || !chat_complete(state.slots[at]) {return at}
+    }
+    new_chat_slot(mut state,.None)
+}
+
+priv fn chat_fragment(mut state:ChatCalls,fragment:J) fails {Problem} {
+    if !fragment.raw.is_object() {return}
+    let index=chat_position(fragment.get("index"))
+    let id=fragment.s("id")
+    let part=fragment.get("function")
+    let name=part.s("name")
+    let at=choose_chat_slot(mut state,index,id,name)?
+    state.last=.Some(at)
+    if index is .Some(i) && (!state.reused.contains(i) || !id.is_empty()) {let _=state.positions.put(i,at)}
+    if !id.is_empty() {
+        let _=state.ids.put(id.clone(),at)
+        state.slots[at].id=id
+    }
+    state.slots[at].name.push(name)
+    state.slots[at].args.push(part.s("arguments"))
+    merge_tool_metadata(mut state.slots[at].extra,fragment)
+}
+
+priv fn fill_chat_ids(mut calls:Vec<J>,history:[J]) {
+    let missing=for call in calls {if call.s("id").is_empty() {break true}} else {false}
+    if !missing {return}
+    let used:Set<str>=Set.new()
+    for item in history {
+        if item.s("role")!="assistant" {continue}
+        for old in item.get("tool_calls").list() {let _=used.insert(old.s("id"))}
+    }
+    for call in calls {let _=used.insert(call.s("id"))}
+    for at in 0..calls.len() {
+        if !calls[at].s("id").is_empty() {continue}
+        let n=at
+        while used.contains("call_$n") {n+=1}
+        let _=used.insert("call_$n")
+        calls[at].put("id",js("call_$n"))
+    }
+}
+
+priv fn chat_output(mut state:ChatCalls,history:[J]) -> J {
+    state.slots.sort_by_key(|slot:ChatSlot| -> i64 {slot.order})
+    let result:Vec<J>=[]
+    result.reserve(state.slots.len())
+    for slot in state.slots {
+        let part=obj([("name",js(slot.name)),("arguments",js(slot.args))])
+        let call=obj([("id",js(slot.id)),("type",js("function")),("function",part)])
+        call.merge(slot.extra)
+        result.push(move call)
+    }
+    fill_chat_ids(mut result,history)
+    take_rows(move result)
+}

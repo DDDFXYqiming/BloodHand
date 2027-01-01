@@ -1,0 +1,110 @@
+namespace bloodhand_web
+
+priv fn fence_marker(line:str) -> str {
+    if !line.starts_with("```") && !line.starts_with("~~~") { return "" }
+    let end=3u64
+    while end<line.len() && line.byte(end)==line.byte(0) { end+=1 }
+    line[0..end].clone()
+}
+
+priv fn is_word(c:u8) -> bool {
+    (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_'
+}
+
+priv fn math_end(line:str,at:u64) -> (u64,u64) {
+    let c=line.byte(at)
+    let next=if at+1<line.len() {line.byte(at+1)} else {0u8}
+    let close=if c=='\\' && next=='(' { r#"\)"# } else if c=='\\' && next=='[' {r#"\]"#}
+        else if c==36 && next==36 {r#"$$"#} else if c==36 {r#"$"#} else { return (0,0) }
+    let from=at+close.len()
+    if close.len()==1 && (at>0 && (is_word(line.byte(at-1)) || line.byte(at-1)==36) || next==' ') { return (0,0) }
+    let end=line.find_from(close,from) ?? line.len()
+    while end<line.len() {
+        let back=end
+        while back>from && line.byte(back-1)=='\\' {back-=1}
+        if (end-back)%2==0 {break}
+        end=line.find_from(close,end+1) ?? line.len()
+    }
+    if end==line.len() || end==from { return (0,0) }
+    if close.len()==1 {
+        if line.byte(end-1)==' ' || line.byte(end-1)=='\\' { return (0,0) }
+        if end+1<line.len() {
+            let after=line.byte(end+1)
+            if is_word(after) || after=='(' || after=='{' || after==36 { return (0,0) }
+        }
+        let letters=0u64
+        let syntax=false
+        let number=true
+        let word=false
+        for j in from..end {
+            let b=line.byte(j)
+            if b<'0' || b>'9' { number=false }
+            if is_word(b) && b>='A' { letters+=1 } else { letters=0 }
+            if letters>=3 { word=true }
+            if b=='\\' || b=='^' || b=='_' || b=='=' || b=='+' || b=='<' || b=='>' || b=='{' || b=='|' { syntax=true }
+        }
+        if !syntax && (word || !number && (std.num.parse_f64(line[from..end].clone()) ?? -1.0)>=0.0) { return (0,0) }
+    }
+    (end+close.len(),close.len())
+}
+
+priv fn columns(row:str) -> Vec<str> {
+    let line=row.trim()
+    let out:Vec<str>=[]
+    let pos=if line.starts_with("|") {1u64} else {0u64}
+    let end=if line.len()>pos && line.ends_with("|") && !line.ends_with("\\|") {line.len()-1} else {line.len()}
+    let start=pos
+    let code=false
+    let cell=""
+    while pos<end {
+        let c=line.byte(pos)
+        if c=='`' { code=!code }
+        if !code && (c==36 || c=='\\') {
+            let (to,_)=math_end(line,pos)
+            if to>0 { pos=to;continue }
+        }
+        if c=='|' && !code {
+            if pos>start && line.byte(pos-1)=='\\' {
+                cell.push(line[start..pos-1].clone())
+                cell.push("|")
+            } else {
+                cell.push(line[start..pos].clone())
+                out.push(cell.trim())
+                cell=""
+            }
+            start=pos+1
+        }
+        pos+=1
+    }
+    cell.push(line[start..end].clone())
+    out.push(cell.trim())
+    out
+}
+
+priv fn divider(line:str) -> bool {
+    if !line.contains("-") { return false }
+    for i in 0..line.len() {
+        let c=line.byte(i)
+        if c!='-' && c!=':' && c!='|' && c!=' ' && c!='\t' { return false }
+    }
+    true
+}
+
+priv fn color_code(code:str,language:str) -> Vec<Piece> {
+    let out:Vec<Piece>=[]
+    for span in handui.highlight(code,language) {
+        let kind=match span.kind {
+            "k"=>"kw"
+            "s"=>"str"
+            "n"=>"num"
+            "c"=>"comment"
+            "a"=>"attr"
+            "f"=>"fn"
+            "t"=>"type"
+            "p"=>"punct"
+            _=>""
+        }
+        out.push(Piece {kind,label:span.label.clone()})
+    }
+    out
+}

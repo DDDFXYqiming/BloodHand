@@ -1,0 +1,41 @@
+namespace bloodhand
+
+test "moving a history array keeps insertion order and duplicate field lookup" {
+    let obj=parse(r#"{"keep":9,"history":[],"history":[{"i":1},{"i":2}]}"#)
+    let rows=into_rows(obj.take_field("history"))
+    assert rows.len()==2 && rows[0].n("i")==1 && rows[1].n("i")==2
+    assert obj.n("keep")==9 && obj.get("history").raw.is_null()
+    assert obj.take_field("missing").raw.is_null()
+    let raw=js("abc")
+    assert raw.take_field("missing").raw.is_null() && raw.text()=="abc"
+}
+
+test "incremental text retains a long UTF8 block and appends to the last duplicate key" {
+    let item=parse(r#"{"text":"first","text":"start","other":13}"#)
+    let expected="start"
+    for i in 0..4096u64 {
+        let chunk=if i%3==0 {"🎹"} else {"文字"}
+        add_string(mut item,"text",chunk)
+        expected.push(chunk)
+    }
+    add_string(mut item,"other","abc")
+    add_string(mut item,"partial_json","{")
+    add_string(mut item,"partial_json","}")
+    assert item.s("text")==expected && item.s("other")=="abc" && item.s("partial_json")=="{}"
+    assert item.json().starts_with(r#"{"text":"first","text":"start"#)
+}
+
+test "project aggregation keeps first appearance, hidden groups and pinned order across projects" {
+    provide {std.sys.Host} {
+        let app=sample_app()
+        app.settings=parse(r#"{"web_projects":{"hidden":["X"],"names":{"A":"Active"}}}"#)
+        let rows:Vec<J>=[]
+        for (path,id,archived,pinned) in [("A","1",false,false),("B","2",true,true),("X","3",false,false),("A","4",false,true),("B","5",false,true),("A","6",false,true)] {
+            rows.push(obj([("project",js(path)),("id",js(id)),("archived",jb(archived)),("pinned",jb(pinned)),("interactive",jb(true))]))
+        }
+        let groups=project_list(app,obj([("standalone",jb(true))]),rows)
+        assert groups.size()==2 && groups.at(0).s("name")=="Active"
+        assert groups.at(0).get("ids")==strings(["4","6","1"]) && groups.at(1).n("archived")==1
+        assert groups.at(1).get("ids")==strings(["5"])
+    }
+}

@@ -1,0 +1,58 @@
+namespace bloodhand_web
+
+priv fn find_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || !s.reading.open {return false}
+    if key.key=="Escape" {let _=reading_click(mut s,"log-close","",mut cmds)}
+    else if key.key=="Enter" {
+        let _=reading_click(mut s,if (key.mods & web.MOD_SHIFT)!=0 {"log-prev"} else {"log-next"},"",mut cmds)
+    } else {return page_shortcut(key) && global_key(mut s,key,mut cmds)}
+    cmds.prevent_default()
+    cmds.stop_propagation()
+    true
+}
+
+priv fn active_line(r:Reading,row:u64) -> MatchLine {
+    if r.open && r.index<r.hits.len() && r.hits[r.index].row==row {return r.hits[r.index].clone()}
+    MatchLine {row,line:"",start:0,end:0}
+}
+
+priv fn found_text(mut v:web.View<Msg>,text:str,hit:MatchLine) {
+    if hit.line.is_empty() {v.text(text);return}
+    let ordinal=0u64
+    let offset=0u64
+    for line in text.lines() {
+        if ordinal==hit.ordinal && line==hit.line && hit.end<=line.len() {
+            let start=offset+hit.start
+            let end=offset+hit.end
+            v.text(text[0..start].clone())
+            v.custom("mark") {v=>v.id("work-match");v.text(text[start..end].clone())}
+            v.text(text[end..].clone())
+            return
+        }
+        let .Ok(at)=try text.find_from("\n",offset) else {break}
+        offset=at+1
+        ordinal+=1
+    }
+    v.text(text)
+}
+
+priv fn mark_fragment(mut v:web.View<Msg>,text:str,offset:u64,hit:MatchLine) {
+    if hit.line.is_empty() || hit.end<=offset || hit.start>=offset+text.len() {v.text(text);return}
+    let start=if hit.start>offset {hit.start-offset} else {0u64}
+    let end=std.num.min<u64>(text.len(),hit.end-offset)
+    if start>=end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {v.text(text);return}
+    if start>0 {v.text(text[0..start].clone())}
+    v.custom("mark") {v=>v.class("find-here");v.text(text[start..end].clone())}
+    if end<text.len() {v.text(text[end..].clone())}
+}
+
+priv fn search_work_hint(row:Value,query:str,prose:bool) -> bool {
+    let body=row.s("text")
+    if !prose {return std.text.lower(body).contains(query)}
+    for raw in body.lines() {
+        let line=""
+        for part in pieces(raw) {line.push(part.label)}
+        if std.text.lower(line).contains(query) {return true}
+    }
+    false
+}

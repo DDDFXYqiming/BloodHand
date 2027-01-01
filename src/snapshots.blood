@@ -1,0 +1,391 @@
+namespace bloodhand
+
+priv const SNAPSHOT_LIMIT: u64 = 10485760
+priv const SNAPSHOT_BUDGET:u64=104857600
+priv const SNAPSHOT_RESERVE:u64=536870912
+priv const SNAPSHOT_HISTORY:u64=100
+priv const SNAPSHOT_DAYS:u64=30
+priv const SNAPSHOT_SKIPPED: str = "File snapshot timed out. File changes from this turn cannot be undone."
+priv const SNAPSHOT_EXCLUDE: str = "node_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\n.mypy_cache/\n.pytest_cache/\n.ruff_cache/\n.tox/\n.DS_Store\n"
+
+priv struct Store {
+    priv cwd: str
+    priv profile: str
+    priv repo: str
+    priv dir: str
+    priv git: str
+    priv env: Vec<str>
+    priv max_file:u64=SNAPSHOT_LIMIT
+    priv max_turn:u64=SNAPSHOT_BUDGET
+    priv max_history:u64=SNAPSHOT_HISTORY
+    priv min_available:u64=SNAPSHOT_RESERVE
+    priv warming:bool=false
+    priv ignore_case:bool=false
+    priv timeout_ns:u64=30000000000
+}
+
+priv fn snapshot_store(app: App, dir: str, path: str) -> Store needs { Local } fails { Problem } {
+    let cwd = real(path)
+    let home = real(user_home())
+    if cwd.is_empty() || !directory(cwd) || parent(cwd).is_empty() || folded(parent(cwd)) == folded(cwd) ||
+        folded(home) == folded(cwd) || folded(cwd)==folded(real(app.home)) {
+        fail invalid("undo_off", "Undo is off when working directly in $path")
+    }
+    let git = std.sys.which("git", .BinaryOnly) ?? ""
+    if git.is_empty() { fail invalid("undo_off", "Install Git to use file snapshots.") }
+    let repo=if !dir.is_empty() && directory(join(dir,"snapshots.git")) {
+        safe_folder(dir,"snapshots.git")?
+    } else {
+        let root=safe_folder(app.home,"snapshots")?
+        safe_folder(root,"${leaf(cwd)}-${head(fingerprint(cwd),16)}")?
+    }
+    let environment = child_env(obj([("inherit", js("core")), ("ignore_default_excludes", jb(false))]), obj([
+        ("GIT_CONFIG_NOSYSTEM", js("1")), ("GIT_CONFIG_GLOBAL", js(if windows() { "NUL" } else { "/dev/null" })),
+        ("GIT_TERMINAL_PROMPT", js("0")), ("GIT_LITERAL_PATHSPECS", js("1")), ("GIT_PAGER", js("cat"))]))
+    let ignore_case=snapshot_ignores_case(cwd)
+    Store { cwd, repo, profile:real(app.home), dir: dir.clone(), git, env: environment, ignore_case }
+}
+
+priv fn store_lock(store: Store) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let guard = acquire(join(store.repo, "bloodhand.lock"), true)?
+    erase_file(join(store.repo, "index.lock"))
+    move guard
+}
+
+priv fn git_command(store: Store, args: [str], private: bool) -> std.sys.Command {
+    let cmd = command(store.git, ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
+        "-c", "core.autocrlf=false", "-c", "core.hooksPath=${join(store.repo, "disabled-hooks")}",
+        "-c","gc.auto=0","-c","maintenance.auto=false","-c","core.logAllRefUpdates=false",
+        "-c", "commit.gpgsign=false", "-c", "user.name=bloodhand", "-c", "user.email=bloodhand@localhost"], store.cwd, 30)
+    if private {
+        std.sys.arg(mut cmd, "--git-dir=${store.repo}")
+        std.sys.arg(mut cmd, "--work-tree=${store.cwd}")
+    }
+    if store.ignore_case {std.sys.arg(mut cmd,"-c");std.sys.arg(mut cmd,"core.ignorecase=true")}
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(store.env.clone())
+    cmd.timeout_ns=store.timeout_ns
+    cmd
+}
+
+priv fn git_bytes(store: Store, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { Problem } {
+    let result = std.sys.run_bytes(git_command(store, args, true), 67108864) catch {
+        std.sys.IoError {kind:.TimedOut,..}=>fail invalid("snapshot_timeout","File snapshot timed out.")
+        e=>fail problem("Git: ${e.kind}")
+    }
+    if result.timed_out {fail invalid("snapshot_timeout","File snapshot timed out.")}
+    if result.truncated {fail problem("Snapshot exceeded the output limit.")}
+    if !(result.status is .Code(0)) { fail problem("Git ${args[0]}: ${head(std.text.from_utf8_lossy(result.stderr.view_of()), 500)}") }
+    result.stdout
+}
+
+priv fn snapshot_git(store: Store, args: [str]) -> str needs { std.sys.Process } fails { Problem } {
+    let bytes = git_bytes(store, args)?
+    std.text.from_utf8(bytes) catch { _ => fail problem("Git returned a file name that is not UTF-8.") }
+}
+
+priv fn valid_oid(id: str) -> bool { (id.len() == 40 || id.len() == 64) && std.enc.is_lower_hex(id) }
+
+priv fn require_oid(id: str) fails { Problem } {
+    if !valid_oid(id) { fail problem("Invalid checkpoint id.") }
+}
+
+priv fn snapshot_setup(store: Store) needs { Local } fails { Problem } {
+    let work = join(store.repo, "workdir")
+    if file(join(store.repo, "HEAD")) && file(work) {
+        if folded(read(work).trim()) != folded(store.cwd) { fail problem("Snapshot belongs to a different project.") }
+        return
+    }
+    let _ = snapshot_git(store, ["init", "--quiet"])?
+    let info = safe_folder(store.repo, "info")?
+    write(join(info, "exclude"), SNAPSHOT_EXCLUDE)?
+    write(join(info, "attributes"), "* -text -crlf -filter -ident -working-tree-encoding\n")?
+    let cmd = git_command(store, ["rev-parse", "--git-common-dir"], false)
+    if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code(0) {
+        let path = out.stdout.trim()
+        let base = if absolute(path) { path.clone() } else { join(store.cwd, path) }
+        let objects = real(join(base, "objects"))
+        if !objects.is_empty() && directory(objects) && !objects.contains("\n") && !objects.contains("\r") && !inside(store.repo, objects) {
+            let folder = safe_folder(safe_folder(store.repo, "objects")?, "info")?
+            write(join(folder, "alternates"), "${objects.replace("\\", "/")}\n")?
+        }
+    }
+    write(work, "${store.cwd}\n")?
+}
+
+priv fn snapshot_relative(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") ||
+        path.contains("\n") || path.contains("\r") || absolute(path) { return false }
+    for name in path.split("/") {
+        if name.is_empty() || name == "." || name == ".." || std.text.lower(name) == ".git" ||
+            windows() && (name.contains(":") || name.ends_with(" ") || name.ends_with(".")) { return false }
+    }
+    true
+}
+
+priv fn exclude_path(path: str) -> str {
+    let escaped = path.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[").replace("]", "\\]").replace(" ", "\\ ")
+    "/$escaped\n"
+}
+
+priv fn bounded_snapshot(store:Store,label:str,used:u64,initial:bool) -> J needs {Local} fails {Problem} {
+    capture_paths(store,label,used,initial,[])?
+}
+
+priv fn pending_edits(store:Store,paths:[str]) -> str needs {std.sys.Process} fails {Problem} {
+    let args:Vec<str>=["ls-files","--modified","--others","--exclude-standard","-z"]
+    if paths.len==0 {return snapshot_git(store,args)?}
+    args.push("--")
+    let changes=""
+    let bytes=0u64
+    for name in paths {
+        if !snapshot_relative(name) {fail problem("Invalid file in checkpoint")}
+        if bytes>0 && (bytes+name.len()>12000 || args.len()>=262) {
+            changes.push(snapshot_git(store,args)?)
+            args.truncate(6)
+            bytes=0
+        }
+        args.push(name.clone())
+        bytes+=name.len()+3
+    }
+    changes.push(snapshot_git(store,args)?)
+    changes
+}
+
+priv fn capture_paths(store:Store,label:str,used:u64,initial:bool,paths:[str]) -> J needs {Local} fails {Problem} {
+    let free=free_snapshot_bytes(store)?
+    if free<store.min_available || (free-store.min_available)/2<store.max_turn {
+        fail invalid("snapshot_limit","Not enough disk space for a file snapshot.")
+    }
+    snapshot_setup(store)?
+    let policy=join(store.repo,"bounded-index")
+    let private=private_subtree(store)
+    let reuse=adopt_warm(store)?
+    let upgrade=!reuse && (!file(policy) || !file(join(store.repo,"index")))
+    if upgrade {
+        upgrade_excludes(store,private)?
+        seed_snapshot(store)?
+    }
+    let ignored=if initial {snapshot_git(store,["status","--porcelain","-z","--no-renames","--untracked-files=all","--ignored=matching","--ignore-submodules=all"])?} else {""}
+    let blocked=if upgrade || reuse {snapshot_git(store,["ls-files","--cached","--ignored","--exclude-standard","-z"])?} else {""}
+    let changes=if upgrade || reuse {pending_edits(store,[])?} else {pending_edits(store,paths)?}
+    let excluded:Vec<str>=[]
+    let remove=""
+    let seen:Set<str>=Set.new()
+    for path in ignored.split("\0") {
+        if path.starts_with("!! ") {excluded.push(without(path,"!! "))}
+    }
+    if !private.is_empty() {excluded.push("$private/")}
+    for path in blocked.split("\0") {
+        if path.is_empty() {continue}
+        if !snapshot_relative(path) {fail problem("Invalid snapshot index path.")}
+        remove.push("$path\0")
+        excluded.push(path.clone())
+        let _=seen.insert(path.clone())
+    }
+    let tracked=if upgrade {snapshot_git(store,["ls-files","--cached","-z"])?}
+        else if !private.is_empty() {snapshot_git(store,["ls-files","--cached","-z","--",private.clone()])?} else {""}
+    for path in tracked.split("\0") {
+        if path.is_empty() || seen.contains(path) {continue}
+        if snapshot_blocked(store,path) {
+            if !snapshot_relative(path) {fail problem("Invalid snapshot index path.")}
+            remove.push("$path\0")
+            excluded.push(path.clone())
+            let _=seen.insert(path.clone())
+        }
+    }
+    let staging=safe_folder(store.repo,"stage-${random_id(12)?}")?
+    defer {remove_tree(store.repo,staging) ?? ()}
+    let added=""
+    let links:Vec<(str,str)>=[]
+    let symbolic:Vec<(str,str)>=[]
+    let spent=used
+    if spent>store.max_turn {fail invalid("snapshot_limit","Changes exceed the file snapshot budget. No partial checkpoint was saved.")}
+    for row in changes.split("\0") {
+        if row.is_empty() {continue}
+        let path=untrail(row,"/")
+        if seen.contains(path) {continue}
+        let _=seen.insert(path.clone())
+        if !snapshot_relative(path) {fail problem("Unsupported snapshot path.")}
+        let source=join(store.cwd,path)
+        if !private.is_empty() && (path==private || path.starts_with("$private/")) {continue}
+        let info=std.sys.Fs.lstat(source) catch {err=>{
+            if !(err.kind is .NotFound) && !(err.kind is .NotDir) {fail problem("Cannot inspect $path for the snapshot.")}
+            remove.push("$path\0")
+            continue
+        }}
+        if info.kind is .Symlink && !transient_download(path) {
+            let target=link_at_leaf(store,path)?
+            if target.len()>store.max_file {excluded.push(path.clone());remove.push("$path\0");continue}
+            if target.len()>store.max_turn-spent {fail invalid("snapshot_limit","Changes exceed the file snapshot budget. No partial checkpoint was saved.")}
+            let result=pipe_input(git_command(store,["hash-object","-w","--stdin"],true),target)?
+            if !(result.status is .Code(0)) {fail problem("Cannot record link $path.")}
+            let id=result.stdout.trim()
+            require_oid(id)?
+            symbolic.push((path.clone(),id))
+            spent+=target.len()
+        } else if info.kind is .File && stage_regular(store,staging,path,info.len,store.max_turn-spent,info.mode.to_u32())? {
+            spent+=info.len
+            added.push("$path\0")
+        } else {
+            if info.kind is .Dir {
+                if exists(join(source,".git")) {
+                    let id=nested_snapshot_head(store,path)?
+                    if !id.is_empty() {links.push((path.clone(),id));continue}
+                    excluded.push("$path/")
+                }
+            } else {excluded.push(path.clone())}
+            remove.push("$path\0")
+        }
+    }
+    if !remove.is_empty() {stage_input(store,store.cwd,["update-index","--force-remove","-z","--stdin"],remove)?}
+    for (name,id) in links {
+        let _=snapshot_git(store,["update-index","--add","--replace","--cacheinfo","160000",id.clone(),name.clone()])?
+    }
+    for (name,id) in symbolic {
+        let _=snapshot_git(store,["update-index","--add","--replace","--cacheinfo","120000",id.clone(),name.clone()])?
+    }
+    if !added.is_empty() {stage_input(store,staging,["add","-f","--pathspec-from-file=-","--pathspec-file-nul"],added)?}
+    if store.warming {return J {}}
+    let tree=snapshot_git(store,["write-tree"])?.trim()
+    require_oid(tree)?
+    let omitted=strings(excluded)
+    let tag="bloodhand ${random_id(12)?} ${prefix_chars(cut(label,"\n").0,80)}\n\nomitted: ${omitted.json()}\n"
+    let saved=pipe_input(git_command(store,["commit-tree",tree],true),tag)?
+    if !(saved.status is .Code(0)) {fail problem("Cannot create a file checkpoint.")}
+    let commit=saved.stdout.trim()
+    require_oid(commit)?
+    let _=snapshot_git(store,["update-ref","refs/bloodhand/$commit",commit.clone()])?
+    if !file(policy) {write(policy,"1\n")?}
+    obj([("commit",js(commit)),("left_out",omitted),("bytes",jn(spent))])
+}
+
+priv fn snapshot_capture(store:Store,label:str) -> J needs {Local} fails {Problem} {
+    bounded_snapshot(store,label,0,false)?
+}
+
+priv fn omitted_at(store:Store,commit:str) -> J needs {std.sys.Process} fails {Problem} {
+    require_oid(commit)?
+    let body=snapshot_git(store,["show","-s","--format=%B",commit.clone()])?
+    let last=""
+    for line in body.lines() {if line.starts_with("omitted: ") {last=without(line,"omitted: ")}}
+    if last.is_empty() {return J {}}
+    let omitted=parse(last)
+    if !omitted.raw.is_array() {fail problem("Damaged checkpoint exclusion list.")}
+    obj([("left_out",omitted)])
+}
+
+priv fn retained_entries(records:[J],maximum:u64,stamp:f64) -> Vec<J> {
+    let recent=0.0
+    for row in records {recent=std.f64.max(recent,std.f64.max(row.num("time"),row.num("end_time")))}
+    if recent>0.0 && recent<stamp-SNAPSHOT_DAYS.to_f64()*86400.0 {return []}
+    let first=if records.len>maximum {records.len-maximum} else {0u64}
+    let kept:Vec<J>=[]
+    for i in first..records.len {kept.push(records[i].clone())}
+    kept
+}
+
+priv fn snapshot_entries(store: Store) -> Vec<J> needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let path = join(store.dir, "snapshots.json")
+    if !exists(path) { return [] }
+    let value = load(path)
+    if !value.raw.is_array() { fail problem("The file history index is damaged.") }
+    let records = value.list()
+    for row in records {
+        require_oid(row.s("commit"))?
+        if !row.s("end").is_empty() { require_oid(row.s("end"))? }
+    }
+    retained_entries(records,store.max_history,now())
+}
+
+priv fn publish_entries(path:str,data:str,retry:bool) needs {std.sys.Fs,std.sys.Clock,std.sys.Random} fails {Problem} {
+    let temp=stage_private(path,data)?
+    errdefer erase_file(temp)
+    for attempt in 0..40u64 {
+        std.sys.Fs.rename(temp,path) catch {e=>{
+            if !retry || !(e.kind is .Denied) || attempt==39 {fail problem("Cannot write $path")}
+            pause(25)
+            continue
+        }}
+        return
+    }
+}
+
+priv fn save_entries(store: Store, records: [J]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let data=arr(retained_entries(records,store.max_history,now()))
+    publish_entries(join(store.dir,"snapshots.json"),"${data.pretty()}\n",windows())?
+}
+
+priv fn snapshot_begin(store: Store, label: str, token: str) -> str needs { Local } fails { Problem } {
+    let guard = store_lock(store)?
+    defer close_file(move guard)
+    let health=join(store.dir,".state/snapshot-health.json")
+    let prior=load(health)
+    if prior.n("timeouts")>=2 {fail invalid("undo_off",prior.s("message"))}
+    let data=bounded_snapshot(store,label,0,true) catch {err=>{
+        erase_file(join(store.repo,"index.lock"))
+        if !token.is_empty() && !file(token) {fail invalid("expired",SNAPSHOT_SKIPPED)}
+        let count=if err.code=="snapshot_timeout" {prior.n("timeouts")+1} else {0u64}
+        let reason=if count>=2 {"for this session"} else {"until the next checkpoint succeeds"}
+        let message="undo is off $reason: ${err.message}"
+        save(health,obj([("message",js(message)),("timeouts",jn(count))]))?
+        fail invalid(err.code,message)
+    }}
+    let rows = snapshot_entries(store)?
+    if !token.is_empty() && !file(token) { fail invalid("expired", SNAPSHOT_SKIPPED) }
+    let commit = data.s("commit")
+    data.put("label", js(prefix_chars(label, 200)))
+    data.put("time", jf(now()))
+    data.put("owner", js(leaf(store.dir)))
+    rows.push(move data)
+    erase_file(health)
+    if token.is_empty() { save_entries(store, rows)? }
+    else {
+        let lock = acquire(join(parent(token), "gate.lock"), true)?
+        defer close_file(move lock)
+        if !file(token) { fail invalid("expired", SNAPSHOT_SKIPPED) }
+        save_entries(store, rows)?
+        write(join(parent(token), "ready"), commit)?
+        erase_file(token)
+    }
+    commit
+}
+
+priv fn snapshot_finish(store: Store, commit: str, changed: bool) -> str needs { Local } fails { Problem } {
+    let guard = store_lock(store)?
+    defer close_file(move guard)
+    let rows = snapshot_entries(store)?
+    for i in 0..rows.len() {
+        if rows[i].s("commit") == commit {
+            if !rows[i].s("end").is_empty() {return rows[i].s("end")}
+            let end=commit.clone()
+            if changed {
+                let final=bounded_snapshot(store,"End of turn",rows[i].n("bytes"),false) catch {err=>{
+                    erase_file(join(store.repo,"index.lock"))
+                    let keep:Vec<J>=[]
+                    for row in rows {if row.s("commit")!=commit {keep.push(row.clone())}}
+                    save_entries(store,keep)?
+                    fail err.clone()
+                }}
+                end=final.s("commit")
+                rows[i].put("end_left_out",final.get("left_out"))
+                rows[i].put("bytes",final.get("bytes"))
+            }
+            rows[i].put("end", js(end))
+            rows[i].put("end_time", jf(now()))
+            save_entries(store, rows)?
+            return end
+        }
+    }
+    fail problem("Checkpoint is no longer available.")
+}
+
+priv fn is_excluded(record: J, path: str) -> bool {
+    for key in ["left_out","end_left_out"] {
+        for row in record.get(key).list() {
+            let name = row.text()
+            if name == path || name.ends_with("/") && path.starts_with(name) { return true }
+        }
+    }
+    false
+}

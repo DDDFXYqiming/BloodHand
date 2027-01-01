@@ -1,0 +1,189 @@
+namespace trials
+
+@target(os: "windows")
+priv shareable extern service ProcessMemory {
+    fn open(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn times(handle:u64,mut created:u64,mut exited:u64,mut kernel:u64,mut user:u64) -> i32 = "GetProcessTimes";
+    fn counters(handle: u64, @ptr mut buffer: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo";
+}
+
+priv fn process_cpu(pid:u32) -> u64 needs {ProcessMemory} fails {Fault} {
+    if !(std.os.target() is .Windows) {return 0}
+    let h=ProcessMemory.open(0x1000,0,pid)
+    if h==0 {fail bad("Could not open the controller for CPU accounting")}
+    defer {let _=ProcessMemory.close(h)}
+    let start=0u64
+    let end=0u64
+    let kernel=0u64
+    let user=0u64
+    if ProcessMemory.times(h,mut start,mut end,mut kernel,mut user)==0 {fail bad("No controller CPU data")}
+    (kernel+user)/10
+}
+
+@derive(Copy, std.Json)
+priv struct Memory {
+    priv processes: u64
+    priv working_set: u64 = 0
+    priv private_bytes: u64 = 0
+}
+
+priv fn memory(pids: [u32]) -> Memory needs { Host, ProcessMemory } fails { Fault } {
+    let values = Memory { processes: pids.len }
+    if std.os.target() is .Windows {
+            for pid in pids {
+                let h = ProcessMemory.open(0x0410, 0, pid)
+                if h == 0 { fail bad("Cannot measure process $pid") }
+                let buffer: [u64; 10] = [0u64; 10]
+                buffer[0] = 80
+                let status = ProcessMemory.counters(h, mut buffer, 80)
+                let _ = ProcessMemory.close(h)
+                if status == 0 { fail bad("Process memory query failed") }
+                values.working_set += buffer[2]
+                values.private_bytes += buffer[9]
+            }
+    } else {
+        for pid in pids {
+            let report = std.sys.Process.run_status(program("/bin/ps", ["-o", "rss=", "-p", "$pid"], "/", 5)) catch { _ => fail bad("Cannot measure process $pid") }
+            values.working_set += (std.num.parse_u64(report.stdout.trim()) ?? 0) * 1024
+        }
+    }
+    if values.working_set == 0 { fail bad("Memory counters unavailable") }
+    values
+}
+
+priv fn idle_group(cmd: std.sys.Command, pids: [u32], target: u64) -> Memory needs { Host, ProcessMemory } fails { Fault } {
+    if pids.len == target {
+        let received = Memory { processes: 0 }
+        let stable: u64 = 0
+        for i in 0..36u64 {
+            std.sys.Clock.sleep(std.time.millis(250))
+            let current = memory(pids)?
+            let delta = current.working_set.to_i64() - received.working_set.to_i64()
+            stable = if i > 3 && delta < 65536 && delta > -65536 { stable + 1 } else { 0 }
+            received = current
+            if stable >= 3 { return received }
+        }
+        fail bad("Processes have not stabilized")
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail bad("Cannot start child: ${e.kind}") }
+    let pending: Vec<u32> = []
+    for p in pids { pending.push(p) }
+    pending.push(child.pid())
+    let measured = try idle_group(cmd, pending, target)
+    let output = child.close() catch { _ => fail bad("Cannot finish idle child") }
+    if !output.stdout.contains("empty_task") { fail bad("Child did not wait for stdin: ${output.stderr}") }
+    (move measured)?
+}
+
+priv fn thousands(home: str, dir: str) needs { Host } fails { Fault } {
+    let work = std.json.encode(dir)
+    for i in 0..1000u64 {
+        let suffix = "${100000 + i}"
+        let id = "20261112-184211-$suffix"
+        let root = join(home, "sessions/$id")
+        make(join(root, ".state"))?
+        let rank = (i * 67 + 389) % 1000
+        let asked = 1794585600 + rank
+        write(join(root, "session.json"), "{\"id\":\"$id\",\"cwd\":$work,\"created\":\"2026-11-12T18:42:11+0800\",\"interactive\":true,\"title\":\"Task $suffix\"}")?
+        write(join(root, ".state/meta.json"), r#"{"turn":3,"model_calls":3,"tool_calls":2,"status":"done","input_tokens":23500,"output_tokens":1278}"#)?
+        write(join(root, "messages.json"), "[{\"items\":0,\"commit\":null,\"text\":\"Inspect the records\",\"time\":$asked}]")?
+    }
+}
+
+priv fn check_list(output: str) -> bool {
+    let expected: Vec<str> = []
+    for i in 0..1000u64 {
+        let rank = (i * 67 + 389) % 1000
+        if rank >= 970 { expected.push("${1999 - rank} 20261112-184211-${100000 + i}") }
+    }
+    expected.sort()
+    let rows = output.lines()
+    if rows.len() != 30 { return false }
+    for i in 0..rows.len() {
+        if !rows[i].starts_with(after(expected[i], " ")) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Timings {
+    priv task: str
+    priv harness: str
+    priv median_us: f64
+    priv mean_us: f64
+    priv p95_us: i64
+    priv trials_us: Vec<i64>
+}
+
+priv fn timings(task: str, harness: str, samples: [i64]) -> Timings {
+    let rows: Vec<i64> = []
+    let sorted: Vec<i64> = []
+    let sum=0.0
+    for item in samples { rows.push(item); sorted.push(item);sum+=item.to_f64() }
+    sorted.sort()
+    let p95 = sorted[(sorted.len() * 95 + 99) / 100 - 1]
+    Timings { task: task.clone(), harness: harness.clone(), mean_us:sum/rows.len().to_f64(),median_us: median(rows), p95_us: p95, trials_us: rows }
+}
+
+@derive(std.Json)
+priv struct Group {
+    priv harness: str
+    priv memory: Memory
+}
+
+@derive(std.Json)
+priv struct ControlReport {
+    priv reference: str = ""
+    priv candidate: str = ""
+    priv measurements: Vec<Timings> = []
+    priv idle: Vec<Group> = []
+}
+
+priv fn controls(folder: str, n: u64, dest: str) needs { Host, ProcessMemory } fails { Fault } {
+    if n == 0 || n > 500 { fail bad("Choose 1–500 trials") }
+    let dir = join(folder, "work")
+    let home = join(folder, "home")
+    make(dir)?
+    make(home)?
+    write(join(home, "config.json"), ROUTE)?
+    let report = ControlReport {}
+    for operation in ["version", "list-1000"] {
+        let args: Vec<str> = if operation == "version" { ["--version"] } else { ["sessions", "--all", "--limit", "30"] }
+        if operation == "list-1000" { thousands(home, dir)? }
+        let blood: Vec<i64> = []
+        let free: Vec<i64> = []
+        for i in 0..n + 1 {
+            for j in 0..2u64 {
+                let ref = (i + j) % 2 == 0
+                let cmd = process(ref, home, dir, args)?
+                let start = std.sys.Clock.now()
+                let output = std.sys.Process.run_status(cmd) catch { e => fail bad("Control failed: ${e.kind}") }
+                let us = ((std.sys.Clock.now() - start) / 1000).to_i64()
+                if !(output.status is .Code(0)) { fail bad("CLI failed: ${output.stderr}") }
+                if operation == "version" {
+                    if ref { report.reference = output.stdout.trim() } else { report.candidate = output.stdout.trim() }
+                } else if !check_list(output.stdout) {
+                    fail bad("Different session ordering or limit (reference=$ref, rows=${output.stdout.lines().len()})")
+                }
+                if i > 0 {
+                    if ref { free.push(us) } else { blood.push(us) }
+                }
+            }
+        }
+        for m in [timings(operation, "FreeHand", free), timings(operation, "BloodHand", blood)] {
+            print_line("$operation ${m.harness}: median ${m.median_us}us, p95 ${m.p95_us}us")
+            report.measurements.push(m.clone())
+        }
+    }
+    for count in [1u64, 6u64, 20u64] {
+        for ref in [true, false] {
+            let cmd = process(ref, home, dir, ["--json", "-p", "-"])?
+            let m = Group { harness: if ref { "FreeHand" } else { "BloodHand" }, memory: idle_group(cmd, [], count)? }
+            print_line(std.json.encode(m))
+            report.idle.push(m)
+        }
+    }
+    let json = std.json.encode(report)
+    write(dest, "${std.json.format_pretty(json) ?? json}\n")?
+}

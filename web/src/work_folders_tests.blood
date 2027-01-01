@@ -1,0 +1,193 @@
+namespace bloodhand_web
+
+test "Git on a new conversation does not request a nonexistent session and reopens after explicit creation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="C:/work"
+    s.standalone=false
+    s.composer="保持草稿"
+    click(mut s,"panel","status",mut cmds)
+    assert s.last_work==0 && s.panel=="status" && s.documents.creating==0
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    assert v.render_html(.Static).contains("新建会话不会调用模型")
+    click(mut s,"workspace-start","",mut cmds)
+    let created=s.documents.creating
+    assert created!=0 && s.last_submit==0
+    accept(mut s,created,parse(r#"{"info":{"id":"one","cwd":"C:/work","project":"C:/work"},"config":{"model":"model","reasoning_effort":"high"}}"#),mut cmds)
+    assert s.chosen=="one" && s.panel=="status" && s.last_work!=0
+    assert s.composer=="保持草稿" && s.last_submit==0
+}
+
+test "workbench on a new draft toggles without browsing drives and creates a workspace without submitting the draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="C:/work"
+    s.standalone=false
+    s.model="model"
+    s.effort="high"
+    s.composer="尚未发送"
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert s.panel=="files" && s.last_work==0
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("新建会话不会调用模型") && !html.contains("选择此目录")
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert s.panel.is_empty() && s.composer=="尚未发送"
+    click(mut s,"toggle-workbench","",mut cmds)
+    click(mut s,"workspace-start","",mut cmds)
+    let first=s.documents.creating
+    click(mut s,"workspace-start","",mut cmds)
+    submit(mut s,mut cmds,false)
+    assert first!=0 && s.documents.creating==first && s.pending_op=="new" && s.last_submit==0
+    assert s.pending_body.get("overrides").s("reasoning_effort")=="high"
+    accept(mut s,first,parse(r#"{"code":"needs_trust","error":"decide"}"#),mut cmds)
+    assert s.modal=="trust-choice" && s.documents.creating==0
+    click(mut s,"decide","deny",mut cmds)
+    let trust=s.trust_id
+    assert trust!=0
+    accept(mut s,trust,obj([("ok",bit(true))]),mut cmds)
+    let next=s.documents.creating
+    assert next>trust && s.last_submit==0
+    accept(mut s,next,parse(r#"{"info":{"id":"one","cwd":"C:/work","project":"C:/work"},"config":{"model":"model","reasoning_effort":"high"}}"#),mut cmds)
+    assert s.chosen=="one" && s.panel=="files" && s.last_work!=0
+    assert s.composer=="尚未发送" && s.last_submit==0 && s.effort=="high"
+}
+
+test "workbench late creation cannot displace another session and a failure leaves the original draft usable" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="/tmp"
+    s.composer="draft"
+    click(mut s,"toggle-workbench","",mut cmds)
+    click(mut s,"workspace-start","",mut cmds)
+    let first=s.documents.creating
+    accept(mut s,first,parse(r#"{"error":"Folder missing"}"#),mut cmds)
+    assert s.documents.creating==0 && s.composer=="draft" && s.error=="Folder missing"
+    click(mut s,"workspace-start","",mut cmds)
+    let later=s.documents.creating
+    select_session(mut s,mut cmds,"other")
+    accept(mut s,later,parse(r#"{"info":{"id":"old"}}"#),mut cmds)
+    assert s.chosen=="other" && s.panel.is_empty() && s.documents.creating==0
+}
+
+test "workbench file browser filters the current folder sorts directories first and scopes changed paths to their parent" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="session"
+    let list=parse(r#"{"root":"C:\\work","path":"C:\\work\\src","parent":"C:\\work","items":[{"name":"a.md","path":"C:\\work\\src\\a.md","bytes":8,"modified":12},{"name":"b.md","path":"C:\\work\\src\\b.md","bytes":20,"modified":14},{"name":"dir","directory":true,"path":"C:\\work\\src\\dir","modified":2}]}"#)
+    click(mut s,"files","C:\\work\\src",mut cmds)
+    let id=s.last_work
+    accept(mut s,id,list,mut cmds)
+    let normal=folder_rows(s)
+    assert normal.len()==3 && normal[0].s("name")=="dir" && normal[1].s("name")=="a.md"
+    s.documents.recent=true
+    s.documents.filter=".MD"
+    let by_date=folder_rows(s)
+    assert by_date.len()==2 && by_date[0].s("name")=="b.md"
+    s.documents.filter="missing"
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    let empty=v.render_html(.Static)
+    assert empty.contains("没有匹配的文件") && empty.contains("筛选当前文件夹")
+    for binding in v.bindings {if binding.msg is .Click(op,arg) && op=="files" {assert arg!="C:\\"}}
+    s.documents.filter=""
+    choose_folder_scope(mut s,"changed",mut cmds)
+    let old=s.documents.changing
+    click(mut s,"files","C:\\work\\src",mut cmds)
+    let changed=s.documents.changing
+    let latest=s.last_work
+    assert old!=0 && old!=changed
+    accept(mut s,old,parse(r#"{"files":[]}"#),mut cmds)
+    accept(mut s,changed,parse(r#"{"files":[{"path":"src/a.md"},{"path":"other/b.md"}]}"#),mut cmds)
+    accept(mut s,latest,list,mut cmds)
+    let filtered=folder_rows(s)
+    assert filtered.len()==2 && filtered[0].yes("directory") && filtered[1].s("name")=="a.md"
+    click(mut s,"open-file","C:\\work\\src\\a.md",mut cmds)
+    click(mut s,"panel","files",mut cmds)
+    assert s.filename=="C:\\work\\src" && s.documents.changed && s.documents.recent
+    choose_folder_scope(mut s,"session",mut cmds)
+    assert s.area=="session" && !s.documents.changed && s.documents.changing==0
+}
+
+test "workbench remembers the folder per conversation without retaining another session's pending reads" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    click(mut s,"files","/work/docs",mut cmds)
+    let ready=s.last_work
+    accept(mut s,ready,obj([("path",val("/work/docs"))]),mut cmds)
+    click(mut s,"files","/work/late",mut cmds)
+    let late=s.last_work
+    select_session(mut s,mut cmds,"two")
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert s.filename.is_empty() && s.area.is_empty()
+    accept(mut s,late,obj([("path",val("/work/late"))]),mut cmds)
+    assert s.documents.folder.is_empty()
+    select_session(mut s,mut cmds,"one")
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert s.filename=="/work/docs"
+    click(mut s,"folder-root","",mut cmds)
+    assert s.filename.is_empty() && s.last_work!=0
+}
+
+test "workbench document tabs bound history cycle with arrows and close the drawer after the last tab" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    for i in 0..13u64 {
+        click(mut s,"open-file","$i.md",mut cmds)
+        let id=s.last_work
+        accept(mut s,id,obj([("text",val("# $i"))]),mut cmds)
+    }
+    assert s.documents.tabs.len()==12 && s.documents.tabs[0].path=="1.md"
+    assert document_key(mut s,11,web.KeyEvent.parse("ArrowRight\tArrowRight\t0\t0\t0"),mut cmds)
+    assert s.filename=="1.md"
+    assert document_key(mut s,0,web.KeyEvent.parse("ArrowLeft\tArrowLeft\t0\t0\t0"),mut cmds)
+    assert s.filename=="12.md"
+    assert document_key(mut s,11,web.KeyEvent.parse("Home\tHome\t0\t0\t0"),mut cmds)
+    click(mut s,"doc-source","0",mut cmds)
+    click(mut s,"refresh-file","1.md",mut cmds)
+    let pending=s.last_work
+    click(mut s,"doc-select","0",mut cmds)
+    assert s.last_work==pending && s.documents.tabs[0].source
+    accept(mut s,pending,obj([("text",val("fresh"))]),mut cmds)
+    assert s.documents.tabs[0].raw=="fresh"
+    for _ in 0..12u64 {click(mut s,"doc-close","0",mut cmds)}
+    assert s.panel.is_empty() && s.last_work==0
+}
+
+test "workbench preview reads saved content and refresh retains HTML source mode" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="chat"
+    click(mut s,"open-file","notes.md",mut cmds)
+    let md=s.last_work
+    accept(mut s,md,obj([("text",val("# Before"))]),mut cmds)
+    click(mut s,"file","notes.md",mut cmds)
+    let read=s.last_work
+    accept(mut s,read,obj([("text",val("# Before")),("hash",val("hash"))]),mut cmds)
+    s.draft="# After"
+    click(mut s,"save","",mut cmds)
+    let saved=s.last_save
+    accept(mut s,saved,obj([("hash",val("next"))]),mut cmds)
+    click(mut s,"open-file","notes.md",mut cmds)
+    let reloading=s.last_work
+    assert reloading!=0 && s.documents.tabs[0].raw.is_empty()
+    accept(mut s,reloading,obj([("text",val("# After"))]),mut cmds)
+    assert s.documents.tabs[0].raw=="# After"
+    click(mut s,"open-file","web.html",mut cmds)
+    let html=s.last_work
+    accept(mut s,html,obj([("url",val("http://127.0.0.1:8080/document"))]),mut cmds)
+    click(mut s,"doc-source","1",mut cmds)
+    let source=s.documents.source
+    accept(mut s,source,obj([("text",val("before"))]),mut cmds)
+    click(mut s,"refresh-file","web.html",mut cmds)
+    let new_source=s.documents.source
+    let new_page=s.last_work
+    assert new_source>source && new_page>html
+    accept(mut s,new_source,obj([("text",val("after"))]),mut cmds)
+    accept(mut s,new_page,obj([("url",val("http://127.0.0.1:8080/document"))]),mut cmds)
+    assert s.documents.tabs[1].source && s.documents.tabs[1].raw=="after"
+}

@@ -1,0 +1,20 @@
+namespace bloodhand_web
+
+test "turn completion refreshes messages without closing settings or resetting the active dialog" {
+    for dialog in ["settings","search","project"] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.chosen="active"
+        s.busy=true
+        s.modal=dialog.clone()
+        s.input="保持输入"
+        s.last_poll=88
+        process_events(mut s,parse(r#"{"events":[],"done":true}"#),mut cmds)
+        assert !s.busy && s.last_poll==0 && s.last_open!=0
+        assert s.chosen=="active" && s.modal==dialog && s.input=="保持输入"
+        accept_session(mut s,parse(r#"{"info":{"id":"active","title":"Result"},"messages":[{"kind":"assistant","text":"57"}]}"#),mut cmds)
+        assert s.modal==dialog && s.records[0].s("text")=="57"
+        select_session(mut s,mut cmds,"another")
+        assert s.modal.is_empty() && s.chosen=="another"
+    }
+}

@@ -1,0 +1,82 @@
+namespace handui
+
+priv fn language(name: str) -> str {
+    let .Ok(dot)=try name.rfind(".") else { return "" }
+    let ext=std.text.lower(name[dot+1..].clone())
+    for i in 0..ext.len() {
+        let c=ext.byte(i)
+        if !(c>='a' && c<='z' || c>='0' && c<='9' || c=='_') { return "" }
+    }
+    ext
+}
+
+pub fn text_name(name: str) -> bool {
+    for key in ["makefile","dockerfile","license","readme","gemfile","procfile"] { if std.text.lower(name)==key { return true } }
+    let types="txt md markdown rst log csv tsv json jsonl yaml yml toml ini cfg conf env xml htm html css scss less js mjs cjs jsx ts tsx py rb go rs java kt kts swift c h cc cpp hpp cs m mm php pl lua r sql sh bash zsh fish ps1 bat vue svelte tex bib diff patch proto graphql gradle make mk cmake dockerfile gitignore lock"
+    let ext=language(name)
+    for key in types.split(" ") { if key==ext { return true } }
+    false
+}
+
+pub fn attach_text(name: str, content: str) -> str {
+    if content.len()>200000 || content.contains("\0") || name.is_empty() { return "" }
+    object([("name",text(name)),("text",text(if content.starts_with("﻿") {content[3..].clone()} else {content.clone()}))]).encode()
+}
+
+pub fn attach_path(name: str, path: str) -> str {
+    object([("name",text(name)),("path",text(path))]).encode()
+}
+
+pub fn attachment_name(file: str) -> str {
+    string(std.json.Value.parse(file) ?? .Null,"name")
+}
+
+pub fn attachment_path(file:str) -> str {
+    string(std.json.Value.parse(file) ?? .Null,"path")
+}
+
+pub fn path_reference(path:str) -> str {
+    for whitespace in [" ","\t","\n","\r"," "," ","　","\""] {
+        if path.contains(whitespace) {return std.json.encode(path)}
+    }
+    path.clone()
+}
+
+pub fn insert_reference(mut draft:str,path:str) {
+    if path.is_empty() {return}
+    if !draft.is_empty() && !draft.ends_with(" ") && !draft.ends_with("\n") {draft.push(" ")}
+    draft.push(path_reference(path))
+    draft.push(" ")
+}
+
+priv fn attachment_block(file: str) -> str {
+    let data=std.json.Value.parse(file) ?? .Null
+    let path=string(data,"path")
+    if !path.is_empty() {return path_reference(path)}
+    let name=string(data,"name")
+    let value=string(data,"text")
+    let fence="```"
+    let run:u64=0
+    for i in 0..value.len() {
+        if value.byte(i)=='`' { run+=1; if run>=fence.len() { fence.push("`") } }
+        else { run=0 }
+    }
+    let body=if value.ends_with("\n") { value[0..value.len()-1].clone() } else { value.clone() }
+    "$name:\n$fence${language(name)}\n$body\n$fence"
+}
+
+pub fn with_files(message: str, files: [str]) -> str {
+    let parts: Vec<str>=[]
+    if !message.trim().is_empty() { parts.push(message.trim()) }
+    for file in files { if !file.is_empty() { parts.push(attachment_block(file)) } }
+    std.text.join(parts,"\n\n")
+}
+
+test "text attachments preserve the reference file syntax and fence embedded code safely" {
+    let doc=attach_text("note.MD","hi\n```test\n1\n```\n")
+    let binary=attach_path("report.pdf","reports/a b.pdf")
+    assert with_files("  复核  ",[doc,binary])=="复核\n\nnote.MD:\n````md\nhi\n```test\n1\n```\n````\n\n\"reports/a b.pdf\""
+    assert with_files("",[attach_text("README","")])=="README:\n```\n\n```"
+    assert attach_text("binary.txt","a\0b").is_empty()
+    assert text_name(".gitignore") && text_name("hello.TSV") && !text_name("data.xlsx")
+}

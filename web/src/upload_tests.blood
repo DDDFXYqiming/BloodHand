@@ -1,0 +1,67 @@
+namespace bloodhand_web
+
+test "upload a broken attachment blocks send and queue without losing other files or affecting another draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="first"
+    s.composer="Keep my question"
+    let batch=parse(r#"{"items":[{"name":"notes.txt","text":"Notes"},{"name":"bad.txt","problem":"无法读取"}]}"#)
+    assert attach_uploaded(mut s,batch).is_empty()
+    save_draft(mut s)
+    for queued in [false,true] {
+        s.busy=queued
+        submit(mut s,mut cmds,queued)
+        assert !s.sending && s.error.contains("移除或重新添加") && s.composer=="Keep my question"
+        assert s.files.len()==1 && s.failed_files.len()==1
+    }
+    s.chosen="other"
+    read_draft(mut s)
+    assert s.failed_files.is_empty() && s.files.is_empty() && s.composer.is_empty()
+    s.chosen="first"
+    read_draft(mut s)
+    assert s.failed_files.len()==1 && s.failed_files[0].contains("bad.txt")
+    click(mut s,"remove-failed","0",mut cmds)
+    assert s.failed_files.is_empty() && s.error.is_empty() && s.files.len()==1
+    s.busy=false
+    submit(mut s,mut cmds,false)
+    assert s.sending && s.pending_text=="Keep my question" && s.pending_files.len()==1
+    assert handui.with_files(s.pending_text,s.pending_files)=="Keep my question\n\nnotes.txt:\n```txt\nNotes\n```"
+}
+
+test "upload files are staged as draft content and never submit on arrival" {
+    let s=State.open("local")
+    s.chosen="a"
+    s.composer="original"
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"modal","upload",mut cmds)
+    let opened=s.upload.request
+    assert opened!=0 && upload_reply(mut s,opened,parse(r#"{"key":"test"}"#),mut cmds)
+    let v=web.View.new<Msg>()
+    upload_view(s,mut v)
+    assert v.nodes.len()>5
+    check_upload(mut s,mut cmds)
+    let request=s.upload.request
+    assert upload_reply(mut s,request,parse(r#"{"items":[{"name":"note.md","text":"hello"},{"name":"a.png","image":"data:image/png;base64,AA=="}]}"#),mut cmds)
+    assert s.files.len()==1 && s.attachments.len()==1 && !s.sending && s.modal.is_empty()
+    assert handui.with_files(s.composer,s.files)=="original\n\nnote.md:\n```md\nhello\n```"
+    click(mut s,"drop-upload","0",mut cmds)
+    assert s.attachments.is_empty() && s.files.len()==1
+}
+
+test "upload a late form response cannot enter a different conversation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="first"
+    click(mut s,"modal","upload",mut cmds)
+    let request=s.upload.request
+    select_session(mut s,mut cmds,"second")
+    assert s.old_reads.contains(request)
+    assert !upload_reply(mut s,request,parse(r#"{"items":[{"name":"x","text":"secret"}]}"#),mut cmds)
+    assert s.files.is_empty() && s.attachments.is_empty()
+}
+
+test "upload rejection never leaves a partial file in the draft" {
+    let s=State.open("local")
+    let batch=parse(r#"{"items":[{"name":"note.txt","text":"ok"},{"name":"bad.png","image":"invalid"}]}"#)
+    assert !attach_uploaded(mut s,batch).is_empty() && s.files.is_empty() && s.attachments.is_empty()
+}

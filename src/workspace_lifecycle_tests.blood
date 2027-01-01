@@ -1,0 +1,63 @@
+namespace bloodhand
+
+test "workspace lifecycle live terminals retain their session and owned folder until exit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-term-hold")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.owner=random_id(16)?
+        let guard=acquire(join(safe_folder(app.home,"locks")?,"${app.owner}.controller"),false)?
+        defer close_file(move guard)
+        let dir=create_workspace_session(app,obj([("standalone",jb(true))]))?
+        let id=leaf(dir)
+        let cwd=load(join(dir,"config.json")).s("workdir")
+        let term=random_id(16)?
+        let path=join(safe_folder(app.home,"terminals")?,"$term.json")
+        let entry=obj([("id",js(term)),("controller",js(app.owner)),("owner",js(id)),("cwd",js(cwd))])
+        save(path,entry)?
+        assert !can_shutdown(app,true)
+        assert (try delete_session(app,dir,true)).is_err()
+        assert (try move_session(app,id,false)).is_err()
+        let dest=join(tmp.path(),"move")
+        write(join(cwd,"a.txt"),"move me")?
+        let req=obj([("op",js("promote")),("id",js(id)),("move",jb(true)),("destination",js(dest)),("confirm",jb(true))])
+        let .Err(err)=try api(app,req) else {assert false;return}
+        assert request_status(err.code)=="409 Conflict" && !exists(dest)
+        assert api(app,obj([("op",js("terminals")),("id",js(id))]))?.get("items").size()==1
+        let other=new_session(app,app.cwd,true,true,J {})?
+        assert api(app,obj([("op",js("terminals")),("id",js(leaf(other)))]))?.get("items").size()==0
+        for action in ["input","read","resize","interrupt","close"] {
+            let query=obj([("op",js("terminal")),("action",js(action)),("id",js(leaf(other))),("terminal_id",js(term))])
+            let .Err(forbidden)=try api(app,query) else {assert false;return}
+            assert forbidden.code=="terminal_missing"
+        }
+        entry.put("exit",jn(0))
+        save(path,entry)?
+        assert can_shutdown(app,true)
+        assert (try api(app,req.omit(["confirm"]))).is_err() && !exists(dest)
+        let result=api(app,req)?
+        assert !result.flag("original_kept",true)
+        assert directory(cwd) && entries(cwd).is_empty() && read(join(dest,"a.txt"))=="move me"
+        assert load(join(dir,"session.json")).s("cwd")==cwd
+        move_session(app,id,false)?
+    }
+}
+
+test "workspace lifecycle active folder blocks save as until owner releases the lock" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-save-gate")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let dest=join(tmp.path(),"output")
+        write(join(app.cwd,"note.txt"),"local")?
+        let req=obj([("op",js("save-as")),("id",js(leaf(dir))),("path",js("note.txt")),("destination",js(dest))])
+        let guard=session_lock(dir)?
+        let attempt=try api(app,req)
+        close_file(move guard)
+        let .Err(e)=attempt else {assert false;return}
+        assert request_status(e.code)=="409 Conflict" && !exists(dest)
+        let _=api(app,req)?
+        assert read(dest)=="local"
+    }
+}

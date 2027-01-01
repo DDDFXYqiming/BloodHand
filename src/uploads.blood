@@ -1,0 +1,144 @@
+namespace bloodhand
+
+priv struct Upload {
+    priv key:str
+    priv deadline:u64
+    priv skill:bool=false
+    priv response:J=J {}
+}
+
+priv fn web_upload(mut web:WebService,body:J) -> J needs {Local} fails {Problem} {
+    let now=ticks()
+    let index=0u64
+    while index<web.uploads.len() {
+        if web.uploads[index].deadline<=now {let _=web.uploads.remove(index) catch {_=>fail problem("Upload has expired.")}}
+        else {index+=1}
+    }
+    if body.s("op")=="upload-begin" {
+        if web.uploads.len()>=16 {let _=web.uploads.remove(0) catch {_=>fail problem("Upload has expired.")}}
+        let key=random_id(24)?
+        web.uploads.push(Upload {key:key.clone(),deadline:now+300000,skill:body.flag("skill",false)})
+        return obj([("key",js(key))])
+    }
+    let key=body.s("key")
+    for i in 0..web.uploads.len() {
+        if web.uploads[i].key!=key {continue}
+        if body.s("op")=="upload-cancel" {
+            let _=web.uploads.remove(i) catch {_=>fail problem("Upload has expired.")}
+            return obj([("ok",jb(true))])
+        }
+        if web.uploads[i].response.raw.is_null() {return obj([("waiting",jb(true))])}
+        let ready=web.uploads[i].response.clone()
+        let _=web.uploads.remove(i) catch {_=>fail problem("Upload has expired.")}
+        return ready
+    }
+    obj([("problem",js("上传链接已过期，请重新选择文件。"))])
+}
+
+priv fn upload_name(head:str) -> str fails {Problem} {
+    let filename=""
+    let seen=false
+    for line in head.split("\r\n") {
+        let (k,v)=cut(line,":")
+        if std.text.lower(k)!="content-disposition" {continue}
+        if seen || !v.trim().starts_with("form-data;") {fail problem("无效的附件字段。")}
+        seen=true
+        let value=v.trim()
+        let prefix="form-data; name=\"files\"; filename=\""
+        if !value.starts_with(prefix) || !value.ends_with("\"") || value.len()<=prefix.len()+1 {fail problem("请先选择文件。")}
+        filename=value[prefix.len()..value.len()-1].clone()
+    }
+    if filename.is_empty() || filename.len()>512 || filename.contains("/") || filename.contains("\\") || filename.contains("\"") ||
+        filename.contains(":") || filename=="." || filename==".." {fail problem("文件名不可用。")}
+    for i in 0..filename.len() {if filename.byte(i)<32 || filename.byte(i)==127 {fail problem("文件名不可用。")}}
+    filename
+}
+
+priv fn upload_content(filename:str,data:[u8]) -> J fails {Problem} {
+    let pieces=filename.split(".")
+    if pieces.len()>1 && member(["doc","docx","xls","xlsx","ppt","pptx","pdf","odt","ods","odp"],std.text.lower(pieces[pieces.len()-1])) {
+        fail problem("需要提供本机文件路径。")
+    }
+    if !image_mime(data).is_empty() {
+        let ready=prepare_attachment(data,4000000)?
+        return obj([("name",js(filename)),("bytes",jn(ready.len())),("image",js("data:${image_mime(ready)};base64,${std.enc.base64_str(ready.view_of(),.Standard)}"))])
+    }
+    if data.len>200000 {fail problem("每个文本附件最多 200 KB。")}
+    uploaded_text(filename,data)?
+}
+
+priv fn uploaded_text(filename:str,data:[u8]) -> J fails {Problem} {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_bytes(data)
+    let text=bytes.to_str_range(0,bytes.len()) catch {_=>fail problem("请使用 UTF-8 文本或完整的 PNG、JPEG、GIF、WebP 图片。")}
+    if text.contains("\0") {fail problem("不支持此二进制文件。")}
+    obj([("name",js(filename)),("text",js(text))])
+}
+
+priv fn multipart_upload(content_type:str,bytes:std.bytes.Bytes) -> J fails {Problem} {
+    upload_parts(content_type,bytes,false)?
+}
+
+priv fn upload_parts(content_type:str,bytes:std.bytes.Bytes,skill:bool) -> J fails {Problem} {
+    let (kind,params)=cut(content_type,";")
+    if std.text.lower(kind.trim())!="multipart/form-data" || !params.trim().starts_with("boundary=") {fail problem("缺少文件边界。")}
+    let boundary=without(params.trim(),"boundary=")
+    if boundary.starts_with("\"") && boundary.ends_with("\"") && boundary.len()>=2 {boundary=boundary[1..boundary.len()-1].clone()}
+    if boundary.is_empty() || boundary.len()>70 {fail problem("文件边界无效。")}
+    for i in 0..boundary.len() {
+        let ch=boundary.byte(i)
+        if ch<=32 || ch>126 || ch=='"' || ch==';' {fail problem("文件边界无效。")}
+    }
+    let data=bytes.view_of()
+    let start="--$boundary"
+    let separator="\r\n$start"
+    if data.len<start.len()+2 || !data[0..start.len()].eq(start) {fail problem("无法读取文件。")}
+    let at=start.len()
+    let items:Vec<J>=[]
+    let size=0u64
+    loop {
+        if at+2>data.len {fail problem("上传未完成。")}
+        if data[at..at+2].eq(b"--") {
+            if items.is_empty() || at+2!=data.len && !data[at+2..].eq(b"\r\n") {fail problem("无法读取文件尾部。")}
+            break
+        }
+        if !data[at..at+2].eq(b"\r\n") || items.len()>=16 {fail problem("最多选择 16 个文件。")}
+        at+=2
+        let end=find_bytes(data,at,b"\r\n\r\n")
+        if end==data.len || end-at>8192 {fail problem("上传文件头无效。")}
+        let header=bytes.to_str_range(at,end) catch {_=>fail problem("请使用 UTF-8 文件名。")}
+        at=end+4
+        let stop=find_bytes(data,at,separator)
+        while stop+separator.len()+2<=data.len {
+            let suffix=stop+separator.len()
+            if data[suffix..suffix+2].eq(b"--") || data[suffix..suffix+2].eq(b"\r\n") {break}
+            stop=find_bytes(data,stop+1,separator)
+        }
+        if stop+separator.len()+2>data.len {fail problem("上传未完成。")}
+        let name=upload_name(header)?
+        let part=if skill {
+            if !items.is_empty() || !std.text.lower(name).ends_with(".md") {fail problem("请选择一个 Markdown 技能文件。")}
+            if stop-at>1000000 {fail problem("技能文件不能超过 1 MB。")}
+            uploaded_text(name,data[at..stop])?
+        } else {upload_content(name,data[at..stop]) catch {e=>obj([("name",js(name)),("problem",js(e.message))])}}
+        size+=part.s("image").len()+part.s("text").len()
+        if size>20000000 {fail problem("本次附件合计过大，请分次添加。")}
+        items.push(part)
+        at=stop+separator.len()
+    }
+    obj([("items",arr(items))])
+}
+
+priv fn receive_upload(mut web:WebService,req:Request) -> bool needs {std.sys.Clock} {
+    if req.headers.s("origin")!="http://${web.host}" {return false}
+    let key=without(req.path,"/upload/")
+    let now=ticks()
+    for upload in mut web.uploads {
+        if upload.key!=key || upload.deadline<=now || !upload.response.raw.is_null() {continue}
+        upload.response=upload_parts(req.headers.s("content-type"),req.binary,upload.skill) catch {e=>obj([("problem",js(e.message))])}
+        upload.deadline=now+30000
+        web.last=now
+        return true
+    }
+    false
+}

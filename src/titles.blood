@@ -1,0 +1,98 @@
+namespace bloodhand
+
+priv const TITLE_PROMPT:str="You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool."
+
+priv fn clean_title(raw:str) -> str {
+    let text=cut(raw.trim(),"\n").0.trim()
+    for pass in 0..2 {
+        while text.starts_with("#") {text=without(text,"#")}
+        text=text.trim()
+        loop {
+            let before=text.len()
+            for wrapper in ["*","_","`","\"","'","“","”","‘","’","「","」","『","』"] {
+                text=untrail(without(text,wrapper),wrapper)
+            }
+            if text.len()==before {break}
+        }
+        text=text.trim()
+        let skip=if std.text.lower(text).starts_with("title") {5u64} else if text.starts_with("标题") {"标题".len()} else {0u64}
+        if skip!=0 {
+            let tail=text[skip..text.len()].trim()
+            if tail.starts_with(":") || tail.starts_with("：") {text=without(without(tail,":"),"：").trim()}
+        }
+    }
+    loop {
+        let before=text.len()
+        for mark in [".","。","!","！"] {text=untrail(text,mark)}
+        if before==text.len() {break}
+    }
+    prefix_chars(text.trim(),80)
+}
+
+priv fn title_context(entries:[J]) -> str {
+    let asked=""
+    let said=""
+    let user=false
+    let assistant=false
+    for row in entries {
+        if !user && user_turn(row) {asked=row.s("text").trim();user=true}
+        if !assistant && row.s("kind")=="assistant" {said=row.s("text").trim();assistant=true}
+        if user && assistant {break}
+    }
+    if asked.is_empty() {return ""}
+    let result="The person wrote:\n${prefix_chars(asked,2000)}"
+    if !said.is_empty() {result.push("\n\nThe reply began:\n${prefix_chars(said,1000)}")}
+    result
+}
+
+priv fn title_config(cfg:J,cwd:str) -> J {
+    let result=cfg.clone()
+    result.merge(obj([("workdir",js(cwd)),("reasoning_effort",js("low")),("max_turns",jn(1)),
+        ("status_line",jb(false)),("progress_updates",jb(false))]))
+    result
+}
+
+priv fn title_needed(app:App,dir:str) -> bool needs {std.sys.Fs} {
+    if app.settings.s("session_titles")=="off" {return false}
+    let info=load(join(dir,"session.json"))
+    info.flag("interactive",false) && info.s("title").is_empty()
+}
+
+priv fn save_generated_title(dir:str,title:str) -> bool needs {std.sys.Fs} fails {Problem} {
+    if title.is_empty() {return false}
+    let guard=acquire(join(dir,".state/info.lock"),true)?
+    defer close_file(move guard)
+    let path=join(dir,"session.json")
+    let latest=read_object(path)?
+    if !latest.s("title").is_empty() {return false}
+    latest.put("title",js(title))
+    save(path,latest)?
+    true
+}
+
+priv fn title_worker(app:App,id:str) -> u8 needs {Local} fails {Problem} {
+    let dir=session_dir(app,id)?
+    let lock=acquire(join(dir,".state/title.lock"),false)?
+    defer close_file(move lock)
+    if !title_needed(app,dir) {return 0}
+    let text=title_context(timeline(dir))
+    if text.is_empty() {return 0}
+    let root=safe_folder(run_folder(app,id),"title")?
+    let cfg=title_config(read_object(join(dir,"config.json"))?,root)
+    verify_endpoint(cfg)?
+    let input=user_message(cfg.s("provider"),text,[])
+    let tools=model_tools(app,cfg.s("provider"),false,false)
+    let trace=Trace {}
+    let cloud=CloudTicket {}
+    let answer=model_once(app,cfg,TITLE_PROMPT,[input],tools,random_id(16)?,Output {},false,mut trace,mut cloud)?
+    if answer.calls.is_empty() && answer.refusal.raw.is_null() {
+        let _=save_generated_title(dir,clean_title(answer.text))?
+    }
+    0
+}
+
+priv fn launch_title(app:App,dir:str) needs {Local} fails {Problem} {
+    if !title_needed(app,dir) {return}
+    let path=std.sys.Process.self_path() catch {_=>fail problem("Could not resolve title worker.")}
+    let _=launch_detached(command(path,["title-worker",leaf(dir)],app.cwd,0),"")?
+}

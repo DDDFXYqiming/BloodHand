@@ -1,0 +1,28 @@
+namespace bloodhand
+
+priv fn available_space(home: str) -> J needs { Local } {
+    let program=if windows() {
+        let git=std.sys.which("git",.BinaryOnly) ?? ""
+        if git.is_empty() { return J {} }
+        let base=parent(parent(git))
+        let local=join(base,"usr/bin/df.exe")
+        if file(local) { local.clone() } else if std.text.lower(leaf(base))=="mingw64" || std.text.lower(leaf(base))=="mingw32" {
+            join(parent(base),"usr/bin/df.exe")
+        } else { "" }
+    } else { std.sys.which("df",.BinaryOnly) ?? "" }
+    if !file(program) { return J {} }
+    let .Ok(out)=try capture(program,["-Pk","."],home,3) else { return J {} }
+    if !(out.status is .Code(0)) { return J {} }
+    for line in out.stdout.lines() {
+        let prior=""
+        for part in line.split(" ") {
+            if part.is_empty() { continue }
+            if part.ends_with("%") {
+                let blocks=std.num.parse_u64(prior) ?? 0
+                if blocks<=std.u64.MAX/1024 && (blocks>0 || prior=="0") { return jn(blocks*1024) }
+            }
+            prior=part.clone()
+        }
+    }
+    J {}
+}

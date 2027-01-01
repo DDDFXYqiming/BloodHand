@@ -1,0 +1,187 @@
+namespace bloodhand
+
+priv layer BusyWebState(blocked:str,marker:str):std.sys.Fs needs {std.sys.Fs} {
+    fn open(path:str,how:std.sys.OpenHow) -> std.os.Fd fails {std.sys.IoError} {
+        if path==blocked && (marker.is_empty() || !exists(marker)) {
+            if !marker.is_empty() {std.sys.Fs.write_atomic(marker,"once")?}
+            fail std.sys.io(.Denied,"state is in use")
+        }
+        std.sys.Fs.open(path,how)?
+    }
+    ..
+}
+
+priv layer WebOwnerChanged(blocked:str,next:str):std.sys.Fs needs {std.sys.Fs} {
+    fn rename(from:str,to:str) fails {std.sys.IoError} {
+        if from==blocked {
+            std.sys.Fs.write_atomic(blocked,next)?
+            fail std.sys.io(.Denied,"busy")
+        }
+        std.sys.Fs.rename(from,to)?
+    }
+    ..
+}
+
+priv fn background_trial(app:App,build:str,idle:str) -> J needs {Local} fails {Problem} {
+    let cmd=command(env("BLOODHAND_TEST_ENGINE"),["web","--background"],app.cwd,15)
+    let vars=obj([("BLOODHAND_WEB_BUILD",js(build)),("BLOODHAND_WEB_IDLE_S",js(idle)),
+        ("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),vars))
+    let opts=std.sys.SpawnOptions.piped()
+    opts.detached=true
+    opts.stdin=.Null
+    let child=std.sys.spawn_io(cmd,opts) catch {e=>fail problem(e.kind.message())}
+    let run=child.close() catch {e=>fail problem(e.kind.message())}
+    if !(run.status is .Code(0)) {fail problem("Background launch failed. ${head(run.stderr,240)}")}
+    let result=decode_object(run.stdout.trim(),"background server")?
+    if !result.s("url").starts_with("http://127.0.0.1:") || result.has("token") || result.size()!=4 {fail problem("Unexpected web launch details.")}
+    result
+}
+
+priv fn server_retired(app:App,limit:u64) -> bool needs {Local} {
+    let until=ticks()+limit
+    while ticks()<until {
+        if !exists(join(app.home,"web.json")) && (try acquire(join(app.home,"web.lock"),false)) is .Ok(guard) {
+            close_file(move guard)
+            return true
+        }
+        pause(50)
+    }
+    false
+}
+
+priv fn stop_test_web(app:App) needs {Local} {
+    let _=try web_client(app,parse(r#"{"op":"shutdown","only_if_idle":true}"#))
+    let _=server_retired(app,2500)
+}
+
+test "background server reuses the same process refreshes redeemed tickets and replaces an idle older build" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-background")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"model_catalog_url":null}"#))?
+        defer stop_test_web(app)
+        let first=background_trial(app,"build-a","20")?
+        let file=join(app.home,"web.json")
+        let state=web_state(file)?
+        assert !first.flag("reused",true) && !first.flag("stale",true) && state.s("build")=="build-a"
+        assert state.n("pid")>0 && state.num("started")>0.0 && state.s("url")==first.s("url")
+        if !windows() {assert (std.sys.Fs.stat(file)?.mode&0o777u16)==0o600u16}
+        let second=background_trial(app,"build-a","20")?
+        assert second.flag("reused",false) && !second.flag("stale",true) && second.s("url")==first.s("url")
+        let page=http(app,"GET",second.s("url"),J {},"",Output {},3000)?
+        assert page.status==200 && page.body.contains(state.s("token"))
+        let reopen=background_trial(app,"build-a","20")?
+        assert reopen.s("url")!=second.s("url") && reopen.flag("reused",false)
+        assert http(app,"GET",second.s("url"),J {},"",Output {},3000)?.status==403
+        assert http(app,"GET",reopen.s("url"),J {},"",Output {},3000)?.status==200
+        assert web_state(file)?.n("pid")==state.n("pid")
+        let next=background_trial(app,"build-b","20")?
+        assert !next.flag("reused",true) && !next.flag("stale",true)
+        assert web_state(file)?.s("build")=="build-b" && web_state(file)?.n("pid")!=state.n("pid")
+        assert next.s("url")!=second.s("url") && !web_ping(app,state).flag("ok",false)
+    }
+}
+
+test "background server keeps busy builds and handles a shutdown race or a refused shutdown without starting a second server" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-busy-web")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"model_catalog_url":null}"#))?
+        defer stop_test_web(app)
+        let first=background_trial(app,"build-a","20")?
+        let file=join(app.home,"web.json")
+        let state=web_state(file)?
+        let hello=web_ping(app,state)
+        assert !hello.flag("busy",true)
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let lock=session_lock(dir)?
+        defer close_file(move lock)
+        let other=background_trial(app,"build-b","20")?
+        assert other.flag("stale",false) && other.flag("reused",false) && other.s("url")==first.s("url")
+        assert reuse_web(app,state,hello,"build-b")?==other
+        let wrong=state.clone()
+        wrong.put("token",js("expired"))
+        let .Err(e)=try reuse_web(app,wrong,hello,"build-b") else {fail problem("Shutdown denial ignored")}
+        assert e.code=="http_403" && web_state(file)?.n("pid")==state.n("pid")
+        assert web_ping(app,state).flag("busy",false)
+    }
+}
+
+test "background server retires after inactivity and recovers a temporary Windows state denial only after launch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-idle-web")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"model_catalog_url":null}"#))?
+        defer stop_test_web(app)
+        let answer=background_trial(app,"short","2")?
+        let path=join(app.home,"web.json")
+        let state=web_state(path)?
+        let once=join(app.home,"denied")
+        let recovered=provide {BusyWebState(path,once)} {wait_web(app,"short",state.n("pid"),ticks()+1500,true)?}
+        assert recovered==answer && file(once)
+        assert server_retired(app,6000) && !web_ping(app,state).flag("ok",false)
+    }
+}
+
+test "background server never launches on denied state and persistent denial surfaces on both startup paths" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-denied-web")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"web.json")
+        let exe=std.sys.Process.self_path()?
+        let initial=provide {BusyWebState(path,"")} {try background_web(app,exe)}
+        let .Err(e)=initial else {fail problem("Inaccessible state treated as missing")}
+        assert e.code=="web_denied" && !exists(join(app.home,"web.log"))
+        for retry in [true,false] {
+            let persistent=provide {BusyWebState(path,"")} {try wait_web(app,"build",1,ticks()+160,retry)}
+            let .Err(err)=persistent else {fail problem("Persistent denial ignored")}
+            assert err.code=="web_denied"
+        }
+    }
+}
+
+test "background server rechecks pid and token before each Windows retirement attempt" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-retire")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"web.json")
+        let old=r#"{"pid":3,"port":42,"token":"a"}"#
+        for after in [r#"{"pid":4,"port":42,"token":"a"}"#,r#"{"pid":3,"port":42,"token":"b"}"#] {
+            private_write(path,old)?
+            provide {WebOwnerChanged(path,after)} {retire_web(path,3,"a",true)?}
+            assert read(path)==after && !exists(join(tmp.path(),".web.json.3.tmp"))
+        }
+        private_write(path,old)?
+        retire_web(path,3,"a",true)?
+        assert !exists(path) && !exists(join(tmp.path(),".web.json.3.tmp"))
+    }
+}
+
+test "background server build follows the binary and installed resources even when the version is unchanged" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-web-id")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.assets=app.home.clone()
+        let path=join(app.cwd,"exe")
+        let css=join(app.home,"style.css")
+        write(path,"one")?
+        write(css,"small")?
+        let first=web_build(app,path)?
+        write(path,"two")?
+        let second=web_build(app,path)?
+        write(css,"large")?
+        assert first!=second && second!=web_build(app,path)?
+        write(path,"one")?
+        write(css,"small")?
+        assert first==web_build(app,path)?
+    }
+}

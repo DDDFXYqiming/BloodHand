@@ -1,0 +1,183 @@
+namespace bloodhand_web
+
+priv fn form_request(mut s: State, mut cmds: web.Cmds<u32>, move req: handui.Request) {
+    if req.op.is_empty() { return }
+    if req.op=="run-script" {
+        let item=Value {raw:req.body}
+        terminal_new(mut s,mut cmds,item.s("command"),item.s("name"))
+        return
+    }
+    s.form_op=req.op.clone()
+    s.form_id=send(mut s,mut cmds,req.op,Value { raw:req.body })
+}
+
+priv fn form_clicked(mut s: State, name: str, arg: str, mut cmds: web.Cmds<u32>) {
+    if s.form.waiting || s.form_id!=0 {return}
+    let op=name[5..].clone()
+    if s.form.screen=="connections" {
+        cancel_lookup(mut s)
+        if op=="apply" {
+            if !s.connections.invalid.is_empty() {s.form.notice="请先修正接口参数中的 JSON。";return}
+            if s.form.field("service-preset")=="custom" && parse(s.form.field("config")).s("api_base").trim().is_empty() {
+                s.form.notice=page_label(s,"请填写服务地址。","Enter the service address.")
+                cmds.focus_sel("#service-endpoint")
+                return
+            }
+            s.input_flow.form_key=s.form.field("key")
+        }
+        if op=="add" || op=="preset" || op=="cancel" {s.connections.source=""}
+        if op!="apply" {s.connections.invalid=Set.new()}
+        if op=="models" || op=="edit" {s.connections.source=connection_item(s,arg).s("id");s.connections.query=""}
+        if op=="cancel" {s.connections.query="";s.connections.source=""}
+    }
+    if op=="project" { click(mut s,"project",arg,mut cmds); return }
+    if op=="open" || op=="copy" { click(mut s,op,arg,mut cmds); return }
+    if op=="select" {
+        if !s.chosen.is_empty() { apply_settings(mut s,mut cmds,obj([("connection_id",val(arg))])) }
+        else {
+            let source=Value { raw:s.form.data.clone() }
+            for item in source.get("items").entries() {
+                if item.s("id")==arg {
+                    s.model=item.s("model")
+                    s.effort=item.s("reasoning_effort")
+                    s.connection=arg.clone()
+                    refresh_levels(mut s,mut cmds)
+                }
+            }
+        }
+        s.panel=""
+        return
+    }
+    s.error=""
+    let batch=s.form.screen=="status" && ((op=="stage" || op=="unstage") && arg.is_empty() || op=="apply" && s.form.mode=="discard" && s.git_review.selected.len()>0)
+    let request=s.form.act(op,arg)
+    if batch && request.op=="git" {
+        let paths=selected_paths(s)
+        if paths.is_empty() {s.form.waiting=false;return}
+        request.body=with_field(Value {raw:request.body.clone()},"paths",strings(paths)).raw
+    }
+    if s.form.screen=="connections" {
+        if op=="preset" {preset_selected(mut s,arg)}
+        if op=="apply" && request.op=="connection" && s.form.mode=="add" {
+            let updated=finish_preset(s,Value {raw:request.body})
+            if updated.raw.is_null() {
+                s.form.waiting=false
+                s.form.notice=page_label(s,"连接已更改，请重新打开模型页。","Connection changed. Reopen Models and try again.")
+                return
+            }
+            request.body=updated.raw
+        }
+    }
+    if request.op.is_empty() {s.input_flow.form_key=""}
+    if s.form.screen=="servers" && op=="add" && !s.home.is_empty() {
+        s.form.edit("syntax",if s.home.starts_with("/") {"posix"} else {"windows"})
+    }
+    if op=="preset" || op=="edit" || op=="add" {s.connections.ignored=Map.new();lookup_limits(mut s,mut cmds)}
+    form_request(mut s,mut cmds,move request)
+}
+
+priv fn form_result(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.form_id { return false }
+    s.form_id=0
+    let op=s.form_op.clone()
+    if data.raw.is_null() || !data.s("error").is_empty() {
+        s.form.waiting=false
+        if !s.input_flow.form_key.is_empty() {s.form.edit("key",s.input_flow.form_key);s.input_flow.form_key=""}
+        s.form.notice=first(data.s("error"),"请求失败")
+        return true
+    }
+    s.input_flow.form_key=""
+    if op=="connection" {connection_saved(mut s,data,mut cmds)}
+    if op=="git" && s.form.mode.starts_with("commit") {let _=s.commit_drafts.remove(commit_key(s.form,s.chosen))}
+    if op=="status" && s.panel=="status" {git_view_loaded(mut s,data,mut cmds)}
+    if op=="servers" && !data.has("tools") {s.prefs.inspected=""}
+    let next=s.form.accept(op,data.raw)
+    if op=="connection" || op=="repair-config" || op=="restore" || op=="skill" || op=="advanced" { refresh(mut s,mut cmds) }
+    form_request(mut s,mut cmds,move next)
+    true
+}
+
+priv fn connection_glyph(mut v:web.View<Msg>,item:std.json.Value) {
+    let (text,color)=handui.connection_mark(item)
+    v.span {v=>
+        v.class("connection-glyph")
+        v.attr("aria-hidden","true")
+        v.attr("style","background-color:$color")
+        v.text(text)
+    }
+}
+
+priv fn form_view(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("form-list")
+        if s.form.screen=="connections" && s.form.mode=="models" {model_card(s,mut v);return}
+        let git=s.form.screen=="status" && s.panel=="status"
+        let overview=git && !s.form.waiting && s.form.mode.is_empty() && s.form.detail.is_null()
+        let hide_sync=false
+        for row in s.form.display() {
+            if overview && row.kind=="heading" {
+                git_summary_line(s,mut v)
+                hide_sync=true
+                continue
+            }
+            if hide_sync && row.kind=="caption" {hide_sync=false;continue}
+            if git && row.kind=="actions" && row.items.len()==1 && row.items[0].name=="refresh" {continue}
+            match row.kind {
+                "connection"=>v.div {v=>
+                    v.class("connection-label")
+                    let item=(s.form.data.get("items") ?? .Null).at(std.num.parse_u64(row.key) ?? 0) ?? .Null
+                    connection_glyph(mut v,item)
+                    v.strong {v=>v.text(row.label)}
+                    check_view(s,mut v,Value {raw:item}.s("id"))
+                }
+                "actions" => {
+                    let tabs=overview && !row.items.is_empty() && row.items[0].name=="tab"
+                    v.div {v=>
+                        v.class(if tabs {"tools git-tabs"} else {"tools"})
+                        for index in 0..row.items.len() {
+                            let item=if tabs && row.items.len()==5 && (index==1 || index==2) {row.items[3-index]} else {row.items[index]}
+                            let style=if item.style=="primary" {"solid"} else if item.style=="danger" {"soft warn"} else {"soft"}
+                            button(mut v,style,binding("form-${item.name}",item.arg),"",if tabs && item.arg=="remote" {page_label(s,"远程仓库","Remotes")} else {locale_text(s,item.label)})
+                        }
+                    }
+                    if tabs && s.form.tab=="files" {git_file_list(s,mut v);return}
+                }
+                "input" | "secret" => v.div { v =>
+                    v.class("form-field")
+                    small_text(mut v,"muted",locale_text(s,row.label))
+                    v.input { v =>
+                        if row.kind=="secret" {
+                            v.type_attr("password")
+                            v.attr("autocomplete","new-password")
+                            v.attr("spellcheck","false")
+                        }
+                        if row.key=="color" && s.form.mode=="icon" {v.type_attr("color")}
+                        v.attr("aria-label",locale_text(s,row.label))
+                        v.attr("placeholder",locale_text(s,row.label))
+                        v.value_prop(s.form.field(row.key))
+                        v.on_input(.Input("form-${row.key}"))
+                    }
+                }
+                "heading" => v.strong { v => v.text(locale_text(s,row.label)) }
+                "multiline" => v.div { v =>
+                    v.class("form-field")
+                    if row.key=="config" && editing_connection(s) {configuration_fields(s,mut v)}
+                    small_text(mut v,"muted",locale_text(s,row.label))
+                    v.textarea { v =>
+                        v.attr("aria-label",locale_text(s,row.label))
+                        v.attr("rows","14")
+                        v.attr("spellcheck","false")
+                        v.value_prop(s.form.field(row.key))
+                        v.on_input(.Input("form-${row.key}"))
+                    }
+                }
+                "caption" => small_text(mut v,"muted",locale_text(s,row.label))
+                "code" => v.pre { v => v.text(row.label) }
+                "link" => if web_link(row.label) {
+                    v.a(row.label) { v => v.attr("target","_blank"); v.attr("rel","noreferrer noopener"); v.text(row.label) }
+                }
+                _ => v.div { v => v.text(row.label) }
+            }
+        }
+    }
+}

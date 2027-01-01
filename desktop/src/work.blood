@@ -1,0 +1,208 @@
+namespace bloodhand_desktop
+
+priv fn is_review(op: str) -> bool { op == "undo" || op == "recover" || op == "rewind" || op == "revert" }
+
+priv fn navigation(mut s: Model, name: str, key: str, more: Data) {
+    if name!="files" && name!="file" && name!="csv" && name!="markdown" { s.area="" }
+    s.form_op=""
+    s.form=handui.Form {}
+    s.key = key.clone()
+    s.panel = name.clone()
+    s.menu = ""
+    s.display = ""
+    s.lines.clear()
+    s.modified = false
+    s.work = Data {}
+    s.version += 1
+    let fields = if more.raw.is_null() { object([("path",text(key)),("file",text(key)),("days",num(7)),("area",text(s.area)),("cwd",text(s.cwd)),("standalone",flag(s.standalone))]) } else { more.clone() }
+    request(mut s, name, fields)
+}
+
+priv fn review_request(mut s: Model, preview: bool, force: bool) {
+    let action = s.menu.clone()
+    if action=="rewind" && s.strategy=="conversation" {
+        if preview {return}
+        let index=std.num.parse_u64(s.target) ?? std.u64.MAX
+        let data=object([("what",text("conversation")),("index",num(index))])
+        let n=s.first_turn
+        for item in s.timeline {
+            if !starts_turn(item) {continue}
+            if index==n {
+                data=object([("what",text("conversation")),("index",num(index)),("expected_text",item.get("text"))])
+                break
+            }
+            n+=1
+        }
+        s.submitting=true
+        request(mut s,action,data)
+        return
+    }
+    let body = object([("preview", flag(preview)), ("hash", text(s.review.s("hash"))), ("force", flag(force)),
+        ("what", text(s.strategy)), ("index", num(std.num.parse_u64(s.target) ?? std.u64.MAX)),
+        ("paths", strings([s.target.clone()])), ("commit", text(if action == "revert" { s.work.s("commit") } else { "" })),
+        ("to", text(if action == "revert" { s.work.s("to") } else { "" })),
+        ("recovery", text(if action == "recover" { s.target.clone() } else { "" }))])
+    if preview { s.review = Data {} }
+    s.submitting = true
+    request(mut s, action, body)
+}
+
+priv fn editor_value(s: Model) -> str {
+    std.text.join(s.lines, if s.original.contains("\r\n") { "\r\n" } else { "\n" })
+}
+
+priv fn edit_line(mut s: Model, index: u64, value: str) {
+    if index >= s.lines.len() { return }
+    s.lines[index] = value.clone()
+    s.modified = true
+}
+
+priv fn shift_line(mut s: Model, position: u64, add: bool) {
+    let lines: Vec<str> = []
+    for n in 0..s.lines.len() {
+        if n != position || add { lines.push(s.lines[n].clone()) }
+        if add && n == position { lines.push("") }
+    }
+    if lines.is_empty() { lines.push("") }
+    s.lines = lines
+    s.modified = true
+    s.version += 1
+    if s.line_start >= s.lines.len() { s.line_start = 0 }
+}
+
+priv fn work_action(mut s: Model, op: str, arg: str) {
+    let view=handui.file_view(arg)
+    if op=="file" && (view=="preview" || view=="pdf") {
+        open_document(mut s,arg,view)
+        return
+    }
+    if op=="document" && s.panel=="document" {
+        document_action(mut s,arg)
+        return
+    }
+    if op=="file" && (view=="csv" || view=="markdown") { s.line_start=0; navigation(mut s,view,arg,Data {}); return }
+    if op=="source" { navigation(mut s,"file",arg,Data {}); return }
+    if op == "file" && view=="image" {
+        let name = request_picture(mut s,arg,0,true)
+        s.photo = name
+        s.menu = ""
+        s.panel = "picture"
+        return
+    }
+    match op {
+        "panel" => { s.area=""; navigation(mut s, arg, "", Data {}) }
+        "area" => { s.area=arg.clone(); navigation(mut s,"files","",Data {}) }
+        "editor-picker" => { s.target=arg.clone(); s.menu="editor" }
+        "editor" => {
+            let body=object([("editor",text(arg)),("path",text(s.target)),("area",text(s.area)),("line",num(s.line_start+1))])
+            request(mut s,"editor",body)
+            s.menu=""
+        }
+        "save-as" | "promote" | "move-project" => {
+            if !s.area.is_empty() { return }
+            s.export_source=arg.clone()
+            s.export_type=op.clone()
+            s.input=""
+            s.menu="destination"
+        }
+        "destination" => {
+            if s.menu!="destination" || s.input.trim().is_empty() { return }
+            let moving=s.export_type=="move-project"
+            let data=object([("path",text(s.export_source)),("destination",text(s.input.trim())),("move",flag(moving)),("confirm",flag(moving))])
+            let name=if moving { "promote" } else { s.export_type.clone() }
+            s.submitting=true
+            request(mut s,name,data)
+        }
+        "browse" | "files" | "file" | "context" => navigation(mut s, op, arg, Data {})
+        "changes" => navigation(mut s, op, arg, object([("all", flag(arg == "all"))]))
+        "view_changes" => {
+            let n = std.num.parse_u64(arg) ?? s.timeline.len()
+            if n >= s.timeline.len() { return }
+            let data = object([("commit", s.timeline[n].get("commit")), ("to", s.timeline[n].get("to"))])
+            navigation(mut s, "changes", "past", data)
+        }
+        "line_add" | "line_delete" => shift_line(mut s, std.num.parse_u64(arg) ?? 0, op == "line_add")
+        "page" => s.line_start = std.num.parse_u64(arg) ?? 0
+        "save" => {
+            if s.panel=="file" && !s.area.is_empty() { return }
+            if s.digest.is_empty() || s.sending || s.submitting || !s.modified { return }
+            let body = object([("file", text(s.key)), ("path", text(s.key)), ("hash", text(s.digest)), ("text", text(editor_value(s)))])
+            let name = if s.panel == "file" { "write" } else { "save_context" }
+            s.submitting = true
+            request(mut s, name, body)
+        }
+        "discard" => { s.modified = false; s.panel = ""; s.menu = "" }
+        "undo" | "revert" | "recover" | "rewind" => {
+            if s.busy || s.sending { return }
+            s.menu = op.clone()
+            s.target = arg.clone()
+            s.review=Data {}
+            s.strategy = if op=="rewind" {"conversation"} else {"both"}
+            review_request(mut s, true, false)
+        }
+        "strategy" => {
+            if s.menu!="rewind" {return}
+            s.strategy=arg.clone()
+            s.error=""
+            if s.review.raw.is_null() {review_request(mut s,true,false)}
+        }
+        "apply" => {
+            if !is_review(s.menu) || s.busy || s.sending { return }
+            if s.menu!="rewind" || s.strategy!="conversation" {
+                if s.review.s("hash").is_empty() || !s.review.s("off").is_empty() || s.review.yes("blocked") || s.review.get("files").raw.len()==0 {return}
+            }
+            review_request(mut s, false, arg == "force")
+        }
+        _ => ()
+    }
+}
+
+priv fn panel_response(mut s: Model, req: Request, data: Data) {
+    let body = decode(req.body)
+    if req.name=="save-as" || req.name=="promote" {
+        s.menu=""
+        if data.yes("needs_trust") { project(mut s,data.s("path")) }
+        s.info="已保存到 ${data.s("path")}"
+        return
+    }
+    if req.name == "write" || req.name == "save_context" {
+        s.submitting = false
+        s.digest = data.s("hash")
+        s.original = body.s("text")
+        s.modified = s.original != editor_value(s)
+        s.info = if s.modified { "已保存上一版，当前仍有编辑" } else { "已保存" }
+        return
+    }
+    if is_review(req.name) {
+        if body.yes("preview") {
+            s.review=data.clone()
+            if req.name=="rewind" && (!data.s("off").is_empty() || data.get("files").raw.len()==0) {s.strategy="conversation"}
+        }
+        else {
+            if req.name=="rewind" && (!data.s("text").is_empty() || data.get("images").raw.len()>0) {
+                let batch=std.buf.new<std.json.Value>()
+                batch.push(data.raw.clone())
+                handui.restore_returned(mut s.draft,mut s.images,mut s.files,.List(batch))
+                keep(mut s)
+            }
+            s.menu = ""
+            s.panel = ""
+            s.info = "已完成 ${heading(req.name)}"
+            request(mut s, "open", Data {})
+            refresh(mut s)
+        }
+        return
+    }
+    let file=s.panel=="file" || s.panel=="files" || s.panel=="csv" || s.panel=="markdown"
+    if s.panel!=req.name || (file || s.panel=="context" || s.panel=="browse") && body.s("path")!=s.key || file && body.s("area")!=s.area { return }
+    s.work = data.clone()
+    if !handui.title(s.panel).is_empty() { s.form=handui.panel(s.panel,data.raw) }
+    s.display = first(data.s("text"), data.s("patch"))
+    if s.panel == "file" || s.panel == "context" {
+        s.digest = data.s("hash")
+        s.original = data.s("text")
+        s.lines = s.original.replace("\r\n", "\n").split("\n")
+        if s.lines.is_empty() { s.lines.push("") }
+        s.line_start = 0
+    }
+}

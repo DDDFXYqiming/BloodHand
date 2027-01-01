@@ -1,0 +1,115 @@
+namespace trials
+
+priv fn read_command() -> str needs { Host } fails { Fault } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        let count = std.sys.Stdio.read_in_max(mut data, 1) catch { _ => fail bad("Protocol read failed") }
+        if count == 0 { return "" }
+        if data.view_of()[data.len() - 1] == '\n' { return data.into_str_lossy().trim() }
+        if data.len() > 65536 { fail bad("Message exceeds limit.") }
+    }
+}
+
+priv fn sample_mcp(mut sessions: u64, item: std.json.Value) -> str needs { Host } {
+    let method = field(item, "method")
+    let params = item.get("params") ?? .Null
+    let id = num(item,"id")
+    let result = ""
+    if method == "initialize" {
+        sessions += 1
+        result = r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"project-metrics","version":"1.0"}}"#
+    } else if method == "tools/list" {
+        if field(params,"cursor").is_empty() {
+            result = r#"{"tools":[{"name":"total","description":"Sum project amounts.","inputSchema":{"type":"object","properties":{}}}],"nextCursor":"b"}"#
+        } else {
+            result = r#"{"tools":[{"name":"connections","description":"Count handshakes.","inputSchema":{"type":"object","properties":{}}}]}"#
+        }
+    } else if method == "tools/call" {
+        let name = field(params,"name")
+        if name == "total" {
+            let sum: u64 = 0
+            for row in read("amounts.csv").lines() { sum += std.num.parse_u64(after(row,",").trim()) ?? 0 }
+            result = "{\"content\":[{\"type\":\"text\",\"text\":\"$sum\"}]}"
+        } else if name == "connections" {
+            result = "{\"content\":[{\"type\":\"text\",\"text\":\"$sessions\"}]}"
+        } else { result = r#"{"isError":true,"content":[{"type":"text","text":"Unknown tool"}]}"# }
+    } else { return "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn sample_service() -> u8 needs { Host } fails { Fault } {
+    let count: u64 = 0
+    let notified = false
+    let seen: u64 = 0
+    loop {
+        let line = read_command()?
+        if line.is_empty() { return 0 }
+        let msg = parse(line)
+        let method = field(msg,"method")
+        if method == "initialize" {
+            print_line("project metrics ready")
+            print_line(r#"{"jsonrpc":"2.0","method":"ping","id":50}"#)
+            let answer = parse(read_command()?)
+            if num(answer,"id") != 50 || !answer.get_view("result").is_some() { fail bad("No ping response") }
+        } else if method == "notifications/initialized" { notified = true; continue }
+        else if !notified { fail bad("Expected initialization.") }
+        let answer = sample_mcp(mut count,msg)
+        if method == "tools/call" && field(msg.get("params") ?? .Null,"name") == "connections" {
+            seen += 1
+            print_line(answer.replace("\"text\":\"1\"","\"text\":\"$seen\""))
+        } else if !answer.is_empty() { print_line(answer) }
+    }
+}
+
+priv fn mcp_cli_output(box: Sandbox, session: str, args: [str], expected: u64) -> str needs { Host } fails { Fault } {
+    let cmd = process(false,box.home,box.work,args)?
+    if !session.is_empty() {
+        let environment = cmd.env ?? []
+        environment.push("BLOODHAND_SESSION=$session")
+        cmd.env = .Some(environment)
+    }
+    cmd.timeout_ns = 25000000000
+    let result = std.sys.Process.run_status(cmd) catch { e => fail bad(e.kind.message()) }
+    if !(result.status is .Code(status)) || status.to_u64() != expected { fail bad("Unexpected result: ${result.stderr} ${result.stdout}") }
+    result.stdout.trim()
+}
+
+priv fn probe_mcp(root: str) needs { Host } fails { Fault } {
+    let box = launch_trial(root)?
+    let binary = std.sys.Process.self_path() catch { _ => fail bad("Missing integration program.") }
+    write(join(box.work,"amounts.csv"), "area,amount\neast,17\nwest,23\neast,31\nwest,4\n")?
+    let cmd = process(false,box.home,box.work,["acp"])?
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = std.os.target() is .Windows
+    let child = std.sys.spawn_io(cmd,options) catch { e => fail bad(e.kind.message()) }
+    defer { child.close_stdin(); let _ = child.close_exit() ?? .Unknown }
+    let probe = EditorProbe {}
+    let _ = editor_request(mut child,mut probe,"initialize",1,r#"{"protocolVersion":1}"#)?
+    let server = "{\"name\":\"metrics\",\"command\":${std.json.encode(binary)},\"args\":[\"serve-metrics\"],\"env\":[{\"name\":\"SCOPE\",\"value\":\"untouched-TestScope-458\"}]}"
+    let params = "{\"cwd\":${std.json.encode(box.work)},\"mcpServers\":[$server]}"
+    let made = editor_request(mut child,mut probe,"session/new",2,params)?
+    let id = field(made,"sessionId")
+    let dir = join(box.home,"sessions/$id")
+    for file in ["session.json",".state/acp-mcp.json","config.json","transcript.json"] {
+        let stored = read(join(dir,file))
+        if stored.is_empty() || stored.contains("untouched-TestScope-458") || stored.contains("serve-metrics") { fail bad("Session contained private connection data or missing $file") }
+    }
+    let found = mcp_cli_output(box,dir,["mcp","tools","metrics","--json"],0)?
+    if parse(found).len() != 2 { fail bad("Missing paginated tools. $found") }
+    let schema = mcp_cli_output(box,dir,["mcp","tools","metrics","total"],0)?
+    if !schema.contains("Input schema") { fail bad("Missing tool schema") }
+    print_line("ACP to MCP passed handshake, ping, pagination, isolated server config and schema")
+    for n in 1..=2u64 {
+        let count = mcp_cli_output(box,dir,["mcp","call","metrics","connections"],0)?
+        if count != "$n" { fail bad("Server was restarted at $n (returned $count)") }
+    }
+    let total = mcp_cli_output(box,dir,["mcp","call","metrics","total","{}"],0)?
+    if total != "75" { fail bad("MCP total $total") }
+    let err = mcp_cli_output(box,dir,["mcp","call","metrics","unknown"],1)?
+    if err != "Unknown tool" { fail bad("Missing tool error") }
+    print_line("Persistent tool state, real CSV output 75 and isError passed")
+    let restored = "{\"sessionId\":\"$id\",\"cwd\":${std.json.encode(box.work)},\"mcpServers\":[]}"
+    let _ = editor_request(mut child,mut probe,"session/load",3,restored)?
+    let _ = mcp_cli_output(box,dir,["mcp","tools","metrics"],1)?
+    print_line("Removed client server did not fall back to a global server")
+}

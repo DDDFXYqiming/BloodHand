@@ -1,0 +1,23 @@
+namespace bloodhand
+
+test "atomic settings update and explicit errors" {
+    provide { std.sys.MemFs } {
+        mkdir("home")?
+        let path = "home/config.json"
+        save(path, obj([("theme", js("dark"))]))?
+        assert read_object(path)?.s("theme") == "dark"
+        write(path, "{bad")?
+        assert (try read_object(path)).is_err()
+        assert read(path) == "{bad"
+    }
+}
+
+test "Unicode truncation and path containment" {
+    assert head("猫在", 4) == "猫"
+    assert tail("猫在", 2) == "在"
+    assert !simple_name("../outside") && !simple_name("C:secret")
+    let root = if windows() { "C:\\test" } else { "/test" }
+    assert inside(root, join(root, "a/b"))
+    assert !inside(root, join(root, "../outside"))
+    assert !inside(root, "${root}X")
+}

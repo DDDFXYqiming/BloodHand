@@ -1,0 +1,55 @@
+{
+  "source": "FreeHand 0.2.1",
+  "input": "recorded Responses replies and Bash logs, DeepSeek-V4.1 Flash High",
+  "scope": "completed single-user headless tasks with prompt and config replaced during first Bash result in the isolated replay, no transcript edits or compaction, transport retries excluded",
+  "tasks": {
+    "fix-git": {
+      "requests": 6,
+      "followups": 5,
+      "bash": 5,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 6,
+      "rejected_wrong_call_id": true,
+      "ignored_mid_turn_config_and_prompt_edits": true
+    },
+    "log-summary-date-ranges": {
+      "requests": 4,
+      "followups": 3,
+      "bash": 3,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 4,
+      "rejected_wrong_call_id": true,
+      "ignored_mid_turn_config_and_prompt_edits": true
+    },
+    "constraints-scheduling": {
+      "requests": 5,
+      "followups": 4,
+      "bash": 4,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 4,
+      "rejected_wrong_call_id": true,
+      "ignored_mid_turn_config_and_prompt_edits": true
+    },
+    "sqlite-db-truncate": {
+      "requests": 9,
+      "followups": 8,
+      "bash": 10,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 9,
+      "rejected_wrong_call_id": true,
+      "ignored_mid_turn_config_and_prompt_edits": true
+    }
+  }
+}

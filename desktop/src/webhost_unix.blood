@@ -1,0 +1,89 @@
+namespace bloodhand_desktop
+
+priv fn unix_window_error(reason:str) -> Failure {
+    failed("$reason 可使用 bloodhand desktop --native 打开原生界面。")
+}
+
+priv fn unix_browser() -> str needs {std.sys.Env,std.sys.Fs} fails {Failure} {
+    if std.os.target() is .MacOs {
+        let home=std.sys.Env.var("HOME") ?? ""
+        for root in ["/Applications","$home/Applications"] {
+            if !root.starts_with("/") {continue}
+            for name in ["Google Chrome","Chromium","Microsoft Edge","Brave Browser","Google Chrome Beta"] {
+                let path="$root/$name.app/Contents/MacOS/$name"
+                if (std.sys.Fs.exists(path) ?? false) {return path}
+            }
+        }
+    }
+    for name in ["google-chrome-stable","google-chrome","chromium","chromium-browser","microsoft-edge-stable","microsoft-edge","brave-browser"] {
+        let path=std.sys.which(name,.BinaryOnly) ?? ""
+        if path.starts_with("/") {return path}
+    }
+    fail unix_window_error("未找到 Chrome、Chromium、Edge 或 Brave。")
+}
+
+priv fn unix_window_folder(base:str) -> str needs {std.sys.Fs} fails {Failure} {
+    let flavor=std.path.host_flavor()
+    if !std.path.is_abs_in(flavor,base) {fail unix_window_error("临时目录无效。")}
+    let (pid,nonce)=std.sys.Fs.temp_seed("bloodhand-web")
+    for i in 0..32 {
+        let directory=std.path.join_in(flavor,base,"bloodhand-web-$pid-$nonce-$i")
+        std.sys.Fs.create_dir_mode(directory,0o700) catch {
+            std.sys.IoError {kind:.Exists,..}=>continue
+            _=>fail unix_window_error("无法创建独立的临时浏览器目录。")
+        }
+        return directory
+    }
+    fail unix_window_error("无法分配独立的临时浏览器目录。")
+}
+
+priv fn unix_browser_command(program:str,url:str,folder:str,probe:bool) -> std.sys.Command needs {std.sys.Env} fails {Failure} {
+    if web_port(url)==0 {fail unix_window_error("本机网页地址无效。")}
+    let cmd=std.sys.command(program)
+    cmd.cwd=folder.clone()
+    cmd.args=["--user-data-dir=$folder/profile","--disk-cache-dir=$folder/cache","--no-first-run",
+        "--no-default-browser-check","--disable-sync","--disable-extensions","--disable-background-mode",
+        "--disable-background-networking","--disable-default-apps","--disable-breakpad","--window-size=1120,760"]
+    let edge=std.text.lower(program).contains("microsoft-edge") || std.text.lower(program).contains("microsoft edge")
+    cmd.args.push(if edge {"--inprivate"} else {"--incognito"})
+    let vars:Vec<str>=["HOME=$folder","XDG_CONFIG_HOME=$folder/config","XDG_CACHE_HOME=$folder/cache","TMPDIR=$folder"]
+    for key in ["PATH","LANG","LC_ALL","LC_CTYPE","TZ","USER","LOGNAME","DISPLAY","WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR","XDG_SESSION_TYPE","XDG_CURRENT_DESKTOP","DBUS_SESSION_BUS_ADDRESS","GTK_IM_MODULE",
+        "QT_IM_MODULE","XMODIFIERS","GDK_SCALE","GDK_DPI_SCALE","FONTCONFIG_PATH","XAUTHORITY","__CF_USER_TEXT_ENCODING"] {
+        let value=std.sys.Env.var(key) ?? ""
+        if !value.is_empty() {vars.push("$key=$value")}
+    }
+    if (std.sys.Env.var("XAUTHORITY") ?? "").is_empty() && !(std.sys.Env.var("DISPLAY") ?? "").is_empty() {
+        let home=std.sys.Env.var("HOME") ?? ""
+        if home.starts_with("/") {vars.push("XAUTHORITY=$home/.Xauthority")}
+    }
+    cmd.env=.Some(vars)
+    cmd.stderr=.Null
+    if probe {
+        cmd.timeout_ns=25000000000
+        cmd.args.push("--headless")
+        cmd.args.push("--dump-dom")
+        cmd.args.push("--virtual-time-budget=5000")
+        cmd.args.push(url.clone())
+    } else {
+        cmd.stdout=.Null
+        cmd.args.push("--app=$url")
+    }
+    cmd
+}
+
+priv fn unix_window_ready(html:str) -> bool {
+    html.contains("data-bw-island=\"bloodhand\"") && html.contains("class=\"shell ") &&
+        html.contains("<main") && html.contains("id=\"composer\"")
+}
+
+priv fn unix_web_window(url:str,probe:bool) -> u8 needs {Native} fails {Failure} {
+    let browser=unix_browser()?
+    let folder=unix_window_folder(std.sys.temp_dir())?
+    defer {std.sys.Fs.remove_tree(folder) ?? ()}
+    let cmd=unix_browser_command(browser,url,folder,probe)?
+    let result=std.sys.Process.run_status(cmd) catch {_=>fail unix_window_error("无法启动独立浏览器窗口。")}
+    if !(result.status is .Code(0)) {fail unix_window_error("独立浏览器窗口异常退出，请检查图形环境。")}
+    if probe && !unix_window_ready(result.stdout) {fail unix_window_error("本机网页未能显示对话输入框。")}
+    0
+}

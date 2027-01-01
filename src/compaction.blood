@@ -1,0 +1,145 @@
+namespace bloodhand
+
+priv const SUMMARY_START: str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+priv const SUMMARY_END: str = "\n</summary>"
+
+priv fn characters(text: str) -> u64 {
+    std.text.char_count(text)
+}
+
+priv fn json_chars(v: std.json.Value) -> u64 {
+    let total: u64 = 0
+    if v is .Str(value) { return characters(value) }
+    if v is .List(items) {
+        for i in 0..items.len() { total += json_chars(items.get(i)) }
+    } else if v is .Object { keys, values } {
+        if v.get_view("type") is .Some(t) && t.as_str_view() is .Some(tag) && (tag=="input_image" || tag=="image" || tag=="image_url") { return 4800 }
+        for i in 0..keys.len() {
+            if !member(["id", "signature", "encrypted_content", "thought_signature"], keys.get(i)) { total += json_chars(values.get(i)) }
+        }
+    }
+    total
+}
+
+priv fn token_guess(items: [J]) -> u64 {
+    let n: u64 = 0
+    for item in items { n += json_chars(item.raw) }
+    (n + 3) / 4
+}
+
+priv fn validate_budgets(opts: J, nested: bool) fails { Problem } {
+    if !opts.raw.is_object() { fail problem("Compaction settings must be an object.") }
+    for key in opts.keys() {
+        let field = opts.get(key)
+        if !nested && key == "enabled" && field.raw.is_bool() { continue }
+        if !nested && key == "model_overrides" && field.raw.is_object() {
+            for name in field.keys() {
+                if !name.contains("/") { fail problem("Compaction overrides use provider/model names.") }
+                validate_budgets(field.get(name), true)?
+            }
+            continue
+        }
+        if key == "threshold_tokens" && field.raw.is_null() { continue }
+        if !member(["reserve_tokens", "keep_recent_tokens", "threshold_tokens"], key) || field.raw.as_u64().is_none() ||
+            opts.n(key) > 9007199254740991 || key == "threshold_tokens" && opts.n(key) == 0 { fail problem("Invalid compaction.$key") }
+    }
+}
+
+priv fn compaction_settings(cfg: J) -> J fails { Problem } {
+    let opts = cfg.get("compaction")
+    if !opts.raw.is_null() { validate_budgets(opts, false)? }
+    let resolved = obj([("enabled", jb(false)), ("reserve_tokens", jn(16384)), ("keep_recent_tokens", jn(20000))])
+    resolved.merge(opts.omit(["model_overrides"]))
+    resolved.merge(opts.get("model_overrides").get("${first(cfg.s("provider"),RESPONSES)}/${cfg.s("model")}"))
+    resolved
+}
+
+priv fn compact_threshold(cfg: J, opts: J) -> u64 {
+    let window = cfg.n("context_window")
+    let reserve = opts.n("reserve_tokens")
+    let target = if opts.flag("enabled", false) { opts.n("threshold_tokens") } else { 0 }
+    if window == 0 { return target }
+    let limit = if window <= reserve { 1u64 } else { window - reserve }
+    std.num.min<u64>(limit, or_num(target, limit))
+}
+
+priv struct Split {
+    priv prior: str
+    priv from: u64
+    priv middle: u64
+    priv cut: u64
+}
+
+priv fn assistant_entry(item: J) -> bool {
+    item.s("role") == "assistant" || member(["reasoning", "function_call"], item.s("type"))
+}
+
+priv fn user_entry(item: J) -> bool {
+    if item.s("role")!="user" || !result_pairs(item).is_empty() {return false}
+    let text=content_text(item.get("content"))
+    !text.starts_with("[harness]") && !text.starts_with(SUMMARY_START)
+}
+
+priv fn compact_split(items: [J], keep_tokens: u64) -> Option<Split> {
+    if items.len < 2 { return .None }
+    let old = content_text(items[0].get("content"))
+    let prior = old.starts_with(SUMMARY_START) && old.ends_with(SUMMARY_END)
+    let start = if prior { 1u64 } else { 0u64 }
+    let total: u64 = 0
+    let target = items.len
+    while target > start {
+        target -= 1
+        total += (json_chars(items[target].raw) + 3) / 4
+        if total >= keep_tokens { break }
+    }
+    if target <= start { return .None }
+    let open: Set<str> = Set.new()
+    let cut = start
+    for i in 0..items.len {
+        let item = items[i]
+        let results = result_pairs(item)
+        if i >= start && i <= target && open.is_empty() && results.is_empty() {
+            if user_entry(item) {cut = i}
+            else if assistant_entry(item) && (i == 0 || !assistant_entry(items[i - 1])) { cut = i }
+        }
+        for call in tool_calls(item) { let _ = open.insert(call.s("call_id")) }
+        for row in results { let _ = open.remove(row.0) }
+    }
+    if !open.is_empty() || cut <= start { return .None }
+    let middle=cut
+    while middle>start && !user_entry(items[middle]) {middle-=1}
+    .Some(Split { from: start, middle, cut, prior: if prior { untrail(without(old, SUMMARY_START), SUMMARY_END) } else { "" } })
+}
+
+priv fn serial_context(items: [J], provider: str) -> str {
+    let lines: Vec<str> = []
+    for item in convert_items(items, provider, RESPONSES) {
+        let kind = item.s("type")
+        if kind == "reasoning" { continue }
+        if kind == "function_call" {
+            lines.push("[Assistant tool call]: ${item.s("name")}(${first(item.s("arguments"), "{}")})")
+        } else if kind == "function_call_output" {
+            let output = content_text(item.get("output"))
+            let count = characters(output)
+            if count > 2000 { output = "${prefix_chars(output, 2000)}\n[... ${count - 2000} more characters truncated]" }
+            lines.push("[Tool result]: $output")
+        } else {
+            let role = first(item.s("role"), "user")
+            let text = content_text(item.get("content"))
+            if !text.is_empty() { lines.push("[${std.text.upper(head(role, 1))}${without(role, head(role, 1))}]: $text") }
+        }
+    }
+    std.text.join(lines, "\n\n")
+}
+
+priv fn prefix_chars(text: str, limit: u64) -> str {
+    let n: u64 = 0
+    let bytes: [u8] = text
+    for i in 0..bytes.len {
+        if (bytes[i] & 0xc0) != 0x80 {
+            if n == limit { return text[0..i].clone() }
+            n += 1
+        }
+    }
+    text.clone()
+}

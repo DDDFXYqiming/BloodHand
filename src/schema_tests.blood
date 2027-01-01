@@ -1,0 +1,74 @@
+namespace bloodhand
+
+test "configuration schema lists runtime settings service presets and exactly the allowed connection fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let assets=resources()?
+        let properties=read_object(join(parent(assets),"docs/config.schema.json"))?.get("properties")
+        for field in user_fields() {assert properties.has(field)}
+        let profiles=properties.get("connections").get("additionalProperties").get("properties").get("config").get("properties")
+        let allowed=connection_fields()
+        assert profiles.size()==allowed.len()
+        for name in allowed {
+            assert properties.has(name)
+            assert profiles.get(name)==obj([("$$ref",js("#/properties/$name"))])
+        }
+        let services=read_object(join(assets,"catalog.json"))?.get("services")
+        assert services.size()>0
+        let providers=properties.get("provider").get("enum").list()
+        let auth=properties.get("auth").get("enum").list()
+        for name in services.keys() {
+            let spec=services.get(name)
+            assert providers.contains(spec.get("provider"))
+            assert auth.contains(js(first(spec.s("auth"),"api_key")))
+        }
+    }
+}
+
+test "configuration schema sidebar defaults and invalid values agree with the server and example" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=parent(resources()?)
+        let schema=read_object(join(root,"docs/config.schema.json"))?
+        let text=read(join(root,"docs/config.md"))
+        let example=parse(cut(cut(text,"```json\n").1,"```").0)
+        assert example.s("$$schema")==schema.s("$$id") && !schema.s("$$id").is_empty()
+        let keys=schema.get("properties").get("web_sidebar_limits").get("properties")
+        let values=example.get("web_sidebar_limits")
+        assert values.size()==3 && values.keys()==keys.keys() && sidebar_limits(values)==values
+        for key in keys.keys() {
+            let definition=keys.get(key)
+            assert definition.s("type")=="integer" && definition.n("default")==8
+            assert definition.n("minimum")==1 && definition.n("maximum")==60
+            for n in [1u64,8u64,60u64] {assert sidebar_limits(obj([(key.clone(),jn(n))])).n(key)==n}
+        }
+        for item in [jb(true),jf(2.5),jn(0),jn(61),js("8"),J {}] {
+            assert sidebar_limits(obj([("other",jn(3)),("projects",item.clone())])).size()==0
+        }
+    }
+}
+
+test "configuration schema local status commands never become session settings or connection fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-footer-settings")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        app.settings=parse(r#"{"model":"test","status_line":{"command":"echo PRIVATE"},"footer_command":"echo PRIVATE","editor_mode":"vim"}"#)
+        let cfg=new_config(app,app.cwd,true,J {})?
+        assert !cfg.json().contains("PRIVATE") && !connection_settings(app.settings).has("status_line")
+        assert setup_console(app,Options {},true)?.vim
+        app.settings.put("status_line",jb(false))
+        assert !new_config(app,app.cwd,true,J {})?.flag("status_line",true)
+    }
+}
+
+test "composer paste double Escape clears and immediate Up recovers the original in one input batch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        fill_draft(mut c,"half a thought")
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.draft=="half a thought"
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.draft.is_empty()
+        console_key(mut c,terminal.KEY_UP,0)?
+        assert c.draft=="half a thought"
+    }
+}

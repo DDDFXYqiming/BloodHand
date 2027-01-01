@@ -1,0 +1,53 @@
+namespace bloodhand
+
+priv fn code_letter(c:u8) -> bool {
+    c>='a' && c<='z' || c>='A' && c<='Z' || c=='_'
+}
+
+priv fn code_number(c:u8) -> bool {c>='0' && c<='9'}
+
+priv fn code_piece(text:str,start:u64) -> (u64,str) {
+    let ch=text.byte(start)
+    let end=start+1
+    if ch=='#' || ch=='/' && end<text.len() && text.byte(end)=='/' {return (text.len(),"dim")}
+    if ch=='"' || ch==39 || ch==96 {
+        while end<text.len() {
+            let next=text.byte(end)
+            end+=1
+            if next==ch {break}
+            if next==92 && end<text.len() {end+=1}
+        }
+        return (end,"str")
+    }
+    if code_number(ch) {
+        while end<text.len() && (code_number(text.byte(end)) || text.byte(end)=='.' || text.byte(end)=='_') {end+=1}
+        return (end,"num")
+    }
+    if code_letter(ch) {
+        while end<text.len() && (code_letter(text.byte(end)) || code_number(text.byte(end))) {end+=1}
+        let name=text[start..end]
+        if member(["fn","let","mut","priv","pub","struct","enum","type","match","is","use","func","def","class","function",
+            "if","elif","else","for","while","do","in","from","import","export","return","continue","break","yield","const",
+            "var","async","await","try","catch","except","throw","with","assert","raise","defer","as","new","package"],name) {return (end,"accent")}
+        if member(["true","false","null","True","False","None","nil","undefined"],name) {return (end,"num")}
+        if end<text.len() && text.byte(end)=='(' {return (end,"code")}
+        return (end,"")
+    }
+    (std.text.next_grapheme_bytes(text,start),"")
+}
+
+priv fn draw_code(mut screen:terminal.Screen,row:TextRow,y:u64,light:bool) {
+    let x=1+ui.tokens.str_width_range_with(row.text,0,row.skip,screen.grid.width_method,0)
+    let limit=screen.cols.to_u64()-1
+    let pos=row.skip
+    while pos<row.text.len() && x<limit {
+        let (end,role)=code_piece(row.text,pos)
+        if !role.is_empty() {
+            let style=style_for(role,light)
+            if role=="dim" {style.attr=terminal.ATTR_ITALIC}
+            let _=terminal.put_str_range(mut screen.grid,x,y,limit-x,row.text,pos,end,style)
+        }
+        x+=ui.tokens.str_width_range_with(row.text,pos,end,screen.grid.width_method,0)
+        pos=end
+    }
+}

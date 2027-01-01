@@ -1,0 +1,70 @@
+namespace bloodhand_desktop
+
+priv struct Find {
+    priv open:bool=false
+    priv term:str=""
+    priv hits:Vec<u64>=[]
+    priv index:u64=0
+    priv preview:str=""
+}
+
+priv fn find_line(s: Model, i: u64) -> str {
+    if i>=s.timeline.len() { return "" }
+    let msg=s.timeline[i]
+    if msg.s("kind")=="reasoning" && !s.active.get("config").yes("show_thinking") && !s.state.get("settings").yes("show_thinking") { return "" }
+    msg.s("text")
+}
+
+priv fn show_match(mut s: Model) {
+    s.find.preview=""
+    if s.find.index>=s.find.hits.len() { return }
+    let row=s.find.hits[s.find.index]
+    if row>=s.timeline.len() { return }
+    let text=find_line(s,row)
+    for line in text.lines() {
+        if std.text.lower(line).contains(std.text.lower(s.find.term.trim())) {
+            s.find.preview=short(line.trim(),125)
+            break
+        }
+    }
+    s.view_offset=if s.timeline.len()>row+3 { s.timeline.len()-row-3 } else { 0 }
+    load_pictures(mut s)
+}
+
+priv fn find_query(mut s: Model, term: str) {
+    s.find=Find {open:true,term:term.clone()}
+    let lower=std.text.lower(term.trim())
+    if lower.is_empty() { s.view_offset=0; return }
+    for i in 0..s.timeline.len() {
+        if std.text.lower(find_line(s,i)).contains(lower) { s.find.hits.push(i) }
+    }
+    show_match(mut s)
+}
+
+priv fn find_action(mut s: Model, action: str) {
+    if action=="close" { s.find=Find {}; return }
+    if !s.panel.is_empty() || !s.menu.is_empty() || s.modified { return }
+    if !s.find.open {
+        s.find.open=true
+        if !s.older.is_empty() {request(mut s,"open",object([("history",text(""))]))}
+        return
+    }
+    let n=s.find.hits.len()
+    if n==0 { return }
+    if action=="prev" { s.find.index=(s.find.index+n-1)%n }
+    if action=="next" { s.find.index=(s.find.index+1)%n }
+    show_match(mut s)
+}
+
+priv fn find_view(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    v.row("find-bar",ui.Box {gap:5.0,align:.Center}) { mut v =>
+        field(mut v,"find","查找当前对话",s.find.term,t.editor,33.0)
+        let total=s.find.hits.len()
+        let selected=if total==0 { 0 } else { s.find.index+1 }
+        v.text("hits","$selected / $total",t.light)
+        pill(mut v,"find","上一条","prev",t.tab)
+        pill(mut v,"find","下一条","next",t.tab)
+        pill(mut v,"find","关闭","close",t.quiet)
+    }
+    if !s.find.preview.is_empty() { v.text_box("match",s.find.preview,.Fill,.Hug,t.strong) }
+}

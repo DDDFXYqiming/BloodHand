@@ -1,0 +1,88 @@
+namespace bloodhand_web
+
+priv fn pending_profile(data:Value,preset:Value) -> Value {
+    let id=preset.s("id")
+    if id.is_empty() || id=="custom" {return Value {}}
+    let next=preset.get("config")
+    if !next.raw.is_object() || next.s("provider").is_empty() {return Value {}}
+    for item in data.get("items").entries() {
+        let config=item.get("config")
+        if !config.raw.is_object() || item.s("id").is_empty() || item.get("credential").yes("ready") || config.get("gateway").raw.is_object() {continue}
+        if !item.s("preset").is_empty() {
+            if item.s("preset")==id {return item.clone()}
+            continue
+        }
+        if next.s("api_base")==config.s("api_base") && first(next.s("provider"),"openai-responses")==first(config.s("provider"),"openai-responses") &&
+            (next.s("auth")=="chatgpt")== (config.s("auth")=="chatgpt") {return item.clone()}
+    }
+    Value {}
+}
+
+priv fn preset_selected(mut s:State,slot:str) {
+    let data=Value {raw:s.form.data.clone()}
+    let preset=Value {raw:data.get("presets").raw.at(std.num.parse_u64(slot) ?? std.u64.MAX) ?? .Null}
+    if preset.s("id").is_empty() {return}
+    s.form.edit("service-preset",preset.s("id"))
+    let existing=pending_profile(data,preset)
+    if !existing.s("id").is_empty() {
+        s.form.edit("finish-profile",existing.s("id"))
+        s.form.edit("name",existing.s("name"))
+    } else if preset.s("id")=="custom" {
+        s.form.edit("name",page_label(s,"自定义兼容服务","Custom connection"))
+    }
+}
+
+priv fn finish_preset(s:State,body:Value) -> Value {
+    let id=s.form.field("finish-profile")
+    let service=s.form.field("service-preset")
+    if service.is_empty() || s.form.mode!="add" {return body.clone()}
+    let request=body.get("request")
+    let config=request.get("config")
+    if config.s("model").is_empty() && (service=="custom" || service=="ollama" || service=="lmstudio") {
+        request=with_field(request,"default",bit(false))
+    }
+    if service=="custom" {
+        config=with_field(config,"auth",val(if request.s("key").is_empty() && config.s("provider")!="anthropic" {"none"} else {"api_key"}))
+        request=with_field(request,"config",config)
+    } else if !id.is_empty() {
+        let original=profile_item(s,id)
+        if !original.get("config").raw.is_object() {return Value {}}
+        request=with_field(request,"id",val(id))
+        request=with_field(request,"name",original.get("name"))
+        request=with_field(request,"config",original.get("config"))
+        request=with_field(request,"preset",config)
+    }
+    with_field(body,"request",request)
+}
+
+priv fn endpoint_control(s:State,cfg:Value,mut v:web.View<Msg>) {
+    let custom=s.form.field("service-preset")=="custom"
+    if custom {
+        v.div {v=>
+            let title=page_label(s,"服务协议","Protocol")
+            v.class("form-field")
+            small_text(mut v,"muted",title)
+            v.select {v=>
+                v.attr("aria-label",title)
+                v.on_change(.Input("cfg-provider"))
+                for (key,label) in [("openai-chat","Chat Completions"),("openai-responses","OpenAI Responses"),("anthropic","Anthropic Messages")] {
+                    v.option {v=>v.attr("value",key);if cfg.s("provider")==key {v.attr("selected","")};v.text(label)}
+                }
+            }
+        }
+    }
+    v.div {v=>
+        v.class("form-field")
+        let title=page_label(s,"接口地址","Endpoint")
+        small_text(mut v,"muted",title)
+        v.input {v=>
+            v.id("service-endpoint")
+            v.attr("aria-label",title)
+            v.attr("autocomplete","off")
+            v.attr("placeholder","https://…/v1")
+            v.value_prop(cfg.s("api_base"))
+            v.on_input(.Input("cfg-api_base"))
+        }
+    }
+}
+

@@ -1,0 +1,194 @@
+namespace bloodhand_web
+
+priv struct InputFlow {
+    priv overview:Value=Value {}
+    priv search_press:str=""
+    priv search_index:u64=0
+    priv quick:QuickSwitch=QuickSwitch {}
+    priv again:bool=false
+    priv recheck:u32=0
+    priv rewind_index:str=""
+    priv before:str=""
+    priv press:DialogPointer=DialogPointer {}
+    priv blank:DialogPointer=DialogPointer {}
+    priv resubmitting:bool=false
+    priv stopping:bool=false
+    priv stop_guard:u32=0
+    priv stop_id:u32=0
+    priv retry:Value=Value {}
+    priv tick:u32=0
+    priv left:u64=0
+    priv shell_stop:bool=false
+    priv draft_read:u32=0
+    priv draft_key:str=""
+    priv draft_revision:u64=0
+    priv revision:u64=0
+    priv phone:bool=false
+    priv hidden_rail:bool=false
+    priv waiting_model:str=""
+    priv source_open:bool=false
+    priv source_cursor:u64=0
+    priv activating:u32=0
+    priv activated:str=""
+    priv picked:str=""
+    priv previous_route:Value=Value {}
+    priv keep_picker:bool=false
+    priv cached_models:Map<str,Value>=Map.new()
+    priv hint_cache:Map<str,handui.Suggestion>=Map.new()
+    priv hint_keys:Vec<str>=[]
+    priv model_error:str=""
+    priv queue_item:str=""
+    priv retired:Set<str>=Set.new()
+    priv composing:bool=false
+    priv queue_action:u32=0
+    priv form_key:str=""
+}
+
+priv fn pending_message(s:State,mut v:web.View<Msg>,id:str,text:str) {
+    let expanded=s.input_flow.queue_item==id
+    v.button {v=>
+        v.type_attr("button")
+        v.attr("aria-expanded",if expanded {"true"} else {"false"})
+        if expanded {v.attr("style","white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow:auto;text-align:left")}
+        else {v.class("ellipsis")}
+        v.on_click(.Click("expand-message",id.clone()))
+        v.text(text)
+    }
+}
+
+priv fn forget_inputs(mut s:State,mut cmds:web.Cmds<u32>) {
+    invalidate_form(mut s)
+    if s.modal=="search" {quick_close(mut s,mut cmds)}
+    s.input_flow.search_press=""
+    s.input_flow.search_index=0
+    if s.input_flow.recheck!=0 {let _=s.old_reads.insert(s.input_flow.recheck);s.input_flow.recheck=0}
+    if s.input_flow.activating!=0 {let _=s.old_reads.insert(s.input_flow.activating)}
+    s.input_flow.activating=0
+    s.input_flow.activated=""
+    s.input_flow.picked=""
+    s.input_flow.previous_route=Value {}
+    s.input_flow.keep_picker=false
+    for id in [s.term.listing,s.term.creating,s.term.writing,s.term.closing,s.last_apply,s.last_action,s.last_answer,s.last_config,s.form_id,s.last_model,s.last_work,s.hint_id,s.metadata_id,s.input_flow.draft_read,s.last_save,s.last_poll,s.last_open,s.input_flow.queue_action] {
+        if id!=0 {let _=s.old_reads.insert(id)}
+    }
+    s.last_model=0
+    s.input_flow.form_key=""
+    s.input_flow.resubmitting=false
+    s.input_flow.stop_guard=0
+    s.input_flow.stopping=false
+    if s.input_flow.stop_id!=0 {let _=s.old_reads.insert(s.input_flow.stop_id)}
+    s.input_flow.stop_id=0
+    s.question_pages=QuestionPages {}
+    s.input_flow.press=DialogPointer {}
+    s.input_flow.retry=Value {}
+    s.input_flow.shell_stop=false
+    s.input_flow.draft_read=0
+    s.input_flow.composing=false
+    s.input_flow.queue_item=""
+    s.input_flow.retired=Set.new()
+    s.input_flow.queue_action=0
+    s.input_flow.model_error=""
+    s.input_flow.waiting_model=""
+    s.input_flow.source_open=false
+    s.input_flow.revision+=1
+    clear_recall(mut s.sent)
+    s.deferred=Value {}
+    s.info=""
+    s.pending_text=""
+    s.pending_images.clear()
+    s.review_text=""
+    s.strategy=""
+    s.target=""
+    s.last_poll=0
+    s.last_open=0
+    s.modal=""
+    s.menu=""
+    s.sizing.overlay=false
+    if s.input_flow.phone {s.collapsed=false}
+    leave_hint(mut s,mut cmds)
+}
+
+priv fn reread_draft(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.client.is_empty() || !s.ready {return}
+    let key=draft_key(s)
+    if key=="new/" || s.dirty.contains(key) || s.writing.contains(key) || s.accepted.contains(key) {return}
+    for (_,keys) in s.saving_draft.entries() {if keys.contains(key) {return}}
+    discard_stale_draft_read(mut s,mut cmds)
+    s.input_flow.draft_key=key
+    s.input_flow.draft_revision=s.input_flow.revision
+    s.input_flow.draft_read=send(mut s,mut cmds,"ui_state",Value {})
+}
+
+priv fn refreshed_draft(mut s:State,id:u32,data:Value) -> bool {
+    if id==0 || id!=s.input_flow.draft_read {return false}
+    s.input_flow.draft_read=0
+    let key=draft_key(s)
+    if key!=s.input_flow.draft_key || s.input_flow.revision!=s.input_flow.draft_revision || !data.has("data") ||
+        s.attaching!=0 || s.sending || s.dirty.contains(key) || s.writing.contains(key) {return true}
+    let draft=parse(data.get("data").s(DRAFTS)).get(key)
+    remember_return(mut s,key,first(draft.s("returned_run"),draft.s("consumed_return")))
+    if draft.raw.is_null() {let _=s.unsent.remove(key)}
+    else {let _=s.unsent.put(key,draft)}
+    read_draft(mut s)
+    true
+}
+
+priv fn flow_failed(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 {return false}
+    if model_search_reply(mut s,id,Value {}) {return true}
+    if locale_reply(mut s,id,data,mut cmds) {return true}
+    if received_preferences(mut s,id,data,mut cmds) {return true}
+    let _=task_stop_returned(mut s,id)
+    if id==s.input_flow.recheck {s.input_flow.recheck=0}
+    if id==s.last_state {s.input_flow.overview=Value {};s.input_flow.again=false}
+    if id==s.input_flow.activating {
+        s.input_flow.activating=0
+        s.model=s.input_flow.previous_route.s("model")
+        s.connection=s.input_flow.previous_route.s("connection")
+        s.input_flow.previous_route=Value {}
+        s.input_flow.keep_picker=false
+        s.input_flow.activated=""
+        s.input_flow.picked=""
+        s.input_flow.model_error=first(data.s("error"),"无法切换默认连接。")
+        return true
+    }
+    if id==s.last_state && s.input_flow.activating==0 && !s.input_flow.activated.is_empty() {
+        s.model=s.input_flow.previous_route.s("model")
+        s.connection=s.input_flow.previous_route.s("connection")
+        s.input_flow.previous_route=Value {}
+        s.input_flow.keep_picker=false
+        s.input_flow.activated=""
+        s.input_flow.picked=""
+        s.error="默认连接列表需要刷新，请重新选择模型。"
+        return true
+    }
+    if limits_response(mut s,id,Value {}) || finish_probe(mut s,id,data,false) || choices_response(mut s,id,data,mut cmds) {return true}
+    if id!=s.last_submit && finish_delivery(mut s,id,false,mut cmds) {return true}
+    if id==s.input_flow.draft_read {s.input_flow.draft_read=0;return true}
+    if id==s.last_submit {s.input_flow.shell_stop=false}
+    if id==s.last_config {s.last_config=0}
+    if id==s.last_action {s.last_action=0}
+    if id==s.input_flow.stop_id {
+        s.input_flow.stop_id=0
+        s.input_flow.stopping=false
+        if data.s("code")=="turn_finished" {poll(mut s,mut cmds);return true}
+    }
+    if id==s.input_flow.queue_action {s.input_flow.queue_action=0}
+    if id==s.last_model {
+        s.last_model=0
+        s.input_flow.model_error=first(data.s("error"),"服务未能列出模型，仍可手动输入模型名称。")
+        return true
+    }
+    if id==s.last_poll {
+        s.last_poll=0
+        if data.s("code")=="superseded" {
+            let current=s.chosen.clone()
+            select_session(mut s,mut cmds,current)
+        } else {
+            s.error=first(data.s("error"),"暂时无法连接本机服务，正在重试。")
+            cmds.timeout(2,1200)
+        }
+        return true
+    }
+    false
+}

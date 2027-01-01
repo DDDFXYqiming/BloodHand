@@ -1,0 +1,73 @@
+namespace handui
+
+priv fn template_trial(tag:str,place:str,default_value:str,address:str) -> Form {
+    let cfg=object([("provider",text("openai-chat")),("model",text("initial")),("api_base",text(address)),
+        ("auth",text(if place=="project" {"google"} else {"api_key"}))])
+    let spec=object([("id",text(tag)),("name",text(tag)),("config",cfg),("deployment",.Bool(place=="resource")),
+        ("address",text(address)),("places",object([(place.clone(),object([("value",text(default_value))]))]))])
+    let templates=std.buf.new<std.json.Value>()
+    templates.push(spec)
+    let form=panel("connections",object([("presets",.List(templates))]))
+    let _=form.act("add","")
+    let _=form.act("templates","")
+    let _=form.act("preset","0")
+    form
+}
+
+priv fn template_keys(form:Form) -> Vec<str> {
+    let keys:Vec<str>=[]
+    for row in form.display() {if !row.key.is_empty() {keys.push(row.key.clone())}}
+    keys
+}
+
+test "connection template resource deployment and secret are separate fields and never leave placeholders" {
+    let form=template_trial("Azure","resource","","https://{resource}.openai.azure.com/openai/v1")
+    let keys=template_keys(form)
+    assert keys.contains("resource") && keys.contains("deployment") && keys.contains("key")
+    assert form.field("deployment")=="initial" && !form.field("config").contains("api_base")
+    form.edit("key","trial")
+    for bad in ["","-wrong","a.b","../path","with space","é","a".repeat(65)] {
+        form.edit("resource",bad)
+        assert form.act("apply","").op.is_empty() && form.notice.contains("资源名")
+    }
+    form.edit("resource","contoso-ai")
+    form.edit("deployment","prod-gpt")
+    let result=prop(form.act("apply","").body,"request")
+    let cfg=prop(result,"config")
+    assert string(cfg,"api_base")=="https://contoso-ai.openai.azure.com/openai/v1"
+    assert string(cfg,"model")=="prod-gpt" && string(result,"key")=="trial" && form.field("key").is_empty()
+}
+
+test "connection template region offers a default but requires a well formed address before saving" {
+    let form=template_trial("Bedrock","region","us-east-1","https://bedrock-runtime.{region}.amazonaws.com/anthropic")
+    let keys=template_keys(form)
+    assert keys.contains("region") && !keys.contains("deployment")
+    assert form.field("region")=="us-east-1"
+    form.edit("region","bad.host")
+    assert form.act("apply","").op.is_empty()
+    form.edit("region","eu-north-1")
+    let cfg=prop(prop(form.act("apply","").body,"request"),"config")
+    assert string(cfg,"api_base")=="https://bedrock-runtime.eu-north-1.amazonaws.com/anthropic"
+    assert string(cfg,"model")=="initial"
+}
+
+test "connection template Google project uses managed authentication with no key input" {
+    let form=template_trial("Vertex","project","","https://aiplatform.googleapis.com/v1/projects/{project}/locations/global")
+    let keys=template_keys(form)
+    assert keys.contains("project") && !keys.contains("key")
+    form.edit("project","bad_project")
+    assert form.act("apply","").op.is_empty() && form.notice.contains("项目 ID")
+    form.edit("project","cloud-project")
+    form.edit("key","unused")
+    let req=prop(form.act("apply","").body,"request")
+    assert prop(req,"key").is_null() && string(prop(req,"config"),"auth")=="google"
+    assert string(prop(req,"config"),"api_base").contains("/projects/cloud-project/")
+    assert form.waiting && form.act("cancel","").op.is_empty()
+    let fresh=form.data.clone()
+    let refresh=form.accept("connection",.Null)
+    assert refresh.op=="connections"
+    let _=form.accept(refresh.op,fresh)
+    let _=form.act("add","")
+    assert form.mode=="add" && form.field("address").is_empty() && form.field("managed").is_empty()
+    assert template_keys(form).contains("key") && !template_keys(form).contains("project")
+}

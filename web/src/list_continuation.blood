@@ -1,0 +1,45 @@
+namespace bloodhand_web
+
+priv fn list_input(old:str,next:str) -> str {
+    if next.len()!=old.len()+1 {return next.clone()}
+    let at=0u64
+    while at<old.len() && old.byte(at)==next.byte(at) {at+=1}
+    while at>0 && next.byte(at-1)=='\n' {at-=1}
+    if next.byte(at)!='\n' || next[at+1..]!=old[at..] {return next.clone()}
+    let start=at
+    while start>0 && old.byte(start-1)!='\n' {start-=1}
+    let end=at
+    while end<old.len() && old.byte(end)!='\n' {end+=1}
+    let p=start
+    while p<end && (old.byte(p)==' ' || old.byte(p)=='\t') {p+=1}
+    let indent=old[start..p].clone()
+    let marker=""
+    if p<end && (old.byte(p)=='*' || old.byte(p)=='-') {marker=old[p..p+1].clone();p+=1}
+    else if old[p..].starts_with("•") {marker="•";p+=marker.len()}
+    else {
+        let from=p
+        while p<end && old.byte(p)>='0' && old.byte(p)<='9' {p+=1}
+        if from==p || p-from>3 || p>=end || (old.byte(p)!=')' && old.byte(p)!='.') {return next.clone()}
+        let n=(std.num.parse_u64(old[from..p].clone()) ?? 0)+1
+        marker="$n${old[p..p+1]}"
+        p+=1
+    }
+    let space=p
+    while p<end && old.byte(p)==' ' {p+=1}
+    if space==p || at<p {return next.clone()}
+    if old[p..end].trim().is_empty() {return "${old[0..start]}${old[p..]}"}
+    "${old[0..at]}\n${indent}${marker}${old[space..p]}${old[at..]}"
+}
+
+test "composer shift enter continues numeric and bullet markers or leaves the list" {
+    assert list_input("1. buy milk","1. buy milk\n")=="1. buy milk\n2. "
+    assert list_input("note\n  9) nine","note\n  9) nine\n")=="note\n  9) nine\n  10) "
+    assert list_input("1. a\n2. ","1. a\n2. \n")=="1. a\n"
+    assert list_input("- item","- item\n")=="- item\n- "
+    assert list_input("plain text","plain text\n")=="plain text\n"
+    assert list_input("1. ab","1. a\nb")=="1. a\n2. b"
+    assert list_input("1. ab","1\n. ab")=="1\n. ab"
+    assert list_input("•  甲乙","•  甲\n乙")=="•  甲\n•  乙"
+    assert list_input("* one","* \n")=="* \n"
+    assert list_input("1234. abc","1234. abc\n")=="1234. abc\n"
+}

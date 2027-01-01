@@ -1,0 +1,114 @@
+namespace bloodhand
+
+priv fn repository_turn(app:App) -> str needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,true,J {})?
+    let s=open_session(dir,true,Output {})?
+    submit(app,mut s,"edit both",[])?
+    let store=snapshot_store(app,dir,app.cwd)?
+    let path=join(app.cwd,"homepage.html")
+    write(path,"Original")?
+    let _=inner_commit(store,"tools/helper",true)?
+    let start=snapshot_begin(store,"edit both","")?
+    let record=load(join(dir,"messages.json")).at(0)
+    update_boundary(dir,0,record.num("time"),start)?
+    write(path,"Updated")?
+    let _=inner_commit(store,"tools/helper",false)?
+    let end=snapshot_finish(store,start,true)?
+    let diff=snapshot_diff(store,start,end)?
+    journal(dir,1,"changes",diff)?
+    s.meta.put("status",js("idle"))
+    s.meta.bump("turn",1)
+    checkpoint(mut s)?
+    dir
+}
+
+priv fn restore_evidence(app:App,dir:str) -> J needs {std.sys.Fs} {
+    let values:Vec<str>=[]
+    for path in ["snapshots.json","messages.json","transcript.json",".state/notes.json",".state/meta.json"] {
+        values.push(read(join(dir,path)))
+    }
+    for path in ["homepage.html","tools/helper/tracked.txt","tools/helper/draft.txt","tools/helper/.git/HEAD"] {
+        values.push(read(join(app.cwd,path)))
+    }
+    strings(values)
+}
+
+test "snapshot repositories reject undo combined rewind and file restore through the session API before mutating files or history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-repo-api")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=repository_turn(app)?
+        let before=restore_evidence(app,dir)
+        for op in ["undo","rewind","revert"] {
+            for preview in [true,false] {
+                let req=obj([("op",js(op)),("id",js(leaf(dir))),("index",jn(0)),("what",js("both")),
+                    ("preview",jb(preview)),("force",jb(true)),("paths",strings(["homepage.html","tools/helper"]))])
+                let result=try api(app,req)
+                if preview && op=="rewind" {
+                    let .Ok(data)=result else {assert false;return}
+                    assert data.s("off").contains("nested Git repository at tools/helper") && data.get("files").size()==0
+                } else {
+                    let .Err(err)=result else {assert false;return}
+                    assert request_status(err.code)=="409 Conflict" && err.message.contains("nested Git repository at tools/helper")
+                    assert err.message.contains("No files were changed; checkpoints were kept")
+                }
+                assert restore_evidence(app,dir)==before && open_session(dir,true,Output {})?.meta.n("model_calls")==0
+            }
+        }
+    }
+}
+
+test "snapshot repositories still permit conversation rewind when a nested change precludes file restore" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-repo-chat")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=repository_turn(app)?
+        let before=restore_evidence(app,dir)
+        let request=obj([("op",js("rewind")),("id",js(leaf(dir))),("what",js("conversation")),("preview",jb(true)),("index",jn(0))])
+        let preview=api(app,request)?
+        assert preview.s("off").is_empty() && preview.get("files").size()==0
+        assert rewind_preview(app,dir,0)?.s("off").contains("nested Git repository at tools/helper")
+        assert restore_evidence(app,dir)==before
+        request.put("preview",jb(false))
+        request.put("hash",preview.get("hash"))
+        let result=api(app,request)?
+        assert result.flag("conversation",false) && result.n("files")==0 && asked(dir).is_empty()
+        let after=restore_evidence(app,dir)
+        for i in [0u64,5,6,7,8] {assert before.at(i)==after.at(i)}
+    }
+}
+
+test "snapshot repositories selective restore remains available after a refused whole project undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-repo-part")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=repository_turn(app)?
+        let before=restore_evidence(app,dir)
+        let id=leaf(dir)
+        assert (try api(app,obj([("op",js("undo")),("id",js(id))]))).is_err()
+        let result=api(app,obj([("op",js("revert")),("id",js(id)),("paths",strings(["homepage.html"]))]))?
+        assert result.get("files").size()==1 && result.get("files").at(0).s("status")=="M" && result.s("listing")=="homepage.html"
+        let after=restore_evidence(app,dir)
+        assert after.at(5).text()=="Original"
+        for i in [0u64,1,2,6,7,8] {assert before.at(i)==after.at(i)}
+    }
+}
+
+test "snapshot repositories protected nested paths are reported in the terminal without exiting or offering force" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-repo-term")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=repository_turn(app)?
+        let before=restore_evidence(app,dir)
+        let c=Console {app:app.clone(),overrides:J {},dir:dir.clone()}
+        for action in ["/undo","/rewind 1 both"] {
+            accept_line(mut c,action)
+            assert !c.done && c.mode.is_empty() && c.info.contains("nested Git repository at tools/helper")
+            assert c.info.contains("No files were changed; checkpoints were kept") && restore_evidence(app,dir)==before
+        }
+    }
+}

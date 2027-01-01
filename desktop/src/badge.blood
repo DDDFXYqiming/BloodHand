@@ -1,0 +1,95 @@
+namespace bloodhand_desktop
+
+priv struct Badge {
+    priv window:u64=0
+    priv count:u64=0
+    priv shown:u64=0
+    priv art:str=""
+    priv original:u64=0
+    priv owned:u64=0
+}
+
+priv fn badge_mark(number:u64,x:u64,y:u64) -> bool {
+    let glyphs:[u32;11]=[31599,11415,29671,29647,23497,31183,31215,29257,31727,31695,1488]
+    if x>=3 || y>=5 || number>10 { return false }
+    (glyphs[number] & (1u32 << (14-3*y-x).to_u32()))!=0
+}
+
+priv fn badge_pixels(art:str,count:u64) -> Vec<u8> {
+    let rgba=std.enc.base64_decode_vec(art,.Standard) ?? []
+    let pixels:Vec<u8>=[]
+    if rgba.len()!=64*64*4 || count==0 { return pixels }
+    let digits=if count>99 { "99+" } else { "$count" }
+    let scale:u64=if digits.len()==1 {4} else if digits.len()==2 {3} else {2}
+    let start=47-(digits.len()*4-1)*scale/2
+    let top=16-5*scale/2
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let at=(y*64+x)*4
+            let dx=x.to_i64()-47
+            let dy=y.to_i64()-16
+            let rr=dx*dx+dy*dy
+            if rr>256 {
+                pixels.push(rgba[at+2]); pixels.push(rgba[at+1]); pixels.push(rgba[at]); pixels.push(rgba[at+3])
+                continue
+            }
+            let white=rr>196
+            if x>=start && y>=top {
+                let col=(x-start)/scale
+                if col/4<digits.len() {
+                    let d=digits.byte(col/4)
+                    let n=if d=='+' { 10u64 } else { d.to_u64()-48 }
+                    if badge_mark(n,col%4,(y-top)/scale) { white=true }
+                }
+            }
+            pixels.push(if white {255} else {59})
+            pixels.push(if white {255} else {48})
+            pixels.push(if white {255} else {225})
+            pixels.push(255)
+        }
+    }
+    pixels
+}
+
+priv fn update_badge(mut badge:Badge) needs {bloodhand_desktop.native_host.Host,Attention} {
+    if badge.count==badge.shown { return }
+    if std.os.target() is .MacOs {
+        bloodhand_desktop.native_host.set_dock_badge(if badge.count>0 { .Some("${badge.count}") } else { .None }) ?? ()
+    }
+    if std.os.target() is .Windows {
+        let hwnd=if badge.window!=0 {badge.window} else {window_for_pid()}
+        if hwnd==0 { return }
+        if badge.count==0 {
+            let _=Attention.send(hwnd,128,1,badge.original)
+            let cancel:[u64;4]=[32,hwnd,0,0]
+            let _=Attention.flash(cancel)
+            if badge.owned!=0 { let _=Attention.destroy(badge.owned) }
+            badge.owned=0
+        } else {
+            let pixels=badge_pixels(badge.art,badge.count)
+            if pixels.is_empty() { return }
+            let mask:[u8;512]=[0u8;512]
+            let icon=Attention.icon(0,64,64,1,32,mask,pixels.view_of())
+            if icon==0 { return }
+            let prior=Attention.send(hwnd,128,1,icon)
+            if badge.owned==0 { badge.original=prior }
+            else { let _=Attention.destroy(badge.owned) }
+            badge.owned=icon
+        }
+    }
+    badge.shown=badge.count
+}
+
+test "taskbar artwork preserves the original logo below a one two or three character badge" {
+    let src:[u8;16384]=[123u8;16384]
+    src[0]=42
+    src[16128]=91
+    let brand=std.enc.base64_str(src,.Standard)
+    let first=badge_pixels(brand,1)
+    let two=badge_pixels(brand,19)
+    let many=badge_pixels(brand,100)
+    assert first.len()==16384 && first!=two && two!=many && many==badge_pixels(brand,120)
+    assert first[0]==123 && first[1]==123 && first[2]==42 && first[3]==123
+    assert first[16130]==91
+    assert badge_pixels(brand,0).is_empty() && badge_pixels("invalid",1).is_empty()
+}

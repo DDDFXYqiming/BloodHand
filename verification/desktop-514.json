@@ -1,0 +1,68 @@
+{
+  "tests/test_desktop_attachments.py::test_desktop_attachment_thumbnails": {
+    "state": "partial",
+    "source": "desktop/src/document_thumbnail.blood",
+    "test": "desktop/src/document_thumbnail.blood::document thumbnails accept local documents only and validate DIB bounds",
+    "note": "仅对用户选择或拖入的本地文档查询 Windows Shell 缩略图缓存，限制文件大小和位图尺寸，未命中退回图标。上游还支持按需创建预览。缩略图不写入草稿和模型请求。"
+  },
+  "tests/test_desktop_no_project.py::test_desktop_folder_bridge": {
+    "state": "covered",
+    "source": "desktop/src/actions.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native no project persistence separates the launch directory from an old conversation workdir",
+    "note": "以 standalone 保存无项目，cwd 单独保存真实启动目录。重启后恢复新启动目录，拒绝 null 字符串和空目录。Windows 默认窗口由同源网页调用系统选择器。"
+  },
+  "tests/test_desktop_notice_page.py::test_a_long_title_is_cut_short_and_the_card_stays_inside_the_window": {
+    "state": "covered",
+    "source": "desktop/src/notices.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native notifications bound titles by display cells and clear all cards when turned off",
+    "note": "按字素和显示宽度截短长标题，状态单列显示中文，原生最小场景检查卡片边界。"
+  },
+  "tests/test_desktop_notice_page.py::test_the_cards_never_scroll_sideways": {
+    "state": "covered",
+    "source": "desktop/src/window.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native notification cards stay inside the smallest desktop scene and route dismissal and navigation",
+    "note": "标题列 Fill，按钮和关闭控件在卡内。场景检查最小窗口中三张卡片和关闭按钮的横向边界，未创建横向滚动容器。"
+  },
+  "tests/test_desktop_notice_page.py::test_the_window_hears_whether_cards_are_there_and_where_the_pointer_is": {
+    "state": "partial",
+    "source": "desktop/src/window.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native notification cards stay inside the smallest desktop scene and route dismissal and navigation",
+    "note": "Windows 使用独立非激活 FloatingPanel 展示通知，点击可跳转会话。原生场景覆盖关闭和跳转，悬浮窗指针穿透、悬停暂停和多显示器位置仍待核对。"
+  },
+  "tests/test_desktop_notice_page.py::test_three_cards_at_most_and_clearing_removes_them": {
+    "state": "covered",
+    "source": "desktop/src/notices.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native notifications bound titles by display cells and clear all cards when turned off",
+    "note": "同会话通知去重后新项置顶，只显示最近三项，关闭通知后全部清空。"
+  },
+  "tests/test_desktop_service_ui.py::test_desktop_automatic_update_setting": {
+    "state": "partial",
+    "source": "desktop/src/maintenance.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native update settings only change after confirmation and errors leave the active draft alone",
+    "note": "自动更新开关等待控制器回报，拒绝后保留旧值，恢复可编辑。托管安装专用，暂缺 Finder 与空闲退出安装的分平台说明和执行对齐。"
+  },
+  "tests/test_desktop_service_ui.py::test_pending_desktop_update_notice_in_the_real_page": {
+    "state": "partial",
+    "source": "desktop/src/model.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native pending service notice is nonblocking during a turn and cannot force an install",
+    "note": "控制器提供的中英文提示在繁忙时正常呈现且不改草稿、不触发模型。当前独立核心阻止繁忙时安装，尚不产生跨版本延迟切换提示。"
+  },
+  "tests/test_desktop_updates.py::test_desktop_update_chain": {
+    "state": "partial",
+    "source": "src/desktop.blood",
+    "test": "src/update_tests.blood::signed update data rejects wrong keys, platform mismatches, omissions and extra paths",
+    "note": "通过独立签名清单校验版本、平台和文件，安装需要托管版本、空闲和确认。无 Electron 安装包合并、GitHub 双通道或跨系统安装实测。"
+  },
+  "tests/test_desktop_workbench.py::test_desktop_source_ui_and_cli_selection": {
+    "state": "specific",
+    "source": "src/desktop.blood",
+    "test": "",
+    "note": "同目录独立二进制优先，否则使用源码目录的 Blood 运行目标；客户端只启动显式绝对路径的核心。原生桌面无 Electron 本地资源协议和脚本覆写。"
+  },
+  "tests/test_desktop_workbench.py::test_the_window_appears_with_its_first_frame_not_as_an_empty_window_before_it": {
+    "state": "partial",
+    "source": "desktop/src/main.blood",
+    "test": "desktop/src/notice_behavior_tests.blood::native startup defers Windows visibility until presentation and honors the selected theme",
+    "note": "Windows 先声明隐藏窗口，首轮就绪、出错或一秒兜底时请求显示。macOS 由官方 Runner 延迟显示，Linux 需要可见表面。缺多平台实际首帧时序观测。"
+  }
+}

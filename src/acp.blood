@@ -1,0 +1,190 @@
+namespace bloodhand
+
+priv struct EditorSession {
+    priv initialized: bool = false
+    priv clients: Vec<Conversation> = []
+    priv port: u16 = 0
+    priv lease: str = ""
+    priv overrides: J = J {}
+}
+
+priv fn acp_initialize(params: J) -> J fails { Problem } {
+    if params.n("protocolVersion") < 1 { fail bad_params("protocolVersion must be a positive integer.") }
+    if params.has("clientCapabilities") && !params.get("clientCapabilities").raw.is_object() {
+        fail bad_params("clientCapabilities must be an object.")
+    }
+    let info = obj([("name", js("bloodhand")), ("version", js(VERSION))])
+    let prompts = obj([("image", jb(true)), ("embeddedContext", jb(true))])
+    let mcp = obj([("http", jb(true)), ("sse", jb(false))])
+    let caps = obj([("loadSession", jb(true)), ("promptCapabilities", prompts), ("mcpCapabilities", mcp)])
+    obj([("protocolVersion", jn(1)), ("agentInfo", info), ("agentCapabilities", caps), ("authMethods", arr([]))])
+}
+
+priv fn acp_position(state: EditorSession, id: str) -> u64 {
+    for i in 0..state.clients.len() { if state.clients[i].id == id { return i } }
+    state.clients.len()
+}
+
+priv fn held_lease(home: str, lease: str) -> bool needs { std.sys.Fs } {
+    if lease.len() != 32 || !std.enc.is_lower_hex(lease) { return false }
+    let path = join(home, "locks/$lease.acp")
+    if !file(path) { return false }
+    match try acquire(path, false) {
+        .Ok(fd) => { close_file(move fd); false }
+        .Err(_) => true
+    }
+}
+
+priv fn acp_open(app: App, mut state: EditorSession, params: J, load_old: bool) -> J needs { Local, EditorWire } fails { Problem } {
+    let old = if load_old { rpc_text(params, "sessionId")? } else { "" }
+    let pos = acp_position(state, old)
+    if state.clients.len() >= 64 && pos >= state.clients.len() {
+        fail rpc_error(-32001, "Too many open sessions; start another ACP connection.")
+    }
+    let path = rpc_text(params, "cwd")?
+    if !absolute(path) || !directory(path) { fail bad_params("cwd must be an existing absolute directory.") }
+    let cwd = real(path)
+    let specs = acp_servers(params.get("mcpServers"), cwd, configured_servers(app))?
+    let dir = if load_old {
+        if !acp_name(old) { fail bad_params("Invalid sessionId.") }
+        session_dir(app, old) catch { _ => fail bad_params("Session not found.") }
+    } else { new_session(app, cwd, true, false, state.overrides)? }
+    let cfg = read_object(join(dir, "config.json"))?
+    if folded(real(cfg.s("workdir"))) != folded(cwd) { fail bad_params("cwd does not match the saved session directory.") }
+    if pos < state.clients.len() && !state.clients[pos].running.is_empty() { fail rpc_error(-32000, "Cannot load a session while a prompt is running.") }
+    let lock = session_lock(dir) catch { _ => fail rpc_error(-32000, "Session is running in another BloodHand process.") }
+    defer close_file(move lock)
+    let existing = binding_data(dir,acp_record(join(dir,"session.json"))?,true)?
+    if existing.s("lease") != state.lease && held_lease(app.home, existing.s("lease")) {
+        fail rpc_error(-32000, "This session is already connected to another ACP client.")
+    }
+    let addr = obj([("port", jn(state.port.to_u64())), ("token", js(random_id(32)?)), ("lease", js(state.lease))])
+    save_acp_binding(dir, specs, addr)?
+    let token=addr.s("token")
+    errdefer channel_close(acp_marker(dir),token)
+    let entry = Conversation { id: leaf(dir), dir: dir.clone(), servers: specs, address: addr }
+    if load_old {
+        acp_replay(mut entry)?
+        if load(join(dir, "transcript.json")).get("items").size() > 0 {
+            let names = live_names(session_servers(app, dir)?)
+            let note = if names.is_empty() { "No MCP servers." } else { mcp_note(names) }
+            entry.refresh = "<context>\nMCP connections have been refreshed for this session. The current server list replaces the earlier list.\n$note\n</context>"
+        }
+    }
+    if pos < state.clients.len() { state.clients[pos] = entry }
+    else { state.clients.push(entry) }
+    if load_old { obj([]) } else { obj([("sessionId", js(leaf(dir)))]) }
+}
+
+priv fn acp_cancel(mut c: Conversation) needs { Local } {
+    if c.running.is_empty() || c.cancelled { return }
+    c.cancelled = true
+    cancel_job(c.running) ?? ()
+    cancel_session_servers(c)
+}
+
+priv fn acp_dispatch(app: App, mut state: EditorSession, method: str, params: J, rid: J) -> J needs { Local, EditorWire } fails { Problem } {
+    if method == "initialize" {
+        if state.initialized { fail rpc_error(-32600, "Already initialized.") }
+        let reply = acp_initialize(params)?
+        state.initialized = true
+        return reply
+    }
+    if !state.initialized { fail rpc_error(-32600, "Initialize the connection first.") }
+    if method == "session/new" || method == "session/load" { return acp_open(app, mut state, params, method == "session/load")? }
+    if method != "session/prompt" && method != "session/cancel" { fail rpc_error(-32601, "Method not found") }
+    let sid = rpc_text(params, "sessionId")?
+    let pos = acp_position(state, sid)
+    if pos >= state.clients.len() { fail bad_params("Unknown sessionId; create or load the session first.") }
+    if method == "session/cancel" { acp_cancel(mut state.clients[pos]); return obj([]) }
+    let body = acp_content(params.get("prompt"))?
+    if !state.clients[pos].running.is_empty() { fail rpc_error(-32000, "A prompt is already running in this session.") }
+    let dir = state.clients[pos].dir.clone()
+    let cfg = read_object(join(dir, "config.json"))?
+    let _ = credentials(app, cfg, false) catch { _ => fail rpc_error(-32000, "Authentication required. Run `bloodhand login` in a terminal first.") }
+    if !state.clients[pos].refresh.is_empty() { body.put("acp_refresh", js(state.clients[pos].refresh)) }
+    let job = start_job(app, dir, body) catch {
+        Problem {code:"session_busy",..}=>fail rpc_error(-32000,"Session is running in another BloodHand process; the prompt was not sent.")
+        _ => fail rpc_error(-32000, "Session is busy or unavailable.")
+    }
+    state.clients[pos].refresh = ""
+    state.clients[pos].request = rid.clone()
+    state.clients[pos].cursor = 0
+    state.clients[pos].running = job
+    state.clients[pos].cancelled = false
+    state.clients[pos].status = ""
+    state.clients[pos].unsent = false
+    J {}
+}
+
+priv fn acp_receive(app: App, mut state: EditorSession, raw: str) needs { Local, EditorWire } fails { Problem } {
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(value) = move parsed else { rpc_line(rpc_failed(J {}, rpc_error(-32700, "Parse error")))?; return }
+    let message = J { raw: value }
+    let rid = message.get("id")
+    let method = message.s("method")
+    if message.s("jsonrpc") != "2.0" || !message.get("method").raw.is_str() ||
+        !(rid.raw.is_null() || rid.raw.is_str() || rid.raw.as_i64().is_some() || rid.raw.as_u64().is_some()) {
+        rpc_line(rpc_failed(J {}, rpc_error(-32600, "Invalid request")))?
+        return
+    }
+    let notification = !message.has("id")
+    if notification && method != "session/cancel" { return }
+    if !notification {
+        for c in state.clients {
+            if !c.running.is_empty() && c.request == rid {
+                rpc_line(rpc_failed(J {}, rpc_error(-32600, "Duplicate outstanding request id")))?
+                return
+            }
+        }
+    }
+    let params = if message.has("params") { message.get("params") } else { obj([]) }
+    if !params.raw.is_object() {
+        if !notification { rpc_line(rpc_failed(rid, bad_params("params must be an object.")))? }
+        return
+    }
+    match try acp_dispatch(app, mut state, method, params, rid) {
+        .Ok(reply) => if !notification && method != "session/prompt" { rpc_line(rpc_reply(rid, reply))? }
+        .Err(e) => if !notification { rpc_line(rpc_failed(rid, e))? }
+    }
+}
+
+priv fn acp_shutdown(mut state: EditorSession) needs { Local } {
+    for c in mut state.clients {acp_cancel(mut c)}
+    let until=ticks()+5000
+    for c in mut state.clients {
+        while !c.running.is_empty() && job_busy(c.running) && ticks()<until {pause(20)}
+        let path = acp_marker(c.dir)
+        if load(path).s("lease") == state.lease { erase_file(path) }
+    }
+}
+
+priv fn acp_serve(app: App, overrides: J, lines:std.sync.Channel<str>) needs { Local, EditorWire } fails { Problem } {
+    let relay = stdio_stream()?
+    defer relay.abort()
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 }) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move socket)
+    let port = std.sys.Net.local_port(socket) catch { e => fail network(e) }
+    let watcher = watch(socket, false)?
+    defer { std.sys.Poll.close(mut watcher) ?? () }
+    let state = EditorSession { lease: random_id(16)?, port, overrides: overrides.clone() }
+    let lockpath = join(safe_folder(app.home, "locks")?, "${state.lease}.acp")
+    let lease = acquire(lockpath, false)?
+    defer { close_file(move lease); erase_file(lockpath) }
+    defer acp_shutdown(mut state)
+    let input = std.bytes.Bytes.new()
+    while !lines.is_closed() {
+        let got = relay.read_stdout_within(mut input, 25000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 1
+            e => fail problem("ACP input failed: ${e.kind.message()}")
+        }
+        if got == 0 { break }
+        let frames = rpc_frames(mut input, 16777216) catch { _ => {
+            rpc_line(rpc_failed(J {}, rpc_error(-32600, "ACP message exceeds 16 MiB.")))?
+            break
+        } }
+        for data in frames { acp_receive(app, mut state, data)? }
+        for client in mut state.clients { acp_progress(mut client)? }
+        if ready(mut watcher, 1)? { acp_connect(app, state, socket)? }
+    }
+}

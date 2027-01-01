@@ -1,0 +1,76 @@
+namespace bloodhand
+
+test "provider turn Messages declares streaming tool inputs for all tools and sends only the selected effort" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-provider-body")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let cfg=parse(r#"{"provider":"anthropic","model":"claude-opus-5-5","api_base":"https://api.anthropic.com","reasoning_effort":"high"}"#)
+        let headers=model_headers(cfg,"unit-only","")
+        assert request_url(cfg).ends_with("/v1/messages") && headers.s("x-api-key")=="unit-only"
+        assert !headers.has("anthropic-beta")
+        for interactive in [false,true] {
+            let tools=model_tools(app,CLAUDE,interactive,interactive)
+            assert tools.size()==if interactive {2} else {1}
+            for tool in tools.list() {assert tool.flag("eager_input_streaming",false)}
+            assert tools.at(0).s("name")=="bash" && tools.at(0).get("input_schema").get("properties").has("command")
+            let prompt=model_prompt(app,s.dir,cfg,interactive)?
+            let wire=parse(request_body(cfg,prompt,[user_message(CLAUDE,"hello",[])],tools,"",false))
+            assert wire.s("system")==prompt && prompt.contains("an image block")
+            assert wire.s("model")=="claude-opus-5-5" && wire.n("max_tokens")==128000 && wire.flag("stream",false)
+            assert wire.get("thinking").s("type")=="adaptive" && wire.get("output_config").s("effort")=="high"
+            assert !wire.has("tool_choice") && !wire.has("fallbacks") && wire.get("cache_control").s("type")=="ephemeral"
+        }
+    }
+}
+
+test "provider turn broken reads after a real Bash command rebuild only the wire and preserve the signed block" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-provider-read")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.cfg.put("provider",js(CLAUDE))
+        s.cfg.put("model",js("claude-opus-5-5"))
+        s.cfg.put("stream_max_retries",jn(2))
+        let call=tool_input("bash",r#"{"command":"printf x >> count.txt; printf hi"}"#)
+        let thought=parse(r#"{"type":"thinking","thinking":"Check the file first.","signature":"sig-abc"}"#)
+        let tool=tool_item(CLAUDE,call).get("content").at(0)
+        s.items=[user_message(CLAUDE,"check",[]),message("assistant",arr([thought.clone(),tool]))]
+        run_call(app,mut s,call,1)?
+        let initial=arr(s.items)
+        let tools=model_tools(app,CLAUDE,false,false)
+        let wire=request_body(s.cfg,"same",s.items,tools,"",false)
+        let sent=parse(wire).get("messages")
+        assert sent.at(1).get("content").at(0)==thought
+        let result=sent.at(2).get("content").at(0)
+        assert result.s("tool_use_id")=="first" && result.s("content").contains("hi")
+        let state=RetryState {}
+        for index in 0..3u64 {
+            let step=next_retry(mut state,s.cfg,interrupted_stream(),1.0)
+            assert step.is_some()==(index<2)
+            assert request_body(s.cfg,"same",s.items,tools,"",false)==wire
+        }
+        assert state.streams==2 && arr(s.items)==initial && !initial.json().contains("cache_control")
+        assert s.meta.n("bash_calls")==1 && read(join(app.cwd,"count.txt"))=="x"
+        write(join(s.out.control,"interrupt"),"1")?
+        let .Err(cancel)=try retry_wait(s.out,1000) else {assert false;return}
+        assert cancel.status==130
+    }
+}
+
+test "provider turn an overload followed by a rate limit spends separate request and stream attempts" {
+    let state=RetryState {}
+    let cfg=obj([("provider",js(CLAUDE))])
+    let overload=Problem {code:"http_529",remote:"overloaded_error",message:"Overloaded"}
+    let rate=Problem {code:"http_429",remote:"rate_limit_error",message:"slow down"}
+    let .Some(one)=next_retry(mut state,cfg,overload,1.0) else {assert false;return}
+    assert state.requests==1 && state.streams==0 && one.attempt==1
+    let .Some(two)=next_retry(mut state,cfg,rate,1.0) else {assert false;return}
+    assert one.layer=="request" && two.layer=="stream"
+    assert state.streams==1 && state.requests==0 && two.attempt==1
+    assert state.waited==one.delay+two.delay && next_retry(mut state,cfg,interrupted(),1.0).is_none()
+    let .Some(next)=next_retry(mut state,cfg,overload,1.0) else {assert false;return}
+    assert next.attempt==1 && state.requests==1 && state.streams==1
+}

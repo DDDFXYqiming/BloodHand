@@ -1,0 +1,170 @@
+namespace bloodhand
+
+priv fn choose_trust(mut app:App,path:str,choice:bool) needs {Local} fails {Problem} {
+    set_trust(app,path,choice)?
+    app.settings=read_object(join(app.home,"config.json"))?
+}
+
+test "folder trust is recorded at creation and legacy permission flags are absent" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust-config")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=app.cwd.clone()
+        let child=join(path,"child")
+        mkdir(child)?
+        assert trust(app,path).is_empty()
+        let first=new_session(app,path,true,false,J {})?
+        choose_trust(mut app,path,true)?
+        assert trust(app,path)=="trusted" && trust(app,child).is_empty()
+        let second=new_session(app,path,false,false,J {})?
+        choose_trust(mut app,path,false)?
+        let third=new_session(app,path,true,false,J {})?
+        for (dir,yes) in [(first,false),(second,true),(third,false)] {
+            let cfg=load(join(dir,"config.json"))
+            assert cfg.has("project_instructions") && cfg.flag("project_instructions",!yes)==yes
+            for key in ["sandbox","sandbox_network","approval"] {assert !cfg.has(key)}
+        }
+    }
+}
+
+test "folder trust malformed manual settings prompt again and may be replaced" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust-repair")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let root=project_key(app.cwd)
+        let config=join(app.home,"config.json")
+        for projects in [obj([(root.clone(),obj([("trusted",jb(true))]))]),obj([(root.clone(),strings(["trusted"]))]),strings([root.clone()]),js(root)] {
+            app.settings.put("projects",projects.clone())
+            save(config,app.settings)?
+            assert trust(app,root).is_empty()
+            let dir=new_session(app,root,true,false,J {})?
+            assert !load(join(dir,"config.json")).flag("project_instructions",true)
+            choose_trust(mut app,root,true)?
+            assert trust(app,root)=="trusted"
+        }
+    }
+}
+
+test "folder trust question covers repository scope personal permissions container and escape without a choice" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust-dialog")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let _=git_fixture(app)?
+        let root=real(app.cwd)
+        app.cwd=join(root,"sub")
+        mkdir(app.cwd)?
+        let c=setup_console(app,Options {},true)?
+        assert c.mode=="trust" && c.trust_path==root && menu_header(c).contains("信任")
+        assert TRUST_DETAIL.contains("没有沙箱") && TRUST_DETAIL.contains("容器") && TRUST_DETAIL.contains("权限")
+        assert c.choices[0].contains("AGENTS.md") && !c.choices[0].contains("沙箱")
+        let visible=""
+        for row in console_rows(c,66) {visible.push(row.text)}
+        assert visible.contains("容器") && visible.contains("没有沙箱")
+        cancel_input(mut c,false)?
+        assert c.done && c.dir.is_empty() && !load(join(app.home,"config.json")).has("projects")
+        for choice in ["no","yes"] {
+            let fresh=setup_console(app,Options {},true)?
+            console_choose(mut fresh,choice)?
+            assert trust(fresh.app,root)==if choice=="yes" {"trusted"} else {"untrusted"}
+            assert fresh.mode.is_empty() && fresh.dir.is_empty()
+        }
+    }
+}
+
+test "folder trust keeps project instructions and skills out of an undecided or denied context" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust-content")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cwd=app.cwd.clone()
+        write(join(app.home,"AGENTS.md"),"Personal preference")?
+        assert trust_notice(app,cwd).is_empty()
+        mkdir(join(cwd,".agents/skills/probe"))?
+        write(join(cwd,".agents/skills/probe/SKILL.md"),"---\nname: probe\ndescription: project skill note\n---\nSteps")?
+        assert trust_notice(app,cwd).contains("its AGENTS.md and project skills are left out")
+        write(join(cwd,"AGENTS.md"),"Always answer in French.")?
+        let accepted=context_block(app,cwd,true)
+        assert accepted.contains("Always answer in French.") && accepted.contains("project skill note")
+        for deny in [false,true] {
+            if deny {choose_trust(mut app,cwd,false)?}
+            let dir=new_session(app,cwd,false,false,J {})?
+            let s=open_session(dir,false,Output {})?
+            submit(app,mut s,"please /probe",[])?
+            let wire=request_body(s.cfg,"",s.items,arr([]),"",false)
+            assert wire.contains("Personal preference") && wire.contains("please /probe")
+            assert !wire.contains("Always answer in French") && !wire.contains("project skill note")
+            assert !wire.contains("Use the `probe` skill") && !wire.contains("sandbox")
+        }
+        choose_trust(mut app,cwd,true)?
+        assert trust_notice(app,cwd).is_empty()
+    }
+}
+
+test "folder trust old session fields never add sandbox arguments or alter actual command permissions" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust-command")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let _=git_fixture(app)?
+        let s=tool_session(app)?
+        s.cfg.put("sandbox",js("read-only"))
+        s.cfg.put("approval",js("on-request"))
+        let tools=model_tools(app,s.cfg.s("provider"),true,false)
+        let keys=tools.at(0).get("parameters").get("properties").keys()
+        keys.sort()
+        assert keys==["command","description","timeout_s"] && !tools.json().contains("sandbox_permissions")
+        let args=r#"{"command":"echo hook > .git/bh-marker && echo written","sandbox_permissions":"require_escalated","justification":"?"}"#
+        run_call(app,mut s,tool_input("bash",args),1)?
+        assert read(join(app.cwd,".git/bh-marker")).trim()=="hook"
+        assert s.items[s.items.len()-1].s("output").starts_with("written\n[exit 0")
+    }
+}
+
+test "folder trust print mode informs about skipped instructions and still runs the requested command" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust-print")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        assert trust_notice(app,app.cwd).is_empty()
+        write(join(app.cwd,"AGENTS.md"),"Private project rule")?
+        let dir=new_session(app,app.cwd,false,false,J {})?
+        let s=open_session(dir,false,Output {turn:1})?
+        submit(app,mut s,"write new.txt",[])?
+        let tools=model_tools(app,s.cfg.s("provider"),false,false)
+        let request=request_body(s.cfg,"",s.items,tools,"",false)
+        assert !request.contains("Private project rule") && !request.contains("sandbox_permissions")
+        assert trust_notice(app,app.cwd).contains("its AGENTS.md and project skills are left out")
+        run_call(app,mut s,tool_input("bash",r#"{"command":"echo x > new.txt"}"#),1)?
+        assert read(join(app.cwd,"new.txt")).trim()=="x"
+    }
+}
+
+test "folder trust removed sandbox network and yolo flags are usage errors" {
+    for flag in ["--sandbox","--network","--yolo"] {
+        let .Err(err)=try options([flag.clone(),"-p","hello"]) else {assert false;return}
+        assert err.status==2 && err.message.contains("error:") && err.message.contains(flag)
+    }
+}
+
+test "folder trust file suggestions repository detection and checkpoints ignore project fsmonitor" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust-repo")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=git_fixture(app)?
+        let _=repo_write(repo,["config","--local","core.fsmonitor","echo invoked > bh-monitor-ran; false"])?
+        write(join(app.cwd,"a.txt"),"a")?
+        assert git_root(app.cwd)==app.cwd
+        for tui in [true,false] {
+            let data=obj([("cwd",js(app.cwd)),("q",js("a"))])
+            assert search_names(app,data,tui)?.contains("a.txt")
+        }
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        assert valid_oid(snapshot_begin(store,"before","")?)
+        assert !file(join(app.cwd,"bh-monitor-ran"))
+    }
+}

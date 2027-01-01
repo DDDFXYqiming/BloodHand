@@ -1,0 +1,84 @@
+namespace bloodhand
+
+priv fn await_first_byte(app:App,kind:str,ws:bool) needs {Local} fails {Problem} {
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4}) catch {e=>fail network(e)}
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener) catch {e=>fail network(e)}
+    let base="http://127.0.0.1:$port/v1"
+    let cfg=obj([("provider",js(kind)),("api_base",js(base)),("model",js("local")),("mid_turn_steering",jb(ws)),("stream_idle_timeout_ms",jn(6000))])
+    let trace=Trace {}
+    let started=ticks()
+    let out=Output {deadline:started+350,steerable:true}
+    let .Err(e)=try exchange_transport(app,cfg,"",Credential {},"{}",out,[],mut trace) else {fail problem("Wait ended without cancellation")}
+    let elapsed=ticks()-started
+    if e.status!=130 || elapsed>2000 || trace.ws_off {fail problem("Unexpected $kind cancellation after $elapsed ms: ${e.code}")}
+    let incoming=editor_accept(listener)?
+    defer std.sys.Net.close_quiet(move incoming)
+    let req=read_request(incoming)?
+    if req.path!=cut(without(request_url(cfg),"http://"),":$port").1 {fail problem("Wrong route ${req.path}")}
+    if ws && (req.verb!="GET" || std.text.lower(req.headers.s("upgrade"))!="websocket") {fail problem("Missing upgrade")}
+    if !ws && (req.verb!="POST" || req.body!="{}") {fail problem("Missing HTTP request")}
+    let watch_more=watch(listener,false)?
+    defer {std.sys.Poll.close(mut watch_more) ?? ()}
+    if ready(mut watch_more,25)? {fail problem("A cancelled connection was retried.")}
+}
+
+test "transport wait cancels Responses Chat and Claude before receiving any response header" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-wait-http")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for kind in [RESPONSES,CHAT,CLAUDE] {await_first_byte(app,kind,false) catch {e=>{warn(e.message);fail e.clone()}}}
+    }
+}
+
+test "transport wait cancellation during WebSocket upgrade bypasses fallback and leaves no second connection" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-wait-websocket")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        await_first_byte(app,RESPONSES,true) catch {e=>{warn(e.message);fail e.clone()}}
+    }
+}
+
+test "transport wait incomplete server ping is unavailable and cannot authorize a second daemon" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let exe=env("BLOODHAND_TEST_MCP")
+        if exe.is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-wait-ping")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cmd=command(exe,["serve-incomplete"],app.cwd,10)
+        let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let path=join(app.cwd,"incomplete-port")
+        let until=ticks()+5000
+        while !file(path) && ticks()<until {pause(15)}
+        let port=std.num.parse_u64(required(path)?) ?? 0
+        assert port>0 && port<65536
+        let state=obj([("port",jn(port)),("token",js("local")),("pid",jn(1))])
+        assert !web_ping(app,state).flag("ok",false)
+        assert child.wait_within(2000000000)? is .Some(.Code(0))
+        let guard=acquire(join(app.home,"web.lock"),false)?
+        defer close_file(move guard)
+        private_write(join(app.home,"web.json"),state.json())?
+        assert (try background_web(app,exe)).is_err() && !exists(join(app.home,"web.log"))
+    }
+}
+
+test "transport wait CLI reports the selected missing key while an offline DeepSeek preset initializes all fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-known-keys")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let name="BH_ANTHROPIC_${random_id(12)?}"
+        let cfg=obj([("provider",js(CLAUDE)),("auth",js("api_key")),("api_base",js("http://127.0.0.1:1")),("api_key_env",js(name))])
+        let .Err(e)=try run_credential(app,cfg,false) else {fail problem("Missing selected key accepted")}
+        assert e.message.contains(name)
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        preset_cli(mut app,["login","deepseek"],"New sessions use DeepSeek")?
+        let selected=new_config(app,app.cwd,true,J {})?
+        assert selected.s("provider")==CHAT && selected.s("api_base")=="https://api.deepseek.com/v1"
+        assert selected.s("api_key_env")=="DEEPSEEK_API_KEY" && selected.s("model")=="deepseek-v4-pro" && selected.n("context_window")==1048576
+    }
+}

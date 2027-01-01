@@ -1,0 +1,28 @@
+namespace bloodhand_web
+
+priv fn model_digit(c:u8) -> bool {c>='0' && c<='9'}
+
+priv fn model_digits(part:str,width:u64) -> bool {
+    if part.len()!=width {return false}
+    for i in 0..part.len() {if !model_digit(part.byte(i)) {return false}}
+    true
+}
+
+priv fn model_family(name:str) -> u64 {
+    let lower=std.text.lower(name)
+    let start=name.len()
+    for word in ["claude","gpt","gemini","deepseek","qwen","kimi","grok","llama","mistral","glm","o0","o1","o2","o3","o4","o5","o6","o7","o8","o9"] {
+        let from=0u64
+        while from<lower.len() {
+            let .Ok(at)=try lower.find_from(word,from) else {break}
+            let end=at+word.len()
+            if end==lower.len() || lower.byte(end)=='-' || lower.byte(end)=='.' || model_digit(lower.byte(end)) {
+                if at<start {start=at}
+                break
+            }
+            from=end
+        }
+    }
+    if start==name.len() {0u64} else {name.floor_char_boundary(start)}
+}
+

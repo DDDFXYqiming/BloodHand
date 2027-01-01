@@ -1,0 +1,41 @@
+namespace bloodhand_desktop
+
+test "a response only updates the session where the request originated" {
+    let s = Model { ready: true, chosen: "one", draft: "draft A", images: ["a.png"] }
+    let old = encode_request("open", "one", Data {}, s.generation)
+    switch_to(mut s, "two")
+    s.draft = "draft B"
+    receive(mut s, old, decode(r#"{"info":{"id":"one","title":"one"}}"#))
+    assert s.chosen == "two"
+    assert s.draft == "draft B"
+    assert s.images.is_empty()
+    switch_to(mut s, "one")
+    assert s.images.len() == 1 && s.images[0] == "a.png" && s.draft == "draft A"
+}
+
+test "editing while send is pending keeps the new draft intact" {
+    let s = Model { ready: true, chosen: "one", draft: "sent", images: ["logo.png"] }
+    submit(mut s, false)
+    assert s.requests.len() == 1
+    assert decode(s.requests[0].body).s("text") == "sent"
+    s.draft = "next"
+    s.images = ["other.png"]
+    accepted(mut s, decode(r#"{"id":"one","run":"id","text":"sent"}"#))
+    assert s.busy && s.draft == "next"
+    assert s.images[0] == "other.png"
+    assert s.timeline[0].s("text") == "sent"
+    submit(mut s, true)
+    let req = decode(s.requests[s.requests.len() - 1].body)
+    assert req.s("op") == "queue" && req.yes("queued")
+    assert req.s("id") == "one"
+}
+
+test "a busy session resumes reading from the recorded byte cursor" {
+    let s = Model { ready: true }
+    opened(mut s, decode(r#"{"info":{"id":"saved"},"busy":true,"run":"worker","cursor":72,"live":"in progress"}"#))
+    poll(mut s)
+    let poll_request = decode(s.requests[0].body)
+    assert s.live == "in progress"
+    assert poll_request.s("op") == "poll" && poll_request.n("offset") == 72
+    assert poll_request.s("run") == "worker"
+}

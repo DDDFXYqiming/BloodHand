@@ -1,0 +1,243 @@
+namespace bloodhand
+
+priv struct ModelDirectory {
+    priv path:str=""
+    priv stamp:Option<std.sys.Stat>=.None
+    priv contents:J=J {}
+}
+
+priv fn model_stamp(path:str) -> Option<std.sys.Stat> needs {std.sys.Fs} {
+    let .Ok(st)=try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else {return .None}
+    if st.kind is .File {return .Some(st)}
+    .None
+}
+
+priv fn read_directory_data(path:str) -> J needs {std.sys.Fs} fails {Problem} {
+    read_object(path) catch {
+        Problem {code:"invalid_json",..}=>obj([])
+        e=>fail e.clone()
+    }
+}
+
+priv fn refresh_directory(mut app:App) -> bool needs {std.sys.Fs} {
+    let path=join(app.home,"models.json")
+    let stamp=model_stamp(path)
+    if app.models.path==path && app.models.stamp==stamp {return false}
+    app.models=ModelDirectory {}
+    if stamp.is_none() {return false}
+    let .Ok(data)=try read_directory_data(path) else {return false}
+    if model_stamp(path)!=stamp {return false}
+    app.models=ModelDirectory {path,stamp,contents:data}
+    true
+}
+
+priv fn model_directory(app:App) -> J needs {std.sys.Fs} {
+    let path=join(app.home,"models.json")
+    if app.models.path==path && app.models.stamp==model_stamp(path) {return app.models.contents.clone()}
+    read_directory_data(path) ?? obj([])
+}
+
+priv fn catalog_cost(cost:J,tiers:bool) -> J {
+    if !cost.get("input").raw.is_number() || !cost.get("output").raw.is_number() { return J {} }
+    let input=cost.num("input")/1000000.0
+    let write=if cost.get("cache_write").raw.is_number() { cost.num("cache_write")/1000000.0 } else { input }
+    let price=obj([("input",jf(input)),("cached_input",jf(cost.num("cache_read")/1000000.0)),
+        ("cache_write",jf(write)),("output",jf(cost.num("output")/1000000.0))])
+    if tiers {
+        let steps:Vec<J>=[]
+        for entry in cost.get("tiers").list() {
+            let tier=entry.get("tier")
+            if tier.s("type")=="context" && tier.get("size").raw.as_u64().is_some() { steps.push(entry.clone()) }
+        }
+        if steps.len()==1 {
+            let long=catalog_cost(steps[0],false)
+            if long.raw.is_object() {
+                price.put("long",move long)
+                price.put("long_above",steps[0].get("tier").get("size"))
+            }
+        }
+    }
+    price
+}
+
+priv fn catalog_levels(options:J) -> Option<str> {
+    if !options.raw.is_array() { return .None }
+    let levels:Set<str>=Set.new()
+    let known=options.size()==0
+    let toggle=false
+    for item in options.list() {
+        if item.s("type")=="toggle" { toggle=true; known=true }
+        if item.s("type")=="effort" && item.get("values").raw.is_array() {
+            known=true
+            for name in item.get("values").list() { let _=levels.insert(name.text()) }
+        }
+    }
+    if !known { return .None }
+    if toggle { let _=levels.insert("none") }
+    let ordered:Vec<str>=[]
+    for name in ["none","low","medium","high","xhigh","max"] { if levels.contains(name) { ordered.push(name.clone()) } }
+    if toggle && ordered.len()==1 { ordered.push("high") }
+    .Some(std.text.join(ordered," "))
+}
+
+priv fn catalog_limits(mut entry:J,source:J) {
+    for (key,field) in [("context","context_window"),("output","max_output_tokens")] {
+        let n=source.get("limit").n(key)
+        if n>0 && n<=100000000 && (!entry.has(field) || entry.n(field)>n) { entry.put(field,jn(n)) }
+    }
+    if source.get("reasoning").raw.as_bool() is .Some(on) {
+        entry.put("reasoning",jb(on && entry.flag("reasoning",true)))
+    }
+    let modes=source.get("modalities").get("input").list()
+    if modes.is_empty() { return }
+    let current=entry.get("input_modalities")
+    let common:Vec<str>=[]
+    for mode in modes {
+        let key=mode.text()
+        if key.is_empty() { return }
+        if common.contains(key) { continue }
+        if !current.raw.is_array() || current.list().contains(mode) { common.push(key) }
+    }
+    common.sort()
+    entry.put("input_modalities",strings(common))
+}
+
+priv struct Offer {
+    priv exact:J=J {}
+    priv alias:J=J {}
+    priv label:str=""
+    priv maker:bool=false
+    priv prices:Vec<str>=[]
+}
+
+priv fn offer_result(offer:Offer) -> J {
+    let data=if offer.exact.raw.is_object() { offer.exact.clone() } else { offer.alias.clone() }
+    if data.has("input_modalities") && data.get("input_modalities").size()==0 { data=data.omit(["input_modalities"]) }
+    if !offer.label.is_empty() { data.put("display_name",js(offer.label)) }
+    let best:u64=0
+    for value in offer.prices {
+        let count:u64=0
+        for other in offer.prices { if other==value { count+=1 } }
+        if count>best { best=count; data.put("pricing",parse(value)) }
+    }
+    data
+}
+
+priv fn catalog_entries(raw:J) -> J {
+    let offers:Map<str,Offer>=Map.new()
+    let names:Vec<str>=[]
+    let efforts=obj([])
+    for provider in raw.keys() {
+        let catalog=raw.get(provider)
+        let host=if catalog.s("api").contains("://") { first(std.text.lower(cut(cut(cut(catalog.s("api"),"://").1,"/").0,":").0),provider) } else { provider.clone() }
+        let levels=efforts.get(host)
+        let models=catalog.get("models")
+        let .Object {keys,values}=models.raw else { continue }
+        for i in 0..keys.len() {
+            let name=keys.get(i)
+            let source=J {raw:values.get(i).clone()}
+            if name.is_empty() || !source.raw.is_object() { continue }
+            let price=catalog_cost(source.get("cost"),true)
+            let maker=cut(source.s("canonical_model_id"),"/").0==provider
+            if catalog_levels(source.get("reasoning_options")) is .Some(value) {
+                let common:Vec<str>=[]
+                for option in value.split(" ") {
+                    if !levels.has(name) || levels.s(name).split(" ").contains(option) { common.push(option.clone()) }
+                }
+                levels.put(name,js(std.text.join(common," ")))
+            }
+            let ids:Vec<str>=[name.clone()]
+            let short=leaf(name)
+            if short!=name && !short.is_empty() { ids.push(short) }
+            for key in ids {
+                if !offers.contains(key) { names.push(key.clone()) }
+                let entry=offers.get(key) ?? Offer {}
+                if key==name { catalog_limits(mut entry.exact,source) }
+                else { catalog_limits(mut entry.alias,source) }
+                if !source.s("name").is_empty() { entry.label=source.s("name") }
+                if price.raw.is_object() && (!entry.maker || maker) {
+                    if maker && !entry.maker { entry.prices.clear(); entry.maker=true }
+                    entry.prices.push(price.json())
+                }
+                let _=offers.put(key.clone(),move entry)
+            }
+        }
+        if levels.size()>0 { efforts.put(host,move levels) }
+    }
+    let items=std.json.object()
+    names.sort()
+    for name in names {
+        let record=offer_result(offers.get(name) ?? Offer {})
+        if record.size()>0 { items.push(name,record.raw) }
+    }
+    obj([("models",J {raw:items.finish()}),("efforts",efforts)])
+}
+
+priv fn persist_catalog(app:App,data:J) -> u64 needs {Local} fails {Problem} {
+    let updates=data.get("models")
+    if updates.size()==0 { return 0 }
+    let guard=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move guard)
+    let path=join(app.home,"models.json")
+    let cache=read_directory_data(path)?
+    let known=cache.get("models")
+    if updates.raw is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let key=keys.get(i)
+            let current=known.get(key)
+            current.merge(J {raw:values.get(i).clone()})
+            known.put(key,move current)
+        }
+    }
+    cache.put("models",move known)
+    cache.put("catalog_synced",jf(now()))
+    if data.get("efforts").size()>0 || !cache.has("efforts") { cache.put("efforts",data.get("efforts")) }
+    save(path,cache)?
+    updates.size()
+}
+
+priv fn sync_catalog(app:App,url:str) -> u64 needs {Local} fails {Problem} {
+    fetch_catalog(app,first(url,catalog_target(app)),15000)?
+}
+
+priv fn catalog_target(app:App) -> str {
+    if app.settings.has("model_catalog_url") {app.settings.s("model_catalog_url")} else {"https://models.dev/api.json"}
+}
+
+priv fn catalog_due(cache:J,time:f64) -> bool {
+    time-cache.num("catalog_synced")>86400.0 && time-cache.num("catalog_tried")>3600.0
+}
+
+priv fn sync_catalog_later(app:App) needs {Local} {
+    if !app.auto_catalog || !app.config_error.is_empty() || catalog_target(app).is_empty() {return}
+    if !catalog_due(model_directory(app),now()) {return}
+    let exe=std.sys.Process.self_path() ?? ""
+    if exe.is_empty() {return}
+    if (try launch_detached(command(exe,["catalog-worker"],parent(exe),0),"")).is_err() {warn("Could not start the model catalog update. Using the cached catalog.")}
+}
+
+priv fn catalog_worker(app:App) needs {Local} fails {Problem} {
+    let target=catalog_target(app)
+    if target.is_empty() {return}
+    let guard=acquire(join(app.home,".catalog.lock"),false)?
+    defer close_file(move guard)
+    let path=join(app.home,"models.json")
+    if !catalog_due(read_directory_data(path)?,now()) {return}
+    if (fetch_catalog(app,target,10000) ?? 0)>0 {return}
+    let lock=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let latest=read_directory_data(path)?
+    if catalog_due(latest,now()) {
+        latest.put("catalog_tried",jf(now()))
+        save(path,latest)?
+    }
+}
+
+priv fn fetch_catalog(app:App,target:str,timeout:u64) -> u64 needs {Local} fails {Problem} {
+    if target.is_empty() { return 0 }
+    if !valid_base(target) { fail problem("Invalid catalog URL.") }
+    let reply=http(app,"GET",target,obj([]),"",Output {},timeout)?
+    if reply.status<200 || reply.status>=300 { fail problem("Model catalog returned HTTP ${reply.status}.") }
+    let raw=decode_object(reply.body,"Model catalog")?
+    persist_catalog(app,catalog_entries(raw))?
+}

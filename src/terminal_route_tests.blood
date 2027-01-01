@@ -1,0 +1,177 @@
+namespace bloodhand
+
+priv fn menu_sample(root:str,used:bool) -> (Console,str) needs {Local} fails {Problem} {
+    let app=temporary_app(root)?
+    let source=parse(r#"{"provider":"openai-responses","model":"shared","api_base":"https://source.example/v1","api_key_env":"BH_SOURCE_MENU","auth":"api_key","max_output_tokens":900,"request_extra":{"temperature":0.5},"context_window":32000,"reasoning_effort":"high"}"#)
+    save(join(app.home,"config.json"),source)?
+    set_key(app,"BH_SOURCE_MENU","only-source")?
+    let work=parse(r#"{"provider":"openai-chat","model":"default-model","api_base":"https://work.example/v1","api_key_env":"BH_WORK_MENU","auth":"api_key","reasoning_effort":"low","model_options":{"work-only":{"context_window":123456}}}"#)
+    let id=named_profile(mut app,"Work service",work,"only-work",false)?
+    let _=change_profile(mut app,model_op("current",strings(["shared","source-only"])))?
+    let _=change_profile(mut app,model_op(id,strings(["work-only","shared"])))?
+    let dir=new_session(app,app.cwd,true,false,J {})?
+    if used {
+        let s=open_session(dir,true,Output {})?
+        s.items.push(user_message(RESPONSES,"first question",[]))
+        s.items.push(assistant_message(RESPONSES,"from source"))
+        s.meta.put("turn",jn(1))
+        checkpoint(mut s)?
+    }
+    let c=Console {app,overrides:J {},terminal:true}
+    resume_console(mut c,dir)?
+    (move c,move id)
+}
+
+priv fn open_models(mut c:Console) needs {Local} fails {Problem} {
+    run_input(mut c,"/model",false)?
+    if c.mode!="model" || c.picker.listing || c.picker.tabs.len()!=2 {fail problem("Unexpected menu ${c.mode} ${c.info} ${c.picker.tabs.len()}")}
+}
+
+test "terminal model menu searches duplicate names by connection resets route fields and uses the selected credential on the first message" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for needle in ["work-only","Work service","shared"] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-pick-fresh")?
+            defer tmp.close_quiet()
+            let (c,id)=menu_sample(tmp.path(),false)?
+            let old=c.dir.clone()
+            c.overrides=parse(r#"{"provider":"openai-responses","model":"shared","context_window":32000,"reasoning_effort":"high","request_extra":{"temperature":0.9},"bash_timeout_s":42}"#)
+            open_models(mut c)?
+            assert c.picker.tabs[0].id=="current" && c.picker.tabs[1].name=="Work service"
+            model_rows(mut c,needle)
+            if needle=="shared" {console_key(mut c,terminal.KEY_DOWN,0)?}
+            assert model_action_hint(c).contains("Work service")
+            run_input(mut c,needle,false)?
+            let cfg=read_object(join(c.dir,"config.json"))?
+            let model=if needle=="shared" {"shared"} else {"work-only"}
+            assert c.dir!=old && !directory(old) && directory(join(c.app.home,"trash/${leaf(old)}"))
+            assert cfg.s("model")==model && cfg.s("connection_id")==id && cfg.s("provider")==CHAT
+            assert cfg.s("api_base")=="https://work.example/v1" && cfg.s("reasoning_effort")=="low" && cfg.n("bash_timeout_s")==42
+            assert cfg.get("request_extra").raw.is_null() && cfg.get("gateway").raw.is_null() && cfg.get("max_output_tokens").raw.is_null()
+            if model=="work-only" {assert cfg.n("context_window")==123456}
+            assert c.overrides.size()==1 && c.overrides.n("bash_timeout_s")==42
+            let cred=run_credential(c.app,cfg,false)?
+            assert model_headers(cfg,cred.token,"").s("Authorization")=="Bearer only-work"
+            let body=parse(request_body(cfg,"prompt",[user_message(CHAT,"hello",[])],arr([]),"s",false))
+            assert body.s("model")==model && !body.has("temperature")
+            let settings=read_object(join(c.app.home,"config.json"))?
+            assert settings.s("active_connection")==id && settings.get("connections").get(id).get("config").s("model")==model
+        }
+    }
+}
+
+test "terminal model menu moves existing history in both directions and keeps the default unchanged across typed and tab choices" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-used")?
+        defer tmp.close_quiet()
+        let (c,id)=menu_sample(tmp.path(),true)?
+        let old=c.dir.clone()
+        let settings=read(join(c.app.home,"config.json"))
+        open_models(mut c)?
+        assert c.picker.used && c.values==["shared","source-only"]
+        console_key(mut c,terminal.KEY_RIGHT,0)?
+        assert c.values==["work-only","shared"] && model_action_hint(c).contains("继续")
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.config.s("connection_id")==id && c.config.s("model")=="shared" && c.dir==old
+        let work=open_session(old,true,Output {})?
+        assert work.cfg.s("provider")==CHAT && !work.cfg.has("request_extra")
+        let body=request_body(work.cfg,"prompt",work.items,arr([]),"s",false)
+        assert body.contains("first question") && body.contains("from source")
+        open_models(mut c)?
+        assert c.picker.tabs[0].id==id && c.picker.tabs[1].id=="current"
+        console_key(mut c,terminal.KEY_RIGHT,0)?
+        run_input(mut c,"typed-name",false)?
+        assert c.config.s("model")=="typed-name" && c.config.s("connection_id")=="current" && c.config.s("provider")==RESPONSES
+        assert c.config.n("max_output_tokens")==900 && c.dir==old && read(join(c.app.home,"config.json"))==settings
+        assert read(join(old,"transcript.json")).contains("first question") && read(join(old,"log/journal.jsonl")).contains("connection_switch")
+    }
+}
+
+test "terminal model menu cancelled deleted used or locked choices leave the existing session intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for cause in ["cancel","deleted","used","locked"] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-pick-stale")?
+            defer tmp.close_quiet()
+            let (c,id)=menu_sample(tmp.path(),false)?
+            let old=c.dir.clone()
+            open_models(mut c)?
+            console_key(mut c,terminal.KEY_RIGHT,0)?
+            if cause=="deleted" {let _=modify_connection(c.app,obj([("operation",js("delete")),("id",js(id)),("confirm",jb(true))]))?}
+            if cause=="used" {
+                let s=open_session(old,true,Output {})?
+                s.items.push(user_message(RESPONSES,"another terminal",[]))
+                checkpoint(mut s)?
+            }
+            let before=read(join(c.app.home,"config.json"))
+            let original=read(join(old,"transcript.json"))
+            if cause=="cancel" {
+                fill_draft(mut c,"not a message")
+                console_key(mut c,terminal.KEY_ESCAPE,0)?
+                assert c.draft.is_empty() && c.mode.is_empty()
+            } else if cause=="locked" {
+                let lock=session_lock(old)?
+                defer close_file(move lock)
+                assert (try console_key(mut c,terminal.KEY_ENTER,0)).is_err()
+            } else {
+                let .Err(e)=try console_key(mut c,terminal.KEY_ENTER,0) else {fail problem("Unexpected switch: $cause")}
+                if cause=="deleted" {assert e.code=="connection_missing"} else {assert e.message.contains("another BloodHand")}
+            }
+            assert c.dir==old && directory(old) && read(join(old,"transcript.json"))==original
+            assert read(join(c.app.home,"config.json"))==before && c.config.s("connection_id")=="current"
+        }
+    }
+}
+
+test "terminal model menu an unavailable connection cannot change history and a same protocol move retains the exact transcript" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-same")?
+        defer tmp.close_quiet()
+        let (c,_)=menu_sample(tmp.path(),true)?
+        let locked=named_profile(mut c.app,"Locked",parse(r#"{"provider":"anthropic","auth":"api_key","api_key_env":"BH_MISSING_2096","model":"claude-model"}"#),"",false)?
+        let other=named_profile(mut c.app,"Other",parse(r#"{"provider":"openai-responses","api_base":"https://other.example/v1","api_key_env":"BH_OTHER_2096","auth":"api_key","model":"other","max_output_tokens":800}"#),"only-other",false)?
+        let config=join(c.dir,"config.json")
+        let path=join(c.dir,"transcript.json")
+        let before=read(config)
+        let history=read(path)
+        for id in [locked,"unknown"] {
+            let .Err(e)=try switch_session(c.app,c.dir,obj([("connection_id",js(id)),("model",js("other"))])) else {fail problem("Invalid connection was selected")}
+            assert member(["connection_missing","connection_login"],e.code)
+            assert read(config)==before && read(path)==history
+        }
+        switch_session(c.app,c.dir,obj([("connection_id",js(other)),("model",js("other"))]))?
+        let changed=read_object(config)?
+        assert read(path)==history && changed.n("max_output_tokens")==800 && changed.s("model")=="other"
+        assert run_credential(c.app,changed,false)?.token=="only-other"
+        switch_session(c.app,c.dir,parse(r#"{"connection_id":"current","model":"shared"}"#))?
+        assert read_object(config)?.n("max_output_tokens")==900 && read(path)==history
+    }
+}
+
+test "terminal model menu applies a pending connection at the next turn and removes obsolete model or effort overrides" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-next")?
+        defer tmp.close_quiet()
+        let (c,id)=menu_sample(tmp.path(),true)?
+        let job=boundary_job(c.app,c.dir)?
+        let switch=obj([("model",js("work-only")),("connection_id",js(id))])
+        defer_settings(c.app,c.dir,job,switch)?
+        let path=join(job,"pending.json")
+        assert read_object(path)?.s("connection_id")==id
+        defer_settings(c.app,c.dir,job,parse(r#"{"model":"source-only"}"#))?
+        assert read_object(path)?==parse(r#"{"model":"source-only"}"#)
+        let _=queue_message(job,parse(r#"{"text":"queued question","queued":true}"#))?
+        defer_settings(c.app,c.dir,job,switch)?
+        assert read_object(join(c.dir,"config.json"))?.s("connection_id")=="current"
+        let out=Output {control:job.clone(),session:leaf(c.dir)}
+        let next=next_with_settings(c.app,c.dir,out,true,parse(r#"{"model":"source-only","reasoning_effort":"high"}"#))?
+        assert next.s("text")=="queued question" && !next.has("overrides") && !file(path)
+        let after=open_session(c.dir,true,Output {})?
+        assert after.cfg.s("connection_id")==id && after.cfg.s("model")=="work-only" && after.cfg.n("context_window")==123456
+    }
+}
+
+test "terminal model menu quotes missing cache writes separately from a free cache read" {
+    let known=parse(r#"{"atlas":{"pricing":{"input":0.000002,"cached_input":0,"output":0.00001}}}"#)
+    assert model_hint("atlas",J {},known)=="in $$2  read $$0  write —  out $$10"
+    assert model_hint("unknown",J {},known).is_empty()
+}

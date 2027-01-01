@@ -1,0 +1,473 @@
+namespace bloodhand
+
+test "terminal sign in failure gives the correct local command and hides the rejected key" {
+    provide {std.sys.Host} {
+        let cfg=parse(r#"{"provider":"openai-responses","model":"example","api_base":"http://127.0.0.1:8101/v1","api_key_env":"EXAMPLE_API_KEY"}"#)
+        let cred=Credential {kind:"api_key",token:"example-only"}
+        let err=service_problem(Reply {status:401,body:r#"{"error":{"message":"incorrect key example-only","code":"invalid_api_key"}}"#},cred)
+        let local=display_problem(cfg,err,true)
+        assert local.message.contains("`/login`") && !local.message.contains("bloodhand login") && !local.message.contains(cred.token)
+        assert display_problem(cfg,err,false).message.contains("`bloodhand login`")
+    }
+}
+
+test "terminal theme picker persists while an active turn emits output" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        c.terminal=true
+        c.job="running"
+        run_input(mut c,"/theme",false)?
+        let screen=sample_screen(56,16)
+        console_view(mut screen,c,20)
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        let selected=c.selected
+        console_event(mut c,parse(r#"{"type":"text","delta":"in progress"}"#))
+        console_view(mut screen,c,40)
+        assert c.mode=="theme" && c.selected==selected && c.live=="in progress"
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.mode.is_empty() && c.job=="running"
+    }
+}
+
+test "terminal interruption and local commands leave only one matching tool summary" {
+    let c=terminal_fixture()
+    c.job="busy"
+    example_shell(mut c,"sleep 15; echo step1","")
+    push_line(mut c,"command","› /status")
+    push_line(mut c,"meta","Status")
+    assert command_screen(c,80).contains("Running 1 shell command")
+    console_event(mut c,parse(r#"{"type":"tool_end","name":"bash","result":"step1\n[exit 0, 15.2s]"}"#))
+    let after=command_screen(c,80)
+    assert after.split("Ran 1 shell command").len()==2 && !after.contains("stopped") && !after.contains("Running")
+    assert after.contains("/status") && after.contains("Status")
+    example_shell(mut c,"sleep 30; echo done","")
+    c.job=""
+    c.log.push(parse(r#"{"kind":"interrupt"}"#))
+    let stopped=command_screen(c,80)
+    assert stopped.contains("Ran 1 shell command · stopped") && stopped.contains("Interrupted")
+}
+
+test "terminal replay shows the last forty records from a user boundary and expands all previous requests" {
+    let c=terminal_fixture()
+    for i in 0..24 {
+        push_line(mut c,"user","message $i")
+        push_line(mut c,"assistant","reply $i")
+    }
+    let folded=command_screen(c,80)
+    assert folded.contains("8 条记录") && !folded.contains("message 3") && folded.contains("message 4")
+    c.verbose=true
+    assert command_screen(c,80).contains("message 0")
+}
+
+test "terminal own shell output uses screen height and the command mark appears once" {
+    let c=terminal_fixture()
+    fill_draft(mut c,"!ls")
+    assert console_editor(c,80)[0].text=="! ls▏"
+    let rows:Vec<str>=["!seq 1 500"]
+    for i in 1..501 {rows.push("$i")}
+    rows.push("[exit 0]")
+    let raw=std.text.join(rows,"\n")
+    let shown=own_shell_lines(raw,false,40)
+    assert shown.contains("… +473 lines") && shown.contains("500") && shown.contains("!seq")
+    assert own_shell_lines(raw,true,40)==raw
+    assert own_shell_lines("!ls\na\nb\nc\n[exit 0]",false,40)=="!ls\na\nb\nc\n[exit 0]"
+}
+
+test "terminal a context editor reports even whitespace changes without rerecording the old file" {
+    assert context_note("[]","[]")=="上下文未更改"
+    assert context_note("[]","[] ").contains("下一轮")
+}
+
+test "terminal diff selects the last turn the full session and a path with meaningful file statistics" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-diff")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let c=Console {app:app.clone(),dir:dir.clone(),overrides:J {}}
+        let store=snapshot_store(app,dir,app.cwd)?
+        let key=snapshot_begin(store,"make a","")?
+        write(join(app.cwd,"a.txt"),"one\n")?
+        let _=snapshot_finish(store,key,true)?
+        let next=snapshot_begin(store,"make b","")?
+        write(join(app.cwd,"b.txt"),"two\n")?
+        let _=snapshot_finish(store,next,true)?
+        run_input(mut c,"/diff",false)?
+        let latest=c.log[c.log.len()-1].s("text")
+        assert latest.contains("make b") && latest.contains("b.txt") && latest.contains("+two") && !latest.contains("a.txt")
+        assert !latest.contains("index ") && !latest.contains("+++ ")
+        run_input(mut c,"/diff all",false)?
+        let all=c.log[c.log.len()-1].s("text")
+        assert all.contains("make a") && all.contains("a.txt") && all.contains("b.txt") && all.contains("2 个文件")
+        run_input(mut c,"/diff a.txt",false)?
+        assert c.log[c.log.len()-1].s("text").contains("没有文件变更")
+        assert read(join(app.cwd,"b.txt"))=="two\n"
+    }
+}
+
+test "terminal theme reports in a bracketed paste remain literal and real reports do not disturb search or selection" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        let screen=sample_screen(80,24)
+        let pasted="hello\u{1b}[?997;2n\u{1b}]11;rgb:f/f/f\u{7}\nworld"
+        terminal_feed(mut c,mut screen,"\u{1b}[200~$pasted\u{1b}[201~\u{1b}[?997;1n!")?
+        assert c.draft=="$pasted!" && !c.light
+        push_line(mut c,"meta","needle")
+        c.live="unfinished"
+        console_key(mut c,102,terminal.MOD_CTRL)?
+        terminal_feed(mut c,mut screen,"needle")?
+        c.selection.active=true
+        c.page=5
+        terminal_feed(mut c,mut screen,"\u{1b}[?997;2n")?
+        assert c.light && c.selection.active && c.page==5 && c.live=="unfinished" && c.find_total==1
+        assert c.draft=="needle" && c.mode=="find"
+    }
+}
+
+test "terminal background queries require interactive input and output and automatic colors" {
+    for theme in ["auto","","light","dark"] {
+        assert !terminal_probes(false,true,theme)
+        assert !terminal_probes(true,false,theme)
+        assert !terminal_probes(false,false,theme)
+    }
+    assert terminal_probes(true,true,"auto") && terminal_probes(true,true,"")
+    assert !terminal_probes(true,true,"dark") && !terminal_probes(true,true,"light")
+}
+
+test "terminal remote ChatGPT authorization uses the forwarding port and only copies an interactive trusted link" {
+    let url="$AUTH_ORIGIN/api/accounts/authorize?client_id=example"
+    assert remote_callback(1455,true,false).contains("ssh -L 1455:127.0.0.1:1455")
+    assert copy_login_url("ChatGPT",url,true)
+    assert !copy_login_url("ChatGPT",url,false)
+    assert !copy_login_url("ChatGPT","https://elsewhere.example/api/accounts/authorize?client_id=example",true)
+    assert !copy_login_url("MCP",url,true)
+}
+
+test "terminal clipboard image hints match the platform and pasted bytes never leak into history" {
+    let c=terminal_fixture()
+    paste_clipboard_png(mut c,b"",false)
+    assert c.info.contains("image") && !c.info.contains("Cmd") && c.draft.is_empty()
+    paste_clipboard_png(mut c,b"",true)
+    assert c.info.contains("Cmd+V") && c.pastes.is_empty()
+    let png=std.enc.base64_decode_vec(TINY_PNG,.Standard)?
+    paste_clipboard_png(mut c,png,false)
+    assert c.pastes.len()==1 && c.pastes[0].bytes==png && c.draft=="[Image #1] "
+    assert expand_pastes(c,c.draft,true).trim().is_empty()
+    assert attachment_size(512)=="512 bytes" && attachment_size(2048)=="2 KB" && attachment_size(3145728)=="3.0 MB"
+}
+
+test "terminal startup filters service names before selecting credentials" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-service-choice")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for (query,service) in [("deepseek","deepseek"),("ai/ml api","aimlapi")] {
+            let c=Console {app:app.clone(),overrides:J {},terminal:true}
+            setup_choices(mut c,"kept",true)
+            assert c.values==["chatgpt","openai","anthropic","other","copilot"]
+            let screen=sample_screen(40,12)
+            for _ in 0..3 {console_key(mut c,terminal.KEY_DOWN,0)?}
+            console_view(mut screen,c,1)
+            console_key(mut c,terminal.KEY_ENTER,0)?
+            terminal_feed(mut c,mut screen,query)?
+            assert c.mode=="signin-services" && c.values==[service.clone()]
+            console_key(mut c,terminal.KEY_ENTER,0)?
+            assert c.launch=="@authentication" && c.auth_args==[service.clone(),"--default"]
+            assert c.auth_draft=="kept" && c.job.is_empty() && c.history.is_empty()
+        }
+    }
+}
+
+test "terminal a new session keeps process defaults and trust while command errors restore the draft" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-session-start")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        set_trust(app,app.cwd,false)?
+        let defaults=parse(r#"{"model":"gpt-5","reasoning_effort":"low"}"#)
+        let c=Console {app,overrides:defaults.clone(),defaults,terminal:true}
+        run_input(mut c,"/new",false)?
+        let first_dir=c.dir.clone()
+        assert !first_dir.is_empty() && !c.config.flag("project_instructions",true)
+        run_input(mut c,"/status",false)?
+        assert c.log[0].s("text")=="› /status" && c.job.is_empty()
+        run_input(mut c,"/clear",false)?
+        assert c.log.is_empty() && first_dir!=c.dir
+        assert c.config.s("model")=="gpt-5" && c.config.s("reasoning_effort")=="low"
+        for (bad,correct) in [("/modle","/model"),("/qiut","/quit")] {
+            fill_draft(mut c,bad)
+            let result=try console_key(mut c,terminal.KEY_ENTER,0)
+            assert result.is_err() && !c.done && c.job.is_empty() && c.draft==bad
+            if result is .Err(e) {assert e.message.contains("Did you mean $correct?")}
+        }
+    }
+}
+
+test "terminal resume scopes rename cancel and trash only the selected conversation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-resume-select")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let other=join(tmp.path(),"other")
+        mkdir(other)?
+        for folder in [app.cwd.clone(),other.clone()] {
+            let dir=new_session(app,folder,true,false,J {})?
+            let s=open_session(dir,true,Output {})?
+            submit(app,mut s,"Start $folder",[])?
+            finish(mut s,"replied","")?
+        }
+        let c=Console {app,overrides:J {},terminal:true}
+        menu_sessions(mut c,false)
+        assert c.values.len()==1
+        let mine=c.values[0].clone()
+        console_key(mut c,97,terminal.MOD_CTRL)?
+        assert c.values.len()==2
+        if c.values[0]==mine {c.selected=1}
+        let id=c.values[c.selected].clone()
+        console_key(mut c,114,terminal.MOD_CTRL)?
+        assert c.mode=="resume-rename"
+        run_input(mut c,"Renamed",false)?
+        let path=session_dir(c.app,id)?
+        assert load(join(path,"session.json")).s("title")=="Renamed" && c.values[c.selected]==id
+        console_key(mut c,100,terminal.MOD_CTRL)?
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert directory(path) && c.mode=="resume"
+        console_key(mut c,100,terminal.MOD_CTRL)?
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert !directory(path) && directory(join(c.app.home,"trash/$id")) && c.values==[mine]
+    }
+}
+
+test "terminal history prioritizes the project and recalls multiline and legacy inputs without losing the draft" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-console-history")?
+        defer tmp.close_quiet()
+        let c=terminal_fixture()
+        c.history_path=join(tmp.path(),"history")
+        c.app.cwd="project a"
+        remember_input(mut c,"from a\nsecond")
+        c.app.cwd="project b"
+        remember_input(mut c,"from b")
+        append(c.history_path,"\n# old\n+legacy\n")?
+        c.app.cwd="project a"
+        read_console_history(mut c)
+        fill_draft(mut c,"unsubmitted")
+        for expected in ["from a\nsecond","legacy","from b"] {history_input(mut c,true);assert c.draft==expected}
+        for _ in 0..3 {history_input(mut c,false)}
+        assert c.draft=="unsubmitted"
+    }
+}
+
+test "terminal a blocking question preempts and restores an optional draft and queued replies display only answers" {
+    let c=terminal_fixture()
+    c.terminal=true
+    fill_draft(mut c,"kept")
+    let group=parse(r#"{"id":"a","questions":[{"title":"Format?"},{"title":"File?"}]}"#)
+    let optional=obj([("a",group.clone())])
+    console_questions(mut c,optional)
+    focus_reply(mut c,0)
+    fill_draft(mut c,"CSV")
+    let both=optional.clone()
+    both.put("b",parse(r#"{"id":"b","wait":true,"questions":[{"title":"Wait?"}]}"#))
+    console_questions(mut c,both)
+    assert c.question.s("id")=="b" && c.draft=="kept"
+    console_questions(mut c,optional)
+    assert c.replies==["CSV",""]
+    let reply=obj([("text",js("Reply to a:\nFormat?\nCSV\nFile?\nreport.csv")),("reply_group",group)])
+    assert console_waiting(reply)=="CSV · report.csv"
+    reply.put("text",js("Reply to a:\nSkipped."))
+    assert console_waiting(reply)=="已跳过"
+}
+
+test "terminal Ctrl D deletes a grapheme in a draft and asks again before stopping a running turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        c.job="running"
+        fill_draft(mut c,"界")
+        c.pos=0
+        console_key(mut c,100,terminal.MOD_CTRL)?
+        assert c.draft.is_empty() && !c.done && c.info.is_empty()
+        console_key(mut c,100,terminal.MOD_CTRL)?
+        assert c.info.contains("Ctrl+D") && c.log.is_empty() && !c.done
+        console_key(mut c,100,terminal.MOD_CTRL)?
+        assert c.done
+    }
+}
+
+test "terminal previous reply and code chooser preserve Markdown and complete fenced blocks" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        push_line(mut c,"assistant","The **answer** is 42.")
+        let text="```sh\necho 1\n```\n~~~bash\necho 2\n~~~"
+        push_line(mut c,"assistant",text)
+        assert console_reply(c,"")?==text && console_reply(c,"2")?=="The **answer** is 42."
+        assert (try console_reply(c,"9")).is_err()
+        run_input(mut c,"/copy code",false)?
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        assert c.mode=="copy-code" && c.values[c.selected]=="echo 2"
+    }
+}
+
+test "terminal live output retains progress updates heredocs and final four lines before expansion" {
+    let c=terminal_fixture()
+    example_shell(mut c,"cat > file << EOF\nfirst line\nsecond line\nEOF","")
+    let output="50%\r75%\r100%\nline2\nline3\nline4\nline5\nline6\n"
+    c.tool_output=output.clone()
+    let folded=command_screen(c,80)
+    assert folded.contains("line3") && folded.contains("line6") && !folded.contains("line2")
+    c.verbose=true
+    let full=command_screen(c,80)
+    assert full.contains("first line") && full.contains("second line") && full.contains("100%") && full.contains("line2") && !full.contains("50%")
+    assert c.tool_output==output
+    assert visible_stream(output,true,4)=="100%\nline2\nline3\nline4\nline5\nline6"
+}
+
+test "terminal retry countdown and transport fallback clear partial output and reset on the next request" {
+    let c=terminal_fixture()
+    c.live="unfinished"
+    console_event(mut c,parse(r#"{"type":"retry","reason":"HTTP 429: rate limited"}"#))
+    c.retry_deadline=9000
+    assert c.live.is_empty() && console_activity(c,1000)=="8s 后重试 · HTTP 429: rate limited"
+    assert console_activity(c,9000).starts_with("正在重试")
+    console_event(mut c,parse(r#"{"type":"transport_fallback","message":"Falling back.","reason":"The connection closed."}"#))
+    assert console_activity(c,9001)=="Falling back. The connection closed."
+    console_event(mut c,parse(r#"{"type":"model_call"}"#))
+    assert console_activity(c,9002)=="正在思考"
+}
+
+test "terminal editor target depends on the selected editor and counts Unicode columns" {
+    for (name,arg) in [("nano","+2,6"),("vim","+normal! G$$"),("vi","+2"),("emacs","+2:6"),("code","")] {
+        assert editor_cursor(name,"first\nabcde")==arg
+    }
+    assert editor_cursor("nano.exe","first\n中文")=="+2,3"
+}
+
+test "terminal compact messages keep the question and expanded messages preserve the original input" {
+    let text="log line 1\n${"row\n".repeat(998)}How many lines did I paste?"
+    let shown=fold_input(text,false)
+    assert shown.contains("log line 1") && shown.contains("992") && shown.ends_with("How many lines did I paste?")
+    assert fold_input(text,true)==text
+}
+
+test "terminal shortcuts page with keyboard on a small screen then return to the composer" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        let screen=sample_screen(40,12)
+        console_key(mut c,63,0)?
+        assert menu_header(c).starts_with("1/3")
+        console_key(mut c,terminal.KEY_PAGE_DOWN,0)?
+        assert menu_header(c).starts_with("2/3")
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        assert menu_header(c).starts_with("3/3")
+        console_view(mut screen,c,1)
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.mode.is_empty() && c.draft.is_empty()
+    }
+}
+
+test "terminal wrapping fills Chinese paragraphs keeps punctuation attached and leaves English words intact" {
+    let text="刚才我按你的要求执行了 sleep 30; echo done（超时设置为 60 秒），但这个命令还没跑完就被你中断了。因此这次它并没有输出 done，我目前也没法告诉你它已经完成。如果需要，我可以重新运行一次。"
+    for width in 30..101 {
+        let rows:Vec<TextRow>=[]
+        console_wrap(mut rows,text,width,terminal.default_style())
+        let joined=""
+        for i in 0..rows.len() {
+            let shown=rows[i].text
+            joined.push(shown)
+            for ch in ["，","。","）","、"] {assert !shown.starts_with(ch)}
+            assert !shown.ends_with("（")
+            if i+1<rows.len() && (width==40 || width==60 || width==100) {assert ui.tokens.str_width_with(shown,.Unicode)>=width-4}
+        }
+        assert joined.replace(" ","")==text.replace(" ","")
+    }
+    let rows:Vec<TextRow>=[]
+    console_wrap(mut rows,"Plain English text wraps as before, at spaces and never inside a word like supercalifragilistic.",40,terminal.default_style())
+    assert rows[0].text=="Plain English text wraps as before, at"
+}
+
+test "terminal search wraps across matches counts dense text and restores a draft after highlight" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        let screen=sample_screen(480,12)
+        size_console(mut c,480,12)
+        fill_draft(mut c,"saved draft")
+        push_line(mut c,"meta","界aA".repeat(100))
+        console_key(mut c,102,terminal.MOD_CTRL)?
+        terminal_feed(mut c,mut screen,"a")?
+        assert c.find_total==200 && c.find_index==199
+        console_view(mut screen,c,2)
+        console_key(mut c,terminal.KEY_UP,0)?
+        assert c.find_index==198
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        console_key(mut c,terminal.KEY_DOWN,0)?
+        assert c.find_index==0
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.find_query.is_empty() && c.draft=="saved draft"
+    }
+}
+
+test "terminal message navigation scrolls between requests and End returns to the latest output" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        size_console(mut c,60,12)
+        for i in 0..4 {
+            push_line(mut c,"user","question $i")
+            push_line(mut c,"assistant","some output\n".repeat(15))
+        }
+        console_key(mut c,terminal.KEY_UP,terminal.MOD_ALT)?
+        let first_page=c.page
+        assert first_page>0
+        console_key(mut c,terminal.KEY_UP,terminal.MOD_ALT)?
+        assert c.page>first_page
+        console_key(mut c,terminal.KEY_DOWN,terminal.MOD_ALT)?
+        assert c.page==first_page
+        size_console(mut c,38,13)
+        assert c.page>0
+        console_key(mut c,terminal.KEY_END,0)?
+        assert c.page==0
+    }
+}
+
+test "terminal split background reports preserve input while working and keep explicit colors authoritative" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let report="\u{1b}]11;rgb:ffff/ffff/ffff\u{1b}\\"
+        for n in 1..report.len() {
+            let c=terminal_fixture()
+            c.job="busy"
+            let screen=sample_screen(80,24)
+            terminal_feed(mut c,mut screen,"draft")?
+            terminal_feed(mut c,mut screen,report[0..n])?
+            terminal_feed(mut c,mut screen,report[n..])?
+            assert c.draft=="draft" && c.light && c.job=="busy" && c.log.is_empty()
+            c.app.settings.put("theme",js("dark"))
+            c.light=false
+            terminal_feed(mut c,mut screen,report)?
+            assert !c.light && c.reported_light
+        }
+    }
+}
+
+test "terminal automatic theme uses the last report while waiting and preserves typeahead and the open picker" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-theme")?
+        defer tmp.close_quiet()
+        let c=Console {app:temporary_app(tmp.path())?,overrides:J {},terminal:true}
+        let screen=sample_screen(80,24)
+        console_menu(mut c,"trust")
+        terminal_feed(mut c,mut screen,"\u{1b}[?997;2n")?
+        assert c.mode=="trust" && c.light && !c.done
+        console_menu(mut c,"")
+        run_input(mut c,"/theme dark",false)?
+        assert !c.light
+        run_input(mut c,"/theme auto",false)?
+        assert c.light && c.theme_probe
+        assert background_query(mut c)=="\x1b]11;?\x1b\\" && background_query(mut c).is_empty()
+        terminal_feed(mut c,mut screen,"\x1b]11;rgb:0/0/0\x1b\\next draft")?
+        assert c.draft=="next draft" && !c.light && c.job.is_empty()
+        run_input(mut c,"/theme auto",false)?
+        assert !background_query(mut c).is_empty()
+        terminal_feed(mut c,mut screen,"\x1b]11;rgb:f/f/f\x07!")?
+        assert c.light && c.draft=="next draft!" && c.job.is_empty()
+    }
+}

@@ -1,0 +1,128 @@
+namespace bloodhand
+
+priv fn discovery_headers(app:App,cfg:J) -> J needs {Local} fails {Problem} {
+    validate_endpoint(cfg,false)?
+    let token=credentials(app,cfg,false)?
+    model_headers(cfg,token.token,"").omit(["session_id","Content-Type"])
+}
+
+priv const MODEL_LIST_MS:u64=5000
+
+priv fn discovery_route(cfg:J) -> J {
+    let gateway=cfg.get("gateway")
+    if gateway.s("api_base").is_empty() {return cfg.clone()}
+    obj([("provider",js(RESPONSES)),("api_base",gateway.get("api_base")),("auth",js("api_key")),
+        ("api_key_env",gateway.get("api_key_env")),("gateway",gateway)])
+}
+
+priv fn discovery_url(cfg:J) -> str {
+    let base=untrail(cfg.s("api_base"),"/")
+    if cfg.s("provider")!=CLAUDE {return "$base/models"}
+    let root=if base.ends_with("/v1") {base.clone()} else {"$base/v1"}
+    "$root/models?limit=1000"
+}
+
+priv fn discovered_records(reply:J) -> Vec<J> {
+    let values:Vec<J>=[]
+    let plan=reply.get("models").raw.is_array()
+    let rows=if plan {reply.get("models").list()} else {reply.get("data").list()}
+    let used:Set<str> = Set.new()
+    for row in rows {
+        if plan && row.has("visibility") && row.s("visibility")!="list" {continue}
+        let id=if plan {row.s("slug")} else {row.s("id")}
+        if id.trim().is_empty() || id.contains("\n") || id.contains("\r") || !used.insert(id.clone()) {continue}
+        let window=or_num(row.n("context_window"),or_num(row.n("context_length"),or_num(row.n("max_input_tokens"),
+            or_num(row.n("max_model_len"),or_num(row.n("input_token_limit"),row.get("top_provider").n("context_length"))))))
+        let label=first(row.s("display_name"),first(row.s("name"),id))
+        let entry=obj([("id",js(id)),("display_name",js(label))])
+        if window>0 {entry.put("context_window",jn(window))}
+        if row.n("max_output_tokens")>0 {entry.put("max_output_tokens",row.get("max_output_tokens"))}
+        if row.get("input_modalities").raw.is_array() {entry.put("input_modalities",row.get("input_modalities"))}
+        values.push(move entry)
+    }
+    values
+}
+
+priv fn discover(app:App,cfg:J) -> Vec<J> needs {Local} fails {Problem} {
+    let route=discovery_route(cfg)
+    validate_endpoint(route,false)?
+    if route.s("provider")==COPILOT {return copilot_models(app)?}
+    if route.s("auth")=="google" {
+        let hint=google_problem()
+        if !hint.is_empty() {fail invalid("discovery_credentials",hint)}
+        fail invalid("discovery_unsupported","Vertex AI does not list its models here. Please enter a model ID manually.")
+    }
+    let headers=discovery_headers(app,route) catch {e=>{
+        if e.code=="credentials" && route.s("provider")==CLAUDE {
+            let name=key_name(route)
+            let action=if !name.is_empty() && valid_env(name) {" or set $name"} else {""}
+            fail invalid("discovery_credentials","No Anthropic API key. Use `bloodhand login anthropic`$action.")
+        }
+        fail e.clone()
+    }}
+    let reply=fetch_json_with_timeout(app,"GET",discovery_url(route),headers,"",MODEL_LIST_MS)?
+    discovered_records(reply)
+}
+
+priv fn models_scope(cfg:J) -> str {
+    let gw=cfg.get("gateway")
+    let key=if gw.size()>0 {gw.clone()} else {
+        obj([("provider",js(first(cfg.s("provider"),RESPONSES))),("api_base",js(cfg.s("api_base"))),
+            ("api_key_env",js(cfg.s("api_key_env"))),("auth",js(first(cfg.s("auth"),"auto")))])
+    }
+    fingerprint(arr([js(first(cfg.s("connection_id"),"current")),key]).json())
+}
+
+priv fn available_models(app:App,cfg:J,sync:bool) -> J needs {Local} fails {Problem} {
+    picker_models(app,cfg,sync,true)?
+}
+
+priv fn listing_data(move data:J,records:[J]) -> J {
+    let known=data.get("models")
+    for row in records {
+        let name=row.s("id")
+        let entry=known.get(name)
+        entry.merge(row)
+        known.put(name,move entry)
+    }
+    data.put("models",known)
+    data
+}
+
+priv fn persist_listing(app:App,records:[J]) -> J needs {Local} fails {Problem} {
+    let lock=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let path=join(app.home,"models.json")
+    let data=listing_data(read_directory_data(path)?,records)
+    data.put("fetched",jf(now()))
+    data.put("updated",js(stamp()))
+    save(path,data)?
+    data
+}
+
+priv fn picker_models(app:App,cfg:J,sync:bool,allow_saved:bool) -> J needs {Local} fails {Problem} {
+    let current=cfg.s("model")
+    let saved=saved_models(app,cfg)
+    if allow_saved && !sync && saved.size()>0 {
+        let result=catalog_choices(app,cfg,saved,model_directory(app))
+        result.merge(obj([("models",saved),("current",js(current)),("source",js("saved")),("models_scope",js(models_scope(cfg)))]))
+        return result
+    }
+    let records=discover(app,cfg) catch {e=>{
+        if e.code.starts_with("discovery_") {fail e.clone()}
+        fail discovery_failure(e)
+    }}
+    let ids:Vec<str>=[]
+    let labels=obj([])
+    for row in records {
+        let name=row.s("id")
+        ids.push(name.clone())
+        labels.put(name,row.get("display_name"))
+    }
+    let local_data=if sync {persist_listing(app,records)?} else {listing_data(model_directory(app),records)}
+    let names=strings(ids)
+    let result=catalog_choices(app,cfg,names,local_data)
+    result.merge(obj([("models",names),("current",js(current)),("models_scope",js(models_scope(cfg)))]))
+    if !allow_saved {result.put("display_names",labels)}
+    result
+}

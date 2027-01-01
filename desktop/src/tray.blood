@@ -1,0 +1,58 @@
+namespace bloodhand_desktop
+
+priv const TRAY_EVENT:u32=0x82b7
+priv const TRAY_ID:u64=137
+priv const TRAY_OPEN:u64=1
+priv const TRAY_MENU:u64=2
+priv const TRAY_RELOAD:u64=3
+
+@target(os:"windows")
+priv shareable extern service TraySys {
+    fn prompt(hwnd:u64,@ptr message:[u16],@ptr title:[u16],style:u32) -> i32 = "MessageBoxW";
+    fn attribute(hwnd:u64,kind:u32,mut result:u32,size:u32) -> i32 = "DwmGetWindowAttribute";
+    fn monitor(hwnd:u64,mode:u32) -> u64 = "MonitorFromWindow";
+    fn image(instance:u64,@ptr name:[u16],kind:u32,width:i32,height:i32,flags:u32) -> u64 = "LoadImageW";
+    fn metric(index:i32) -> i32 = "GetSystemMetrics";
+    @c_symbol("bloodhand_tray_callback")
+    fn callback() -> std.ffi.CFn<fn(u64,u32,u64,u64,u64,u64) -> u64>;
+    fn attach(hwnd:u64,cb:std.ffi.CFn<fn(u64,u32,u64,u64,u64,u64) -> u64>,id:u64,ctx:u64) -> i32 = "SetWindowSubclass";
+    fn detach(hwnd:u64,cb:std.ffi.CFn<fn(u64,u32,u64,u64,u64,u64) -> u64>,id:u64) -> i32 = "RemoveWindowSubclass";
+    fn next(hwnd:u64,msg:u32,word:u64,data:u64) -> u64 = "DefSubclassProc";
+    fn set(hwnd:u64,@ptr key:[u16],action:u64) -> i32 = "SetPropW";
+    fn take(hwnd:u64,@ptr key:[u16]) -> u64 = "RemovePropW";
+    fn notify(what:u32,@ptr data:[u64]) -> i32 = "Shell_NotifyIconW";
+    fn register(@ptr name:[u16]) -> u32 = "RegisterWindowMessageW";
+    fn menu() -> u64 = "CreatePopupMenu";
+    fn append(menu:u64,flags:u32,id:u64,@ptr name:[u16]) -> i32 = "AppendMenuW";
+    fn cursor(@ptr mut xy:[i32]) -> i32 = "GetCursorPos";
+    fn track(menu:u64,flags:u32,x:i32,y:i32,reserved:i32,hwnd:u64,rect:u64) -> i32 = "TrackPopupMenu";
+    fn destroy(menu:u64) -> i32 = "DestroyMenu";
+    fn show(hwnd:u64,mode:i32) -> i32 = "ShowWindow";
+    fn focus(hwnd:u64) -> i32 = "SetForegroundWindow";
+    fn post(hwnd:u64,msg:u32,word:u64,data:u64) -> i32 = "PostMessageW";
+    fn visible(hwnd:u64) -> i32 = "IsWindowVisible";
+    fn minimized(hwnd:u64) -> i32 = "IsIconic";
+}
+
+priv fn tray_key() -> [u16;15] {[66,108,111,111,100,72,97,110,100,46,84,114,97,121,0]}
+
+priv fn tray_action(msg:u32,id:u64,event:u64,reload:u64) -> u64 {
+    if reload!=0 && msg.to_u64()==reload {return TRAY_RELOAD}
+    if msg!=TRAY_EVENT || id!=TRAY_ID {return 0}
+    match event {
+        0x0202 | 0x0203 | 0x0405 | 0x0400 | 0x0401=>TRAY_OPEN
+        0x0205 | 0x007b=>TRAY_MENU
+        _=>0
+    }
+}
+
+@c_fn("bloodhand_tray_callback")
+pub fn tray_callback(hwnd:u64,msg:u32,word:u64,data:u64,_id:u64,reload:u64) -> u64 needs {TraySys} {
+    if !(std.os.target() is .Windows) {return 0}
+    let action=tray_action(msg,word,data,reload)
+    if action!=0 {
+        let _=TraySys.set(hwnd,tray_key(),action)
+        return 0
+    }
+    TraySys.next(hwnd,msg,word,data)
+}

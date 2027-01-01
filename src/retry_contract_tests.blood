@@ -1,0 +1,64 @@
+namespace bloodhand
+
+test "retry contract a broken stream has five reconnections with distinct request and stream limits" {
+    let s=RetryState {}
+    let cfg=obj([])
+    for delay in [200u64,400u64,800u64,1600u64,3200u64] {
+        let .Some(step)=next_retry(mut s,cfg,interrupted_stream(),1.0) else {fail problem("stream retry missing")}
+        assert step.layer=="stream" && step.delay==delay && step.limit==5 && step.attempt==s.streams
+        assert s.requests==0 && s.connections==0
+    }
+    assert next_retry(mut s,cfg,interrupted_stream(),1.0).is_none() && s.waited==6200
+}
+
+test "retry contract jitter applies to backoff but never clamps server advice or resets its count" {
+    let s=RetryState {}
+    let cfg=obj([("stream_max_retries",jn(900))])
+    assert retry_limit(cfg,"stream_max_retries",5)==100
+    cfg.put("stream_max_retries",jn(0))
+    assert retry_limit(cfg,"stream_max_retries",5)==0 && next_retry(mut s,cfg,interrupted_stream(),1.1).is_none()
+    let .Some(first)=next_retry(mut s,cfg,invalid("http_503","busy"),1.1) else {fail problem("initial retry missing")}
+    let .Some(second)=next_retry(mut s,cfg,invalid("http_503","busy"),1.1) else {fail problem("later retry missing")}
+    assert first.delay==220 && second.delay==440
+    s=RetryState {}
+    cfg.put("stream_max_retries",jn(2))
+    cfg.put("request_max_retries",jn(0))
+    let error=invalid("http_429","busy")
+    error.advice=.Some(600000)
+    for i in 1u64..3u64 {
+        let .Some(step)=next_retry(mut s,cfg,error,0.9) else {fail problem("server retry missing")}
+        assert step.layer=="stream" && step.attempt==i && step.delay==600000
+    }
+    assert next_retry(mut s,cfg,error,1.0).is_none() && s.waited==1200000
+}
+
+test "retry contract network waits outlive the stream cap while timeouts and opt out stay bounded" {
+    let cfg=obj([("request_max_retries",jn(0)),("stream_max_retries",jn(1)),("api_base",js("https://chat.example.test"))])
+    for reason in ["offline","DNS"] {
+        let s=RetryState {}
+        for delay in [5000u64,10000u64,20000u64,40000u64,60000u64,60000u64] {
+            let .Some(step)=next_retry(mut s,cfg,invalid("connect",reason),1.0) else {fail problem("network waiting stopped")}
+            assert step.delay==delay && step.layer=="connection" && step.limit==0 && s.streams==0
+        }
+    }
+    for error in [invalid("connect","offline"),invalid("stream_timeout","silent server")] {
+        cfg.put("unbounded_connection_retries",jb(error.code=="stream_timeout"))
+        let s=RetryState {}
+        assert next_retry(mut s,cfg,error,1.0).is_some() && next_retry(mut s,cfg,error,1.0).is_none()
+        assert s.streams==1 && s.connections==0
+    }
+}
+
+test "retry contract cancellation service refusals and local IO failures never spend a retry" {
+    let cfg=obj([])
+    let s=RetryState {}
+    for code in ["invalid_prompt","insufficient_quota"] {
+        let err=stream_error(obj([("type",js("invalid_request_error")),("code",js(code)),("message",js("Invalid prompt"))]))
+        assert next_retry(mut s,cfg,err,1.0).is_none()
+    }
+    let interrupted=interrupted_stream()
+    interrupted.status=130
+    assert next_retry(mut s,cfg,interrupted,1.0).is_none()
+    assert next_retry(mut s,cfg,problem("Could not write the transcript"),1.0).is_none()
+    assert s.waited==0 && s.streams==0 && s.requests==0 && s.connections==0
+}

@@ -1,0 +1,468 @@
+namespace bloodhand
+
+priv struct Console {
+    priv picker:ModelMenu=ModelMenu {}
+    priv completion:CompletionMenu=CompletionMenu {}
+    priv files:FileIndex=FileIndex {}
+    priv app: App
+    priv overrides: J
+    priv dir: str = ""
+    priv job: str = ""
+    priv cursor: u64 = 0
+    priv true_color:bool=true
+    priv answer_key:ReplyKey=ReplyKey {}
+    priv held_question:str=""
+    priv last_edit:u64=0
+    priv question_since:u64=0
+    priv question_wait:u64=0
+    priv usage: J = J {}
+    priv config: J = J {}
+    priv title: str = ""
+    priv trust_path:str=""
+    priv sign_in:str=""
+    priv log: Vec<J> = []
+    priv live: str = ""
+    priv tool_output:str=""
+    priv shell_live:str=""
+    priv retry_deadline:u64=0
+    priv theme_probe:bool=false
+    priv reported_light:bool=false
+    priv reported:bool=false
+    priv viewport_w:u64=80
+    priv viewport_h:u64=24
+    priv find_total:u64=0
+    priv find_index:u64=0
+    priv find_row:u64=0
+    priv find_byte:u64=0
+    priv find_query:str=""
+    priv thinking: str = ""
+    priv status: str = ""
+    priv footer: str = ""
+    priv meter:ContextMeter=ContextMeter {}
+    priv info: str = ""
+    priv draft: str = ""
+    priv pastes:Vec<Paste>=[]
+    priv undo:Vec<InputFrame>=[]
+    priv redo:Vec<InputFrame>=[]
+    priv yank:str=""
+    priv vi_op:str=""
+    priv editing:bool=false
+    priv last_esc:u64=0
+    priv last_ctrl_d:u64=0
+    priv all_sessions:bool=false
+    priv session_choice:str=""
+    priv resume_query:str=""
+    priv pending_reply:handui.AnswerDrafts=handui.AnswerDrafts.new()
+    priv pos: u64 = 0
+    priv history: Vec<str> = []
+    priv history_at: u64 = 0
+    priv history_draft:str=""
+    priv history_path:str=""
+    priv recall_draft:str=""
+    priv recall_pos:u64=0
+    priv recall_query:str=""
+    priv page: u64 = 0
+    priv selection: LogSelection = LogSelection {}
+    priv mode: str = ""
+    priv choices: Vec<str> = []
+    priv values: Vec<str> = []
+    priv selected: u64 = 0
+    priv question: J = J {}
+    priv replies: Vec<str> = []
+    priv queue: Vec<J> = []
+    priv images: Vec<str> = []
+    priv first_task: str = ""
+    priv auth_draft:str=""
+    priv auth_args:Vec<str>=[]
+    priv auth_logout:bool=false
+    priv setup_due:bool=false
+    priv answer_at:u64=0
+    priv answer_active:bool=false
+    priv message:str=""
+    priv message_pos:u64=0
+    priv undo_hash: str = ""
+    priv undo_backup:str=""
+    priv done: bool = false
+    priv vim: bool = false
+    priv normal: bool = false
+    priv mouse: bool = true
+    priv light: bool = false
+    priv show_thinking: bool = false
+    priv verbose: bool = false
+    priv terminal: bool = false
+    priv launch: str = ""
+    priv shell: str = ""
+    priv defaults: J = J {}
+    priv written: u64 = 0
+    priv last_tick: u64 = 0
+    priv started: u64 = 0
+    priv receipts:Map<u64,str>=Map.new()
+    priv resumed_at:u64=0
+    priv command_at:u64=0
+    priv running_command:str=""
+    priv frame_tick:u64=0
+    priv picker_draft:Option<str>=.None
+    priv picker_cursor:u64=0
+}
+
+priv fn push_line(mut c: Console, kind: str, value: str) {
+    if value.is_empty() { return }
+    c.log.push(obj([("kind", js(kind)), ("text", js(value))]))
+}
+
+priv fn fill_draft(mut c: Console, text: str) {
+    c.completion=CompletionMenu {}
+    c.draft = text.clone()
+    c.pos = text.len()
+}
+
+priv fn console_menu(mut c: Console, kind: str) {
+    if c.mode=="model" {
+        c.picker=ModelMenu {}
+        if std.mem.replace(mut c.picker_draft,.None) is .Some(saved) {
+            c.draft=saved.clone()
+            c.pos=c.picker_cursor
+        }
+    }
+    c.completion=CompletionMenu {}
+    c.mode = kind.clone()
+    c.choices.clear()
+    c.values.clear()
+    c.selected = 0
+}
+
+priv fn pick_option(mut c: Console, label: str, value: str) {
+    c.choices.push(label.clone())
+    c.values.push(value.clone())
+}
+
+priv fn history_age(timestamp:f64,clock:f64) -> str needs {std.sys.Clock} {
+    let seconds=std.f64.max(0.0,clock-timestamp).to_u64()
+    if seconds<60 {return "just now"}
+    if seconds<3600 {return "${seconds/60}m ago"}
+    if seconds<86400 {return "${seconds/3600}h ago"}
+    if seconds<172800 {return "yesterday"}
+    if seconds<2592000 {return "${seconds/86400}d ago"}
+    let t=std.time.Timestamp {ns:(timestamp*1000000000.0).to_i64()}
+    if (try std.time.local(t)) is .Ok(day) {std.time.format_civil(day,"%F")} else {""}
+}
+
+priv fn menu_sessions(mut c: Console, all: bool) needs { Local } {
+    console_menu(mut c, "resume")
+    c.all_sessions=all
+    c.resume_query=""
+    fill_draft(mut c,"")
+    for item in overview(c.app, false, "") {
+        if item.flag("archived", false) || !item.flag("interactive", false) { continue }
+        if !all && folded(c.app.cwd) != folded(item.s("cwd")) { continue }
+        pick_option(mut c, "${item.s("id")}  ${history_age(item.num("asked"),now())}  ·  ${item.s("title")}  ·  ${item.s("cwd")}", item.s("id"))
+    }
+    if c.values.is_empty() { c.mode = ""; c.info = "没有匹配的交互会话" }
+}
+
+priv fn setup_console(app: App, options: Options, terminal: bool) -> Console needs { Local } fails { Problem } {
+    let c = Console { app: app.clone(), overrides: options.overrides.clone(), defaults: options.overrides.clone(), terminal, light: app.settings.s("theme") == "light",
+        mouse: app.settings.flag("mouse", true), vim: app.settings.flag("vim",app.settings.s("editor_mode")=="vim"), first_task: options.prompt.clone(),
+        images: options.images.clone(), show_thinking: thinking_mode(app.settings)=="full" }
+    if c.app.owner.is_empty() {c.app.owner=random_id(16)?}
+    if options.resume && options.id.is_empty() { menu_sessions(mut c, false) }
+    else if options.latest || options.resume {
+        let dir = ""
+        if options.latest {
+            let rows=recent_history(app,RecentFilter {limit:1,interactive:true})
+            if !rows.is_empty() {dir=session_dir(app,rows[0].s("id"))?}
+            if dir.is_empty() { fail problem("No interactive session in this directory.") }
+        } else { dir = lookup(app, options.id, false)? }
+        if options.branch { dir = fork_session(app, dir)? }
+        resume_console(mut c, dir)?
+    }
+    if c.dir.is_empty() {
+        c.config = new_config(app, app.cwd, true, options.overrides)?
+        c.sign_in=plan_text(app,c.config,"")
+        if c.mode.is_empty() && trust(app, app.cwd).is_empty() {
+            console_menu(mut c, "trust")
+            c.trust_path=project_key(app.cwd)
+            pick_option(mut c, "信任，加载项目 AGENTS.md、命令与技能", "yes")
+            pick_option(mut c, "不信任，跳过项目指令和技能", "no")
+        }
+    }
+    c.history_path=join(app.home,"history")
+    read_console_history(mut c)
+    c
+}
+
+priv fn end_console_hooks(c:Console) needs {Local} {
+    if !c.dir.is_empty() {let _=hook(c.app,c.dir,c.app.cwd,"on_session_end",J {})}
+}
+
+priv fn resume_console(mut c: Console, dir: str) needs { Local } fails { Problem } {
+    let info = ui_session(c.app, dir)?
+    let switching=c.dir!=dir
+    if switching {end_console_hooks(c)}
+    if !c.dir.is_empty() && c.dir!=dir {c.overrides=J {}}
+    if c.dir!=dir {c.meter=ContextMeter {}}
+    c.dir = dir.clone()
+    c.title = info.get("info").s("title")
+    console_settings(mut c,info.get("config"))?
+    c.app.cwd = first(c.config.s("workdir"), c.app.cwd)
+    if switching {
+        c.pending_reply=handui.AnswerDrafts.new()
+        c.question=J {}
+        c.replies.clear()
+        c.last_ctrl_d=0
+        read_console_history(mut c)
+    }
+    if switching {let _=hook(c.app,c.dir,c.app.cwd,"on_session_start",J {})}
+    c.usage = info.get("usage")
+    c.sign_in=plan_text(c.app,c.config,c.usage.s("auth"))
+    c.log = info.get("messages").list()
+    recover_terminal_entries(mut c.log,dir)
+    c.page = 0
+    c.live = info.s("live")
+    c.tool_output=info.s("tool_output")
+    c.status = info.s("tool")
+    c.thinking = ""
+    c.written = c.log.len()
+    c.job = if info.flag("busy", false) { current_run(c.app, leaf(dir)) } else { "" }
+    replay_terminal(mut c,switching,ticks(),now())
+    c.cursor = info.n("cursor")
+    c.queue = info.get("queue").list()
+    c.last_tick = 0
+    if switching || c.mode=="answer" && !c.terminal {console_menu(mut c,"")}
+    console_questions(mut c, info.get("questions"))
+}
+
+priv fn console_settings(mut c:Console,saved:J) needs {std.sys.Fs} fails {Problem} {
+    c.overrides=c.overrides.pick(["model","reasoning_effort"])
+    if c.overrides.size()==0 {c.config=saved.clone();return}
+    let cfg=read_object(join(c.dir,"config.json"))?
+    apply_run_overrides(c.app,mut cfg,c.overrides)
+    c.config=gui_config(c.app,cfg)
+}
+
+priv fn ensure_session(mut c: Console) needs { Local } fails { Problem } {
+    if !c.dir.is_empty() { return }
+    let dir = new_session(c.app, c.app.cwd, true, false, c.overrides)?
+    c.overrides=J {}
+    resume_console(mut c, dir)?
+}
+
+priv fn console_send(mut c: Console, text: str, queued: bool, retry: bool) needs { Local } fails { Problem } {
+    ensure_session(mut c)?
+    let input = obj([("text", js(text)), ("images", strings(c.images)), ("queued", jb(queued)), ("retry", jb(retry)), ("mode", js("terminal"))])
+    if !c.job.is_empty() {
+        if retry { fail problem("Wait for the current turn to finish.") }
+        if !c.images.is_empty() { fail problem("Images go with a new message once the model is done.") }
+        if command_lookup(text) && !literal_slash(text) {
+            let commands = list_commands(c.app, c.app.cwd, c.config.flag("project_instructions", false) && trust(c.app,c.app.cwd)=="trusted")
+            input.put("draft_text",js(text))
+            input.put("files",arr([]))
+            input.put("text", js(expand_command(commands, text)))
+        }
+        let job = queue_message(c.job, input)?
+        c.queue.push(job)
+        c.info = if queued { "已排队" } else { "补充内容已发送" }
+    } else {
+        let overrides = c.overrides.clone()
+        if retry { overrides.put("retry_turn", c.usage.get("turn")) }
+        input.put("overrides", overrides)
+        c.job = start_job(c.app, c.dir, input)?
+        c.status = "正在连接"
+        c.tool_output=""
+        c.live = ""
+        c.thinking = ""
+        c.page = 0
+        c.cursor = 0
+        c.last_tick = 0
+        c.started = ticks()
+        c.question_since=0
+        c.question_wait=0
+        if !retry { push_line(mut c, "user", text) }
+    }
+    c.images.clear()
+}
+
+priv fn console_questions(mut c: Console, data: J) {
+    let keys = data.keys()
+    if c.terminal {
+        let ids:Vec<str>=[]
+        for id in keys {if data.get(id).flag("wait",false) {ids.push(id.clone())}}
+        for id in keys {if !data.get(id).flag("wait",false) {ids.push(id.clone())}}
+        let group=if ids.is_empty() {J {}} else {data.get(ids[0])}
+        let old=c.question.s("id")
+        let changed=group.s("id")!=old
+        if changed {leave_reply(mut c)}
+        let initial:Vec<str>=[]
+        for item in group.get("draft").list() {initial.push(item.text())}
+        c.replies=c.pending_reply.update(old,c.replies,ids,initial,group.get("questions").size())
+        c.question=group
+        if !changed {return}
+        c.held_question=""
+        c.answer_at=0
+        c.answer_active=handui.question_changed(c.replies)
+        return
+    }
+    if keys.is_empty() {
+        if c.mode == "answer" { console_menu(mut c, "") }
+        c.question = J {}
+        c.replies.clear()
+        return
+    }
+    let active = data.get(keys[0])
+    if c.question.s("id") == active.s("id") && c.mode == "answer" { return }
+    if c.question.s("id") != active.s("id") { c.replies.clear() }
+    c.question = active
+    let q = c.question.get("questions").at(c.replies.len())
+    if q.s("title").is_empty() { return }
+    console_menu(mut c, "answer")
+    for option in q.get("options").list() { pick_option(mut c, option.text(), option.text()) }
+    c.info = q.s("title")
+}
+
+priv fn console_answer(mut c: Console, value: str, skip: bool) needs { Local } fails { Problem } {
+    if !skip { c.replies.push(value.clone()) }
+    let id = c.question.s("id")
+    if !skip && c.replies.len() < c.question.get("questions").size() {
+        let data = obj([(id, c.question.clone())])
+        c.mode = ""
+        console_questions(mut c, data)
+        return
+    }
+    let results = if skip { J {} } else { strings(c.replies) }
+    let request = obj([("id", js(id)), ("answers", results)])
+    let dir = if c.job.is_empty() { current_run(c.app, leaf(c.dir)) } else { c.job.clone() }
+    let response = send_answer(dir, request)?
+    if response.has("followup") {console_followup(mut c,request,response.s("display"))?}
+    c.question = J {}
+    c.replies.clear()
+    c.info = ""
+    console_menu(mut c, "")
+}
+
+priv fn console_followup(mut c:Console,request:J,text:str) needs {Local} fails {Problem} {
+    let payload=obj([("text",js(text)),("mode",js("terminal")),("overrides",c.overrides.clone())])
+    c.job=start_with_answer(c.app,c.dir,payload,request)?
+    c.cursor=0
+    c.last_tick=0
+    c.started=ticks()
+    c.question_since=0
+    c.question_wait=0
+    c.status="正在连接"
+    c.live=""
+    c.tool_output=""
+    c.thinking=""
+    c.page=0
+    push_line(mut c,"user",text)
+}
+
+priv fn console_event(mut c: Console, event: J) {
+    let kind = event.s("type")
+    if kind=="configured" {c.overrides=remaining_overrides(c.overrides,event.get("patch"))}
+    if member(["model_call","result","tool_start","tool_end"],kind) { c.tool_output="";c.retry_deadline=0 }
+    if member(["model_call","result","tool_start","tool_end"],kind) {c.running_command="";c.command_at=0}
+    if kind=="tool_output" { c.tool_output.push(event.s("delta")); return }
+    if kind == "model_call" {
+        c.status = "正在思考"
+        c.usage.put("turn", event.get("turn"))
+    } else if kind == "text" {
+        c.status = "正在回复"
+        c.live.push(event.s("delta"))
+    } else if kind=="reasoning" && thinking_mode(c.app.settings)!="off" {
+        c.thinking.push(event.s("delta"))
+        let (title,_)=reasoning_parts(c.thinking,false)
+        if !title.is_empty() {c.status=safe_terminal_text(title)}
+    }
+    else if kind == "tool_start" {
+        let reply = c.live.clone()
+        push_line(mut c, "assistant", reply)
+        c.live = ""
+        c.thinking = ""
+        let command = event.get("args").s("command")
+        c.running_command=command.clone()
+        c.status = first(handui.step_title(event.get("args").raw),event.s("name"))
+        if !command.is_empty() {
+            c.log.push(obj([("kind",js("tool_call")),("text",js(command)),("tool",event.get("name")),
+                ("timeout_s",event.get("args").get("timeout_s")),("call_id",event.get("call_id"))]))
+        }
+    } else if kind == "tool_end" {
+        if event.s("name")=="request_user_input" {push_line(mut c,"question",event.s("question_text"))}
+        else {
+            let at=c.log.len()
+            while at>0 && member(["meta","command"],c.log[at-1].s("kind")) {at-=1}
+            if at>0 && at<c.log.len() && c.log[at-1].s("kind")=="tool_call" {
+                let deferred=c.log.slice(at,c.log.len())
+                c.log.truncate(at)
+                push_line(mut c,"tool_result",event.s("result"))
+                c.log.append_cloned(deferred)
+            } else {push_line(mut c,"tool_result",event.s("result"))}
+        }
+        c.status="已执行"
+    }
+    else if kind == "delivered" {
+        if event.flag("new_turn",false) {
+            let previous=std.mem.replace(mut c.live,"")
+            push_line(mut c,"assistant",previous)
+        }
+        push_line(mut c, "user", event.s("text"))
+    }
+    else if kind=="returned" {
+        leave_reply(mut c)
+        let saved=obj([("text",js(c.draft)),("images",strings(c.images))])
+        let restored=returned_draft(saved,event.get("messages").list(),event.s("run"))
+        c.draft=restored.s("text")
+        c.images=image_inputs(restored)
+        c.pos=c.draft.len()
+    }
+    else if kind=="retry" || kind=="transport_fallback" {
+        c.live=""
+        c.thinking=""
+        c.retry_deadline=0
+        c.status=if kind=="retry" {event.s("reason")} else {"${event.s("message")} ${event.s("reason")}".trim()}
+    }
+    else if kind=="context_edit" {observe_meter(mut c,event)}
+    else if kind=="compaction_start" {c.status="正在压缩上下文"}
+    else if kind=="compaction" {push_line(mut c,"compaction",event.s("note"));c.status="正在思考"}
+    else if kind=="context_usage" {
+        c.usage.merge(event.pick(["last_context_tokens","input_tokens","output_tokens","cached_tokens","cache_write_tokens","cost_usd","auth"]))
+        c.meter.estimated=false
+    }
+    else if kind == "snapshot_warning" { c.info = event.s("text") }
+    else if kind == "result" && event.s("status") == "error" { c.info = event.s("summary") }
+}
+
+priv fn measure_wait(mut c:Console,groups:J,stamp:u64) {
+    let waiting=for key in groups.keys() {if groups.get(key).flag("wait",false) {break true}} else {false}
+    if waiting && c.question_since==0 {c.question_since=stamp}
+    if !waiting && c.question_since!=0 {
+        if stamp>=c.question_since {c.question_wait+=stamp-c.question_since}
+        c.question_since=0
+    }
+}
+
+priv fn working_seconds(c:Console,stamp:u64) -> u64 {
+    let end=if c.question_since>0 {c.question_since} else {stamp}
+    if c.started==0 || end<=c.started+c.question_wait {return 0}
+    (end-c.started-c.question_wait)/1000
+}
+
+priv fn console_poll(mut c: Console) -> bool needs { Local } fails { Problem } {
+    if c.job.is_empty() { return false }
+    let stamp = ticks()
+    if c.last_tick > 0 && stamp - c.last_tick < 65 { return false }
+    c.last_tick = stamp
+    let batch = event_batch(c.job, c.cursor)
+    let changed = batch.n("next") != c.cursor
+    c.cursor = batch.n("next")
+    c.queue = batch.get("queue").list()
+    measure_wait(mut c,batch.get("questions"),stamp)
+    for event in batch.get("events").list() {console_batch_event(mut c,event)}
+    if c.mode.is_empty() || c.mode == "answer" { console_questions(mut c, batch.get("questions")) }
+    if batch.flag("done", false) {
+        if batch.s("exit") == "crashed" { c.info = "任务进程意外停止，已保留会话" }
+        let dir = c.dir.clone()
+        resume_console(mut c, dir)?
+        if c.started>0 && c.terminal && c.info.is_empty() && c.job.is_empty() {c.info="工作用时 ${working_seconds(c,stamp)} 秒"}
+        return true
+    }
+    changed
+}

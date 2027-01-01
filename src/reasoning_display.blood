@@ -1,0 +1,140 @@
+namespace bloodhand
+
+priv fn irregular_past(word:str) -> str {
+    match word {
+        "being"=>"was"
+        "beginning"=>"began"
+        "breaking"=>"broke"
+        "bringing"=>"brought"
+        "building"=>"built"
+        "buying"=>"bought"
+        "catching"=>"caught"
+        "choosing"=>"chose"
+        "coming"=>"came"
+        "cutting"=>"cut"
+        "dealing"=>"dealt"
+        "digging"=>"dug"
+        "doing"=>"did"
+        "drawing"=>"drew"
+        "feeling"=>"felt"
+        "finding"=>"found"
+        "getting"=>"got"
+        "giving"=>"gave"
+        "going"=>"went"
+        "having"=>"had"
+        "hitting"=>"hit"
+        "holding"=>"held"
+        "keeping"=>"kept"
+        "knowing"=>"knew"
+        "laying"=>"laid"
+        "leading"=>"led"
+        "leaving"=>"left"
+        "letting"=>"let"
+        "losing"=>"lost"
+        "making"=>"made"
+        "meaning"=>"meant"
+        "meeting"=>"met"
+        "paying"=>"paid"
+        "putting"=>"put"
+        "reading"=>"read"
+        "running"=>"ran"
+        "saying"=>"said"
+        "seeing"=>"saw"
+        "seeking"=>"sought"
+        "selling"=>"sold"
+        "sending"=>"sent"
+        "setting"=>"set"
+        "shooting"=>"shot"
+        "showing"=>"showed"
+        "sitting"=>"sat"
+        "speaking"=>"spoke"
+        "spending"=>"spent"
+        "splitting"=>"split"
+        "standing"=>"stood"
+        "sticking"=>"stuck"
+        "taking"=>"took"
+        "teaching"=>"taught"
+        "telling"=>"told"
+        "thinking"=>"thought"
+        "understanding"=>"understood"
+        "winning"=>"won"
+        "writing"=>"wrote"
+        _=>""
+    }
+}
+
+priv fn past_verb(word:str) -> str {
+    let low=std.text.lower(word)
+    if low.len()<5 || !low.ends_with("ing") || member(["anything","billing","ceiling","evening","everything","morning","nothing","pricing",
+        "something","spring","string","thing","things"],low) {return ""}
+    for i in 0..low.len() {if low.byte(i)<'a' || low.byte(i)>'z' {return ""}}
+    let done=""
+    for prefix in ["","re","un","over","out","mis","under"] {
+        if !low.starts_with(prefix) {continue}
+        let past=irregular_past(without(low,prefix))
+        if !past.is_empty() {done="$prefix$past";break}
+    }
+    if done.is_empty() {
+        let stem=untrail(low,"ing")
+        let last=stem.len()-1
+        if stem.ends_with("y") && !"aeiou".contains(stem[last-1..last]) {done="${stem[0..last]}ied"}
+        else if stem.ends_with("e") {done="${stem}d"}
+        else {done="${stem}ed"}
+    }
+    if word.byte(0)>='A' && word.byte(0)<='Z' {return "${std.text.upper(done[0..1])}${done[1..]}"}
+    done
+}
+
+priv fn past_title(title:str) -> str {
+    let words=title.split(" ")
+    if words.is_empty() {return ""}
+    let done=past_verb(words[0])
+    if done.is_empty() {return title.clone()}
+    for i in 1..words.len() {
+        done.push(" ")
+        let next=if member(["and","or"],words[i-1]) {past_verb(words[i])} else {""}
+        done.push(first(next,words[i]))
+    }
+    done
+}
+
+priv fn thinking_mode(settings:J) -> str {
+    let mode=settings.s("show_thinking")
+    if member(["titles","off","full"],mode) {return mode}
+    if settings.get("show_thinking").raw.is_bool() {return if settings.flag("show_thinking",false) {"full"} else {"off"}}
+    "titles"
+}
+
+priv fn reasoning_parts(summary:str,finished:bool) -> (str,str) {
+    let clean=summary.trim()
+    if clean.starts_with("**") && clean.len()>4 {
+        let tail=clean[2..]
+        if (try tail.find("**")) is .Ok(end) {
+            if end>0 {return (tail[0..end].trim(),tail[end+2..].trim())}
+        }
+    }
+    if !finished {return ("","")}
+    let (title,body)=cut(clean,"\n")
+    (prefix_chars(title.trim(),100),body.trim())
+}
+
+priv fn render_reasoning(summary:str,mode:str,finished:bool,live:bool) -> str {
+    if mode=="off" || live && mode!="full" {return ""}
+    let (title,body)=reasoning_parts(summary,true)
+    if title.is_empty() {return ""}
+    let text=" ◇ ${if finished {past_title(title)} else {title.clone()}}"
+    if mode=="full" {
+        for row in body.split("\n") {if !row.trim().is_empty() {text.push("\n │ $row")}}
+    }
+    safe_terminal_text(text)
+}
+
+priv fn thinking_setting(mut c:Console,value:str) needs {Local} fails {Problem} {
+    if !member(["titles","full","off"],value) {fail problem("use one of: titles, full, off")}
+    let patch=obj([("show_thinking",js(value))])
+    update_settings(c.app,patch)?
+    c.app.settings.merge(patch)
+    c.show_thinking=value=="full"
+    if value=="off" {c.thinking=""}
+    c.info="Reasoning summaries: $value (the full text is always kept in the transcript)"
+}

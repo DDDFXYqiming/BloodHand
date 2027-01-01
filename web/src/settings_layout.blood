@@ -1,0 +1,458 @@
+namespace bloodhand_web
+
+priv fn preference_pages() -> Vec<(str,str)> {
+    [("defaults","通用"),("appearance","外观"),("shortcuts","快捷键"),("account","模型"),("context","上下文"),
+        ("mcp","MCP 服务"),("skills","技能"),("usage","用量"),("workspaces","工作空间"),("trash","废纸篓"),("about","关于")]
+}
+
+priv fn preference_parent(tab:str) -> str {
+    match tab {
+        "advanced"=>"account"
+        "limits" | "tasks"=>"usage"
+        "search-dirs"=>"workspaces"
+        _=>tab.clone()
+    }
+}
+
+priv fn preference_title(tab:str) -> str {
+    for (id,title) in preference_pages() {if id==tab {return title.clone()}}
+    handui.title(tab)
+}
+
+priv fn preference_intro(tab:str) -> str {
+    match tab {
+        "defaults"=>"会话的行为方式，以及 BloodHand 何时提醒你。"
+        "appearance"=>"主题、文字与间距。主题会同步到每个窗口。"
+        "shortcuts"=>"选择常用操作的快捷键，按下新的组合键即可更改。"
+        "account"=>"新会话使用的模型，以及 BloodHand 如何连接它。已打开的会话保持不变。"
+        "context"=>"长对话即将超出模型的上下文窗口时，如何处理已有消息。"
+        "mcp"=>"模型通过 Bash 中的 bloodhand mcp 使用这些服务提供的工具。"
+        "skills"=>"为特定任务保存的指令。任务匹配时，模型会读取相应技能。"
+        "usage"=>"根据用量估算的会话花费。"
+        "workspaces"=>"在独立目录中处理任务，避免影响原有项目。"
+        "trash"=>"已删除的会话和历史记录会保留在这里，直到你永久删除。"
+        "advanced"=>"更改默认设置。已打开的会话保留原有配置。"
+        _=>""
+    }
+}
+
+priv fn settings_section(mut v:web.View<Msg>,title:str,note:str) {
+    v.h3 {v=>v.text(title)}
+    if !note.is_empty() {v.p {v=>v.class("section-note");v.text(note)}}
+}
+
+priv fn settings_label(mut v:web.View<Msg>,title:str,note:str) {
+    v.div {v=>
+        v.class("what")
+        v.strong {v=>v.text(title)}
+        if !note.is_empty() {v.span {v=>v.text(note)}}
+    }
+}
+
+priv fn settings_switch(mut v:web.View<Msg>,title:str,enabled:bool,op:str,arg:str) {
+    v.button {v=>
+        v.type_attr("button")
+        v.class(if enabled {"switch checked"} else {"switch"})
+        v.role("switch")
+        v.attr("aria-label",title)
+        v.attr("aria-checked",if enabled {"true"} else {"false"})
+        v.on_click(.Click(op.clone(),arg.clone()))
+    }
+}
+
+priv fn settings_link(mut v:web.View<Msg>,key:str,label:str) {
+    v.button {v=>
+        v.type_attr("button")
+        v.class("settings-link")
+        v.on_click(.Click("settings-tab",key.clone()))
+        v.text(label)
+        v.span {v=>v.attr("aria-hidden","true");v.text("›")}
+    }
+}
+
+priv fn communication_row(s:State,mut v:web.View<Msg>,key:str,label:str,note:str) {
+    let cfg=s.state.get("config")
+    let enabled=handui.toggle_value(s.deferred.raw,cfg.raw,key,true)
+    v.div {v=>
+        v.class(if key=="progress_updates" {"card progress-setting"} else if key=="next_question" {"card suggestion-setting"} else {"card question-setting"})
+        if cfg.raw.is_object() && !cfg.has(key) {
+            let detail=match key {
+                "progress_updates"=>page_label(s,"重启本地服务后即可使用进度更新。重新加载窗口只会刷新界面。","Restart the local service to use progress updates. Reloading the window only refreshes the interface.")
+                "request_user_input"=>page_label(s,"请重启本地服务以更改主动提问设置。","Restart the local service to change proactive question settings.")
+                _=>page_label(s,"重启本地服务后即可使用下一条消息建议。重新加载窗口只会刷新界面。","Restart the local service to use next-question suggestions. Reloading the window only refreshes the interface.")
+            }
+            if !s.window_bridge.enabled {detail.push(page_label(s,"请停止并重新启动 bloodhand web，然后重新打开它的地址。"," Stop and restart bloodhand web, then reopen its address."))}
+            settings_label(mut v,label,detail)
+            if s.window_bridge.enabled {restart_entry(s,key,mut v)}
+            else {small_text(mut v,"restart",page_label(s,"需要重启","Restart required"))}
+        } else {
+            settings_label(mut v,label,note)
+            settings_switch(mut v,label,enabled,"toggle",key)
+        }
+    }
+}
+
+priv fn general_settings(s:State,mut v:web.View<Msg>) {
+    settings_section(mut v,page_label(s,"对话","Conversation"),page_label(s,"以下设置适用于所有会话。正在执行的任务将在本轮结束后应用更改。","These settings apply to all conversations. Changes take effect after any turn in progress."))
+    v.div {v=>
+        v.class("settings-cards")
+        communication_row(s,mut v,"progress_updates",page_label(s,"进度汇报","Progress updates"),page_label(s,"在执行任务时简短汇报工作进展。","Get brief progress updates while the model works."))
+        communication_row(s,mut v,"request_user_input",page_label(s,"主动提问","Proactive questions"),page_label(s,"允许模型在执行任务时主动向你提问。","Let the model ask you questions while it works."))
+        communication_row(s,mut v,"next_question",page_label(s,"下一问建议","Suggested next message"),page_label(s,"回复后显示一条下一问建议，不会自动发送。","Suggest a follow-up after each reply. Tab or → fills the draft without sending."))
+        v.div {v=>
+            v.class("card editor-setting")
+            settings_label(mut v,page_label(s,"打开文件方式","Open files in"),page_label(s,"选择“在编辑器中打开”使用的编辑器。","Choose the editor used by Open in editor."))
+            v.select {v=>
+                v.attr("aria-label",page_label(s,"打开文件方式","Open files in"))
+                v.on_change(.Input("settings-editor"))
+                for (key,label) in [("code","VS Code"),("cursor","Cursor"),("windsurf","Windsurf"),("zed","Zed")] {
+                    v.option {v=>
+                        v.attr("value",key)
+                        if key==s.prefs.editor {v.attr("selected","")}
+                        v.text(locale_text(s,label))
+                    }
+                }
+            }
+        }
+    }
+    if !s.chosen.is_empty() && s.deferred.raw.len()>0 {small_text(mut v,"muted",page_label(s,"更改将在当前轮结束后应用。","Changes take effect after this turn."))}
+    settings_section(mut v,page_label(s,"通知","Notifications"),"")
+    v.div {v=>
+        v.class("settings-cards")
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"回复完成时","Notify when a reply is ready"),page_label(s,"当你在其他窗口或会话中时发送通知。","Notify me when I am in another window or conversation."))
+            settings_switch(mut v,page_label(s,"回复完成时","Notify when a reply is ready"),notification_enabled(s),"prefs-toggle","notify")
+        }
+    }
+    runtime_controls(s,mut v)
+}
+
+priv fn appearance_settings(s:State,mut v:web.View<Msg>) {
+    settings_section(mut v,page_label(s,"主题与间距","Theme and spacing"),"")
+    let theme=first(s.state.get("settings").s("theme"),"auto")
+    v.div {v=>
+        v.class("settings-cards")
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"主题","Theme"),page_label(s,"“系统”跟随电脑的浅色或深色设置","System follows your computer's light or dark setting"))
+            v.div {v=>
+                v.class("appearance-segment theme-options")
+                v.role("group")
+                v.attr("aria-label",page_label(s,"主题","Theme"))
+                for (key,name,glyph) in [("auto",page_label(s,"跟随系统","System"),"monitor"),("light",page_label(s,"浅色","Light"),"sun"),("dark",page_label(s,"深色","Dark"),"moon")] {
+                    let chosen=theme==key || key=="auto" && theme=="system"
+                    v.button {v=>
+                        v.class("theme-choice")
+                        v.type_attr("button")
+                        v.attr("aria-label",name)
+                        v.attr("title",name)
+                        v.attr("aria-pressed",if chosen {"true"} else {"false"})
+                        v.on_click(.Click("theme",key.clone()))
+                        v.span {v=>v.class("theme-$key");icon(mut v,glyph)}
+                    }
+                }
+            }
+        }
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"密度","Density"),page_label(s,"列表与消息的行距","Room between lines of lists and messages"))
+            v.div {v=>
+                v.class("appearance-segment density-options")
+                v.role("group")
+                v.attr("aria-label",page_label(s,"密度","Density"))
+                for (key,label) in [("comfortable",page_label(s,"舒适","Comfortable")),("compact",page_label(s,"紧凑","Compact"))] {
+                    v.button {v=>
+                        v.type_attr("button")
+                        v.attr("aria-pressed",if s.locale.density==key {"true"} else {"false"})
+                        v.on_click(.Click("settings-density",key.clone()))
+                        v.text(label)
+                    }
+                }
+            }
+        }
+    }
+    settings_section(mut v,page_label(s,"正文","Text"),"")
+    v.div {v=>
+        v.class("settings-cards")
+        appearance_options(s,mut v,"settings-face",page_label(s,"字体","Font"),page_label(s,"用于对话与输入框","Of conversations and the message box"),
+            [("system",page_label(s,"跟随系统","System")),("serif",page_label(s,"衬线体","Serif")),("mono",page_label(s,"等宽字体","Monospace"))],s.locale.font)
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,page_label(s,"字号","Font size"),"")
+            v.select {v=>
+                v.attr("aria-label",page_label(s,"字号","Font size"))
+                v.on_change(.Input("settings-font"))
+                let selected=preference_size(s)
+                for n in 12u64..23u64 {
+                    if n!=selected && (n==19 || n==21) {continue}
+                    v.option {v=>
+                        v.attr("value","$n")
+                        if selected==n {v.attr("selected","")}
+                        v.text("$n px")
+                    }
+                }
+            }
+        }
+    }
+    appearance_language(s,mut v)
+}
+
+priv fn settings_services(s:State,data:Value,mut v:web.View<Msg>) {
+    let presets=data.get("presets").entries()
+    v.div {v=>
+        v.class("connection-actions")
+        settings_label(mut v,page_label(s,"添加模型连接","Add a connection"),page_label(s,"选择你已有账户的服务。","Choose the service you have an account with."))
+        if !data.get("items").entries().is_empty() {button(mut v,"soft",binding("form-cancel",""),"",page_label(s,"取消","Cancel"))}
+    }
+    v.div {v=>
+        v.class("model-profile profile-services")
+        for group in ["chatgpt","other","ollama","lmstudio","custom"] {
+            for i in 0..presets.len() {
+                let row=presets[i]
+                let id=row.s("id")
+                let section=match id {"chatgpt"|"ollama"|"lmstudio"|"custom"=>id.clone(),_=>"other"}
+                if section!=group {continue}
+                let hint=match id {
+                    "chatgpt"=>page_label(s,"使用订阅，无需密钥","Your ChatGPT plan, no key")
+                    "copilot"=>page_label(s,"使用 Copilot 订阅","Your Copilot subscription")
+                    "ollama"|"lmstudio"=>page_label(s,"本机运行","Runs on this computer")
+                    "custom"=>page_label(s,"任意兼容端点","Any compatible endpoint")
+                    _=>if row.get("config").s("auth")=="google" {page_label(s,"使用 Google Cloud 登录","Google Cloud sign-in")} else {page_label(s,"API 密钥","API key")}
+                }
+                let logo=match id {
+                    "chatgpt"|"openai"=>"openai"
+                    "anthropic"=>"anthropic"
+                    _=>s.model_icons.s(row.get("config").s("model"))
+                }
+                v.button {v=>
+                    v.type_attr("button")
+                    v.attr("data-service",id)
+                    v.on_click(.Click("form-preset","$i"))
+                    if logo.is_empty() {connection_glyph(mut v,row.raw)}
+                    else {v.img("/api/model-icons/$logo.svg","") {v=>v.class("setup-mark")}}
+                    settings_label(mut v,if id=="custom" {page_label(s,"自定义兼容服务","Custom connection")} else {row.s("name")},hint)
+                }
+            }
+        }
+    }
+}
+
+priv fn profile_logo(s:State,row:Value,model:str,mut v:web.View<Msg>) {
+    let mark=first(s.model_icons.s(model),row.s("model_icon"))
+    if !mark.is_empty() && !handui.valid_connection_icon(row.get("icon").raw) {
+        v.img("/api/model-icons/$mark.svg","") {v=>v.class("profile-symbol")}
+    } else {connection_glyph(mut v,row.raw)}
+}
+
+priv fn connection_list(s:State,mut v:web.View<Msg>) {
+    let data=Value {raw:s.form.data.clone()}
+    let rows=data.get("items").entries()
+    for row in rows {
+        if row.s("id")!=data.s("active") && !row.yes("active") {continue}
+        let model=first(profile_value(row,"model"),row.s("default_model"))
+        let label=if model.is_empty() {row.s("name")} else {pretty_model(model)}
+        let status=if row.get("credential").yes("ready") {page_label(s,"可以使用","Ready")} else {page_label(s,"尚未连接","Not connected")}
+        v.div {v=>
+            v.class("model-profile profile-hero")
+            profile_logo(s,row,model,mut v)
+            v.div {v=>
+                v.class("what")
+                v.span {v=>v.text(page_label(s,"新会话使用","New conversations use"))}
+                v.strong {v=>v.attr("title",model);v.text(label)}
+                v.span {v=>
+                    if row.get("credential").yes("ready") {v.class("profile-ready")}
+                    v.text(row.s("name"))
+                    let source=model_route(model)
+                    if !source.is_empty() {v.text(" · $source")}
+                    v.text(" · $status")
+                }
+            }
+        }
+        break
+    }
+    if !s.form.notice.is_empty() {small_text(mut v,"muted",locale_text(s,s.form.notice))}
+    if !s.prefs.profile.issue.is_empty() {small_text(mut v,"preferences-error",s.prefs.profile.issue)}
+    if profile_busy(s) {small_text(mut v,"muted",page_label(s,"正在保存…","Saving…"))}
+    else if !s.prefs.profile.notice.is_empty() {small_text(mut v,"muted",s.prefs.profile.notice)}
+    if s.form.mode=="templates" {settings_services(s,data,mut v);return}
+    v.div {v=>
+        v.class("connection-actions")
+        settings_label(mut v,page_label(s,"你的连接","Your connections"),"")
+        let op=if data.get("presets").entries().is_empty() {"form-add"} else {"form-templates"}
+        button(mut v,"soft",binding(op,""),"plus",page_label(s,"添加连接","Add connection"))
+    }
+    if rows.is_empty() {small_text(mut v,"muted",page_label(s,"还没有连接。","No connections yet."))}
+    for i in 0..rows.len() {
+        let item=rows[i]
+        let cid=item.s("id")
+        let label=first(item.s("name"),cid)
+        let model=first(profile_value(item,"model"),item.s("default_model"))
+        let provider=profile_value(item,"provider")
+        let active=item.yes("active") || cid==data.s("active")
+        let opened=s.prefs.open_connection==cid
+        let credential=item.get("credential")
+        let auth=match credential.s("source") {
+            "saved"=>page_label(s,"密钥已保存在本机","Key saved on this computer")
+            "environment"=>page_label(s,"使用环境变量","Environment variable")
+            "sign-in"=>page_label(s,"已登录","Signed in")
+            "none"=>page_label(s,"无需密钥","No key needed")
+            _=>page_label(s,"需要密钥","Needs a key")
+        }
+        v.div {v=>
+            v.class("settings-cards model-profile")
+            v.key(cid)
+            v.div {v=>
+                v.class("card profile-head")
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class("profile-toggle")
+                    v.attr("aria-expanded",if opened {"true"} else {"false"})
+                    v.attr("data-connection",cid)
+                    v.on_click(.Click("settings-connection",cid.clone()))
+                    profile_logo(s,item,model,mut v)
+                    let source=model_route(model)
+                    let shown=if model.is_empty() {provider.clone()} else {pretty_model(model)}
+                    if !source.is_empty() {shown.push(" · $source")}
+                    settings_label(mut v,label,"$shown · $auth")
+                    if active {small_text(mut v,"default-profile",page_label(s,"✓ 默认","✓ Default"))}
+                    icon(mut v,"down")
+                }
+                if !active {button(mut v,"soft",binding("profile-activate",cid),"",page_label(s,"设为默认","Make default"))}
+            }
+            if opened {
+                profile_details(s,item,mut v)
+                v.div {v=>
+                    v.class("card profile-options")
+                    button(mut v,"soft",binding("form-select",cid),"",page_label(s,"用于此会话","Use for this conversation"))
+                    button(mut v,"soft",binding("form-edit","$i"),"",page_label(s,"编辑连接","Edit connection"))
+                    button(mut v,"soft",binding("form-icon","$i"),"",page_label(s,"连接图标","Connection icon"))
+                    if !active {button(mut v,"soft warn",binding("form-remove","$i"),"",page_label(s,"移除","Remove"))}
+                }
+            }
+        }
+    }
+}
+
+priv fn preferences_contents(s:State,mut v:web.View<Msg>) {
+    let tab=s.prefs.tab
+    if tab=="defaults" {general_settings(s,mut v);return}
+    if tab=="shortcuts" {preferences_shortcuts(s,mut v);return}
+    if tab=="appearance" {appearance_settings(s,mut v);return}
+    if tab=="context" {compaction_controls(s,mut v);return}
+    if tab=="about" {
+        v.div {v=>
+            v.class("about-product")
+            mark(mut v)
+            settings_label(mut v,"BloodHand ${s.state.s("version")}","Give the model a BloodHand!")
+        }
+        if s.window_bridge.enabled {window_preferences(s,mut v)}
+    }
+    if s.prefs.load!=0 {small_text(mut v,"muted",page_label(s,"正在加载…","Loading…"));return}
+    if !s.prefs.issue.is_empty() {
+        small_text(mut v,"preferences-error",s.prefs.issue)
+        button(mut v,"soft settings-retry",binding("settings-retry",""),"",page_label(s,"重试","Try again"))
+        return
+    }
+    if tab=="workspaces" && s.form.mode.is_empty() {
+        workspace_settings(s,mut v)
+        v.details {v=>
+            v.class("preferences-extra")
+            v.summary {v=>v.text(page_label(s,"项目与文件搜索","Project and file search"))}
+            settings_section(mut v,page_label(s,"项目","Project"),"")
+            if !s.standalone {
+                let trusted=s.state.s("trust")=="trusted"
+                v.div {v=>
+                    v.class("settings-cards")
+                    v.div {v=>
+                        v.class("card")
+                        settings_label(mut v,page_label(s,"项目指令","Project instructions"),s.cwd)
+                        button(mut v,"soft",binding("trust",if trusted {"deny"} else {"allow"}),"",if trusted {page_label(s,"取消信任","Revoke trust")} else {page_label(s,"信任当前项目","Trust this project")})
+                    }
+                }
+            }
+            settings_link(mut v,"search-dirs",page_label(s,"文件搜索目录","File search folders"))
+        }
+        return
+    }
+    if (tab=="skills" || tab=="mcp") && s.form.mode!="remove" {settings_tools(s,mut v);return}
+    if tab=="about" && s.form.mode.is_empty() {about_settings(s,mut v);return}
+    if tab=="usage" {
+        settings_usage_view(s,s.prefs.usage,mut v)
+        settings_link(mut v,"tasks",page_label(s,"查看活动","Activity"))
+    } else if tab=="account" && (s.form.mode.is_empty() || s.form.mode=="templates") && !s.form.waiting {connection_list(s,mut v)}
+    else if s.prefs.uses_form {form_view(s,mut v)}
+    if tab=="account" && s.form.mode.is_empty() {settings_link(mut v,"advanced",page_label(s,"高级设置与处理档位","Advanced settings"))}
+}
+
+priv fn settings(s:State,mut v:web.View<Msg>) {
+    let tab=s.prefs.tab
+    let active=first(s.prefs.parent,preference_parent(tab))
+    let pages=preference_pages()
+    v.div {v=>
+        v.class("scrim bh-settings")
+        dialog_mask(mut v,"settings")
+        v.div {v=>
+            v.class("settings-window")
+            if !s.prefs.restart.is_empty() {v.attr("inert","");v.attr("aria-hidden","true")}
+            v.role("dialog")
+            v.attr("aria-label",page_label(s,"设置","Settings"))
+            dialog_inside(mut v)
+            v.button {v=>
+                v.type_attr("button")
+                v.class("settings-close")
+                v.attr("aria-label",page_label(s,"关闭设置","Close settings"))
+                v.attr("title",page_label(s,"关闭设置 (Esc)","Close settings (Esc)"))
+                v.on_click(.Click("close-layers","settings"))
+                icon(mut v,"close")
+            }
+            v.select {v=>
+                v.class("settings-select")
+                v.attr("aria-label",page_label(s,"设置分类","Settings section"))
+                v.on_change(.Input("settings-tab"))
+                for (key,label) in pages {
+                    v.option {v=>
+                        v.attr("value",key)
+                        if active==key {v.attr("selected","")}
+                        v.text(locale_text(s,label))
+                    }
+                }
+            }
+            v.nav {v=>
+                v.attr("aria-label",page_label(s,"设置分类","Settings section"))
+                v.div {v=>v.class("settings-caption");v.text(page_label(s,"设置","Settings"))}
+                for (key,label) in pages {
+                    let group=match key {"mcp"=>page_label(s,"工具","Tools"),"usage"=>page_label(s,"数据","Data"),"about"=>"BloodHand",_=>""}
+                    if !group.is_empty() {v.h3 {v=>v.class("settings-group");v.text(group)}}
+                    v.button {v=>
+                        v.type_attr("button")
+                        v.attr("data-tab",key)
+                        if key==active {v.class("on");v.attr("aria-current","page")}
+                        v.on_click(.Click("settings-tab",key.clone()))
+                        v.text(locale_text(s,label))
+                    }
+                }
+            }
+            v.section {v=>
+                v.key("settings-$tab")
+                v.class("settings-page")
+                v.attr("tabindex","-1")
+                v.header {v=>
+                    v.class("page-head")
+                    if active!=tab {button(mut v,"soft settings-back",binding("settings-tab",active),"back",locale_text(s,preference_title(active)))}
+                    v.h2 {v=>v.text(locale_text(s,preference_title(tab)))}
+                    let note=preference_intro(tab)
+                    if !note.is_empty() {v.p {v=>v.text(locale_text(s,note))}}
+                }
+                v.div {v=>
+                    v.class("settings-body")
+                    v.attr("data-tab",tab)
+                    if tab=="account" {signin_notice(s,mut v)}
+                    preferences_contents(s,mut v)
+                }
+            }
+            if s.prefs.restart.is_empty() && !s.error.is_empty() {settings_error(s,mut v)}
+        }
+        if !s.prefs.restart.is_empty() {restart_dialog(s,mut v)}
+    }
+}

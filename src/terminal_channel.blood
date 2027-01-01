@@ -1,0 +1,67 @@
+namespace bloodhand
+
+priv fn terminal_request(fd: std.os.Fd, mut view_state: ShellView, mut child: pty.Pty) needs { PtyHost } {
+    let .Ok(req)=try read_request(fd) else { return }
+    let addr = view_state.state
+    if req.verb != "POST" || req.headers.has("origin") || req.headers.s("authorization") != "Bearer ${addr.s("token")}" ||
+        !origin_ok("127.0.0.1:${addr.n("port")}",req) { return }
+    if req.path == "/health" { json_response(fd,"200 OK",obj([("ok",jb(true))])) ?? (); return }
+    if req.path != "/terminal" { return }
+    let input = parse(req.body)
+    let result = pty_command(mut view_state,mut child,input) catch { e => obj([("error",js(e.message))]) }
+    json_response(fd,"200 OK",result) ?? ()
+}
+
+priv fn terminal_pump(app: App, path: str, data: J, mut child: pty.Pty) needs { PtyHost } fails { Problem } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog:32 }) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move socket)
+    let port = std.sys.Net.local_port(socket) catch { e => fail network(e) }
+    let poll = watch(socket,false)?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let size = win_size(data)
+    let state = data.pick(["id","token","name","cwd","owner","started","controller"])
+    state.put("port",jn(port.to_u64()))
+    let terminal = ShellView { screen:vt.Terminal.new(size.rows.to_u64(),size.cols.to_u64()),state }
+    let script = data.s("command").trim()
+    if !script.is_empty() { pty_input(mut child,"$script\r")? }
+    private_write(path,terminal.state.json())?
+    defer channel_close(path,data.s("token"))
+    let controller = data.s("controller")
+    let checked: u64 = 0
+    while !terminal.closed {
+        if ticks()-checked >= 500 {
+            if !controller_alive(app.home,controller) || !file(path) { break }
+            checked = ticks()
+        }
+        let running = !terminal.exited
+        pty_pump(mut terminal,mut child)
+        if running && terminal.exited { private_write(path,terminal.state.json())? }
+        if !ready(mut poll,if terminal.exited { 150 } else { 18 })? { continue }
+        let fd = std.sys.Net.accept(socket) catch {
+            std.sys.IoError {kind:.WouldBlock,..} => continue
+            e => fail network(e)
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        terminal_request(fd,mut terminal,mut child)
+    }
+}
+
+priv fn integrated_terminal(app: App) needs { PtyHost } fails { Problem } {
+    let data = decode_object(read_all()?,"Terminal settings")?
+    let id = data.s("id")
+    let token = data.s("token")
+    if id.len() != 32 || !std.enc.is_lower_hex(id) || token.len() != 64 || !std.enc.is_lower_hex(token) ||
+        !controller_alive(app.home,data.s("controller")) { fail problem("Invalid terminal owner.") }
+    let dir = session_dir(app,data.s("owner"))?
+    let cwd = real(read_object(join(dir,"config.json"))?.s("workdir"))
+    if !directory(cwd) || folded(cwd) != folded(data.s("cwd")) { fail problem("The working folder is missing.") }
+    let path = join(safe_folder(app.home,"terminals")?,"$id.json")
+    let child = pty_start(data) catch { err => {
+        private_write(path,obj([("token",js(token)),("error",js(err.message))]).json())?
+        return
+    } }
+    let answer = try terminal_pump(app,path,data,mut child)
+    if child.try_wait().is_none() { let _ = pty.Pty.kill_and_close(move child) }
+    else { let _ = pty.Pty.close(move child) }
+    (move answer)?
+}

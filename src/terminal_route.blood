@@ -1,0 +1,69 @@
+namespace bloodhand
+
+priv fn observed_dialogue(rows:[J]) -> bool {
+    for row in rows {if member(["user","assistant","tool_call","tool_result"],row.s("kind")) {return true}}
+    false
+}
+
+priv fn activate_for_console(mut c:Console,id:str,model:str) needs {Local} fails {Problem} {
+    let _=modify_connection(c.app,obj([("operation",js("activate")),("id",js(id)),("model",js(model))]))?
+    load_preferences(mut c.app)
+    let kept=c.overrides.omit(connection_fields()).omit(["connection_id","model_defaults","accounts"])
+    if c.dir.is_empty() {
+        c.config=new_config(c.app,c.app.cwd,true,kept)?
+    } else {
+        let before=c.dir.clone()
+        let next=new_session(c.app,c.app.cwd,true,false,kept)?
+        resume_console(mut c,next)?
+        let trash=safe_folder(c.app.home,"trash")?
+        let target=join(trash,leaf(before))
+        if !exists(target) {
+            write(join(before,".trashed-at"),stamp())?
+            std.sys.Fs.rename(before,target) catch {e=>{
+                erase_file(join(before,".trashed-at"))
+                push_line(mut c,"meta","旧空会话保留在历史列表中。${e.kind.message()}")
+            }}
+        }
+    }
+    c.overrides=move kept
+    c.sign_in=plan_text(c.app,c.config,"")
+}
+
+priv fn select_console_route(mut c:Console,id:str,model:str,used:bool) needs {Local} fails {Problem} {
+    if !c.job.is_empty() {fail problem("Wait for the turn to finish.")}
+    load_preferences(mut c.app)
+    if !c.app.config_error.is_empty() {fail problem(c.app.config_error)}
+    let change=obj([("connection_id",js(id)),("model",js(model))])
+    let _=change_connection(c.app,c.config,change)?
+    if used {
+        switch_session(c.app,c.dir,change)?
+        c.overrides=J {}
+        let dir=c.dir.clone()
+        resume_console(mut c,dir)?
+        return
+    }
+    if c.dir.is_empty() {activate_for_console(mut c,id,model)?;return}
+    let lock=session_lock(c.dir)?
+    defer close_file(move lock)
+    let session=open_session(c.dir,true,Output {})?
+    if !session.items.is_empty() || session.meta.n("turn")>0 || job_busy(shell_path(c.app,leaf(c.dir))) {
+        fail problem("This session has been used in another BloodHand. /new starts a fresh session.")
+    }
+    activate_for_console(mut c,id,model)?
+}
+
+priv fn accept_console_model(mut c:Console,model:str) needs {Local} fails {Problem} {
+    let names=clean_models(strings([model.clone()]))?
+    if names.size()!=1 || c.selected>=c.picker.rows.len() {fail problem("Choose a model (1–1000 characters).")}
+    let index=c.picker.rows[c.selected]
+    let id=c.picker.tabs[index].id.clone()
+    let used=c.picker.used
+    let selected=names.at(0).text()
+    console_menu(mut c,"")
+    if index>0 {
+        select_console_route(mut c,id,selected,used)?
+    } else {
+        apply_named_model(mut c,selected)?
+    }
+    c.info="Model: $selected"
+}

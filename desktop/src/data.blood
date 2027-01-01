@@ -1,0 +1,75 @@
+namespace bloodhand_desktop
+
+@derive(Eq)
+pub struct Data {
+    priv raw: std.json.Value = .Null
+}
+
+priv fn text(value: str) -> Data { Data { raw: .Str(value.clone()) } }
+priv fn num(value: u64) -> Data { Data { raw: std.json.Value.from_u64(value) } }
+priv fn flag(value: bool) -> Data { Data { raw: .Bool(value) } }
+priv fn decode(value: str) -> Data { Data { raw: std.json.Value.parse(value) ?? .Null } }
+
+priv fn object(pairs: [(str, Data)]) -> Data {
+    let fields = std.json.object()
+    for pair in pairs { fields.push(pair.0, pair.1.raw) }
+    Data { raw: fields.finish() }
+}
+
+priv fn strings(items: [str]) -> Data {
+    let array = std.buf.new<std.json.Value>()
+    for item in items { array.push(.Str(item.clone())) }
+    Data { raw: .List(array) }
+}
+
+pub fn Data.s(data: Data, name: str) -> str {
+    if data.raw.get_view(name) is .Some(value) { return value.as_str() ?? "" }
+    ""
+}
+pub fn Data.n(data: Data, name: str) -> u64 {
+    if data.raw.get_view(name) is .Some(value) { return value.as_u64() ?? 0 }
+    0
+}
+pub fn Data.yes(data: Data, name: str) -> bool {
+    if data.raw.get_view(name) is .Some(value) { return value.as_bool() ?? false }
+    false
+}
+pub fn Data.text(data: Data) -> str { data.raw.as_str() ?? "" }
+pub fn Data.get(data: Data, name: str) -> Data { Data { raw: data.raw.get(name) ?? .Null } }
+pub fn Data.at(data: Data, index: u64) -> Data { Data { raw: data.raw.at(index) ?? .Null } }
+pub fn Data.entries(data: Data) -> Vec<Data> {
+    let values: Vec<Data> = []
+    match data.raw {
+        .Object { values: fields, .. } => for i in 0..fields.len() { values.push(Data { raw: fields.get(i).clone() }) }
+        .List(list) => for i in 0..list.len() { values.push(Data { raw: list.get(i).clone() }) }
+        _ => ()
+    }
+    values
+}
+
+priv fn first(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
+priv fn short(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[0..s.floor_char_boundary(max)]}…"
+}
+priv fn filename(path: str) -> str {
+    let parts = path.replace("\\","/").split("/")
+    if parts.is_empty() { return "" }
+    first(parts[parts.len() - 1], path)
+}
+
+priv struct Request {
+    priv name: str
+    priv generation: u64
+    priv body: str
+}
+
+priv fn encode_request(name: str, id: str, extra: Data, generation: u64) -> Request {
+    let fields = std.json.object()
+    fields.push("op", .Str(name.clone()))
+    fields.push("id", .Str(id.clone()))
+    if extra.raw is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push(keys.get(i), values.get(i)) }
+    }
+    Request { name: name.clone(), generation, body: "${fields.finish().encode()}\n" }
+}

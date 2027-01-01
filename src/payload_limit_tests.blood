@@ -1,0 +1,43 @@
+namespace bloodhand
+
+test "payload limit HTTP 413 keeps previous images and the complete transcript without retry or summary" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-payload")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for detail in ["Request Entity Too Large","Payload too large (independent of context window)"] {
+            let s=tool_session(app)?
+            s.cfg.put("provider",js(CHAT))
+            s.cfg.put("context_window",jn(1048576))
+            s.cfg.put("compaction",parse(r#"{"enabled":false}"#))
+            s.items=[user_message(CHAT,"",["data:image/png;base64,$TINY_PNG"]),user_message(CHAT,"next",[])]
+            checkpoint(mut s)?
+            let path=join(s.dir,"transcript.json")
+            let original=read(path)
+            let before=arr(s.items)
+            let body=obj([("error",obj([("message",js(detail))]))])
+            let rejection=service_problem(Reply {status:413,body:body.json()},Credential {})
+            let retry=RetryState {}
+            assert next_retry(mut retry,s.cfg,rejection,1.0).is_none()
+            let .Err(err)=try recover_failure(app,mut s,"",arr([]),rejection) else {assert false;return}
+            assert err.code=="http_413" && err.message.contains("HTTP 413") && err.message.contains(detail)
+            assert err.message.contains("images") && err.message.contains("attachments")
+            assert arr(s.items)==before && read(path)==original && has_images(s.items[0]) && !s.meta.has("summary_archive")
+            for item in entries(join(s.dir,"log/outputs")) {assert !item.name.starts_with("compaction-")}
+        }
+    }
+}
+
+test "payload limit explicit token overflow and account throttling take different branches on HTTP 413" {
+    provide {std.sys.Host} {
+        for body in ["Copilot prompt token limit exceeded (205,000 > 200,000 tokens).",
+            r#"{"error":{"code":"context_length_exceeded"}}"#,"Input token count 210000 exceeds the allowed maximum",
+            "Request exceeds the maximum context window","Context_window limit exceeded"] {
+            assert overflow_error(service_problem(Reply {status:413,body:body.clone()},Credential {}))
+        }
+        for body in ["Payload too large (independent of context window)","Too many requests. Context window exceeded",
+            "rate limit on input token count exceeds allowed maximum","throttled prompt token limit exceeded","Maximum upload limit for context window"] {
+            assert !overflow_error(service_problem(Reply {status:413,body:body.clone()},Credential {}))
+        }
+    }
+}

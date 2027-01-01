@@ -1,0 +1,90 @@
+namespace trials
+
+priv fn form_trial(root:str) needs {Host} fails {Fault} {
+    let box=launch_trial(root)?
+    let task=live_send(box,"","请先使用 request_user_input 工具提出一个问题「导出格式？」，提供 CSV、JSON 两个选项，wait=false。之后执行 sleep 4，直接回复「已准备」，不要等待我选择，也不要代选。")?
+    let id=field(task,"id")
+    let run=field(task,"run")
+    let _=run_until(box,task,"draft")?
+    let key=""
+    for line in read(join(box.home,"runs/$id/$run/events.jsonl")).lines() {
+        let event=parse(line)
+        if field(event,"type")=="questions" {key=field((event.get("requests") ?? .Null).at(0) ?? .Null,"id")}
+    }
+    if key.is_empty() {fail bad("The unfinished form expired.")}
+    let another=live_send(box,id,"先只回复 7 加 8 的结果，不要处理导出任务。")?
+    let value=run_until(box,another,"")?
+    let state=control(box,"open",id,"")?
+    if !value.contains("15") || (state.get("questions") ?? .Null).get_view(key).is_none() {fail bad("The active draft was lost after an unrelated turn.")}
+    let field_text="\"response\":{\"id\":${std.json.encode(key)},\"answers\":[\"CSV\"]}"
+    let answer=control(box,"answer",id,field_text)?
+    let result=run_until(box,answer,"")?
+    let transcript=read(join(box.home,"sessions/$id/transcript.json"))
+    if !result.contains("CSV") || transcript.split("Reply to $key:").len()!=2 ||
+        (try control(box,"answer",id,field_text)).is_ok() {fail bad("The late answer did not reach the model exactly once.")}
+    print_line("A drafted async question survived a separate run. The real late reply reached the model once and a duplicate was refused.")
+}
+
+priv fn check_progress_frames(home:str,id:str,first_end:u64) needs {std.sys.Fs,std.sys.Stdio} fails {Fault} {
+    let folder=join(home,"trace/$id")
+    let frames=Map.new<str,bool>()
+    for line in read(join(folder,"blobs.jsonl")).lines() {
+        let row=parse(line)
+        let frame=row.get("v") ?? .Null
+        if field(frame,"model")!=GROUP || field(frame.get("reasoning") ?? .Null,"effort")!="high" {continue}
+        let prompt=field(frame,"instructions")
+        if prompt.is_empty() {fail bad("Missing model instructions.")}
+        let _=frames.put(field(row,"h"),prompt.contains("## Progress updates"))
+    }
+    let active=0u64
+    let queued=0u64
+    for line in read(join(folder,"requests.jsonl")).lines() {
+        let row=parse(line)
+        if field(row,"kind")!="request" {continue}
+        let .Ok(enabled)=try frames.get(field(row,"frame")) else {fail bad("Missing request frame or unexpected route.")}
+        let step=num(row,"turn")
+        if step==0 || enabled!=(step<=first_end) {fail bad("Wrong progress instructions in request $step.")}
+        if enabled {active+=1} else {queued+=1}
+    }
+    if active<2 || queued<2 {fail bad("Expected an initial tool and continuation plus both queued requests.")}
+    print_line("Progress instructions present in $active active requests and absent in $queued queued requests.")
+}
+
+priv fn boundary_trial(root:str) needs {Host} fails {Fault} {
+    let box=launch_trial(root)?
+    write(join(box.work,"input.csv"),"area,amount\neast,17\nwest,23\neast,31\nwest,4\n")?
+    let task=live_send(box,"","请执行 sleep 5 && cat input.csv，读取后只回复四个金额的总和。")?
+    let id=field(task,"id")
+    let last=run_until(box,task,"boundaries")?
+    let dir=join(box.home,"sessions/$id")
+    let results:Vec<str>=[]
+    let first_end=0u64
+    for line in read(join(dir,"log/journal.jsonl")).lines() {
+        let event=parse(line)
+        if field(event,"kind")=="finish" {
+            if results.is_empty() {first_end=num(event,"turn")}
+            results.push(field(event,"summary"))
+        }
+    }
+    let messages=parse(read(join(dir,"messages.json")))
+    if messages.len()!=3 || results.len()!=3 || !results[0].contains("75") || !results[1].contains("4") || !last.contains("31") {
+        fail bad("Expected three separately completed messages: total, minimum and maximum.")
+    }
+    let global=parse(read(join(box.home,"config.json")))
+    let session=parse(read(join(dir,"config.json")))
+    if (global.get("progress_updates") ?? .Null).as_bool() ?? true {fail bad("Global progress preference not saved.")}
+    if !((session.get("progress_updates") ?? .Null).as_bool() ?? false) {fail bad("Session preference was rewritten.")}
+    check_progress_frames(box.home,id,first_end)?
+    for cfg in [global,session] {
+        if field(cfg,"reasoning_effort")!="high" || field(cfg,"model")!=GROUP {fail bad("Model or effort changed.")}
+    }
+    print_line("Three separate turns, 75 / 4 / 31, and a global setting applied at the next turn passed.")
+    let wait=live_send(box,id,"请在前台执行 sleep 20，结束后回复完成。")?
+    let _=run_until(box,wait,"stop-return")?
+    let ui=control(box,"ui_state","","")?
+    let drafts=parse(field(ui.get("data") ?? .Null,"bloodhand.drafts"))
+    if field(drafts.get(id) ?? .Null,"text")!="keep this unsent" || read(join(dir,"transcript.json")).contains("keep this unsent") {
+        fail bad("The unsent message was not restored exactly or reached the transcript.")
+    }
+    print_line("An interrupted run restored waiting input to its own persisted composer without sending it.")
+}

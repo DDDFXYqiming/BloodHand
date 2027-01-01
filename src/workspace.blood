@@ -1,0 +1,95 @@
+namespace bloodhand
+
+priv fn browse_folder(app: App, path: str) -> J needs { std.sys.Fs } fails { Problem } {
+    let name = first(path, app.cwd)
+    if name.replace("\\", "/").starts_with("//") { fail problem("Choose a local directory.") }
+    let folder = real(name)
+    if !directory(folder) { fail problem("Directory not found.") }
+    let names: Vec<str> = []
+    for e in entries(folder) {
+        if e.kind is .Dir && !e.name.starts_with(".") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    obj([("path", js(folder)), ("parent", js(parent(folder))), ("directories", strings(names)), ("trust", js(trust(app, folder)))])
+}
+
+priv fn session_context(dir: str, body: J) -> J needs { Local } fails { Problem } {
+    let name = if body.s("file") == "prompt" { "prompt.md" } else { "transcript.json" }
+    let path = join(dir, name)
+    let current = required(path)?
+    if body.s("op")=="context" && body.s("file")=="overview" {
+        let (items,_)=transcript_data(current)?
+        let tokens=load(join(dir,".state/meta.json")).n("last_context_tokens")
+        let window=load(join(dir,"config.json")).n("context_window")
+        return context_overview(items,tokens,window,path)
+    }
+    if body.s("op") == "save_context" {
+        if body.s("hash") != fingerprint(current) { fail invalid("conflict", "The file changed. Refresh before editing.") }
+        let text = body.s("text")
+        if name == "transcript.json" { let _ = transcript_data(text)? }
+        else if text.trim().is_empty() { fail problem("Prompt cannot be empty.") }
+        write(path, text)?
+        return obj([("ok", jb(true)), ("hash", js(fingerprint(text)))])
+    }
+    let text = if name.ends_with(".json") { parse(current).pretty() } else { current.clone() }
+    obj([("text", js(text)), ("file", js(name)), ("hash", js(fingerprint(current)))])
+}
+
+
+priv fn image_bytes(dir: str, root: str, path: str, turn: u64) -> std.bytes.Bytes needs { Local } fails { Problem } {
+    if path.starts_with(BLOB) || path.starts_with("freehand-image:") { return read_image(dir,cut(path,":").1)? }
+    reply_image(dir,root,path,turn)?
+}
+
+priv fn workspace_request(dir: str, body: J) -> J needs { Local } fails { Problem } {
+    let session_area=body.s("area")=="session"
+    let root = if session_area { dir.clone() } else { read_object(join(dir, "config.json"))?.s("workdir") }
+    let path = first(body.s("path"), ".")
+    let op = body.s("op")
+    if op == "image" {
+        let data = image_bytes(dir,root,path,body.n("reply"))?
+        if !complete_image(data.view_of()) { fail problem("Unsupported image.") }
+        let url = "data:${image_mime(data.view_of())};base64,${std.enc.base64_str(data.view_of(), .Standard)}"
+        return obj([("url", js(url))])
+    }
+    let target = if op=="write" || op=="files" {relative_file(root,path)?} else {readable_file(root,path,session_area)?}
+    if op=="csv" { return csv_preview(target)? }
+    if op == "files" {
+        if !directory(target) { fail problem("Choose a folder.") }
+        let dirs: Vec<str> = []
+        let files: Vec<str> = []
+        for entry in entries(target) {
+            if entry.name == ".git" { continue }
+            if entry.kind is .Dir { dirs.push(entry.name.clone()) }
+            if entry.kind is .File { files.push(entry.name.clone()) }
+        }
+        dirs.sort_by_key(|name:str| -> str {std.text.lower(name)})
+        files.sort_by_key(|name:str| -> str {std.text.lower(name)})
+        let items:Vec<J>=[]
+        let cut=dirs.len()+files.len()>=2000
+        if dirs.len()>2000 {dirs=dirs.slice(0,2000)}
+        if files.len()>2000-dirs.len() {files=files.slice(0,2000-dirs.len())}
+        for names in [dirs.clone(),files.clone()] {
+            for name in names {
+                let path=join(target,name)
+                let .Ok(st)=try std.sys.Fs.lstat(path) else {continue}
+                if !(st.kind is .Dir) && !(st.kind is .File) {continue}
+                items.push(obj([("name",js(name)),("path",js(path)),("directory",jb(st.kind is .Dir)),
+                    ("bytes",jn(st.len)),("modified",jf(st.modified.ns.to_f64()/1000000000.0))]))
+            }
+        }
+        let up = if folded(target) == folded(root) { "" } else { parent(target) }
+        return obj([("path",js(target)),("root",js(root)),("parent",js(up)),("directories",strings(dirs)),
+            ("files",strings(files)),("items",arr(items)),("cut",jb(cut))])
+    }
+    let old = text_file(target, 4000000)?
+    if op == "write" {
+        if session_area { fail problem("Use the context editor for session files.") }
+        if body.s("hash").is_empty() || body.s("hash") != fingerprint(old) { fail invalid("conflict", "File changed since you opened it.") }
+        if !body.get("text").raw.is_str() { fail problem("Provide the full text.") }
+        if inside(join(root, ".git"), target) || target.replace("\\", "/").contains("/.git/") { fail problem("Editing Git metadata is disabled.") }
+        write(target, body.s("text"))?
+        return obj([("ok", jb(true)), ("hash", js(fingerprint(body.s("text"))))])
+    }
+    obj([("path", js(target)), ("text", js(old)), ("hash", js(fingerprint(old)))])
+}

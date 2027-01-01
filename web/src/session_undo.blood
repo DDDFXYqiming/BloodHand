@@ -1,0 +1,121 @@
+namespace bloodhand_web
+
+priv fn with_field(source:Value,name:str,value:Value) -> Value {
+    let result=std.json.object()
+    if source.raw is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys.get(i)!=name {result.push(keys.get(i),values.get(i).clone())}
+        }
+    }
+    result.push(name,value.raw)
+    Value {raw:result.finish()}
+}
+
+priv struct SessionUndo {
+    priv session:str=""
+    priv action:str=""
+    priv request:u32=0
+    priv timer:u32=0
+    priv message:str=""
+    priv origin:str=""
+    priv reopen:bool=true
+    priv title:str=""
+}
+
+priv fn session_action(mut s:State,action:str,target:str,mut cmds:web.Cmds<u32>) {
+    if s.undo.request!=0 || target.is_empty() {return}
+    let patch=match action {
+        "archive" | "unarchive"=>obj([("archived",bit(action=="archive"))])
+        "pin" | "unpin"=>obj([("pinned",bit(action=="pin"))])
+        "rename"=>obj([("title",val(s.input.trim()))])
+        _=>Value {}
+    }
+    let op=if patch.raw.is_object() {"meta"} else {action.clone()}
+    let data=if op=="meta" {obj([("patch",patch.clone())])} else {Value {}}
+    let request=send_to(mut s,mut cmds,op,data,target)
+    s.undo=SessionUndo {origin:s.chosen.clone(),session:target.clone(),action:action.clone(),request,timer:9000+request%1000,title:patch.s("title")}
+    dismiss(mut s)
+}
+
+priv fn undo_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if sidebar_click(mut s,name,arg,mut cmds) {return true}
+    if name=="session-forget" {
+        if s.undo.request==0 {s.undo=SessionUndo {}}
+    } else if name=="session-undo" {
+        if s.undo.request!=0 || s.undo.message.is_empty() {return true}
+        let op=if s.undo.action=="archive" {"unarchive"} else if s.undo.action=="trash" {"restore"} else {return true}
+        let id=s.undo.session.clone()
+        let reopen=s.chosen.is_empty() && s.undo.reopen
+        session_action(mut s,op,id,mut cmds)
+        if op=="restore" {s.undo.reopen=reopen}
+    } else if name=="trash" {
+        if s.chosen.is_empty() || s.busy || s.undo.request!=0 {return true}
+        let id=s.chosen.clone()
+        ask_trash(mut s,id,mut cmds)
+    } else if name=="trash-confirm" {
+        if s.modal!="confirm-trash" || s.side_session.id!=s.target || s.target.is_empty() {return true}
+        let id=s.target.clone()
+        if side_busy(s,id) {s.error=page_label(s,"请等待任务结束后再删除。","Wait for the turn to finish.");return true}
+        session_action(mut s,"trash",id,mut cmds)
+    } else if name=="archive" {
+        let id=s.chosen.clone()
+        let op=if s.active.get("info").yes("archived") {"unarchive"} else {"archive"}
+        session_action(mut s,op,id,mut cmds)
+    } else if name=="restore" {session_action(mut s,"restore",arg,mut cmds)}
+    else {return false}
+    true
+}
+
+priv fn undo_reply(mut s:State,id:u32,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.undo.request {return false}
+    let action=s.undo.action.clone()
+    let target=s.undo.session.clone()
+    let here=s.chosen==target
+    let origin=s.chosen==s.undo.origin
+    s.undo.request=0
+    if action=="trash" {
+        s.undo.reopen=here
+        if here {reset(mut s,mut cmds)}
+        s.undo.message=page_label(s,"已移到回收站","Moved to trash")
+    } else if action=="restore" {
+        if origin && s.undo.reopen {s.filter="";select_session(mut s,mut cmds,target)}
+        s.undo.message=page_label(s,"已从回收站恢复","Restored from trash")
+    } else if action=="rename" || action=="pin" || action=="unpin" {
+        if here && s.active.raw.is_object() {
+            let meta=s.active.get("info")
+            let next=if action=="rename" {with_field(meta,"title",val(s.undo.title))} else {with_field(meta,"pinned",bit(action=="pin"))}
+            s.active=with_field(s.active,"info",next)
+            if action=="rename" {cmds.set_title("${s.undo.title} · BloodHand")}
+        }
+        s.undo.message=match action {
+            "pin"=>page_label(s,"会话已置顶","Pinned to the top of the list")
+            "unpin"=>page_label(s,"已取消置顶","Unpinned")
+            _=>page_label(s,"会话已重命名","Renamed")
+        }
+    } else {
+        if here {
+            if s.active.raw.is_object() {
+                let meta=s.active.get("info")
+                let changed=with_field(meta,"archived",bit(action=="archive"))
+                if action=="archive" {changed=with_field(changed,"pinned",bit(false))}
+                s.active=with_field(s.active,"info",changed)
+            }
+        }
+        s.undo.message=if action=="archive" {page_label(s,"会话已归档","Conversation archived")} else {page_label(s,"会话已回到列表","Back in the list")}
+    }
+    refresh(mut s,mut cmds)
+    cmds.timeout(s.undo.timer,6500)
+    true
+}
+
+priv fn undo_toast(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("toast")
+        v.role("status")
+        v.text(s.undo.message)
+        if s.undo.action=="archive" || s.undo.action=="trash" {
+            button(mut v,"undo-action",binding("session-undo",""),"",page_label(s,"撤销","Undo"))
+            action(mut v,binding("session-forget",""),"close",page_label(s,"关闭","Dismiss"))
+        }
+    }
+}

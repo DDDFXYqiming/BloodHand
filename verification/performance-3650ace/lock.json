@@ -1,0 +1,36 @@
+{
+  "reference": {
+    "repository": "https://github.com/microsoft/FreeHand",
+    "branch": "main",
+    "version": "0.2.2",
+    "checked": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+    "ported": null,
+    "verified": null
+  },
+  "bridges": [
+    "desktop/vendor/ui-desktop/win/desktop_win.c",
+    "desktop/vendor/ui-desktop/mac/desktop_mac.m",
+    "desktop/vendor/ui-desktop/desktop_abi.h",
+    "desktop/vendor/ui-desktop/desktop_stub.c",
+    "desktop/src/vendor/desktop.blood",
+    "desktop/src/vendor/system.blood",
+    "assets/vendor/blood-dom.min.js"
+  ],
+  "version": "0.2.2",
+  "commit": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "counts": {
+    "python_source_files": 62,
+    "javascript_source_files": 28,
+    "python_test_files": 206,
+    "javascript_test_files": 14
+  },
+  "prompt_sha256": "aea7a9a804c2c1fa32fc42b90b36dd4cc49cc320afddf1f8ea624766e010802c",
+  "matches_lock": true,
+  "prompt_matches": true,
+  "changes": {
+    "added": [],
+    "removed": [],
+    "changed": []
+  },
+  "inventory_matches": true
+}

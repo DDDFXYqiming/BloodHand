@@ -1,0 +1,145 @@
+wait	900
+scheme	light
+size	1440	900
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	light-1440.panel-toggle	.panel-toggle	#workbench-toggle
+box	light-1440.compose	#composer	.compose
+box	light-1440.model	#model	#model-chip
+box	light-1440.send	#send	.send
+snap	home-light-1440
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	light-1440.drawer	#drawer	#workbench
+box	light-1440.tabs	.drawer-tabs
+box	light-1440.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-light-1440
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 light-1440 home and empty workbench
+scheme	light
+size	1024	720
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	light-1024.panel-toggle	.panel-toggle	#workbench-toggle
+box	light-1024.compose	#composer	.compose
+box	light-1024.model	#model	#model-chip
+box	light-1024.send	#send	.send
+snap	home-light-1024
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	light-1024.drawer	#drawer	#workbench
+box	light-1024.tabs	.drawer-tabs
+box	light-1024.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-light-1024
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 light-1024 home and empty workbench
+scheme	light
+size	390	720
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	light-390.panel-toggle	.panel-toggle	#workbench-toggle
+box	light-390.compose	#composer	.compose
+box	light-390.model	#model	#model-chip
+box	light-390.send	#send	.send
+snap	home-light-390
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	light-390.drawer	#drawer	#workbench
+box	light-390.tabs	.drawer-tabs
+box	light-390.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-light-390
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 light-390 home and empty workbench
+scheme	light
+size	320	720
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	light-320.panel-toggle	.panel-toggle	#workbench-toggle
+box	light-320.compose	#composer	.compose
+box	light-320.model	#model	#model-chip
+clip-reference	light-320.send	#send	.send
+snap	home-light-320
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	light-320.drawer	#drawer	#workbench
+box	light-320.tabs	.drawer-tabs
+box	light-320.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-light-320
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 light-320 home and empty workbench
+scheme	dark
+size	1440	900
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	dark-1440.panel-toggle	.panel-toggle	#workbench-toggle
+box	dark-1440.compose	#composer	.compose
+box	dark-1440.model	#model	#model-chip
+box	dark-1440.send	#send	.send
+snap	home-dark-1440
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	dark-1440.drawer	#drawer	#workbench
+box	dark-1440.tabs	.drawer-tabs
+box	dark-1440.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-dark-1440
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 dark-1440 home and empty workbench
+scheme	dark
+size	1024	720
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	dark-1024.panel-toggle	.panel-toggle	#workbench-toggle
+box	dark-1024.compose	#composer	.compose
+box	dark-1024.model	#model	#model-chip
+box	dark-1024.send	#send	.send
+snap	home-dark-1024
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	dark-1024.drawer	#drawer	#workbench
+box	dark-1024.tabs	.drawer-tabs
+box	dark-1024.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-dark-1024
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 dark-1024 home and empty workbench
+scheme	dark
+size	390	720
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	dark-390.panel-toggle	.panel-toggle	#workbench-toggle
+box	dark-390.compose	#composer	.compose
+box	dark-390.model	#model	#model-chip
+box	dark-390.send	#send	.send
+snap	home-dark-390
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	dark-390.drawer	#drawer	#workbench
+box	dark-390.tabs	.drawer-tabs
+box	dark-390.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-dark-390
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 dark-390 home and empty workbench
+scheme	dark
+size	320	720
+wait	270
+check	1	#more:disabled	#session-actions:disabled
+box	dark-320.panel-toggle	.panel-toggle	#workbench-toggle
+box	dark-320.compose	#composer	.compose
+box	dark-320.model	#model	#model-chip
+clip-reference	dark-320.send	#send	.send
+snap	home-dark-320
+click	open-panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+wait	270
+box	dark-320.drawer	#drawer	#workbench
+box	dark-320.tabs	.drawer-tabs
+box	dark-320.new	.panel-empty button	.panel-empty .empty-action
+snap	drawer-dark-320
+click	close-panel	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E02 E06 E17 dark-320 home and empty workbench

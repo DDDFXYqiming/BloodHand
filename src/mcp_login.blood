@@ -1,0 +1,125 @@
+namespace bloodhand
+
+priv fn mcp_grant(app: App, name: str, spec: J, challenge: str, port: u64, timeout: u64, open: bool) -> (J,J) needs { Local } fails { Problem } {
+    let url = spec.s("url")
+    let conf = spec.get("oauth")
+    if !auth_url(url) { fail problem("The MCP server requires an HTTPS URL or explicit loopback for OAuth.") }
+    let header = challenge.clone()
+    if header.is_empty() {
+        let init = rpc_message(jn(1),"initialize",obj([("protocolVersion",js(MCP_VERSION)),("capabilities",obj([])),
+            ("clientInfo",obj([("name",js("bloodhand")),("version",js(VERSION))]))]))
+        let probe = oauth_fetch(app,url,init,true)?
+        header = probe.headers.s("www-authenticate")
+    }
+    let meta = mcp_discover(app,url,header)?
+    let scope = first(conf.s("scope"),meta.s("scope"))
+    let listener = oauth_listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let local = std.sys.Net.local_port(listener) catch { e => fail network(e) }
+    let redirect = "http://127.0.0.1:$local/callback"
+    let id = conf.s("client_id")
+    let secret = expand_variable(conf.s("client_secret"))
+    if id.is_empty() {
+        if meta.s("registration_endpoint").is_empty() { fail problem("Set oauth.client_id in this server's configuration.") }
+        let registration = obj([("client_name",js("bloodhand")),("redirect_uris",strings([redirect.clone()])),
+            ("grant_types",strings(["authorization_code","refresh_token"])),("response_types",strings(["code"])),("token_endpoint_auth_method",js("none"))])
+        if !scope.is_empty() { registration.put("scope",js(scope)) }
+        let result = oauth_post(app,meta.s("registration_endpoint"),registration,true)?
+        id = result.s("client_id")
+        secret = result.s("client_secret")
+        if id.is_empty() { fail problem("No client ID in registration response.") }
+    }
+    let verifier = random_id(48)?
+    let state = random_id(20)?
+    let query = obj([("response_type",js("code")),("client_id",js(id)),("redirect_uri",js(redirect)),("state",js(state)),
+        ("code_challenge",js(pkce(verifier))),("code_challenge_method",js("S256")),("resource",js(url))])
+    if !scope.is_empty() { query.put("scope",js(scope)) }
+    let link = meta.s("authorization_endpoint")
+    authorize("$link${if link.contains("?") { "&" } else { "?" }}${form(query)}",open,name)?
+    let reply = oauth_reply(listener,"/callback",state,timeout)?
+    let body = obj([("grant_type",js("authorization_code")),("code",reply.get("code")),("redirect_uri",js(redirect)),
+        ("client_id",js(id)),("code_verifier",js(verifier)),("resource",js(url))])
+    if !secret.is_empty() { body.put("client_secret",js(secret)) }
+    let tokens = oauth_post(app,meta.s("token_endpoint"),body,false)?
+    let saved = obj([("url",js(url)),("scope",js(scope)),("client_id",js(id)),("token_endpoint",meta.get("token_endpoint"))])
+    if !secret.is_empty() && conf.s("client_secret").is_empty() { saved.put("client_secret",js(secret)) }
+    (saved,tokens)
+}
+
+priv fn mcp_login(app: App, name: str, spec: J, challenge: str, port: u64, timeout: u64, open: bool) -> J needs { Local } fails { Problem } {
+    let (saved,tokens)=mcp_grant(app,name,spec,challenge,port,timeout,open)?
+    let lock = acquire(join(app.home,".mcp-oauth.lock"),true)?
+    defer close_file(move lock)
+    let entry = mcp_save_token(app,name,saved,tokens)?
+    let public = entry.pick(["url","scope","expires_at"])
+    public.put("refreshable",jb(!entry.s("refresh_token").is_empty()))
+    public
+}
+
+priv fn mcp_token_valid(entry: J, margin: f64) -> bool needs { std.sys.Clock } {
+    !entry.s("access_token").is_empty() && (!entry.get("expires_at").raw.is_number() || entry.num("expires_at") > now() + margin)
+}
+
+priv fn mcp_access(app: App, client: Mcp, force: bool, stale: str) -> str needs { Local } fails { Problem } {
+    if !force {
+        let saved=mcp_credentials(app,client.name,client.spec.s("url"))
+        if saved.raw.is_null() {return ""}
+        if mcp_token_valid(saved,60.0) {return saved.s("access_token")}
+    }
+    let lock = acquire(join(app.home,".mcp-oauth.lock"),true)?
+    defer close_file(move lock)
+    mcp_access_locked(app,client,force,stale)?
+}
+
+priv fn mcp_access_locked(app:App,client:Mcp,force:bool,stale:str) -> str needs {Local} fails {Problem} {
+    let url = client.spec.s("url")
+    let saved = mcp_credentials(app,client.name,url)
+    if saved.raw.is_null() { return "" }
+    if !force && mcp_token_valid(saved,60.0) || force && saved.s("access_token") != stale && mcp_token_valid(saved,0.0) {
+        return saved.s("access_token")
+    }
+    if !saved.s("refresh_token").is_empty() {
+        let secret = first(expand_variable(client.spec.get("oauth").s("client_secret")),saved.s("client_secret"))
+        let fields = obj([("grant_type",js("refresh_token")),("refresh_token",saved.get("refresh_token")),("client_id",saved.get("client_id")),
+            ("resource",js(url))])
+        if !secret.is_empty() { fields.put("client_secret",js(secret)) }
+        let renew = oauth_post(app,saved.s("token_endpoint"),fields,false) ?? J {}
+        if !renew.s("access_token").is_empty() { return mcp_save_token(app,client.name,saved,renew)?.s("access_token") }
+    }
+    if !force && mcp_token_valid(saved,0.0) { return saved.s("access_token") }
+    ""
+}
+
+priv fn mcp_prompt(response:Reply,explicit:bool,autologin:str,updated:str) -> str {
+    if response.status!=401 || explicit || autologin=="0" || !updated.is_empty() {return ""}
+    bearer_challenge(response.headers.s("www-authenticate"))
+}
+
+priv fn mcp_unauthorized(name:str) -> Problem {
+    invalid("credentials","The server answered HTTP 401.\nThe server asks for a sign-in; run `bloodhand mcp login $name`.")
+}
+
+priv fn mcp_renew(app:App,client:Mcp,previous:str,response:Reply,autologin:str,open:bool) -> str needs {Local} fails {Problem} {
+    let lock=acquire(join(app.home,".mcp-oauth.lock"),true)?
+    defer close_file(move lock)
+    let updated=mcp_access_locked(app,client,true,previous)?
+    let challenge=mcp_prompt(response,false,autologin,updated)
+    if challenge.is_empty() {return updated}
+    let (saved,tokens)=mcp_grant(app,client.name,client.spec,challenge,0,300000,open) catch {err=>
+        fail invalid("credentials","The server answered HTTP 401.\nSigning in failed: ${err.message}")
+    }
+    mcp_save_token(app,client.name,saved,tokens)?.s("access_token")
+}
+
+priv fn mcp_authenticated(app: App, client: Mcp, headers: J, body: str, explicit: bool, out: Output) -> Reply needs { Local } fails { Problem } {
+    let url = client.spec.s("url")
+    let auth = headers.clone()
+    let previous = if explicit { "" } else { mcp_access(app,client,false,"")? }
+    if !previous.is_empty() { auth.put("Authorization",js("Bearer $previous")) }
+    let response = http(app,"POST",url,auth,body,out,client.timeout)?
+    if response.status != 401 || explicit { return response }
+    let updated=mcp_renew(app,client,previous,response,env("BLOODHAND_MCP_AUTOLOGIN"),true)?
+    if updated.is_empty() { fail mcp_unauthorized(client.name) }
+    auth.put("Authorization",js("Bearer $updated"))
+    http(app,"POST",url,auth,body,out,client.timeout)?
+}

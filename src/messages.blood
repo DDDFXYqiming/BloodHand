@@ -1,0 +1,311 @@
+namespace bloodhand
+
+priv fn starts(s: str, prefixes: [str]) -> bool {
+    for prefix in prefixes { if s.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn content_text(value: J) -> str {
+    if value.raw.is_str() { return value.text() }
+    let result = ""
+    for part in value.list() {
+        if member(["text", "input_text", "output_text", ""], part.s("type")) { result.push(part.s("text")) }
+        if part.s("type") == "refusal" { result.push(part.s("refusal")) }
+    }
+    result
+}
+
+priv fn text_part(kind: str, text: str) -> J { obj([("type", js(kind)), ("text", js(text))]) }
+
+priv fn message(role: str, content: J) -> J { obj([("role", js(role)), ("content", content.clone())]) }
+
+priv fn image_source_value(source:J) -> str {
+    if source.s("type")=="url" {return source.s("url")}
+    let mime=source.s("media_type")
+    if source.s("type")!="base64" || !member(["image/png","image/jpeg","image/gif","image/webp"],mime) {return ""}
+    let data=source.s("data")
+    if data.is_empty() {""} else {"data:$mime;base64,$data"}
+}
+
+priv fn image_fields(part:J) -> (str,str) {
+    let detail=part.s("detail")
+    if part.s("type")=="image" {
+        let source=image_source_value(part.get("source"))
+        return (first(source,part.s("path")),detail)
+    }
+    let raw=part.get("image_url")
+    while raw.raw.is_object() {
+        if raw.has("detail") {detail=raw.s("detail")}
+        if !raw.s("url").is_empty() {return (raw.s("url"),detail)}
+        raw=raw.get("image_url")
+    }
+    (first(raw.text(),first(part.s("url"),part.s("path"))),detail)
+}
+
+priv fn image_url(part: J) -> str {image_fields(part).0}
+
+priv fn image_part(provider: str, url: str) -> J {
+    if member([CHAT,COPILOT],provider) { return obj([("type", js("image_url")), ("image_url", obj([("url", js(url))]))]) }
+    if provider == CLAUDE {
+        let source = obj([("type", js("url")), ("url", js(url))])
+        if url.starts_with("data:") && url.contains(";base64,") {
+            let (mime, data) = cut(without(url, "data:"), ";base64,")
+            source = obj([("type", js("base64")), ("media_type", js(mime)), ("data", js(data))])
+        }
+        return obj([("type", js("image")), ("source", source)])
+    }
+    obj([("type", js("input_image")), ("image_url", js(url))])
+}
+
+priv fn image_type(provider: str) -> str {
+    if member([CHAT,COPILOT],provider) { return "an image_url part" }
+    if provider == CLAUDE { return "an image block" }
+    "an input_image part"
+}
+
+priv fn user_message(provider: str, text: str, images: [str]) -> J {
+    if member([CHAT,COPILOT],provider) && images.len == 0 { return message("user", js(text)) }
+    let kind = if member([CHAT,COPILOT],provider) || provider == CLAUDE { "text" } else { "input_text" }
+    let content: Vec<J> = []
+    if !text.is_empty() { content.push(text_part(kind, text)) }
+    for url in images { content.push(image_part(provider, url)) }
+    let item = message("user", arr(content))
+    if kind == "input_text" { item.put("type", js("message")) }
+    item
+}
+
+priv fn assistant_message(provider: str, text: str) -> J {
+    if member([CHAT,COPILOT],provider) { return message("assistant", js(text)) }
+    if provider == CLAUDE { return message("assistant", arr([text_part("text", text)])) }
+    let msg = message("assistant", arr([text_part("output_text", text)]))
+    msg.put("type", js("message"))
+    msg
+}
+
+priv fn note(provider: str, text: str) -> J {
+    let item = user_message(provider, text, [])
+    if provider == RESPONSES { item.put("role", js("developer")) }
+    item
+}
+
+priv fn add_note(mut items: Vec<J>, cfg: J, text: str) {
+    let provider = cfg.s("provider")
+    if provider == CLAUDE && claude_system(cfg.s("model")) && !items.is_empty() {
+        let i = items.len() - 1
+        if items[i].s("role") == "user" { items.push(message("system", js(text))); return }
+        if items[i].s("role") == "system" && items[i].get("content").raw.is_str() {
+            let combined = "${items[i].s("content")}\n$text"
+            items[i] = message("system", js(combined))
+            return
+        }
+    }
+    items.push(note(provider, text))
+}
+
+priv fn tool_result(provider: str, id: str, result: str) -> J {
+    if member([CHAT,COPILOT],provider) { return obj([("role", js("tool")), ("tool_call_id", js(id)), ("content", js(result))]) }
+    if provider == CLAUDE {
+        let block = obj([("type", js("tool_result")), ("tool_use_id", js(id)), ("content", js(result))])
+        return message("user", arr([block]))
+    }
+    obj([("type", js("function_call_output")), ("call_id", js(id)), ("output", js(result))])
+}
+
+priv fn tool_item(provider: str, call: J) -> J {
+    let name = call.s("name")
+    let id = call.s("call_id")
+    let args = call.s("arguments")
+    if member([CHAT,COPILOT],provider) {
+        let fn_data = obj([("name", js(name)), ("arguments", js(args))])
+        let tool = obj([("type", js("function")), ("id", js(id)), ("function", fn_data)])
+        return obj([("role", js("assistant")), ("content", js("")), ("tool_calls", arr([tool]))])
+    }
+    if provider == CLAUDE {
+        let input=parse(args)
+        let block = obj([("type", js("tool_use")), ("id", js(id)), ("name", js(name)), ("input", if input.raw.is_object() {input} else {obj([])})])
+        return message("assistant", arr([block]))
+    }
+    obj([("type", js("function_call")), ("call_id", js(id)), ("name", js(name)), ("arguments", js(args))])
+}
+
+priv fn tool_calls(item: J) -> Vec<J> {
+    let calls: Vec<J> = []
+    if item.s("type") == "function_call" { calls.push(item.pick(["name", "arguments", "call_id"])) }
+    if item.s("role") == "assistant" {
+        for call in item.get("tool_calls").list() {
+            let f = call.get("function")
+            calls.push(obj([("name", f.get("name")), ("arguments", f.get("arguments")), ("call_id", call.get("id"))]))
+        }
+        if item.raw.get_view("content") is .Some(body) && body.is_array() {
+            for block in item.get("content").list() {
+                if block.s("type") == "tool_use" {
+                    calls.push(obj([("name", block.get("name")), ("arguments", js(block.get("input").json())),
+                        ("call_id", block.get("id"))]))
+                }
+            }
+        }
+    }
+    calls
+}
+
+priv fn result_pairs(item: J) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if item.s("type") == "function_call_output" { pairs.push((item.s("call_id"), content_text(item.get("output")))) }
+    if item.s("role") == "tool" { pairs.push((item.s("tool_call_id"), content_text(item.get("content")))) }
+    if item.s("role") == "user" && item.raw.get_view("content") is .Some(body) && body.is_array() {
+        for block in item.get("content").list() {
+            if block.s("type") == "tool_result" {
+                pairs.push((block.s("tool_use_id"), content_text(block.get("content"))))
+            }
+        }
+    }
+    pairs
+}
+
+priv fn repair_pairs(mut items: Vec<J>, provider: str) -> u64 {
+    close_calls(mut items, provider, "[harness] this tool call has no result: the agent process stopped before it returned")
+}
+
+priv fn close_calls(mut items: Vec<J>, provider: str, reason: str) -> u64 {
+    let responses = !member([CHAT,COPILOT,CLAUDE],provider)
+    if responses {
+        let mutating = for i in 0..items.len() {
+            if items[i].string_view("type") != "function_call" { continue }
+            if i + 1 == items.len() || items[i + 1].string_view("type") != "function_call_output" ||
+                items[i].string_view("call_id") != items[i + 1].string_view("call_id") { break true }
+        } else { false }
+        if !mutating { return 0 }
+    }
+    let answered: Set<str> = Set.new()
+    for it in items {
+        if responses && it.s("type") == "function_call_output" { let _ = answered.insert(it.s("call_id")) }
+        else if member([CHAT,COPILOT],provider) && it.s("role") == "tool" { let _ = answered.insert(it.s("tool_call_id")) }
+        else if provider == CLAUDE && it.s("role") == "user" && it.raw.get_view("content") is .Some(.List(parts)) {
+            for i in 0..parts.len() {
+                if parts.get(i).get_view("tool_use_id") is .Some(.Str(id)) { let _ = answered.insert(id.clone()) }
+            }
+        }
+    }
+    let added: u64 = 0
+    let changes: Vec<(u64, J)> = []
+    let pending: Vec<str> = []
+    for i in 0..items.len() {
+        if responses {
+            if items[i].s("type") == "function_call" {
+                let id = items[i].s("call_id")
+                if !id.is_empty() && !answered.contains(id) { pending.push(id) }
+            }
+            if !pending.is_empty() && (i + 1 == items.len() || !member(["function_call", "function_call_output"], items[i+1].s("type"))) {
+                for id in pending { changes.push((i, tool_result(provider, id, reason))); added += 1 }
+                pending.clear()
+            }
+            continue
+        }
+        let errors: Vec<J> = []
+        for call in tool_calls(items[i]) {
+            let id = call.s("call_id")
+            if !id.is_empty() && !answered.contains(id) {
+                if provider == CLAUDE {
+                    errors.push(obj([("type", js("tool_result")), ("tool_use_id", js(id)), ("content", js(reason)), ("is_error", jb(true))]))
+                } else { changes.push((i, tool_result(provider, id, reason))) }
+                added += 1
+            }
+        }
+        if !errors.is_empty() { changes.push((i, message("user", arr(errors)))) }
+    }
+    if changes.is_empty() { return 0 }
+    let rebuilt = Vec.with_capacity<J>(items.len() + changes.len())
+    let k: u64 = 0
+    for i in 0..items.len() {
+        rebuilt.push(std.mem.replace(mut items[i], J {}))
+        while k < changes.len() && changes[k].0 == i {
+            rebuilt.push(std.mem.replace(mut changes[k].1, J {}))
+            k += 1
+        }
+    }
+    items = rebuilt
+    added
+}
+
+priv fn convert_items(items: [J], from_provider: str, to_provider: str) -> Vec<J> {
+    let result: Vec<J> = []
+    let ids=CallNames {}
+    for item in items {
+        if from_provider == to_provider { result.push(item.clone()); continue }
+        let role = item.s("role")
+        let content = item.get("content")
+        let text = content_text(content)
+        if role == "assistant" && !text.is_empty() {append_converted(mut result,assistant_message(to_provider,text),to_provider)}
+        for call in tool_calls(item) {
+            let adapted=call.clone()
+            if to_provider==CLAUDE {adapted.put("call_id",js(mapped_id(mut ids,call.s("call_id"),false)))}
+            append_converted(mut result,tool_item(to_provider,adapted),to_provider)
+        }
+        for pair in result_pairs(item) {
+            let key=if to_provider==CLAUDE {mapped_id(mut ids,pair.0,false)} else {pair.0.clone()}
+            result.push(tool_result(to_provider,key,pair.1))
+        }
+        if role == "user" {
+            let images: Vec<str> = []
+            for part in content.list() {
+                if member(["input_image", "image_url", "image"], part.s("type")) { images.push(image_url(part)) }
+            }
+            if !text.is_empty() || !images.is_empty() { result.push(user_message(to_provider, text, images)) }
+        } else if member(["system", "developer"], role) && !text.is_empty() {
+            if to_provider==CLAUDE {result.push(message("system",js(text)))}
+            else {result.push(note(to_provider,text))}
+        }
+    }
+    result
+}
+
+priv fn clean_image_parts(mut parts:Vec<J>,provider:str) -> u64 {
+    let count=0u64
+    for i in 0..parts.len() {
+        let kind=parts[i].s("type")
+        if member(["input_image","image","image_url"],kind) {
+            parts[i]=text_part(if provider==RESPONSES {"input_text"} else {"text"},
+                "[harness] an attached image was removed because the API rejected it as invalid image data]")
+            count+=1
+        } else if provider==CLAUDE && kind=="tool_result" && parts[i].get("content").raw.is_array() {
+            let inner=parts[i].get("content").list()
+            let removed=clean_image_parts(mut inner,provider)
+            if removed!=0 {parts[i].put("content",arr(inner));count+=removed}
+        }
+    }
+    count
+}
+
+priv fn remove_images(mut items: Vec<J>, provider: str) -> u64 {
+    let count: u64 = 0
+    for item in mut items {
+        let body = item.get("content")
+        if !body.raw.is_array() { continue }
+        let parts = body.list()
+        let removed=clean_image_parts(mut parts,provider)
+        if removed!=0 {item.put("content",arr(parts));count+=removed}
+    }
+    count
+}
+
+priv fn remove_reasoning(mut items: Vec<J>) -> bool {
+    let filtered: Vec<J> = []
+    let changed = false
+    for it in items {
+        if it.s("type") == "reasoning" { changed = true; continue }
+        let msg = it.omit(["reasoning_content", "reasoning_details", "reasoning"])
+        if msg.size() != it.size() { changed = true }
+        if it.s("role") == "assistant" && it.get("content").raw.is_array() {
+            let blocks: Vec<J> = []
+            for part in it.get("content").list() {
+                if member(["thinking", "redacted_thinking"], part.s("type")) { changed = true }
+                else { blocks.push(part.clone()) }
+            }
+            if blocks.is_empty() { continue }
+            msg.put("content", arr(blocks))
+        }
+        filtered.push(move msg)
+    }
+    if changed { items = filtered }
+    changed
+}

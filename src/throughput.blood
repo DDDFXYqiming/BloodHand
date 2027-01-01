@@ -1,0 +1,23 @@
+namespace bloodhand
+
+pub fn bench_stream_blocks(mut b:std.perf.Bencher) -> u64 {
+    let total=0u64
+    while b.step() {
+        let item=obj([("type",js("thinking")),("thinking",js(""))])
+        for i in 0..4096u64 {add_string(mut item,"thinking","分片 text 🌊")}
+        total+=item.s("thinking").len()
+    }
+    total
+}
+
+pub fn bench_chat_frames(mut b:std.perf.Bencher) -> u64 {
+    let frames:Vec<J>=[]
+    for i in 0..1024u64 {frames.push(parse(r#"{"choices":[{"delta":{"content":"给定内容"},"finish_reason":null}],"model":"model"}"#))}
+    frames.push(parse(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#))
+    let total=0u64
+    while b.step() {
+        let msg=assemble_chat(frames) ?? J {}
+        total+=msg.get("choices").at(0).get("message").s("content").len()
+    }
+    total
+}

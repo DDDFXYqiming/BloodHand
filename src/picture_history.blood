@@ -1,0 +1,81 @@
+namespace bloodhand
+
+priv fn rewind_images(dir:str,event:J) -> J needs {std.sys.Fs} {
+    let names:Vec<str>=[]
+    let refs:Vec<str>=[]
+    let labels:Vec<str>=[]
+    let pictures=event.get("pictures")
+    let images=event.get("images")
+    let count=std.num.min<u64>(8,std.num.max<u64>(pictures.size(),images.size()))
+    for i in 0..count {
+        let name=pictures.at(i).text()
+        let ref=images.at(i).text()
+        if !name.is_empty() {
+            if !numbered_picture(name) {continue}
+            let .Ok(saved)=try message_attachments(dir,obj([("pictures",strings([name.clone()]))])) else {continue}
+            ref=saved.0[0].clone()
+            names.push(name.clone())
+        } else if !ref.starts_with(BLOB) || (try read_image(dir,without(ref,BLOB))).is_err() {continue}
+        refs.push(ref)
+        labels.push(first(event.get("image_labels").at(i).text(),name))
+    }
+    obj([("pictures",strings(names)),("images",strings(refs)),("image_labels",strings(labels))])
+}
+
+priv fn picture_number(folder:str) -> u64 needs {std.sys.Fs} fails {Problem} {
+    let files=std.sys.Fs.list(folder) catch {e=>fail problem(e.kind.message())}
+    let maximum=0u64
+    for entry in files {
+        let end=entry.name.rfind(".") ?? entry.name.len()
+        let stem=entry.name[0..end]
+        if stem.is_empty() {continue}
+        let decimal=for i in 0..stem.len() {let digit=stem.byte(i);if digit<'0' || digit>'9' {break false}} else {true}
+        if !decimal {continue}
+        let value=std.num.parse_u64(stem) catch {_=>fail problem("Image number exceeds the supported range.")}
+        if value>maximum {maximum=value}
+    }
+    maximum
+}
+
+priv fn write_picture(folder:str,mut last:u64,data:[u8]) -> str needs {std.sys.Fs} fails {Problem} {
+    let extension=match image_mime(data) {
+        "image/png"=>"png"
+        "image/jpeg"=>"jpg"
+        "image/gif"=>"gif"
+        "image/webp"=>"webp"
+        _=>"bin"
+    }
+    loop {
+        if last==18446744073709551615u64 {fail problem("No more image numbers available.")}
+        last+=1
+        let stem="$last"
+        let name=if stem.len()<4 {"${"0".repeat(4-stem.len())}$stem.$extension"} else {"$stem.$extension"}
+        let path=join(folder,name)
+        let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384) catch {
+            std.sys.IoError {kind:.Exists,..}=>continue
+            e=>fail problem(e.kind.message())
+        }
+        errdefer erase_file(path)
+        let saved=try std.sys.Fs.write_all(fd,data)
+        std.sys.Fs.close(move fd) catch {e=>fail problem(e.kind.message())}
+        if saved is .Err(e) {fail problem(e.kind.message())}
+        return name
+    }
+}
+
+priv fn keep_pictures(dir:str,mut event:J) needs {std.sys.Fs} fails {Problem} {
+    let refs=event.get("images")
+    if refs.size()==0 {return}
+    let folder=safe_folder(dir,"images")?
+    let guard=acquire(join(dir,".state/pictures.lock"),true)?
+    defer close_file(move guard)
+    let number=picture_number(folder)?
+    let names:Vec<str>=[]
+    for entry in refs.list() {
+        let ref=entry.text()
+        if !ref.starts_with(BLOB) {continue}
+        let image=read_image(dir,without(ref,BLOB))?
+        names.push(write_picture(folder,mut number,image.view_of())?)
+    }
+    if !names.is_empty() {event.put("pictures",strings(names))}
+}

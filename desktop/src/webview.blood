@@ -1,0 +1,151 @@
+namespace bloodhand_desktop
+
+priv fn uninit_frame() needs {WebWin} {
+    if !(std.os.target() is .Windows) {return}
+    WebWin.uninit()
+}
+
+priv struct WebFrame {
+    priv drop_target:u64=0
+    priv drop_child:u64=0
+    priv mouse_down:bool=false
+    priv drop_visible:bool=false
+    priv drop_wait:u64=0
+    priv drop_args:u64=0
+    priv drop_until:u64=0
+    priv drag_visible:bool=false
+    priv bridge:u64=0
+    priv handshake:bool=false
+    priv env:u64=0
+    priv controller:u64=0
+    priv loaded:u64=0
+    priv view:u64=0
+    priv hwnd:u64=0
+    priv width:i32=0
+    priv height:i32=0
+    priv visible:bool=false
+    priv confirmed:bool=false
+}
+
+priv fn web_handler_value(handler:u64) -> u64 needs {std.Unsafe} fails {Failure} {
+    let h=std.ffi.Ptr.from_raw<u64>(handler)
+    if h.read_at(4)==2 {fail failed("WebView2 initialization failed. Check the installed Microsoft Edge WebView2 Runtime.")}
+    h.read_at(5)
+}
+
+priv fn start_webview(mut frame:WebFrame,hwnd:u64) needs {Native,WebWin,WebCall,std.Unsafe} fails {Failure} {
+    let assets=std.sys.Env.var("BLOODHAND_ASSETS") ?? ""
+    let home=std.sys.Env.var("BLOODHAND_HOME") ?? ""
+    let flavor=std.path.host_flavor()
+    if !std.path.is_abs_in(flavor,assets) || !std.path.is_abs_in(flavor,home) {fail failed("Start the window with bloodhand desktop.")}
+    let arm=std.os.host_cpu() is .Aarch64
+    let arch=if arm {"arm64"} else {"x64"}
+    let loader="$assets/vendor/WebView2Loader-$arch.dll"
+    let expected=if arm {"4f48cb32d34298c86cca2108057eea0d900b5e422575e926e8086318a0b9cbf0"} else {"3426dcc55fdfb8b5e7ac623cf33b4ccf283fbf68a0c5a65bddfdb4d749a8abee"}
+    let binary=std.sys.Fs.read_regular_bounded_nofollow(loader,1000000) catch {_=>fail failed("Missing Microsoft WebView2 loader.")}
+    if std.enc.hex_32(std.crypto.sha256(binary.view_of()))!=expected {fail failed("Unexpected Microsoft WebView2 loader.")}
+    let lib=WebWin.load(std.sys.utf8_to_utf16_nul(loader),0,0x900)
+    if lib==0 {fail failed("Cannot load the Microsoft WebView2 loader.")}
+    let create=WebWin.symbol(lib,c"CreateCoreWebView2EnvironmentWithOptions")
+    if create==0 {fail failed("Cannot resolve WebView2 environment creation.")}
+    frame.hwnd=hwnd
+    frame.env=wv_handler(ENV_READY,0)?
+    let hr=WebCall.create(create,0,std.sys.utf8_to_utf16_nul("$home/webview2"),0,frame.env)
+    if hr<0 {fail failed("Cannot start Microsoft Edge WebView2 ($hr). Use bloodhand desktop --native for the legacy window.")}
+}
+
+priv fn web_events(mut frame:WebFrame,url:str) needs {std.Unsafe,WebCall,WebWin} fails {Failure} {
+    let view=frame.view
+    let settings=0u64
+    if WebCall.get(wv_method(view,3),view,mut settings)<0 || settings==0 {fail failed("WebView2 settings unavailable.")}
+    defer wv_drop(settings)
+    for index in [6u64,10,12,16] {
+        if WebCall.set(wv_method(settings,index),settings,0)<0 {fail failed("Cannot set WebView2 policy.")}
+    }
+    for (kind,index) in [(NAVIGATING,7u64),(LOADED,15),(NEW_WINDOW,44),(PERMISSION,23)] {
+        let cb=wv_handler(kind,web_port(url))?
+        let token=0u64
+        let hr=WebCall.event(wv_method(view,index),view,cb,mut token)
+        if kind==LOADED {frame.loaded=cb} else {wv_drop(cb)}
+        if hr<0 {fail failed("Cannot register WebView2 navigation policy.")}
+    }
+    frame.bridge=wv_handler(DESKTOP_REQUEST,web_port(url))?
+    let token=0u64
+    let pattern="${web_origin(web_port(url))}__desktop/*"
+    if WebCall.event(wv_method(view,55),view,frame.bridge,mut token)<0 ||
+        WebCall.filter(wv_method(view,57),view,std.sys.utf8_to_utf16_nul(pattern),0)<0 {fail failed("Cannot attach the BloodHand system dialogs.")}
+    if WebCall.navigate(wv_method(view,5),view,std.sys.utf8_to_utf16_nul("$url&desktop=1"))<0 {fail failed("Cannot open the local BloodHand page.")}
+}
+
+priv fn web_title_ready(view:u64) -> bool needs {std.Unsafe,WebWin,WebCall} {
+    let title=0u64
+    if WebCall.get(wv_method(view,48),view,mut title)<0 || title==0 {return false}
+    defer WebWin.free(title)
+    let ptr=std.ffi.Ptr.from_raw<u16>(title)
+    let tail="BloodHand"
+    let matched=0u64
+    for i in 0..1024u64 {
+        let ch=ptr.read_at(i)
+        if ch==0 {return matched==tail.len()}
+        if matched<tail.len() && ch==tail.byte(matched).to_u16() {matched+=1}
+        else {matched=if ch==66 {1} else {0}}
+    }
+    false
+}
+
+priv fn frame_tick(mut frame:WebFrame,url:str) -> bool needs {std.Unsafe,WebWin,WebCall,TraySys} fails {Failure} {
+    if frame.controller==0 {
+        let env=web_handler_value(frame.env)?
+        if env==0 {return false}
+        frame.controller=wv_handler(VIEW_READY,0)?
+        if WebCall.attach(wv_method(env,3),env,frame.hwnd,frame.controller)<0 {fail failed("Cannot attach WebView2 to the BloodHand window.")}
+        return false
+    }
+    let controller=web_handler_value(frame.controller)?
+    if controller==0 {return false}
+    if frame.view==0 {
+        let view=0u64
+        if WebCall.get(wv_method(controller,25),controller,mut view)<0 || view==0 {fail failed("Cannot open WebView2.")}
+        frame.view=view
+        frame.drop_target=register_files(frame.hwnd,controller)
+        web_events(mut frame,url)?
+    }
+    let bounds:[i32;4]=[0;4]
+    let visible=TraySys.visible(frame.hwnd)!=0 && TraySys.minimized(frame.hwnd)==0
+    if WebWin.bounds(frame.hwnd,mut bounds)!=0 && bounds[2]>0 && bounds[3]>0 && (frame.width!=bounds[2] || frame.height!=bounds[3]) {
+        if WebCall.rect(wv_method(controller,6),controller,bounds)<0 {fail failed("Cannot resize the WebView2 window.")}
+        frame.width=bounds[2]
+        frame.height=bounds[3]
+    }
+    if frame.drop_target!=0 {track_file_drag(mut frame,visible)}
+    if visible!=frame.visible {
+        let _=WebCall.set(wv_method(controller,4),controller,if visible {1} else {0})
+        frame.visible=visible
+    }
+    let state=std.ffi.Ptr.from_raw<u64>(frame.loaded).read_at(4)
+    if state==2 {fail failed("The local BloodHand page did not finish loading.")}
+    if visible && state==1 && WebWin.focus()==frame.hwnd {let _=WebCall.set(wv_method(controller,12),controller,0)}
+    if !frame.confirmed && state==1 {frame.confirmed=web_title_ready(frame.view)}
+    frame.confirmed
+}
+
+priv fn close_webview(frame:WebFrame) needs {WebCall,std.Unsafe,WebWin} {
+    if !(std.os.target() is .Windows) {return}
+    finish_wait(frame.drop_wait,frame.drop_args)
+    if frame.drop_target!=0 {
+        if frame.drop_child!=0 {let _=WebWin.revoke_drop(frame.drop_child);let _=WebWin.destroy_surface(frame.drop_child)}
+        let _=WebWin.revoke_drop(frame.hwnd)
+        clear_drop(frame.drop_target)
+        wv_drop(frame.drop_target)
+    }
+    release_bridge(frame.bridge)
+    wv_drop(frame.bridge)
+    if frame.controller!=0 {
+        let controller=web_handler_value(frame.controller) ?? 0
+        if controller!=0 {let _=WebCall.close(wv_method(controller,24),controller)}
+    }
+    wv_drop(frame.view)
+    wv_drop(frame.loaded)
+    wv_drop(frame.controller)
+    wv_drop(frame.env)
+}

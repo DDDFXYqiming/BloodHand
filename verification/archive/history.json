@@ -1,0 +1,112 @@
+{
+  "sessions": 1000,
+  "median_serial_us": 790109,
+  "median_parallel_us": 233516,
+  "samples": [
+    {
+      "parallel_first": false,
+      "serial_us": 843039,
+      "parallel_us": 228060
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 853875,
+      "parallel_us": 252124
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 802554,
+      "parallel_us": 294593
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 998313,
+      "parallel_us": 273925
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 1002788,
+      "parallel_us": 262546
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 973065,
+      "parallel_us": 308969
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 816333,
+      "parallel_us": 192264
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 625456,
+      "parallel_us": 201508
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 649144,
+      "parallel_us": 215284
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 634153,
+      "parallel_us": 215986
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 834507,
+      "parallel_us": 213882
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 790109,
+      "parallel_us": 235117
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 686869,
+      "parallel_us": 233516
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 777249,
+      "parallel_us": 250203
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 758472,
+      "parallel_us": 220928
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 645808,
+      "parallel_us": 221779
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 746599,
+      "parallel_us": 261132
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 902829,
+      "parallel_us": 279687
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 753017,
+      "parallel_us": 198520
+    },
+    {
+      "parallel_first": true,
+      "serial_us": 760251,
+      "parallel_us": 211415
+    },
+    {
+      "parallel_first": false,
+      "serial_us": 866602,
+      "parallel_us": 250274
+    }
+  ]
+}

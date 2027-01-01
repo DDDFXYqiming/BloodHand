@@ -1,0 +1,15 @@
+Package {
+    name: "trials"
+    version: "0.1.0"
+    src: "src"
+    entry: "trials.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["OpenProcess", "CloseHandle", "K32GetProcessMemoryInfo", "GetProcessTimes", "GetStdHandle", "close"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

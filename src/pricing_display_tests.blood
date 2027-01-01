@@ -1,0 +1,123 @@
+namespace bloodhand
+
+priv fn bill_session(app:App,model:str,usage:str,rate:J) -> Session needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,false,obj([("model",js(model))]))?
+    let s=open_session(dir,true,Output {})?
+    if rate.raw.is_object() {s.cfg.put("pricing_per_token",rate.clone())}
+    account(mut s,Answer {usage:normalize_usage(parse(usage),RESPONSES)},0.0)?
+    s
+}
+
+test "pricing display bills cache reads writes plain inputs and outputs separately including long rates" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-price-rates")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let sol=bill_session(app,"gpt-6.1-sol",r#"{"input_tokens":100000,"output_tokens":2000,"input_tokens_details":{"cached_tokens":80000,"cache_write_tokens":15000}}"#,J {})?
+        assert sol.meta.flag("cost_known",false) && sol.meta.n("cache_write_tokens")==15000
+        assert sol.meta.num("cost_usd")==0.0755
+        let long=bill_session(app,"gpt-6-astra",r#"{"input_tokens":300000,"output_tokens":1000,"input_tokens_details":{"cached_tokens":200000}}"#,J {})?
+        assert long.meta.num("cost_usd")==2.475
+        assert cache_price(long.cfg,272000)!=cache_price(long.cfg,272001)
+        let rate=parse(r#"{"input":0.00001,"cached_input":0.000001,"output":0.00005}"#)
+        let flat=bill_session(app,"gpt-6-astra",r#"{"input_tokens":10000,"output_tokens":100,"input_tokens_details":{"cached_tokens":6000,"cache_write_tokens":3000}}"#,rate)?
+        assert flat.meta.num("cost_usd")==0.051
+    }
+}
+
+test "pricing display gateway account changes deployment but preserves configured name rates and unknown cost" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-price-deploy")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        assert base_model("gw-gpt-6-astra")=="gpt-6-astra" && base_model("my-gateway-claude-opus-5-5")=="claude-opus-5-5"
+        assert base_model("gpt-6.1-sol")=="gpt-6.1-sol" && base_model("mystery")=="mystery"
+        let usage=r#"{"input_tokens":1000,"output_tokens":20}"#
+        let via=bill_session(app,"gw-gpt-6-astra",usage,J {})?
+        let direct=bill_session(app,"gpt-6-astra",usage,J {})?
+        assert via.meta.flag("cost_known",false) && via.meta.num("cost_usd")>0.0
+        assert via.meta.num("cost_usd")==direct.meta.num("cost_usd")
+        assert deployment(via.cfg)=="gw-gpt-6-astra"
+        via.cfg.put("accounts",parse(r#"{"gw-":"team-a"}"#))
+        for text in ["first","next"] {
+            via.items.push(user_message(RESPONSES,text,[]))
+            let wire=parse(request_body(via.cfg,"",via.items,arr([]),"",false))
+            assert wire.s("model")=="gw/gpt-6-astra@team-a" && via.cfg.s("model")=="gw-gpt-6-astra"
+        }
+        let unknown=bill_session(app,"unknown-model",usage,J {})?
+        assert !unknown.meta.flag("cost_known",true) && unknown.meta.num("cost_usd")==0.0
+        assert !status_line(unknown).contains("$$") && status_line(direct).contains("$$")
+    }
+}
+
+test "pricing display labels plan usage as API equivalent and does not double count live events" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-cost-plan")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let s=open_session(dir,true,Output {})?
+        s.cfg.put("pricing_per_token",parse(r#"{"input":0.00042}"#))
+        account(mut s,Answer {auth_kind:"chatgpt",usage:parse(r#"{"input_tokens":1000}"#)},1.0)?
+        save_meta(s)?
+        let c=terminal_fixture()
+        c.usage=ui_session(app,dir)?.get("usage")
+        assert console_usage(c).contains("≈$$0.42 at API prices")
+        let update=parse(r#"{"type":"context_usage","input_tokens":1000,"auth":"api_key","cost_usd":0.42}"#)
+        console_event(mut c,update)
+        console_event(mut c,update)
+        assert console_usage(c).contains("· $$0.42") && !console_usage(c).contains("API prices")
+        assert c.usage.n("input_tokens")==1000
+    }
+}
+
+test "pricing display past tense affects only a leading action and joined verbs and keeps interrupted titles" {
+    for (title,done) in [("Clarifying terminal-bench4","Clarified terminal-bench4"),("Planning the fix","Planned the fix"),
+        ("Exploring caching options","Explored caching options"),("Reading and writing files","Read and wrote files"),
+        ("Rethinking the approach","Rethought the approach"),("Playing it safe","Played it safe"),("Agreeing on names","Agreed on names"),
+        ("Pricing details","Pricing details"),("Next steps","Next steps"),("检查输入","检查输入")] {
+        assert past_title(title)==done
+    }
+    assert render_reasoning("**Checking the server**","titles",false,false)==" ◇ Checking the server"
+    assert render_reasoning("Checking the tests first.\nThen the server.","titles",true,false)==" ◇ Checked the tests first."
+}
+
+test "pricing display reasoning titles are settled only once with full text retained independently of the display mode" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reasons")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let c=setup_console(app,options(["--resume",leaf(dir)])?,true)?
+        let raw="**Exploring project requirements**\n\nI need to check Python 3.9 support."
+        let path=join(dir,"transcript.json")
+        let saved=read(path)
+        let frames:Vec<J>=[]
+        for chunk in ["**Explo","ring pr","oject requirements**","\n\nI need to check Python 3.9 support."] {
+            frames.push(obj([("type",js("response.reasoning_summary_text.delta")),("delta",js(chunk))]))
+            console_event(mut c,obj([("type",js("reasoning")),("delta",js(chunk))]))
+        }
+        assert visible_summaries(frames).is_empty() && c.status=="Exploring project requirements"
+        frames.push(parse(r#"{"type":"response.reasoning_summary_part.done"}"#))
+        let notes=visible_summaries(frames)
+        assert notes.len()==1 && notes[0]==raw
+        assert slash_command(mut c,"thinking","")? && c.mode=="thinking" && c.values==["titles","full","off"]
+        for mode in ["titles","full","off"] {
+            assert slash_command(mut c,"thinking",mode)?
+            let active=thinking_mode(load(join(app.home,"config.json")))
+            assert active==mode
+            let row=render_reasoning(notes[0],active,true,false)
+            assert row.contains("◇ Explored project requirements")== (mode!="off")
+            assert row.contains("I need to check Python 3.9 support.")== (mode=="full")
+            assert !row.contains("**") && render_reasoning(notes[0],active,true,true).is_empty()== (mode!="full")
+            assert read(path)==saved
+        }
+        assert (try slash_command(mut c,"thinking","unknown")).is_err()
+        assert thinking_mode(load(join(app.home,"config.json")))=="off"
+    }
+}
+
+test "pricing display mid turn context notice preserves both sizes and the percentage" {
+    let data=parse(r#"{"when":"mid-turn","before":61,"after":61,"bytes_before":186000,"bytes_after":42000,"tokens_before":48200,"tokens_after_est":10884}"#)
+    assert edit_line(data).replace("↺ "," ◆ ")==" ◆ The model edited its own context · 48.2K → ≈10.9K tokens (-77%)"
+}

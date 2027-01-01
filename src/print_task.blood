@@ -1,0 +1,66 @@
+namespace bloodhand
+
+priv fn startup_result(error:Problem,dir:str) -> J {
+    let status=if error.status==130 {"interrupted"} else {"error"}
+    let result=obj([("type",js("result")),("status",js(status)),("summary",js(error.message)),("error_code",js(error.code))])
+    if !dir.is_empty() {result.put("session",js(dir))}
+    result
+}
+
+priv fn print_session(app:App,opt:Options) -> str needs {Local} fails {Problem} {
+    if !opt.latest && !opt.resume {return ""}
+    let latest=opt.latest || opt.id.is_empty()
+    let source=lookup(app,opt.id,latest) catch {e=>{
+        if !latest || e.code!="session_not_found" {fail e.clone()}
+        warn("No earlier session in this directory. Starting a new one.")
+        return ""
+    }}
+    if !opt.branch {return source}
+    let branch=transfer_session(app,source,false)?
+    warn("Forked ${leaf(source)} into ${leaf(branch)}.")
+    branch
+}
+
+priv fn print_access(app:App,cfg:J) needs {Local} fails {Problem} {
+    verify_endpoint(cfg)?
+    let _=run_credential(app,cfg,false) catch {e=>{
+        if e.code=="credentials" {
+            let hint=controller_credentials(cfg,auth_store(app)?)
+            if !hint.is_empty() {fail invalid("credentials",hint)}
+        }
+        fail e.clone()
+    }}
+}
+
+priv fn print_task(app:App,opt:Options) -> u8 needs {Local} fails {Problem} {
+    let text=if opt.prompt.trim()=="-" {read_all()?} else {opt.prompt.clone()}
+    if text.trim().is_empty() {fail invalid("empty_task","No task. Give it after -p, or use `-p -` and write it to standard input.")}
+    let dir=print_session(app,opt)?
+    let resumed=!dir.is_empty()
+    if resumed {
+        let bound:Vec<str>=[]
+        for key in ["provider","api_base","api_key_env"] {
+            if opt.overrides.has(key) {bound.push("--${key.replace("_","-")}")}
+        }
+        if !bound.is_empty() {warn("Ignored for a resumed session: ${std.text.join(bound,", ")}.")}
+        let cfg=read_object(join(dir,"config.json"))?
+        apply_run_overrides(app,mut cfg,opt.overrides)
+        print_access(app,cfg)?
+    } else {
+        let cfg=new_config(app,app.cwd,false,opt.overrides)?
+        print_access(app,cfg)?
+        let notice=trust_notice(app,app.cwd)
+        if !notice.is_empty() {warn(notice)}
+        dir=new_session(app,app.cwd,false,false,opt.overrides)?
+    }
+    let out=Output {mode:if opt.json {"json"} else {"plain"},session:leaf(dir)}
+    let overrides=if resumed {opt.overrides.omit(["provider","api_base","api_key_env"])} else {J {}}
+    execute(app,dir,overrides,text.trim(),opt.images,out,false,false) catch {e=>{
+        if e.code=="session_busy" {
+            emit(out,"session",obj([("schema",jn(1)),("id",js(leaf(dir))),("path",js(dir)),("version",js(VERSION)),("resumed",jb(resumed))]))
+        }
+        warn(e.message)
+        if opt.json {line(startup_result(e,dir).json())}
+        return e.status
+    }}
+}

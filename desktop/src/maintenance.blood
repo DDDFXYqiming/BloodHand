@@ -1,0 +1,115 @@
+namespace bloodhand_desktop
+
+priv fn maintenance_action(mut s:Model,action:str) {
+    if action=="reconnect" { s.restart_requested=s.disconnected; return }
+    if s.maintenance_pending { return }
+    if action=="restart" && (s.busy || s.sending || !s.shell_job.is_empty() || !s.shell.tabs.is_empty()) {
+        s.error="任务或终端正在运行，请完成后再重启。"
+        return
+    }
+    if action=="install" && s.menu!="confirm-update" { return }
+    if action=="install" && (s.busy || s.sending || !s.shell_job.is_empty() || !s.shell.tabs.is_empty()) {
+        s.error="任务或终端正在运行，请完成后再更新。"
+        return
+    }
+    s.menu="maintenance"
+    s.maintenance_pending=true
+    s.error=""
+    s.info=""
+    request(mut s,"desktop-maintenance",object([("action",text(action)),("web_host",flag(s.web_host)),("value",flag(!s.updates.yes("automatic"))),("confirm",flag(action=="install"))]))
+}
+
+priv fn service_panel(s:Model,mut v:ui.View<Msg>,t:Theme) {
+    let version=first(s.updates.s("version"),s.state.s("version"))
+    v.text("version","BloodHand $version",t.heading)
+    if s.maintenance_pending { v.text("loading","正在检查本地服务…",t.light); return }
+    if s.updates.yes("relaunch") {
+        v.text_box("reopen","新版本已安装，重启应用后生效。",.Fill,.Hug,t.strong)
+    } else if s.updates.yes("managed") {
+        if s.updates.yes("available") {
+            wide(mut v,"popup","安装 ${s.updates.s("latest")}","confirm-update",t.primary)
+        }
+        wide(mut v,"maintenance","检查更新","check",t.tab)
+        wide(mut v,"maintenance",if s.updates.yes("automatic") { "自动安装更新 · 开启" } else { "自动安装更新 · 关闭" },"automatic",t.tab)
+        if !s.updates.yes("enabled") { v.text_box("disabled","已关闭后台更新检查。仍可手动检查。",.Fill,.Hug,t.light) }
+    } else {
+        v.text_box("source","开发目录运行中。签名更新只适用于托管安装。",.Fill,.Hug,t.light)
+    }
+    wide(mut v,"panel","服务健康","health",t.tab)
+    wide(mut v,"maintenance","重启本地服务","restart",t.tab)
+    v.text_box("note","有任务或终端运行时不能重启。重启后保留当前对话和草稿。",.Fill,.Hug,t.light)
+    if std.os.target() is .Windows {
+        wide(mut v,"quit-fully","完全退出 BloodHand    Ctrl+Q","",t.tab)
+        if s.tray_ready {v.text_box("tray-note","关闭窗口后仍会在系统托盘中运行。完全退出会先保存草稿。",.Fill,.Hug,t.light)}
+    }
+}
+
+priv fn connection_lost(mut s:Model,reason:str) {
+    if !(s.quitting is .Open) {s.quitting=.Open;s.show_requested=true}
+    s.error="$reason 请核对上次操作，未自动重发。"
+    s.disconnected=true
+    s.restart_requested=!s.reconnecting
+    s.sending=false
+    s.submitting=false
+    s.maintenance_pending=false
+    s.pending=.None
+    discard_navigation(mut s)
+}
+
+priv fn reconnected(mut s:Model) {
+    let lost=s.disconnected
+    s.disconnected=false
+    s.reconnecting=true
+    s.restart_requested=false
+    if !lost { s.info="本地服务已重新连接。" }
+    request(mut s,"state",object([("track",flag(true)),("desktop",flag(true)),("brand",flag(s.logo.is_none()))]))
+    if s.ready && !s.chosen.is_empty() { request(mut s,"open",Data {}) }
+}
+
+test "controller failure never retries a send and keeps the draft and selected conversation" {
+    let s=Model {ready:true,chosen:"session",draft:"检查输出",sending:true}
+    request(mut s,"send",Data {})
+    request(mut s,"ui_state",Data {})
+    connection_lost(mut s,"lost")
+    assert s.restart_requested && s.disconnected && !s.sending && s.requests.len()==1
+    reconnected(mut s)
+    assert !s.disconnected && s.chosen=="session" && s.draft=="检查输出" && s.requests.len()==3
+    assert s.requests[0].name=="ui_state" && s.requests[1].name=="state" && s.requests[2].name=="open"
+    connection_lost(mut s,"failed twice")
+    assert !s.restart_requested && s.disconnected
+    click(mut s,"maintenance","reconnect")
+    assert s.restart_requested
+}
+
+test "maintenance waits for idle state and requires explicit install confirmation" {
+    let s=Model {ready:true,busy:true}
+    click(mut s,"maintenance","restart")
+    assert s.requests.is_empty() && !s.error.is_empty()
+    s.busy=false
+    click(mut s,"maintenance","install")
+    assert s.requests.is_empty()
+    click(mut s,"maintenance","restart")
+    assert s.requests.len()==1 && !s.restart_requested
+    let message=s.requests[0].clone()
+    receive(mut s,message,decode(r#"{"restart":true}"#))
+    assert s.restart_requested && !s.maintenance_pending
+}
+
+test "completion counter accumulates while unfocused and clears even without a session selected" {
+    let s=Model {ready:true,focused:false}
+    completed_notice(mut s,"first","one","replied")
+    completed_notice(mut s,"second","two","failed")
+    assert s.badge.count==2
+    focus_changed(mut s,true)
+    assert s.badge.count==0
+}
+
+test "desktop carries stale status and exact notification language through the shared window" {
+    let s=Model {service_stale:true,web_host:true}
+    assert !s.state.yes("service_idle")
+    refresh(mut s)
+    assert decode(s.requests[0].body).yes("check_service")
+    let words=notification_words("zh-TW")
+    assert words.0=="回覆已完成" && words.1=="剛剛" && words.2=="關閉"
+    assert notification_words("fr").3=="Arrêté" && notification_words("unknown").0=="Reply is ready"
+}

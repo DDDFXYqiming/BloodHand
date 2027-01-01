@@ -1,0 +1,29 @@
+namespace bloodhand
+
+test "sidebar changes neither move directories nor modify project trust or archive flags" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-project")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let p=real(app.cwd)
+        let cmd=obj([("path",js(p)),("action",js("add"))])
+        let _=project_settings(app,cmd)?
+        cmd.put("action",js("rename"))
+        cmd.put("name",js("示例"))
+        let _=project_settings(app,cmd)?
+        load_preferences(mut app)
+        let rows: Vec<J>=[]
+        for key in ["first","star","archived"] {
+            rows.push(obj([("project",js(p)),("interactive",jb(true)),("id",js(key)),("pinned",jb(key=="star")),("archived",jb(key=="archived"))]))
+        }
+        let body=obj([("standalone",jb(true))])
+        let group=project_list(app,body,rows).at(0)
+        assert group.s("name")=="示例" && group.n("archived")==1 && group.get("ids")==strings(["star","first"])
+        cmd.put("action",js("hide"))
+        let _=project_settings(app,cmd)?
+        load_preferences(mut app)
+        assert project_list(app,body,rows).size()==0
+        assert project_list(app,obj([("cwd",js(p))]),rows).size()==1
+        assert directory(p) && trust(app,p).is_empty() && rows[2].flag("archived",false)
+    }
+}

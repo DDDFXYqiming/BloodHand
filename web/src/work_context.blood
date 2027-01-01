@@ -1,0 +1,138 @@
+namespace bloodhand_web
+
+priv fn file_context_trigger(mut v:web.View<Msg>,source:str,target:str) {
+    v.attr("data-context-file",file_tag(target))
+    v.attr("data-context-source",source)
+    context_trigger(mut v,source,target)
+    v.on_keydown(.OpenMenuKey(source.clone(),target.clone()))
+}
+
+priv fn file_target_current(s:State) -> bool {
+    let item=s.file_info
+    if item.session!=s.chosen {return false}
+    if item.source=="draft-context" || item.source=="sent-context" {
+        return !item.data.s("image").is_empty() && thumbnail_source(s,item)==item.data.s("image")
+    }
+    if item.source=="git" {return s.panel=="status" && s.git_review.file==item.path}
+    if item.row {return s.panel=="files" && s.area==item.area}
+    if item.source=="tab-context" {
+        return preview_mode(s.panel) && item.index<s.documents.tabs.len() && s.documents.tabs[item.index].path==item.path &&
+            s.documents.tabs[item.index].area==item.area
+    }
+    if item.source=="preview-more" || item.source=="crumb-context" {
+        return item.path==s.filename && item.area==s.area && (preview_mode(s.panel) || s.panel=="download")
+    }
+    if item.source=="picture-context" || item.source=="picture-more" {
+        return !s.pic.sources.is_empty() && s.pic.index==item.index && item.path==s.pic.file
+    }
+    true
+}
+
+priv fn open_item_menu(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if !name.ends_with("-more") && !name.ends_with("-context") {return false}
+    let item=FileInfo {session:s.chosen.clone(),path:arg.clone(),source:name.clone(),target:arg.clone()}
+    match name {
+        "folder-more" | "file-row-more" | "folder-context" | "file-row-context"=>{
+            item.row=true
+            item.area=s.area.clone()
+            if name=="folder-more" || name=="folder-context" {
+                item.data=obj([("path",val(arg)),("directory",bit(true))])
+            }
+        }
+        "tab-context"=>{
+            let index=std.num.parse_u64(arg) ?? s.documents.tabs.len()
+            if index>=s.documents.tabs.len() {return true}
+            item.index=index
+            item.path=s.documents.tabs[index].path.clone()
+            item.area=s.documents.tabs[index].area.clone()
+        }
+        "crumb-context" | "preview-more"=>item.area=s.area.clone()
+        "draft-context" | "sent-context"=>{
+            if !s.window_bridge.enabled {return true}
+            item.path=""
+            let image=thumbnail_source(s,item)
+            if !image.starts_with("data:image/") && !local_resource(image) {return true}
+            item.data=obj([("image",val(image)),("name",val(thumbnail_name(s,item)))])
+        }
+        "picture-context" | "picture-more"=>{
+            if s.pic.url.is_empty() || name=="picture-context" && !s.window_bridge.enabled {return true}
+            item.path=s.pic.file.clone()
+            item.index=s.pic.index
+            item.area=s.pic.area.clone()
+        }
+        "link-context" | "image-context"=>{
+            if !arg.starts_with("${s.chosen}/") {return true}
+            let .Ok(slash)=try arg.find_from("/",s.chosen.len()+1) else {return true}
+            item.path=arg[slash+1..].clone()
+            if arg.starts_with("${s.chosen}/session/") {item.area="session"}
+        }
+        "file-more"=>{}
+        _=>return false
+    }
+    if s.chosen.is_empty() && name!="picture-context" && name!="draft-context" {
+        s.error=page_label(s,"请先打开会话，再使用此文件。","Open a session to use this file.")
+        return true
+    }
+    if !name.ends_with("-context") && s.menu=="file" && s.file_info.path==item.path && s.file_info.source==name {
+        return close_popup(mut s,true,mut cmds)
+    }
+    if s.file_info.pending!=0 {let _=s.old_reads.insert(s.file_info.pending);cmds.fetch_abort(s.file_info.pending)}
+    if !item.data.yes("directory") && !s.chosen.is_empty() && !item.path.is_empty() {
+        item.pending=send(mut s,mut cmds,"file-info",obj([("path",val(item.path)),("area",val(item.area))]))
+    }
+    s.file_info=item
+    s.menu="file"
+    measure_popup(mut s,mut cmds)
+    cmds.focus_sel("#picker-popup")
+    true
+}
+
+priv fn file_entries(s:State) -> Vec<MenuEntry> {
+    let rows:Vec<MenuEntry>=[]
+    if !file_target_current(s) {return rows}
+    let item=s.file_info
+    let info=item.data
+    let path=item.path
+    if item.source=="picture-context" || item.source=="picture-more" || item.data.has("image") {return picture_entries(s)}
+    if item.pending!=0 || info.s("path").is_empty() {return rows}
+    if info.yes("directory") {
+        rows.push(menu_entry(page_label(s,"打开","Open"),binding("folder-open",path),"folder"))
+        if item.area.is_empty() {rows.push(menu_entry(page_label(s,"用编辑器打开","Open in editor"),binding("folder-editor",path),"code"))}
+    } else {
+        if !info.yes("external") {
+            let image=handui.file_view(info.s("path"))=="image" || item.source=="image-context"
+            let label=if image {page_label(s,"预览图片","Preview image")} else {page_label(s,"在侧栏预览","Preview in sidebar")}
+            rows.push(menu_entry(label,binding("file-peek",path),if image {"image"} else {"doc"}))
+            if info.yes("can_browse") {rows.push(menu_entry(page_label(s,"用浏览器打开","Open in browser"),binding("file-browser",path),"globe"))}
+            if info.yes("can_edit") && item.area.is_empty() {rows.push(menu_entry(page_label(s,"用编辑器打开","Open in editor"),binding("file-editor",first(s.prefs.editor,"code")),"code"))}
+            if info.yes("can_open") {rows.push(menu_entry(page_label(s,"用默认应用打开","Open with default app"),binding("file-open",path),"doc"))}
+            if info.yes("can_preview") {rows.push(menu_entry(page_label(s,"用预览打开","Open in Preview"),binding("file-preview",path),"image"))}
+        }
+        rows.push(menu_entry(page_label(s,"显示所在位置",first(info.s("reveal_label"),"Show in folder")),binding("file-reveal",path),"folder"))
+        if !info.yes("external") {
+            if item.row && item.area.is_empty() {
+                rows.push(menu_entry(page_label(s,"另存为…","Save as…"),binding("file-save-as",path),"copy"))
+                rows.push(menu_entry(page_label(s,"反馈","Feedback"),binding("file-feedback",path),"compose"))
+            }
+            if item.source=="preview-more" && item.area.is_empty() {
+                if s.panel!="pdf" && s.panel!="download" && s.panel!="unavailable" {
+                    rows.push(MenuEntry {section:true,..menu_entry(locale_text(s,"编辑源文件"),binding("preview-command","file"),"code")})
+                }
+                rows.push(menu_entry(page_label(s,"另存为…","Save as…"),binding("preview-command","save-as"),"copy"))
+                rows.push(menu_entry(page_label(s,"选择编辑器…","Choose editor…"),binding("preview-command","editor-picker"),"code"))
+                if handui.text_name(basename(path)) {rows.push(menu_entry(locale_text(s,"附到消息"),binding("preview-command","attach-text"),"doc"))}
+                else {rows.push(menu_entry(locale_text(s,"引用文件路径"),binding("preview-command","attach-path"),"doc"))}
+            }
+            if item.source=="preview-more" && s.panel=="pdf" {
+                let i=tab_index(s,path)
+                if i<s.documents.tabs.len() {
+                    let label=if s.documents.tabs[i].controls {page_label(s,"隐藏 PDF 工具栏","Hide PDF controls")} else {page_label(s,"显示 PDF 工具栏","Show PDF controls")}
+                    rows.push(MenuEntry {section:true,..menu_entry(label,binding("file-pdf-controls",path),"panel")})
+                }
+            }
+            rows.push(MenuEntry {section:true,..menu_entry(page_label(s,"下载","Download"),binding("download",path),"down")})
+        }
+    }
+    rows.push(MenuEntry {section:info.yes("directory"),..menu_entry(page_label(s,"复制路径","Copy path"),binding("copy",info.s("path")),"copy")})
+    rows
+}

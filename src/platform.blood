@@ -1,0 +1,302 @@
+namespace bloodhand
+
+priv bundle Local = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+priv bundle Interactive = { Local, std.sys.Tty, std.os.Libc, std.os.ExitCleanup, terminal.HostSys }
+
+@derive(Show)
+priv struct Problem {
+    priv message: str
+    priv code: str = "error"
+    priv status: u8 = 2
+    priv remote: str = ""
+    priv advice: Option<u64> = .None
+    priv auth_kind: str = ""
+    priv detail: str = ""
+    priv wait_ms: u64 = 0
+}
+
+priv fn problem(text: str) -> Problem { Problem { message: text.clone() } }
+
+priv fn invalid(code: str, text: str) -> Problem {
+    Problem { code: code.clone(), message: text.clone() }
+}
+
+priv fn first(value: str, fallback: str) -> str {
+    if value.is_empty() { fallback.clone() } else { value.clone() }
+}
+
+priv fn or_num(value: u64, fallback: u64) -> u64 {
+    if value == 0 { fallback } else { value }
+}
+
+priv fn head(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    s[0..s.floor_char_boundary(limit)].clone()
+}
+
+priv fn tail(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    s[s.floor_char_boundary(s.len() - limit)..s.len()].clone()
+}
+
+priv fn without(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
+}
+
+priv fn untrail(s: str, suffix: str) -> str {
+    if !suffix.is_empty() && s.ends_with(suffix) { s[0..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+priv fn cut(s: str, delimiter: str) -> (str, str) {
+    let index = s.find(delimiter) ?? s.len()
+    if index == s.len() { return (s.clone(), "") }
+    (s[0..index].clone(), s[index + delimiter.len()..s.len()].clone())
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) ?? () }
+priv fn line(s: str) needs { std.sys.Stdio } { say("$s\n") }
+priv fn warn(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn input_line(prefix: str) -> str needs { std.sys.Stdio } fails { Problem } {
+    say(prefix)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Stdio.read_in_max(mut bytes, 1) catch { _ => fail problem("Cannot read input.") }
+        if got == 0 {
+            if bytes.len() == 0 { fail invalid("eof", "End of input") }
+            break
+        }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { break }
+        if bytes.len() > 16000000 { fail problem("Input line too large.") }
+    }
+    untrail(untrail(redirected_text(bytes.into_str_lossy()), "\n"), "\r")
+}
+
+priv fn redirected_text(text:str) -> str {
+    let value=if text.starts_with("\u{feff}") {without(text,"\u{feff}")} else {text.clone()}
+    if value.contains("\r") {value.replace("\r\n","\n").replace("\r","\n")} else {value}
+}
+
+priv fn read_all() -> str needs { std.sys.Stdio } fails { Problem } {
+    let input = std.sys.Stdio.read_all_bytes(128_000_000) catch { _ => fail problem("Could not read stdin") }
+    let text=input.to_str() catch { _ => fail problem("Input is not UTF-8") }
+    redirected_text(text)
+}
+
+priv fn windows() -> bool { std.os.target() is .Windows }
+priv fn join(root: str, name: str) -> str {
+    let path = std.path.join_in(std.path.host_flavor(), root, name)
+    if windows() && path.contains("/") { path.replace("/", "\\") } else { path }
+}
+priv fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+priv fn leaf(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? "" }
+priv fn normal(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
+priv fn absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+priv fn folded(path: str) -> str {
+    if windows() { std.text.lower(normal(path)) } else { normal(path) }
+}
+
+priv fn inside(root: str, path: str) -> bool {
+    if root.is_empty() || !absolute(path) || !absolute(root) { return false }
+    let a = folded(root).replace("\\", "/")
+    let b = folded(path).replace("\\", "/")
+    b == a || b.starts_with("${untrail(a, "/")}/")
+}
+
+priv fn simple_name(name: str) -> bool {
+    !name.is_empty() && !name.starts_with(".") && !name.contains("\\") && !name.contains("/") &&
+    !name.contains(":") && !name.contains("\0") && !name.ends_with(".") && name.trim() == name
+}
+
+priv fn real(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) ?? ""
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) { return st.kind is .Dir }
+    false
+}
+
+priv fn file(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) { return st.kind is .File }
+    false
+}
+
+priv fn entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(path) ?? []
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs } fails { Problem } {
+    if path.is_empty() { fail problem("No directory specified") }
+    std.sys.Fs.make_dir_all(path) catch { _ => fail problem("Cannot create $path") }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn required(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) catch { _ => fail problem("Cannot read $path as UTF-8") }
+}
+
+priv fn write(path: str, data: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write_atomic(path, data) catch { _ => fail problem("Cannot write $path") }
+}
+
+priv fn save(path: str, data: J) needs { std.sys.Fs } fails { Problem } {
+    write(path, "${data.pretty()}\n")?
+}
+
+priv fn load(path: str) -> J needs { std.sys.Fs } { parse(read(path)) }
+
+priv fn decode_object(text: str, label: str) -> J fails { Problem } {
+    let raw = std.json.Value.parse(text) catch { e => {
+        let pos = e.location(text)
+        fail invalid("invalid_json", "$label is not valid JSON (line ${pos.line}, column ${pos.column}).")
+    } }
+    if !raw.is_object() { fail invalid("invalid_json", "$label must be a JSON object.") }
+    J { raw }
+}
+
+priv fn read_object(path: str) -> J needs { std.sys.Fs } fails { Problem } {
+    let value=std.sys.Fs.read_text(path) catch {
+        std.sys.IoError {kind:.NotFound,..}=>return obj([])
+        _=>fail problem("Cannot read $path as UTF-8")
+    }
+    decode_object(value,path)?
+}
+
+priv fn append(path: str, data: str) needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .Append) catch { _ => fail problem("Cannot append to $path") }
+    defer close_file(move fd)
+    std.sys.Fs.write_all(fd, data) catch { _ => fail problem("Cannot append to $path") }
+}
+
+priv fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close(move fd) ?? () }
+
+priv fn erase_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+priv fn acquire(path: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { _ => fail problem("Cannot open lock $path") }
+    errdefer close_file(move fd)
+    let mode: std.os.FlockMode = if wait { .Exclusive } else { .ExclusiveNonBlocking }
+    std.sys.Fs.lock(fd, mode) catch { _ => fail invalid("session_busy", "Already in use: $path") }
+    move fd
+}
+
+priv fn random_id(count: u64) -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(count) catch { _ => fail problem("System random source unavailable") }
+    std.enc.hex_str(bytes)
+}
+
+priv fn private_write(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    private_bytes(path,text)?
+}
+
+priv fn stage_private(path:str,text:[u8]) -> str needs {std.sys.Fs,std.sys.Random} fails {Problem} {
+    let temp = "$path.${random_id(12)?}.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384) catch {
+        _ => fail problem("Cannot create a private file in ${parent(path)}")
+    }
+    errdefer erase_file(temp)
+    let written = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd) catch { _ => fail problem("Unable to close private file") }
+    if written.is_err() { fail problem("Unable to save $path") }
+    temp
+}
+
+priv fn private_bytes(path: str, text: [u8]) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let temp=stage_private(path,text)?
+    errdefer erase_file(temp)
+    std.sys.Fs.rename(temp, path) catch { _ => fail problem("Unable to replace $path") }
+}
+
+priv fn stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+priv fn local_clock() -> str needs { std.sys.Clock } {
+    if (try std.time.local(std.sys.Clock.wall())) is .Ok(t) { return std.time.format_civil(t, "%FT%T") }
+    head(stamp(), 19)
+}
+priv fn now() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64() / 1000000000.0 }
+priv fn ticks() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+priv fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+priv fn user_home() -> str needs { std.sys.Env } {
+    if windows() { first(env("USERPROFILE"), env("HOME")) } else { env("HOME") }
+}
+
+priv fn protect_profile(path:str) needs {std.sys.Fs,std.sys.Env,std.os.Libc} {
+    let .Some(uid)=std.os.current_euid() else {return}
+    if parent(path)==path || path==user_home() || path==real(".") {return}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else {return}
+    defer close_file(move fd)
+    if std.sys.Fs.native_fd(fd).is_none() {return}
+    let .Ok(meta)=try fd.borrow().fstat() else {return}
+    let mode=std.sys.stat_mode(meta)
+    if mode&0o170000u16!=0o040000u16 || mode&0o077u16==0 || std.sys.stat_uid(meta)!=uid {return}
+    if leaf(path)!=".bloodhand" && !file(join(path,"config.json")) && !file(join(path,"auth.json")) &&
+        !directory(join(path,"sessions")) && !entries(path).is_empty() {return}
+    std.sys.set_file_mode(fd,0o700) ?? ()
+}
+
+priv fn profile() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let home = user_home()
+    let alternate = env("BLOODHAND_HOME")
+    if home.is_empty() && alternate.is_empty() { fail problem("Set BLOODHAND_HOME to an absolute path") }
+    let path = normal(first(alternate, join(home, ".bloodhand")))
+    if !absolute(path) { fail problem("BLOODHAND_HOME must be an absolute path") }
+    let target = first(real(path), path)
+    let other = env("FREEHAND_HOME")
+    if !other.is_empty() && inside(first(real(other), other), target) { fail problem("Choose a separate BLOODHAND_HOME") }
+    for name in [".freehand", ".codex"] {
+        if inside(join(home, name), target) { fail problem("Choose a separate BLOODHAND_HOME") }
+    }
+    if !directory(path) {
+        mkdir(parent(path))?
+        if (try std.sys.Fs.create_dir_mode(path,0o700)).is_err() && !directory(path) {fail problem("Cannot create $path")}
+    }
+    path
+}
+
+priv fn resources() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let selected = env("BLOODHAND_ASSETS")
+    let exe = std.sys.Process.self_path() ?? ""
+    let root = parent(exe)
+    for candidate in [selected, join(root, "assets"), join(parent(root), "assets")] {
+        if absolute(candidate) && file(join(candidate, "catalog.json")) { return normal(candidate) }
+    }
+    let wd = real(".")
+    if file(join(wd, "package.blood")) && file(join(wd, "src/main.blood")) && file(join(wd, "assets/catalog.json")) {
+        return join(wd, "assets")
+    }
+    fail problem("Cannot find BloodHand assets beside the application. Set BLOODHAND_ASSETS.")
+}
+
+priv fn exit_number(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code(code) => code.to_u64()
+        .Signal(sig) => 128 + sig.to_u64()
+        .Unknown => 1
+    }
+}
+
+priv fn command(program: str, args: [str], cwd: str, timeout: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout * 1000000000
+    cmd
+}
+
+priv fn capture(program: str, args: [str], cwd: str, timeout: u64) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let cmd = command(program, args, cwd, timeout)
+    std.sys.Process.run_status(cmd) catch { e => fail problem("Could not run $program: ${e.kind}") }
+}
+
+priv fn stdout(program: str, args: [str], cwd: str) -> str needs { std.sys.Process } {
+    if (try capture(program, args, cwd, 15)) is .Ok(out) && out.status is .Code(0) { return out.stdout.trim() }
+    ""
+}

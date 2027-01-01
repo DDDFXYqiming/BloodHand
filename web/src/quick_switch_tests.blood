@@ -1,0 +1,227 @@
+namespace bloodhand_web
+
+priv fn quick_fixture() -> State {
+    let s=State.open("local")
+    s.ready=true
+    s.chosen="a"
+    s.cwd="/home/work"
+    s.home="/home"
+    s.composer="未发送的草稿"
+    s.files=["notes.md"]
+    s.active=parse(r#"{"info":{"id":"a","title":"First"}}"#)
+    s.state=parse(r#"{"settings":{"web_language":"en"},"home":"/home","projects":[{"name":"Alias","path":"/home/work"},{"name":"Library","path":"/home/js-lib"},{"name":"Gone","path":"/absent","missing":true}],"no_project":{"archived":1},"sessions":[{"id":"a","title":"First","project":"/home/work","project_name":"Alias","updated":2.25},{"id":"b","title":"Later","updated":2.45},{"id":"c","title":"Archived","archived":true,"updated":3},{"id":"hidden","title":"Hidden","project":"/hidden","updated":5},{"id":"cli","title":"CLI","interactive":false,"updated":7}]}"#)
+    s.sessions=s.state.get("sessions").entries()
+    s
+}
+
+priv fn quick_type(mut s:State,value:str,mut cmds:web.Cmds<u32>) {
+    let _=on(mut s,.Input("input"),web.Event.text(web.EVENT_INPUT,value),mut cmds)
+}
+
+priv fn quick_render(s:State) -> str {
+    let v=web.View.new<Msg>()
+    dialog(s,mut v)
+    v.render_html(.Static)
+}
+
+priv fn quick_enter(mut s:State,mut cmds:web.Cmds<u32>) -> bool {
+    global_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+}
+
+test "quick switcher lists recent visible sessions, available projects and all local actions in keyboard order" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    assert global_key(mut s,web.KeyEvent.parse("k\tKeyK\t2\t0\t0"),mut cmds)
+    assert s.modal=="search" && s.input_flow.quick.request==0
+    let html=quick_render(s)
+    assert html.contains("Search sessions, projects and actions…") && html.contains("role=\"combobox\"") && html.contains("role=\"listbox\"")
+    assert html.contains("aria-activedescendant=\"palette-option-0\"") && html.contains("role=\"option\"") && html.contains("Ctrl+N")
+    assert !html.contains("Gone") && !html.contains("Hidden") && !html.contains(">CLI<")
+    let rows=s.input_flow.quick.rows
+    assert rows.len()==2+2+3+13+19
+    assert rows[0].arg=="b" && rows[1].arg=="a" && rows[1].detail=="Alias"
+    assert rows[2].action=="project" && rows[3].label=="Library" && rows[3].detail=="~/js-lib"
+    assert rows[4].action=="filter-sessions" && rows[5].action=="standalone-archive"
+    let names=handui.builtins()
+    for i in 0..names.len() {assert rows[20+i].action=="builtin" && rows[20+i].arg==names[i]}
+    assert global_key(mut s,web.KeyEvent.parse("ArrowUp\tArrowUp\t0\t0\t0"),mut cmds)
+    assert s.input_flow.search_index==s.input_flow.quick.rows.len()-1
+    assert global_key(mut s,web.KeyEvent.parse("ArrowDown\tArrowDown\t0\t1\t0"),mut cmds)
+    assert s.input_flow.search_index==0
+    assert !global_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t1"),mut cmds)
+    assert s.navigation.history==0 && s.composer=="未发送的草稿"
+}
+
+test "quick switcher matches project aliases and basenames immediately and saves the source session draft on navigation" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"modal","search",mut cmds)
+    quick_type(mut s,"aliAS",mut cmds)
+    assert s.input_flow.quick.rows[0].arg=="/home/work"
+    let old=s.input_flow.quick.timer
+    quick_type(mut s,"  JS-LIB  ",mut cmds)
+    let pending=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(old),mut cmds)
+    assert s.input_flow.quick.request==0 && pending!=old && s.input_flow.quick.rows.len()==1
+    assert quick_enter(mut s,mut cmds)
+    assert s.cwd=="/home/js-lib" && !s.standalone && s.chosen.is_empty() && s.navigation.folder!=0
+    let saved=s.unsent.get("a") ?? Value {}
+    assert saved.s("text")=="未发送的草稿" && saved.get("files").texts()==["notes.md"]
+    let _=notify(mut s,.Timeout(pending),mut cmds)
+    assert s.input_flow.quick.request==0 && s.last_submit==0
+}
+
+test "quick switcher searches full text only for the latest query and highlights the match without replacing the overview" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.filter="unread"
+    click(mut s,"modal","search",mut cmds)
+    quick_type(mut s,"missing",mut cmds)
+    let timer=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(timer),mut cmds)
+    let stale=s.input_flow.quick.request
+    assert stale!=0 && workspace_request_body(cmds,stale).s("query")=="missing"
+    quick_type(mut s,"  目標  ",mut cmds)
+    let next=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(next),mut cmds)
+    let current=s.input_flow.quick.request
+    assert current>stale && s.query.is_empty() && s.filter=="unread"
+    assert quick_render(s).contains("Searching conversations…")
+    accept(mut s,stale,parse(r#"{"sessions":[{"id":"wrong"}]}"#),mut cmds)
+    assert s.input_flow.quick.rows.is_empty()
+    accept(mut s,current,parse(r#"{"sessions":[{"id":"hit","title":"Archived match","archived":true,"line":"12345678901234567890123456789目標 <tag>"}]}"#),mut cmds)
+    assert s.input_flow.quick.rows.len()==1 && s.state.get("sessions").raw.len()==5
+    let result=quick_render(s)
+    assert result.contains("<mark>目標</mark>") && result.contains("&lt;tag&gt;") && !result.contains("12345678901234567890123456789")
+    assert quick_enter(mut s,mut cmds)
+    assert s.modal.is_empty() && s.navigation.target=="hit" && s.composer=="未发送的草稿" && s.last_submit==0
+}
+
+test "quick switcher keeps the pressed action stable until release even as body matches arrive" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"modal","search",mut cmds)
+    quick_type(mut s,"appearance",mut cmds)
+    let timer=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(timer),mut cmds)
+    let req=s.input_flow.quick.request
+    quick_press(mut s,"choices",mut cmds)
+    accept(mut s,req,parse(r#"{"sessions":[{"id":"late","title":"Appearance notes"}]}"#),mut cmds)
+    quick_press(mut s,"",mut cmds)
+    let release=s.input_flow.quick.release
+    assert s.input_flow.quick.rows[0].arg=="appearance"
+    click(mut s,"quick-choose","0",mut cmds)
+    let _=notify(mut s,.Timeout(release),mut cmds)
+    assert s.modal=="settings" && s.prefs.tab=="appearance" && s.navigation.history==0
+    assert s.composer=="未发送的草稿" && s.files==["notes.md"] && s.last_submit==0
+}
+
+test "quick switcher executes commands without consuming text, attachments or model requests" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    for (query,tab) in [("/skills","skills"),("/settings","defaults"),("/login","account"),("/mcp","mcp")] {
+        click(mut s,"modal","search",mut cmds)
+        quick_type(mut s,query,mut cmds)
+        assert quick_enter(mut s,mut cmds)
+        assert s.modal=="settings" && s.prefs.tab==tab && s.composer=="未发送的草稿" && s.files==["notes.md"]
+        click(mut s,"dismiss","",mut cmds)
+    }
+    click(mut s,"modal","search",mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("ArrowUp\tArrowUp\t0\t0\t0"),mut cmds)
+    assert quick_enter(mut s,mut cmds)
+    assert s.modal=="help" && s.last_submit==0 && s.composer=="未发送的草稿"
+}
+
+test "quick switcher shows no matches, request errors and cancels outstanding reads when dismissed" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"modal","search",mut cmds)
+    quick_type(mut s,"-no-match-",mut cmds)
+    let first_timer=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(first_timer),mut cmds)
+    let empty=s.input_flow.quick.request
+    accept(mut s,empty,parse(r#"{"sessions":[]}"#),mut cmds)
+    let html=quick_render(s)
+    assert html.contains("No matches") && !html.contains("aria-activedescendant")
+    assert quick_enter(mut s,mut cmds) && s.modal=="search"
+    quick_type(mut s,"again",mut cmds)
+    let second_timer=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(second_timer),mut cmds)
+    let failed=s.input_flow.quick.request
+    let _=notify(mut s,.FetchErr(failed,"failed"),mut cmds)
+    assert quick_render(s).contains("Could not search conversations.") && s.error.is_empty()
+    quick_type(mut s,"retry",mut cmds)
+    let third_timer=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(third_timer),mut cmds)
+    let pending=s.input_flow.quick.request
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.old_reads.contains(pending) && s.modal.is_empty()
+    let _=notify(mut s,.FetchErr(pending,"aborted"),mut cmds)
+    assert s.composer=="未发送的草稿" && s.query.is_empty() && s.error.is_empty()
+}
+
+test "quick switcher opens the standalone archive, sidebar search and independent new conversation" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"modal","search",mut cmds)
+    quick_type(mut s,"archived conversations",mut cmds)
+    assert quick_enter(mut s,mut cmds)
+    assert s.input_flow.quick.archived && s.input_flow.quick.rows.len()==1 && s.input_flow.quick.rows[0].arg=="c"
+    click(mut s,"dismiss","",mut cmds)
+    click(mut s,"modal","search",mut cmds)
+    quick_type(mut s,"filter sessions",mut cmds)
+    assert quick_enter(mut s,mut cmds)
+    assert s.filter=="search" && s.modal.is_empty() && s.chosen=="a"
+    let v=web.View.new<Msg>()
+    session_groups(s,mut v)
+    assert v.render_html(.Static).contains("filter-sessions")
+    assert sidebar_search_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.filter.is_empty()
+    click(mut s,"modal","search",mut cmds)
+    quick_type(mut s,"start without a project",mut cmds)
+    assert quick_enter(mut s,mut cmds)
+    assert s.chosen.is_empty() && s.standalone && (s.unsent.get("a") ?? Value {}).s("text")=="未发送的草稿"
+}
+
+test "quick switcher caps local history and remote project matches, preserving the localized action list" {
+    let s=State.open("local")
+    let sessions=std.buf.new<std.json.Value>()
+    let projects=std.buf.new<std.json.Value>()
+    for i in 0..47u64 {
+        sessions.push(obj([("id",val("s$i")),("updated",num(i)),("title",val("Batch $i"))]).raw.clone())
+        projects.push(obj([("path",val("/dev/$i")),("name",val("Batch $i"))]).raw.clone())
+    }
+    s.state=obj([("sessions",Value {raw:.List(sessions)}),("projects",Value {raw:.List(projects)})])
+    let local=quick_rows(s,s.state,Value {})
+    assert local[0].arg=="s46" && local[39].arg=="s7"
+    assert local[40].arg=="/dev/0" && local[59].arg=="/dev/19" && local[60].action=="filter-sessions"
+    s.input="batCH"
+    let remote=quick_rows(s,s.state,s.state)
+    assert remote.len()==50 && remote[40].label=="Batch 0" && remote[49].label=="Batch 9"
+    s.input="外观"
+    let matches=quick_rows(s,s.state,Value {})
+    assert matches.len()==1 && matches[0].arg=="appearance"
+}
+
+test "quick switcher pointer selection and pending redraw cancel without swallowing a keyboard action" {
+    let s=quick_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"modal","search",mut cmds)
+    let move_event=web.Event.text(web.EVENT_POINTER_MOVE,"2,3,4,5,10,20,1,0,0")
+    let _=on(mut s,.QuickHover(3),move_event,mut cmds)
+    assert quick_render(s).contains("aria-activedescendant=\"palette-option-3\"")
+    assert global_key(mut s,web.KeyEvent.parse("Tab\tTab\t0\t0\t0"),mut cmds)
+    quick_type(mut s,"appearance",mut cmds)
+    let timer=s.input_flow.quick.timer
+    let _=notify(mut s,.Timeout(timer),mut cmds)
+    let req=s.input_flow.quick.request
+    quick_press(mut s,"choices",mut cmds)
+    accept(mut s,req,parse(r#"{"sessions":[{"id":"late","title":"Appearance notes"}]}"#),mut cmds)
+    assert s.input_flow.quick.rows[0].arg=="appearance"
+    quick_press(mut s,"",mut cmds)
+    let release=s.input_flow.quick.release
+    assert notify(mut s,.Timeout(release),mut cmds)
+    assert s.input_flow.quick.rows[0].arg=="late"
+    assert quick_enter(mut s,mut cmds)
+    assert s.navigation.target=="late" && s.last_submit==0
+}

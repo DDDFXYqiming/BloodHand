@@ -1,0 +1,139 @@
+namespace bloodhand_web
+
+priv struct DraftDelivery {
+    priv key:str
+    priv ticket:str
+    priv draft:Value
+    priv shell:bool
+}
+
+priv fn draft_parts(a:Value,b:Value,key:str) -> Value {
+    let combined=a.get(key).texts()
+    for part in b.get(key).texts() {combined.push(part.clone())}
+    strings(combined)
+}
+
+priv fn recover_draft(sent:DraftDelivery,current:Value) -> Value {
+    if sent.shell && !current.raw.is_null() {return current.clone()}
+    let text=sent.draft.s("text")
+    let later=current.s("text")
+    if !later.is_empty() {
+        if !text.is_empty() {text.push("\n\n")}
+        text.push(later)
+    }
+    obj([("text",val(text)),("images",draft_parts(sent.draft,current,"images")),
+        ("image_labels",draft_parts(sent.draft,current,"image_labels")),("files",draft_parts(sent.draft,current,"files")),
+        ("failed_files",draft_parts(sent.draft,current,"failed_files")),("delivery",val(sent.ticket))])
+}
+
+priv fn stored_draft(s:State,key:str) -> Value {
+    let current=s.unsent.get(key) ?? Value {}
+    if (try s.writing.get(key)) is .Ok(id) && (try s.deliveries.get(id)) is .Ok(sent) {
+        return recover_draft(sent,current)
+    }
+    if (try s.accepted.get(key)) is .Ok(previous) {
+        return obj([("acknowledge",previous.clone()),("replacement",current)])
+    }
+    current
+}
+
+priv fn hold_delivery(mut s:State,mut cmds:web.Cmds<u32>,shell:bool) {
+    let key=draft_key(s)
+    let id=s.last_submit
+    if id==0 {return}
+    let sent=if shell {obj([("text",val(s.pending_text))])} else {
+        obj([("text",val(s.pending_text)),("images",strings(s.pending_images)),("image_labels",strings(s.image_labels)),("files",strings(s.pending_files))])
+    }
+    let note=DraftDelivery {key:key.clone(),ticket:"${s.client}/$id",shell,draft:sent}
+    let _=s.deliveries.put(id,move note)
+    let _=s.writing.put(key.clone(),id)
+    let _=s.accepted.remove(key)
+    s.composer=""
+    clear_recall(mut s.sent)
+    if !shell {s.attachments.clear();s.image_labels.clear();s.files.clear()}
+    draft_changed(mut s,mut cmds,true)
+}
+
+priv fn finish_delivery(mut s:State,id:u32,success:bool,mut cmds:web.Cmds<u32>) -> bool {
+    let .Some(sent)=s.deliveries.remove(id) else {return false}
+    let key=sent.key.clone()
+    if (s.writing.get(key) ?? 0)!=id {return false}
+    let _=s.writing.remove(key)
+    let current=key==draft_key(s)
+    if current {save_draft(mut s)}
+    let saved=s.unsent.get(key) ?? Value {}
+    if success {
+        let expected=recover_draft(sent,Value {})
+        let _=s.accepted.put(key.clone(),expected)
+    } else if !sent.shell || saved.raw.is_null() && (!current || s.attaching==0) {
+        let _=s.unsent.put(key.clone(),recover_draft(sent,saved))
+        let _=s.sync_drafts.changed.put(key.clone(),15)
+        if current {read_draft(mut s)}
+    }
+    mark_draft(mut s,key)
+    if !success || id!=s.last_submit {flush_drafts(mut s,mut cmds)}
+    true
+}
+
+priv fn saved_drafts(mut s:State,id:u32) -> bool {
+    let .Some(keys)=s.saving_draft.remove(id) else {return false}
+    confirm_draft_save(mut s,id,keys)
+    if s.saving_ack.remove(id) is .Some(guards) {
+        for key in keys {
+            if guards.has(key) && (s.accepted.get(key) ?? Value {}).s("delivery")==guards.s(key) {let _=s.accepted.remove(key)}
+        }
+    }
+    true
+}
+
+priv fn delivery_failed(mut s:State,id:u32,mut cmds:web.Cmds<u32>) {
+    if id!=0 && id==s.trust_id {cancel_trust(mut s,mut cmds);return}
+    if id!=0 && id==s.last_answer {s.last_answer=0;s.answering=""}
+    let _=finish_delivery(mut s,id,false,mut cmds)
+    if id==s.last_submit {s.sending=false;s.last_submit=0;s.input_flow.resubmitting=false}
+}
+
+priv fn ask_trust(mut s:State) {
+    s.term.creating=0
+    s.term.open=false
+    s.modal="trust-choice"
+}
+
+priv fn cancel_trust(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.modal!="trust-choice" && s.trust_id==0 {return}
+    if s.trust_id!=0 {let _=s.old_reads.insert(s.trust_id)}
+    s.trust_id=0
+    if s.modal=="trust-choice" {s.modal=""}
+    if s.pending_op!="terminal" && s.last_submit!=0 {
+        let id=s.last_submit
+        delivery_failed(mut s,id,mut cmds)
+    }
+    s.pending_body=Value {}
+    s.pending_op=""
+}
+
+priv fn continue_trust(mut s:State,mut cmds:web.Cmds<u32>) {
+    let body=s.pending_body.clone()
+    let op=s.pending_op.clone()
+    if !s.chosen.is_empty() || body.s("cwd")!=s.cwd || op.is_empty() {
+        cancel_trust(mut s,mut cmds)
+        return
+    }
+    if op=="new" {
+        s.documents.creating=send(mut s,mut cmds,op,body)
+    } else if op=="terminal" {
+        s.term.creating=send(mut s,mut cmds,op,body)
+        s.term.open=true
+    } else {
+        let old=s.last_submit
+        let key=draft_key(s)
+        if old==0 || (s.writing.get(key) ?? 0)!=old {cancel_trust(mut s,mut cmds);return}
+        let .Some(delivery)=s.deliveries.remove(old) else {cancel_trust(mut s,mut cmds);return}
+        let seq=send(mut s,mut cmds,op,body)
+        let _=s.deliveries.put(seq,move delivery)
+        let _=s.writing.put(key,seq)
+        s.last_submit=seq
+    }
+    s.trust_id=0
+    refresh(mut s,mut cmds)
+}

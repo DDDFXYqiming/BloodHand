@@ -1,0 +1,48 @@
+namespace bloodhand_web
+
+priv fn navigation_fixture() -> State {
+    let state=State.open("local")
+    state.ready=true
+    state.cwd="/demo"
+    state.chosen="row-858"
+    let items=std.buf.new<std.json.Value>()
+    let ids:Vec<str>=[]
+    for i in 0..1000u64 {
+        let id="row-$i"
+        items.push(obj([("id",val(id)),("interactive",bit(true)),("title",val("对话 $i")),("project",val("/demo")),("pinned",bit(i==10))]).raw.clone())
+        ids.push(id)
+    }
+    let groups=std.buf.one(obj([("name",val("Demo")),("path",val("/demo")),("ids",strings(ids))]).raw.clone())
+    state.state=obj([("projects",Value {raw:.List(groups)}),("sessions",Value {raw:.List(items)})])
+    state
+}
+
+pub fn bench_view_sidebar(mut b:std.perf.Bencher) -> u64 {
+    let s=navigation_fixture()
+    let total=0u64
+    while b.step() {
+        let v=web.View.new<Msg>()
+        session_groups(s,mut v)
+        total+=v.render_html(.Static).len().black_box()
+    }
+    total
+}
+
+pub fn bench_view_history(mut b:std.perf.Bencher) -> u64 {
+    let s=State.open("local")
+    s.ready=true
+    s.chosen="one"
+    let items=std.buf.new<std.json.Value>()
+    for i in 0..600u64 {
+        items.push(obj([("kind",val("user")),("text",val("问题 $i"))]).raw.clone())
+        items.push(obj([("kind",val("assistant")),("text",val("Answer number $i"))]).raw.clone())
+    }
+    let payload=obj([("info",obj([("id",val("one"))])),("messages",Value {raw:.List(items)})])
+    let total=0u64
+    while b.step() {
+        let cmds=web.Cmds.new<u32>()
+        accept_session(mut s,payload,mut cmds)
+        total+=s.records.len().black_box()
+    }
+    total
+}

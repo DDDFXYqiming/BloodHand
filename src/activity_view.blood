@@ -1,0 +1,45 @@
+namespace bloodhand
+
+priv fn activity_progress(log:str) -> J {
+    let label=""
+    let phase="thinking"
+    for line in log.lines() {
+        let event=parse(line)
+        match event.s("type") {
+            "tool_start"=>{label=first(handui.step_title(event.get("args").raw),event.s("name"));phase="working"}
+            "text"=>{phase="writing";label=""}
+            "retry"=>{phase="retrying";label=""}
+            "compacting" | "compaction_start"=>{phase="compacting";label=""}
+            "tool_end" | "retry_end" | "reasoning" | "model_call" | "compaction_end"=>{phase="thinking";label=""}
+            _=>()
+        }
+    }
+    obj([("doing",js(label)),("phase",js(phase))])
+}
+
+priv fn activity_details(app:App,mut row:J,clock:f64) needs {std.sys.Fs} {
+    if row.flag("archived",false) {return}
+    let id=row.s("id")
+    let dir=join(app.home,"sessions/$id")
+    let config=load(join(dir,"config.json"))
+    if config.has("model") {row.put("model",config.get("model"))}
+    if row.flag("busy",false) {
+        let job=current_run(app,id)
+        if !job.is_empty() {row.merge(activity_progress(read(join(job,"events.jsonl"))))}
+        let since=row.num("since")
+        if since<=0.0 {since=row.num("asked")}
+        if since>0.0 {row.put("elapsed",jn(std.f64.max(0.0,clock-since).to_u64()))}
+    } else if member(["failed","error","interrupted"],row.s("status")) {
+        let detail=load(join(dir,".state/workbench.json"))
+        let summary=detail.s("summary")
+        if summary.is_empty() {summary=load(join(dir,".state/meta.json")).s("finish_summary")}
+        row.put("summary",js(summary))
+    }
+}
+
+test "activity exposes the current tool label but never the previous command output after it ends" {
+    let start=r#"{"type":"tool_start","name":"bash","args":{"description":"Read the table","command":"cat table.csv"}}"#
+    assert activity_progress(start).s("doing")=="Read the table"
+    let finish=activity_progress("$start\n{\"type\":\"tool_end\"}\n{\"type\":\"text\"}")
+    assert finish.s("doing").is_empty() && finish.s("phase")=="writing"
+}

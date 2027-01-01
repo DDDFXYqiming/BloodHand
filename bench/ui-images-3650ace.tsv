@@ -1,0 +1,31 @@
+scheme	light
+wait	1200
+picker	images
+check	2	#thumbs .image-preview	.photo-strip .photo
+click	wide	#thumbs .image-thumb:first-child .image-preview	#draft-photo-0
+check	1	.picture-zoom-in:enabled
+size-of	480x270	.picture-stage img
+box	images.first	.picture-stage img
+click	zoom	.picture-zoom-in
+wait	200
+size-of	600x338	.picture-stage img
+box	images.zoom	.picture-stage img
+snap	zoom
+click	fit	button.picture-fit
+click	second	.picture-next
+check	1	.picture-next:disabled
+size-of	260x320	.picture-stage img
+box	images.second	.picture-stage img
+snap	portrait
+click	save	.picture-save	.picture-actions .iconbtn:first-child
+saved-image	portrait
+size	390	720
+wait	220
+box	images.controls	.picture-controls
+snap	mobile
+key	ArrowLeft	37,0
+check	1	.picture-previous:disabled
+key	Escape	27,0
+check	0	dialog.picture[open]	#picture
+check	2	#thumbs .image-preview	.photo-strip .photo
+pass	E12 Zoom, fit, next, save selected pixels, responsive controls and keyboard return

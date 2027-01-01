@@ -1,0 +1,35 @@
+namespace bloodhand_desktop
+
+priv fn clear_candidates(mut s: Model) {
+    s.mention=""
+    s.matches.clear()
+    s.selected_file=0
+    s.searching=false
+}
+
+priv fn find_mentions(mut s: Model) {
+    clear_candidates(mut s)
+    let token=handui.mention(s.draft)
+    if token.is_empty() || s.chosen.is_empty() && s.standalone { return }
+    s.mention=token.clone()
+    s.searching=true
+    request(mut s,"mentions",object([("q",text(token[1..].clone())),("cwd",text(s.cwd))]))
+}
+
+priv fn choose_mention(mut s: Model) {
+    if s.selected_file>=s.matches.len() { return }
+    s.draft=handui.complete(s.draft,s.mention,s.matches[s.selected_file])
+    clear_candidates(mut s)
+    persist_draft(mut s,"")
+}
+
+test "choosing a file in the native composer fills the draft without submitting a turn" {
+    let s=Model { chosen:"current",draft:"打开 @资" }
+    find_mentions(mut s)
+    assert s.searching
+    let req=s.requests[0].clone()
+    receive(mut s,req,object([("files",strings(["资料.md","资料/总计.csv"]))]))
+    click(mut s,"cycle","down")
+    choose_mention(mut s)
+    assert !s.sending && s.draft=="打开 资料/总计.csv " && s.matches.is_empty()
+}

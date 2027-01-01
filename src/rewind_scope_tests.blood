@@ -1,0 +1,137 @@
+namespace bloodhand
+
+priv fn rewind_action(app:App,dir:str,index:u64,what:str) -> J needs {Local} fails {Problem} {
+    api(app,obj([("op",js("rewind")),("id",js(leaf(dir))),("index",jn(index)),("what",js(what))]))?
+}
+
+priv fn snapshot_refs(store:Store) -> str needs {Local} fails {Problem} {
+    snapshot_git(store,["for-each-ref","--format=%(refname)","refs/bloodhand/"])?
+}
+
+test "rewind scope conversation bypasses a saving checkpoint and preserves the current notes and files" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-talk-only")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=commit_fixture(app,dir,"First","kept.txt","original")?
+        let _=commit_fixture(app,dir,"Withdraw this","kept.txt","mine")?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let before=snapshot_refs(store)?
+        queue_note(dir,"keep my previous note")?
+        let notes=read(join(dir,".state/notes.json"))
+        let guard=guard_session(dir,true,false)?
+        defer close_file(move guard)
+        let stale=obj([("index",jn(1)),("what",js("conversation")),("expected_text",js("not this"))])
+        assert (try rewind_session(app,dir,stale)).is_err() && asked(dir).len()==2
+        let result=rewind_action(app,dir,1,"conversation")?
+        assert result.s("text")=="Withdraw this" && result.n("files")==0
+        assert asked(dir).len()==1 && asked(dir)[0].s("text")=="First" && read(join(app.cwd,"kept.txt"))=="mine"
+        assert read(join(dir,".state/notes.json"))==notes && snapshot_refs(store)?==before
+    }
+}
+
+test "rewind scope empty text and read only previews never capture unrelated workspace changes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-empty-read")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let s=open_session(dir,true,Output {})?
+        for i in 0..2 {
+            let text=if i==0 {"Text only"} else {"Read only"}
+            submit(app,mut s,text,[])?
+            let start=snapshot_begin(store,text,"")?
+            update_boundary(dir,i,load(join(dir,"messages.json")).at(i).num("time"),start)?
+            let end=snapshot_finish(store,start,i==1)?
+            assert (start==end)==(i==0)
+            s.meta.bump("turn",1)
+            checkpoint(mut s)?
+        }
+        let before=snapshot_refs(store)?
+        write(join(app.cwd,"external.txt"),"other work")?
+        for n in [1u64,0] {
+            let result=rewind_preview(app,dir,n)?
+            assert result.s("off").is_empty() && result.get("files").size()==0 && result.has("hash")
+        }
+        assert snapshot_refs(store)?==before && pending_edits(store,[])?.contains("external.txt")
+    }
+}
+
+test "rewind scope limits the capture to literal owned paths and rechecks changed files before applying" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-owned")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let start=commit_fixture(app,dir,"Edit","task[1].txt","agent")?
+        let path=join(app.cwd,"task[1].txt")
+        write(join(app.cwd,"task1.txt"),"unrelated")?
+        let data=rewind_preview(app,dir,0)?
+        assert data.get("files").size()==1 && data.get("files").at(0).s("path")=="task[1].txt"
+        assert !snapshot_git(store,["ls-files","-z"])?.contains("task1.txt")
+        write(path,"later edit")?
+        let .Err(err)=try rewind_action(app,dir,0,"both") else {assert false;return}
+        assert request_status(err.code)=="409 Conflict" && err.message.contains("changed after the agent edited it")
+        assert read(path)=="later edit" && pending_edits(store,[])?.contains("task1.txt") && asked(dir).len()==1
+        let full=snapshot_capture(store,"Full")?
+        let changed=snapshot_diff(store,start,full.s("commit"))?
+        assert affected_row(changed,"task1.txt").s("status")=="A" && affected_row(changed,"task[1].txt").s("status")=="A"
+    }
+}
+
+test "rewind scope a delayed checkpoint preserves earlier boundaries and cannot resurrect a withdrawn question" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-late-rewind")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let s=open_session(dir,true,Output {})?
+        let records_path=join(dir,"messages.json")
+        let folders:Vec<str>=[]
+        let root=safe_folder(join(dir,".state"),"checkpoints")?
+        for label in ["First question","Withdrawn question"] {
+            submit(app,mut s,label,[])?
+            let i=folders.len()
+            let folder=safe_folder(root,random_id(12)?)?
+            let params=obj([("id",js(leaf(dir))),("label",js(label)),("index",jn(i)),("time",load(records_path).at(i).get("time"))])
+            save(join(folder,"request.json"),params)?
+            write(join(folder,"no-tools"),"")?
+            folders.push(folder.clone())
+            s.meta.bump("turn",1)
+            checkpoint(mut s)?
+        }
+        assert rewind_action(app,dir,1,"conversation")?.s("text")=="Withdrawn question"
+        publish_checkpoint(app,dir,folders[0])?
+        let first=load(records_path).at(0)
+        assert first.s("text")=="First question" && valid_oid(first.s("commit"))
+        assert first.s("commit")==load(join(dir,"snapshots.json")).at(0).s("commit")
+        let current=open_session(dir,true,Output {})?
+        submit(app,mut current,"New question",[])?
+        publish_checkpoint(app,dir,folders[1])?
+        assert load(records_path).size()==2 && load(records_path).at(0)==first && load(records_path).at(1).s("commit").is_empty()
+        let wire=request_body(current.cfg,"",current.items,arr([]),"",false)
+        assert wire.contains("First question") && wire.contains("New question") && !wire.contains("Withdrawn question")
+        assert !wire.contains("rewound the conversation") && !file(join(dir,".state/notes.json"))
+    }
+}
+
+test "rewind scope an empty code only request returns conflict without consuming the checkpoint" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-empty-code")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let s=open_session(dir,true,Output {})?
+        submit(app,mut s,"No changes",[])?
+        let start=snapshot_begin(store,"No changes","")?
+        update_boundary(dir,0,load(join(dir,"messages.json")).at(0).num("time"),start)?
+        let _=snapshot_finish(store,start,false)?
+        let .Err(err)=try rewind_action(app,dir,0,"code") else {assert false;return}
+        assert request_status(err.code)=="409 Conflict" && err.message.contains("not changed")
+        assert snapshot_entries(store)?[0].s("commit")==start && asked(dir).len()==1
+    }
+}

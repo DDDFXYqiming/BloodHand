@@ -1,0 +1,221 @@
+namespace bloodhand_web
+
+test "trust continuation preserves the original delivery and never replays newer text images or shell commands" {
+    for choice in ["allow","deny"] {
+        for text in ["first","!!echo first"] {
+            let s=State.open("local")
+            let cmds=web.Cmds.new<u32>()
+            s.client="tab"
+            s.cwd="project"
+            s.composer=text.clone()
+            let shell=text.starts_with("!")
+            if !shell {s.attachments=["one"];s.image_labels=["one.png"];s.files=["old.txt"]}
+            submit(mut s,mut cmds,false)
+            let initial=s.last_submit
+            let ticket=stored_draft(s,draft_key(s)).s("delivery")
+            assert initial!=0 && !ticket.is_empty()
+            s.composer="second"
+            s.attachments=["two"]
+            s.image_labels=["two.png"]
+            s.files=["new.txt"]
+            draft_changed(mut s,mut cmds,true)
+            ask_trust(mut s)
+            click(mut s,"decide",choice,mut cmds)
+            let decision=s.trust_id
+            click(mut s,"decide",choice,mut cmds)
+            submit(mut s,mut cmds,false)
+            terminal_new(mut s,mut cmds,"","")
+            assert s.last_submit==initial && s.trust_id==decision && s.term.creating==0
+            accept(mut s,decision,Value {},mut cmds)
+            let resumed=s.last_submit
+            assert resumed>decision && s.sending && s.trust_id==0
+            assert s.deliveries.get(resumed)?.ticket==ticket
+            if shell {assert s.pending_body.s("command")=="echo first"}
+            else {assert s.pending_body.get("images").texts()==["one"] && s.pending_body.get("files").texts()==["old.txt"]}
+            let ack=if shell {parse(r#"{"job":"j","id":"chat"}"#)} else {parse(r#"{"id":"chat","run":"r","text":"first"}"#)}
+            accept(mut s,resumed,ack,mut cmds)
+            assert s.chosen=="chat" && s.composer=="second" && s.attachments==["two"] && s.files==["new.txt"]
+            assert s.writing.len()==0 && !s.sending && s.deliveries.len()==0
+        }
+    }
+}
+
+test "trust continuation cancellation failure and navigation recover once without sending a stale request" {
+    for action in ["dismiss","failure","retry-failed","switch"] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.client="tab"
+        s.cwd="project"
+        s.composer="first"
+        s.attachments=["old"]
+        submit(mut s,mut cmds,false)
+        s.composer="second"
+        ask_trust(mut s)
+        if action=="dismiss" {click(mut s,"dismiss","",mut cmds)}
+        else {
+            click(mut s,"decide","allow",mut cmds)
+            let id=s.trust_id
+            if action=="switch" {select_session(mut s,mut cmds,"other")}
+            else if action=="failure" {delivery_failed(mut s,id,mut cmds)}
+            else {
+                accept(mut s,id,Value {},mut cmds)
+                let retry=s.last_submit
+                delivery_failed(mut s,retry,mut cmds)
+            }
+            accept(mut s,id,Value {},mut cmds)
+        }
+        assert !s.sending && s.last_submit==0 && s.trust_id==0 && s.deliveries.len()==0
+        if action=="switch" {assert s.chosen=="other" && s.composer.is_empty()}
+        let recovered=stored_draft(s,"new/project")
+        assert recovered.s("text")=="first\n\nsecond" && recovered.get("images").texts()==["old"]
+    }
+}
+
+test "message path failed sends restore exact duplicate text and pictures before newer drafts in their original chat" {
+    for switch in [false,true] {
+        for busy in [false,true] {
+            for message in ["same",""] {
+                let s=State.open("local")
+                let cmds=web.Cmds.new<u32>()
+                s.chosen="one"
+                s.client="tab"
+                s.busy=busy
+                s.composer=message.clone()
+                s.attachments=["first"]
+                s.image_labels=["old.png"]
+                s.files=["old.txt"]
+                submit(mut s,mut cmds,false)
+                let id=s.last_submit
+                assert id!=0 && s.sending && s.composer.is_empty() && s.files.is_empty() && s.attachments.is_empty()
+                s.composer="same"
+                s.attachments=["second"]
+                s.image_labels=["new.png"]
+                s.files=["new.txt"]
+                draft_changed(mut s,mut cmds,true)
+                if switch {select_session(mut s,mut cmds,"two");s.composer="unrelated"}
+                delivery_failed(mut s,id,mut cmds)
+                delivery_failed(mut s,id,mut cmds)
+                let expected=if message.is_empty() {"same"} else {"same\n\nsame"}
+                let saved=stored_draft(s,"one")
+                assert saved.s("text")==expected && saved.get("files").texts()==["old.txt","new.txt"]
+                if switch {
+                    assert s.composer=="unrelated" && s.attachments.is_empty()
+                    select_session(mut s,mut cmds,"one")
+                }
+                assert s.composer==expected && s.attachments==["first","second"] && s.image_labels==["old.png","new.png"]
+                assert s.files==["old.txt","new.txt"] && !s.sending
+            }
+        }
+    }
+}
+
+test "message path late delivery cannot clear a different draft or start a second request after navigation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.client="tab"
+    s.chosen="one"
+    s.composer="first"
+    submit(mut s,mut cmds,false)
+    let id=s.last_submit
+    select_session(mut s,mut cmds,"two")
+    s.composer="unrelated"
+    select_session(mut s,mut cmds,"one")
+    s.composer="second"
+    submit(mut s,mut cmds,false)
+    assert s.last_submit==0 && !s.sending && s.composer=="second"
+    let reply=parse(r#"{"id":"one","run":"expired","text":"first"}"#)
+    accept(mut s,id,reply,mut cmds)
+    accept(mut s,id,reply,mut cmds)
+    assert s.composer=="second" && s.run.is_empty() && !s.busy && s.records.is_empty()
+    select_session(mut s,mut cmds,"two")
+    assert s.composer=="unrelated"
+}
+
+test "pending drafts first attachment survives a reload until accepted without restoring the old text after acceptance" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.client="tab"
+    s.composer="unsent"
+    s.attachments=["pixels"]
+    s.image_labels=["shot.png"]
+    s.files=[handui.attach_text("doc.txt","notes")]
+    let key=draft_key(s)
+    submit(mut s,mut cmds,false)
+    let sent=s.last_submit
+    assert s.sending && s.composer.is_empty() && s.attachments.is_empty() && s.files.is_empty()
+    for text in ["","follow-up"] {
+        s.composer=text.clone()
+        draft_changed(mut s,mut cmds,true)
+        let saved=stored_draft(s,key)
+        let data=obj([("client",val("other")),("data",obj([(DRAFTS,val(obj([(key.clone(),saved)]).raw.encode()))]))])
+        let other=State.open("local")
+        ui_loaded(mut other,data,mut cmds)
+        assert other.composer==if text.is_empty() {"unsent"} else {"unsent\n\nfollow-up"}
+        assert other.files==[handui.attach_text("doc.txt","notes")] && other.attachments==["pixels"] && other.image_labels==["shot.png"]
+    }
+    accept(mut s,sent,parse(r#"{"id":"chat-1","text":"unsent","run":"r1"}"#),mut cmds)
+    assert s.chosen=="chat-1" && s.composer=="follow-up" && s.files.is_empty() && s.attachments.is_empty()
+    assert stored_draft(s,"chat-1").s("text")=="follow-up" && stored_draft(s,key).get("replacement").raw.is_null()
+}
+
+test "pending drafts shell failure restores only its own chat and never displaces newer typing or attachments" {
+    for switch in [false,true] {
+        for edit in ["","newer","file","image","reading"] {
+            let s=State.open("local")
+            let cmds=web.Cmds.new<u32>()
+            s.chosen="first"
+            s.client="tab"
+            s.composer="!!echo fixture"
+            submit(mut s,mut cmds,false)
+            assert s.sending && s.composer.is_empty()
+            let id=s.last_submit
+            if edit=="newer" {s.composer="replacement"}
+            if edit=="file" {s.files=["doc.txt"]}
+            if edit=="image" {s.attachments=["shot.png"]}
+            if edit=="reading" {s.attaching=123}
+            if switch {
+                if edit=="reading" {s.files=["doc.txt"];s.attaching=0}
+                select_session(mut s,mut cmds,"other")
+            }
+            delivery_failed(mut s,id,mut cmds)
+            if switch {
+                assert s.composer.is_empty() && s.files.is_empty() && s.attachments.is_empty()
+                select_session(mut s,mut cmds,"first")
+            }
+            let expected=if edit.is_empty() {"!!echo fixture"} else if edit=="newer" {"replacement"} else {""}
+            assert s.composer==expected
+            if edit=="image" {assert s.attachments==["shot.png"]}
+            if edit=="file" || edit=="reading" && switch {assert s.files==["doc.txt"]}
+        }
+    }
+}
+
+test "pending drafts first private and shared shell commands keep replacement text under the new session" {
+    for command in ["!echo marker","!!echo marker"] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.client="tab"
+        s.composer=command.clone()
+        submit(mut s,mut cmds,false)
+        let id=s.last_submit
+        assert s.composer.is_empty() && s.pending_body.s("command")=="echo marker"
+        assert s.pending_body.yes("share")==!command.starts_with("!!")
+        s.composer="replacement"
+        draft_changed(mut s,mut cmds,true)
+        accept(mut s,id,parse(r#"{"job":"job","id":"created"}"#),mut cmds)
+        assert s.composer=="replacement" && stored_draft(s,"created").s("text")=="replacement"
+    }
+}
+
+test "pending drafts repeated edits move to the end and failed saves precede newer keys" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.client="tab"
+    for key in ["one","two","three","one"] {mark_draft(mut s,key)}
+    assert s.dirty==["two","three","one"]
+    flush_drafts(mut s,mut cmds)
+    let id=s.seq
+    mark_draft(mut s,"four")
+    mark_draft(mut s,"two")
+    assert draft_error(mut s,id) && s.dirty==["three","one","four","two"]
+}

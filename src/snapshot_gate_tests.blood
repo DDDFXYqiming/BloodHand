@@ -1,0 +1,120 @@
+namespace bloodhand
+
+test "snapshot gate starts a single wait at the first command with the Windows allowance" {
+    for windows in [true,false] {
+        let gate=Gate {folder:"started with the request"}
+        assert gate.deadline==0 && !gate.waited
+        let first=gate_deadline(mut gate,71239,windows)
+        assert first==if windows {76239} else {73239}
+        assert gate_deadline(mut gate,72000,windows)==first && gate_deadline(mut gate,90000,windows)==first
+    }
+}
+
+test "snapshot gate expires before a late checkpoint can publish and a second command never waits again" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gate")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let s=open_session(dir,true,Output {})?
+        let root=safe_folder(join(dir,".state"),"checkpoints")?
+        let folder=safe_folder(root,"expired")?
+        let request=join(folder,"request.json")
+        save(request,obj([("id",js(leaf(dir)))]))?
+        s.gate=Gate {folder:folder.clone(),deadline:ticks()}
+        await_snapshot(mut s)?
+        assert s.gate.waited && s.gate.commit.is_empty() && !file(request)
+        let store=snapshot_store(app,dir,app.cwd)?
+        let .Err(err)=try snapshot_begin(store,"late",request) else {assert false;return}
+        assert err.code=="expired" && snapshot_entries(store)?.is_empty() && !file(join(folder,"ready"))
+        write(join(folder,"ready"),"a".repeat(40))?
+        await_snapshot(mut s)?
+        assert s.gate.commit.is_empty()
+    }
+}
+
+test "snapshot gate clears stale index locks only after acquiring the shared lock and preserves unrelated references" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stale")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=snapshot_fixture_app(store)
+        let path=join(store.cwd,"a.txt")
+        write(path,"v1")?
+        let initial=snapshot_begin(store,"first","")?
+        let _=snapshot_finish(store,initial,false)?
+        let index=join(store.repo,"index.lock")
+        let ref=join(store.repo,"refs/heads/gc-other.lock")
+        write(index,"stale")?
+        write(ref,"other")?
+        let lock=acquire(join(store.repo,"bloodhand.lock"),true)?
+        let plan=Cleanup {home:app.home.clone(),dry:false,cutoff:0.0}
+        let outcome=try maintain_snapshots(mut plan,store,now())
+        close_file(move lock)
+        assert outcome.is_err() && file(index)
+        write(path,"v2")?
+        let start=snapshot_begin(store,"second","")?
+        assert !file(index) && file(ref)
+        write(path,"v3")?
+        let _=snapshot_finish(store,start,true)?
+        write(index,"stale")?
+        let diff=changes(app,store.dir,J {})?
+        assert diff.get("files").size()==1 && diff.get("files").at(0).s("path")=="a.txt" && !file(index)
+        write(index,"stale")?
+        let _=undo_files(store,J {})?
+        assert !file(index) && read(path)=="v2" && read(ref)=="other"
+    }
+}
+
+test "snapshot gate recovers after one real git timeout and disables only that session after two in a row" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-timeout")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,"a")
+        write(path,"v1")?
+        let _=snapshot_begin(store,"initial","")?
+        let slow=store.clone()
+        slow.timeout_ns=1000000
+        write(path,"v2")?
+        let health=join(store.dir,".state/snapshot-health.json")
+        let .Err(first)=try snapshot_begin(slow,"slow","") else {assert false;return}
+        if first.code!="snapshot_timeout" {std.sys.Stdio.eprintln(first.message)}
+        assert first.code=="snapshot_timeout" && first.message.contains("until the next checkpoint succeeds")
+        assert !file(join(store.repo,"index.lock")) && load(health).n("timeouts")==1
+        write(path,"v3")?
+        let start=snapshot_begin(store,"recovered","")?
+        assert !file(health)
+        write(path,"v4")?
+        let _=snapshot_finish(store,start,true)?
+        let _=undo_files(store,J {})?
+        assert read(path)=="v3"
+        for n in [1u64,2] {
+            let .Err(timed)=try snapshot_begin(slow,"again","") else {assert false;return}
+            assert timed.code=="snapshot_timeout" && load(health).n("timeouts")==n
+        }
+        let .Err(stopped)=try snapshot_begin(store,"disabled","") else {assert false;return}
+        assert stopped.code=="undo_off" && stopped.message.contains("for this session")
+        let other=store.clone()
+        other.dir=join(parent(store.dir),"other")
+        create_layout(other.dir)?
+        assert valid_oid(snapshot_begin(other,"independent","")?)
+    }
+}
+
+test "snapshot gate clears transient failures on success and rejects root and home directories" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-home")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=snapshot_fixture_app(store)
+        store.min_available=std.u64.MAX
+        let .Err(err)=try snapshot_begin(store,"failed","") else {assert false;return}
+        assert err.message.contains("until the next checkpoint succeeds")
+        store.min_available=0
+        assert valid_oid(snapshot_begin(store,"next","")?) && !file(join(store.dir,".state/snapshot-health.json"))
+        for path in [user_home(),app.home.clone(),if windows() {"C:\\"} else {"/"}] {
+            assert (try snapshot_store(app,store.dir,path)).is_err()
+        }
+    }
+}

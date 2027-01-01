@@ -1,0 +1,152 @@
+namespace bloodhand
+
+priv fn rewind_preview(app:App,dir:str,index:u64) -> J needs {Local} fails {Problem} {
+    api(app,obj([("op",js("rewind")),("id",js(leaf(dir))),("preview",jb(true)),("what",js("both")),("index",jn(index))]))?
+}
+
+priv fn affected_row(data:J,name:str) -> J {
+    for row in data.get("files").list() {if row.s("path")==name {return row.clone()}}
+    J {}
+}
+
+test "rewind preview reports owned additions deletions text counts and binary markers without mutating state" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-preview")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let s=open_session(dir,true,Output {})?
+        let note=join(app.cwd,"notes.md")
+        let deleted=join(app.cwd,"deleted.py")
+        let added=join(app.cwd,"added.py")
+        let personal=join(app.cwd,"personal")
+        let binary=join(app.cwd,"blob")
+        write(note,"keep\nold\n")?
+        write(deleted,"restore me\n")?
+        write(personal,"before\n")?
+        submit(app,mut s,"Revise the files",[])?
+        let start=snapshot_begin(store,"Revise the files","")?
+        update_boundary(dir,0,load(join(dir,"messages.json")).at(0).num("time"),start)?
+        write(note,"keep\nnew\n")?
+        erase_file(deleted)
+        write(added,"created\n")?
+        std.sys.Fs.write_atomic(binary,b"x\0y")?
+        let _=snapshot_finish(store,start,true)?
+        checkpoint(mut s)?
+        write(personal,"later\n")?
+        let before=snapshot_entries(store)?
+        let history=read(join(dir,"transcript.json"))
+        let data=rewind_preview(app,dir,0)?
+        assert data.get("files").size()==4 && affected_row(data,"personal").raw.is_null()
+        let edit=affected_row(data,"notes.md")
+        assert edit.n("added")==1 && edit.n("deleted")==1 && !edit.flag("binary",true)
+        assert affected_row(data,"added.py").s("status")=="A" && affected_row(data,"added.py").n("deleted")==1
+        assert affected_row(data,"deleted.py").s("status")=="D" && affected_row(data,"deleted.py").n("added")==1
+        assert affected_row(data,"blob").flag("binary",false)
+        assert read(note)=="keep\nnew\n" && !file(deleted) && file(added) && file(binary)
+        assert snapshot_entries(store)?==before && read(join(dir,"transcript.json"))==history
+        let result=rewind_session(app,dir,obj([("index",jn(0)),("what",js("both")),("hash",data.get("hash"))]))?
+        assert result.n("files")==4 && read(note)=="keep\nold\n" && read(deleted)=="restore me\n"
+        assert !file(added) && !file(binary) && read(personal)=="later\n"
+    }
+}
+
+test "rewind preview starts at the chosen message and rejects positions beyond the journal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-choice")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=commit_fixture(app,dir,"First","one","one")?
+        let _=commit_fixture(app,dir,"Second","two","two")?
+        let a=rewind_preview(app,dir,0)?
+        let b=rewind_preview(app,dir,1)?
+        assert a.get("files").size()==2 && a.s("listing")=="one, two"
+        assert b.get("files").size()==1 && b.s("listing")=="two"
+        let .Err(err)=try rewind_preview(app,dir,2) else {assert false;return}
+        assert request_status(err.code)=="409 Conflict"
+    }
+}
+
+test "rewind preview and execution keep Unicode line separators in the original selected message" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for sep in ["\u{2028}","\u{2029}","\u{0085}","\n"] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-unicode-question")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let dir=new_session(app,app.cwd,true,true,J {})?
+            let text="First${sep}question"
+            let _=commit_fixture(app,dir,text,"first.txt","one")?
+            let _=commit_fixture(app,dir,"Second","second.txt","two")?
+            let preview=rewind_preview(app,dir,0)?
+            assert preview.get("files").size()==2 && preview.s("text")==text
+            let result=rewind_session(app,dir,obj([("index",jn(0)),("what",js("both")),("hash",preview.get("hash"))]))?
+            assert result.s("text")==text && result.n("files")==2 && asked(dir).is_empty()
+            assert !file(join(app.cwd,"first.txt")) && !file(join(app.cwd,"second.txt"))
+        }
+    }
+}
+
+test "rewind preview overlapping changes permit conversation only without replacing the personal edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-choice-chat")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=commit_fixture(app,dir,"Change","new","agent")?
+        let path=join(app.cwd,"new")
+        write(path,"personal")?
+        let data=rewind_preview(app,dir,0)?
+        assert affected_row(data,"new").flag("conflict",false) && data.s("off").is_empty()
+        let _=rewind_session(app,dir,obj([("index",jn(0)),("what",js("conversation"))]))?
+        assert read(path)=="personal" && asked(dir).is_empty()
+    }
+}
+
+test "rewind preview distinguishes absent unfinished saving and competing checkpoints" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-choice-unavailable")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let s=open_session(dir,true,Output {})?
+        submit(app,mut s,"in progress",[])?
+        checkpoint(mut s)?
+        assert rewind_preview(app,dir,0)?.s("off").contains("No saved file checkpoint")
+        let start=snapshot_begin(store,"open","")?
+        update_boundary(dir,0,load(join(dir,"messages.json")).at(0).num("time"),start)?
+        assert rewind_preview(app,dir,0)?.s("off").contains("no recorded turn end")
+        let guard=guard_session(dir,true,false)?
+        let waiting=try rewind_preview(app,dir,0)
+        close_file(move guard)
+        let busy=(move waiting)?
+        assert busy.s("off").contains("still being saved")
+        let _=snapshot_finish(store,start,false)?
+        let other=new_session(app,app.cwd,true,true,J {})?
+        let lock=session_lock(other)?
+        let blocked=try rewind_preview(app,dir,0)
+        close_file(move lock)
+        let overlap=(move blocked)?
+        assert overlap.s("off").contains("Another conversation") && overlap.get("files").size()==0
+        assert rewind_preview(app,dir,0)?.s("off").is_empty()
+    }
+}
+
+test "rewind preview never offers a checkpoint dropped by undo and refuses a later file rewind" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-dropped")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let _=commit_fixture(app,dir,"turn","edit","agent")?
+        let _=undo(app,dir,J {})?
+        let path=join(app.cwd,"edit")
+        write(path,"personal")?
+        let preview=rewind_preview(app,dir,0)?
+        assert preview.s("off").contains("No saved file checkpoint") && preview.get("files").size()==0
+        let .Err(err)=try rewind_session(app,dir,obj([("index",jn(0)),("what",js("code"))])) else {assert false;return}
+        assert request_status(err.code)=="409 Conflict" && read(path)=="personal"
+    }
+}

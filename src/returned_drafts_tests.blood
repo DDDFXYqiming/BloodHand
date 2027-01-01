@@ -1,0 +1,49 @@
+namespace bloodhand
+
+test "withdrawal targets one queue id and saves the original file card without affecting its neighbor" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-take-item")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let id=leaf(dir)
+        let item=parse(r#"{"text":"hello with notes","draft_text":"hello","files":["notes"],"queued":true}"#)
+        let first=queue_message(job,item)?
+        let second=queue_message(job,item)?
+        let req=obj([("id",js(id)),("op",js("change_queue")),("key",second.get("id")),("restore",jb(true)),("action",js("remove"))])
+        let result=api(app,req)?
+        assert result.get("taken").size()==1 && result.get("taken").at(0)==second
+        assert result.get("queue").at(0)==first && !result.s("token").is_empty()
+        assert (try api(app,req)).is_err()
+        let drafts=parse(workbench_state(app,obj([]))?.get("data").s("bloodhand.drafts"))
+        assert drafts.get(id).s("text")=="hello" && drafts.get(id).get("files")==strings(["notes"])
+    }
+}
+
+test "returned draft survives missed events merges earlier input first and cannot replay after clearing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-returned")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let id=leaf(dir)
+        let job=boundary_job(app,dir)?
+        let draft=parse(r#"{"text":"later","images":["later.png"],"files":["notes"]}"#)
+        let data=obj([(id.clone(),draft),("other",js("preserve"))])
+        let _=workbench_state(app,obj([("patch",obj([("bloodhand.drafts",data)]))]))?
+        let left=parse(r#"[{"text":"first","images":["a"]},{"text":"first","images":["b"]},{"text":"wrapped","draft_text":"msg","files":["report"]}]"#)
+        save(inbox_file(job),left)?
+        let out=Output {control:job.clone(),session:id.clone(),path:join(job,"events.jsonl")}
+        let _=next_task(app,dir,out,false)?
+        store_returned(app,id,leaf(job),left.list())?
+        let all=parse(workbench_state(app,obj([]))?.get("data").s("bloodhand.drafts"))
+        assert all.s("other")=="preserve"
+        assert all.get(id).s("text")=="first\n\nfirst\n\nmsg\n\nlater"
+        assert all.get(id).get("images")==strings(["a","b","later.png"])
+        assert all.get(id).get("files")==strings(["report","notes"])
+        let _=workbench_state(app,obj([("patch",obj([("bloodhand.drafts",obj([(id.clone(),J {})]))]))]))?
+        store_returned(app,id,leaf(job),left.list())?
+        assert !parse(workbench_state(app,obj([]))?.get("data").s("bloodhand.drafts")).has(id)
+    }
+}

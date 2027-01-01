@@ -1,0 +1,185 @@
+namespace bloodhand_web
+
+priv struct ProfileDraft {
+    priv model:str=""
+    priv key:str=""
+    priv custom:bool=false
+    priv replacing:bool=false
+    priv issue:str=""
+    priv notice:str=""
+    priv reload:u32=0
+}
+
+priv struct ProfileWrite {
+    priv id:u32=0
+    priv connection:str=""
+    priv field:str=""
+    priv active:bool=false
+}
+
+priv fn profile_visible(s:State) -> bool {
+    s.modal=="settings" && s.prefs.tab=="account" && s.form.screen=="connections" && s.form.mode.is_empty() && !s.form.waiting
+}
+
+priv fn profile_item(s:State,cid:str) -> Value {
+    if cid.is_empty() {return Value {}}
+    for item in (Value {raw:s.form.data.clone()}).get("items").entries() {
+        if item.s("id")==cid {return item.clone()}
+    }
+    Value {}
+}
+
+priv fn profile_active(s:State,item:Value) -> bool {
+    item.yes("active") || item.s("id")==((s.form.data.get("active") ?? .Null).as_str() ?? "")
+}
+
+priv fn profile_value(row:Value,key:str) -> str {
+    first(row.get("config").s(key),row.s(key))
+}
+
+priv fn profile_request(item:Value,field:str,text:str) -> Value {
+    let cid=item.s("id")
+    if field=="activate" {return obj([("id",val(cid)),("operation",val("activate"))])}
+    let cfg=item.get("config")
+    if !cfg.raw.is_object() {return Value {}}
+    let next=if text.is_empty() {Value {}} else {val(text)}
+    if field=="model" || field=="reasoning_effort" {cfg=input_setting(cfg,field,next)}
+    let req=obj([("id",val(cid)),("name",item.get("name")),("config",cfg)])
+    if field=="key" {return input_setting(req,"key",next)}
+    req
+}
+
+priv fn profile_busy(s:State) -> bool {
+    s.connections.change.id!=0 || s.prefs.profile.reload!=0
+}
+
+priv fn write_profile(mut s:State,item:Value,field:str,value:str,mut cmds:web.Cmds<u32>) {
+    let cid=item.s("id")
+    if !profile_visible(s) || profile_busy(s) || cid.is_empty() || s.connections.saving.contains(cid) {return}
+    let text=value.trim()
+    if field=="key" && text.is_empty() {cmds.focus_sel("#profile-key");return}
+    if field=="model" || field=="reasoning_effort" {
+        if profile_value(item,field)==text {s.prefs.profile.custom=false;return}
+        if text.contains("\n") || text.contains("\r") || std.text.char_count(text)>1000 {
+            s.prefs.profile.issue=page_label(s,"请输入一行不超过 1000 字符的模型 ID。","Enter a single model ID of at most 1000 characters.")
+            return
+        }
+    }
+    let req=profile_request(item,field,text)
+    if !req.raw.is_object() {s.prefs.profile.issue=page_label(s,"请重新加载模型连接后重试。","Reload the connections and try again.");return}
+    let active=field=="activate" || profile_active(s,item)
+    let body=obj([("request",req)])
+    let id=send_to(mut s,mut cmds,"connection",body,"")
+    s.connections.change=ProfileWrite {id,connection:cid.clone(),field:field.clone(),active}
+    s.prefs.profile.issue=""
+    s.prefs.profile.notice=""
+}
+
+priv fn profile_response(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 {return false}
+    if id==s.prefs.profile.reload {
+        s.prefs.profile.reload=0
+        if !profile_visible(s) {return true}
+        if !data.get("items").raw.is_array() {
+            s.prefs.issue=first(data.s("error"),page_label(s,"保存成功，但重新读取连接失败。","Saved, but could not reload connections."))
+            return true
+        }
+        s.form=handui.panel("connections",data.raw)
+        s.prefs.page=data.clone()
+        return true
+    }
+    if id!=s.connections.change.id {return false}
+    let write=std.mem.replace(mut s.connections.change,ProfileWrite {})
+    let cid=write.connection
+    if !data.yes("ok") || data.s("id")!=cid {
+        let issue=first(data.s("error"),page_label(s,"无法保存连接。","Could not save this connection."))
+        if profile_visible(s) {s.prefs.profile.issue=issue}
+        else {s.error=issue}
+        return true
+    }
+    connection_saved(mut s,data,mut cmds)
+    if write.active && write.field!="key" {
+        s.next_route=handui.NextRoute {}
+        cmds.storage_set(NEXT_ROUTE,"")
+        if s.chosen.is_empty() {
+            s.model=""
+            s.effort=""
+            s.connection=""
+            s.models.clear()
+            s.picker_connection=""
+        }
+    }
+    refresh(mut s,mut cmds)
+    if s.modal!="settings" || s.prefs.tab!="account" {return true}
+    if s.prefs.load!=0 {
+        let _=s.old_reads.insert(s.prefs.load)
+        s.prefs.load=send(mut s,mut cmds,"connections",Value {})
+        return true
+    }
+    if !profile_visible(s) {return true}
+    if write.field=="key" {s.prefs.profile.key="";s.prefs.profile.replacing=false}
+    if write.field=="model" {s.prefs.profile.model="";s.prefs.profile.custom=false}
+    s.prefs.profile.notice=match write.field {
+        "model"=>page_label(s,"模型已保存","Model saved")
+        "key"=>page_label(s,"密钥已保存","Key saved")
+        "activate"=>page_label(s,"新会话将使用此连接。","New conversations will use this connection.")
+        _=>page_label(s,"已保存","Saved")
+    }
+    s.prefs.profile.reload=send(mut s,mut cmds,"connections",Value {})
+    true
+}
+
+priv fn profile_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if !profile_visible(s) {return false}
+    if profile_busy(s) && (name.starts_with("form-") || name.starts_with("profile-") || name=="settings-connection" || name=="choices" || name=="choice-toggle") {return true}
+    if name=="settings-connection" {
+        let open=s.prefs.open_connection!=arg
+        s.prefs.open_connection=if open {arg.clone()} else {""}
+        s.prefs.profile=ProfileDraft {}
+        s.connections.query=""
+        s.connections.source=if open {arg.clone()} else {""}
+        s.form.notice=""
+        let item=profile_item(s,arg)
+        if open && item.get("credential").yes("ready") && !s.connections.statuses.contains(arg) {probe_connection(mut s,arg,mut cmds)}
+        return true
+    }
+    if name.starts_with("form-") {s.prefs.profile=ProfileDraft {};return false}
+    if !name.starts_with("profile-") {return false}
+    let item=profile_item(s,if name=="profile-activate" {arg.clone()} else {s.prefs.open_connection.clone()})
+    if item.s("id").is_empty() {return true}
+    if name=="profile-activate" {
+        if profile_value(item,"model").is_empty() && item.s("default_model").is_empty() {
+            s.prefs.open_connection=arg.clone()
+            s.prefs.profile=ProfileDraft {}
+            s.prefs.profile.issue=page_label(s,"请先为此连接选择默认模型。","Choose a model to start using this connection.")
+        } else {write_profile(mut s,item,"activate","",mut cmds)}
+    } else if name=="profile-effort" {write_profile(mut s,item,"reasoning_effort",arg,mut cmds)}
+    else if name=="profile-replace" {s.prefs.profile.replacing=true;cmds.focus_sel("#profile-key")}
+    else if name=="profile-key" {let key=s.prefs.profile.key.clone();write_profile(mut s,item,"key",key,mut cmds)}
+    else if name=="profile-custom" {let model=s.prefs.profile.model.clone();write_profile(mut s,item,"model",model,mut cmds)}
+    true
+}
+
+priv fn profile_input(mut s:State,key:str,value:str,mut cmds:web.Cmds<u32>) -> bool {
+    if !profile_visible(s) || !key.starts_with("settings-profile-") {return false}
+    if profile_busy(s) {return true}
+    let item=profile_item(s,s.prefs.open_connection)
+    if item.s("id").is_empty() {return true}
+    s.prefs.profile.issue=""
+    s.prefs.profile.notice=""
+    if key=="settings-profile-key" {s.prefs.profile.key=value.clone()}
+    if key=="settings-profile-custom" {s.prefs.profile.model=value.clone()}
+    if key=="settings-profile-commit" && s.prefs.profile.custom && value.trim()!=profile_value(item,"model") {write_profile(mut s,item,"model",value,mut cmds)}
+    if key=="settings-profile-model" {
+        if value=="other" {
+            s.prefs.profile.custom=true
+            s.prefs.profile.model=profile_value(item,"model")
+            cmds.focus_sel("#profile-model-id")
+        } else if value.starts_with("id:") || value.is_empty() {
+            let model=if value.is_empty() {""} else {value[3..].clone()}
+            s.prefs.profile.custom=false
+            write_profile(mut s,item,"model",model,mut cmds)
+        }
+    }
+    true
+}

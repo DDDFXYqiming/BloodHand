@@ -1,0 +1,37 @@
+namespace bloodhand
+
+priv fn returned_draft(saved:J,entries:[J],token:str) -> J {
+    let labels:Vec<str>=[]
+    let images:Vec<str>=[]
+    let names:Vec<str>=[]
+    let files:Vec<J>=[]
+    for row in entries {
+        let label=if row.has("draft_text") {row.s("draft_text")} else {row.s("text")}
+        if !label.is_empty() {labels.push(label)}
+        let pics=image_inputs(row)
+        let titles=row.get("image_labels")
+        for i in 0..pics.len() {images.push(pics[i].clone());names.push(titles.at(i).text())}
+        for file in row.get("files").list() {files.push(file.clone())}
+    }
+    let prefix=obj([("text",jn(std.text.join(labels,"\n\n").len())),("images",jn(images.len())),("files",jn(files.len()))])
+    if !draft_text(saved).is_empty() {labels.push(draft_text(saved))}
+    let earlier=image_inputs(saved)
+    let titles=saved.get("image_labels")
+    for i in 0..earlier.len() {images.push(earlier[i].clone());names.push(titles.at(i).text())}
+    for file in saved.get("files").list() {files.push(file.clone())}
+    obj([("text",js(std.text.join(labels,"\n\n"))),("images",strings(images)),("image_labels",strings(names)),("files",arr(files)),("failed_files",saved.get("failed_files")),("returned_run",js(token)),("returned_prefix",prefix)])
+}
+
+priv fn store_returned(app:App,id:str,token:str,entries:[J]) needs {Local} fails {Problem} {
+    if !simple_name(id) || !simple_name(token) || entries.len==0 {return}
+    let lock=acquire(join(app.home,".workbench.lock"),true)?
+    defer close_file(move lock)
+    let db=workbench_db(app)?
+    defer bsqlite.Database.close(move db)
+    let key="bloodhand.drafts"
+    let prior=db.query_params("SELECT v FROM ui WHERE k = ?",[bsqlite.OwnedVal.text(key)]) catch {e=>fail ui_store_error(e)}
+    let saved=parse(ui_text(prior,0,0)).get(id)
+    let next=returned_draft(saved,entries,token)
+    update_ui_db(mut db,obj([(key,obj([(id.clone(),next)]))]),"returned-$token",1)?
+}
+

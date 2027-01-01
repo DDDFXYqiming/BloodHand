@@ -1,0 +1,7 @@
+Workspace {
+    members: [".","web","desktop","client","bench"]
+    toolchain: "0.0.26"
+    grants: [
+        Grant { via: ["http","schedule"], caps: [.Clock] }
+    ]
+}

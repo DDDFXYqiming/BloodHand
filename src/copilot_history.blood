@@ -1,0 +1,80 @@
+namespace bloodhand
+
+priv fn sdk_history(items: J) -> J fails { Problem } {
+    let history: Vec<J> = []
+    let index: u64 = 0
+    for item in items.list() {
+        let content = item.get("content")
+        let text = content.text()
+        let images: Vec<J> = []
+        if content.raw.is_array() {
+            for part in content.list() {
+                if part.s("type") == "text" { text.push(part.s("text")) }
+                else if part.s("type") == "image_url" {
+                    let url = part.get("image_url").s("url")
+                    if !url.starts_with("data:image/") || !url.contains(";base64,") { fail problem("Copilot requires inline image data.") }
+                    let (mime,data) = cut(without(url,"data:"),";base64,")
+                    images.push(obj([("type",js("blob")),("mimeType",js(mime)),("data",js(data)),("displayName",js("image"))]))
+                } else { fail problem("Unsupported Copilot history content.") }
+            }
+        }
+        if item.s("role") == "user" {
+            let data = obj([("content",js(text)),("attachments",arr(images))])
+            history.push(obj([("type",js("user.message")),("data",data)]))
+        } else if item.s("role") == "assistant" {
+            let calls: Vec<J> = []
+            for fncall in item.get("tool_calls").list() {
+                let tool = fncall.get("function")
+                let arguments = decode_object(first(tool.s("arguments"),"{}"),"Tool arguments")?
+                calls.push(obj([("toolCallId",fncall.get("id")),("name",tool.get("name")),("arguments",arguments)]))
+            }
+            let data = obj([("messageId",js("bloodhand-$index")),("content",js(text)),("toolRequests",arr(calls))])
+            history.push(obj([("type",js("assistant.message")),("data",data)]))
+            for call in calls {
+                let details = obj([("toolCallId",call.get("toolCallId")),("toolName",call.get("name")),("arguments",call.get("arguments"))])
+                history.push(obj([("type",js("tool.execution_start")),("data",details)]))
+            }
+        } else if item.s("role") == "tool" {
+            let data = obj([("toolCallId",item.get("tool_call_id")),("success",jb(true)),("result",obj([("content",js(text))]))])
+            history.push(obj([("type",js("tool.execution_complete")),("data",data)]))
+        } else { fail problem("Unsupported Copilot history role.") }
+        index += 1
+    }
+    arr(history)
+}
+
+priv fn sdk_settings(body: J, effort: bool) -> J {
+    let config = parse(r#"{
+        "enableConfigDiscovery":false,
+        "instructions":{"skipCustomInstructions":true,"onDemandDiscovery":false},
+        "hooks":{"enableRepositoryHooks":false,"enableHostHooks":false},
+        "state":{"infiniteSessions":{"enabled":false},"memory":{"enabled":false},"enableCrossSessionStore":false,"skipEmbeddingRetrieval":true},
+        "skills":{"enabled":false},"execution":{"maxToolTurns":1,"autopilot":{"continuationEnabled":false,"maxContinues":0}},
+        "github":{"fetchManagedSettings":true,"telemetryEnabled":false},
+        "events":{"streaming":true},"git":{"enableHostGitOperations":false},
+        "agents":{"localDiscoveryOnly":true},"experiments":{"enableExperimentalMode":false}
+    }"#)
+    let definitions: Vec<J> = []
+    let available: Vec<str> = []
+    for t in body.get("tools").list() {
+        let def = t.pick(["name","description","parameters"])
+        def.put("defer",js("never"))
+        def.put("hasHandler",jb(false))
+        def.put("overridesBuiltInTool",jb(true))
+        available.push("custom:${t.s("name")}")
+        definitions.push(def)
+    }
+    config.put("tools",obj([("definitions",arr(definitions)),("availableTools",strings(available))]))
+    config.put("model",body.get("model"))
+    config.put("systemMessage",obj([("mode",js("replace")),("content",body.get("prompt"))]))
+    if effort { config.put("inference",obj([("reasoningEffort",body.get("effort"))])) }
+    config
+}
+
+priv fn sdk_policy(data: J) fails { Problem } {
+    if !data.raw.is_object() || data.flag("failClosed",true) || data.get("managedKeys").size() > 0 ||
+        data.flag("bypassPermissionsDisabled",false) || data.flag("policyHelperFailure",false) ||
+        data.flag("sandboxEnabledByUndeterminedPolicy",false) {
+        fail invalid("http_403","Copilot settings are managed or unresolved. Use a client approved for these controls.")
+    }
+}

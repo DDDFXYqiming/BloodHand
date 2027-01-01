@@ -1,0 +1,92 @@
+namespace bloodhand_web
+
+test "input reopening a running session keeps only the current tool description and no earlier reasoning" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    s.tool="检查回归测试"
+    s.thinking="prior"
+    accept_session(mut s,parse(r#"{"info":{"id":"a"},"busy":true,"run":"one","cursor":12,"messages":[{"kind":"thought","text":"old"},{"kind":"user","text":"first"},{"kind":"tool_call","description":"检查回归测试"},{"kind":"user","text":"new"}],"tool":"复查最终改动"}"#),mut cmds)
+    assert s.tool=="复查最终改动" && s.offset==12 && s.thinking.is_empty() && s.records.len()==3
+    let read=s.last_poll
+    accept_session(mut s,parse(r#"{"info":{"id":"b"},"busy":true,"run":"two","messages":[{"kind":"user","text":"different session"}]}"#),mut cmds)
+    assert s.tool.is_empty() && s.records.len()==1 && s.thinking.is_empty() && s.busy
+    accept(mut s,read,parse(r#"{"events":[{"type":"tool_start","name":"bash","args":{"description":"earlier"}}]}"#),mut cmds)
+    assert s.tool.is_empty() && s.run=="two"
+}
+
+test "input delivery without an id keeps identical deferred messages and user queue ids retire only once" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    s.busy=true
+    s.queue=parse(r#"[{"id":"later","text":"same","queued":true},{"id":"now","text":"same","queued":false}]"#).entries()
+    process_events(mut s,parse(r#"{"events":[{"type":"delivered","text":"same"}]}"#),mut cmds)
+    assert s.queue.len()==1 && s.queue[0].s("id")=="later"
+    assert s.records.len()==1 && s.records[0].s("id")=="now"
+    let recalled=parse(r#"{"queue":[{"id":"later","text":"same","queued":true}],"events":[{"type":"user","text":"same","queue_id":"later","n":1}]}"#)
+    process_events(mut s,recalled,mut cmds)
+    process_events(mut s,recalled,mut cmds)
+    assert s.queue.is_empty() && s.records.len()==2 && s.records[1].s("id")=="later"
+}
+
+test "input Enter steers Control and Meta queue, repeated, Shift and composing keys keep the draft" {
+    for mods in [0u32,web.MOD_CTRL,web.MOD_META] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.state=parse(r#"{"message_modes":["queue","steer"]}"#)
+        s.composer="中文"
+        let result=on(mut s,.Key,web.Event.text(web.EVENT_KEYDOWN,"Enter\tEnter\t$mods\t0\t0"),mut cmds)
+        assert result && s.sending && s.pending_body.s("draft_text")=="中文"
+        assert s.pending_body.yes("queued")== (mods!=0)
+        assert s.pending_body.s("mode")==if mods==0 {"steer"} else {"queue"}
+    }
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.composer="草稿"
+    let shift=web.MOD_SHIFT
+    for value in ["Enter\tEnter\t$shift\t0\t0","Enter\tEnter\t0\t1\t0","Enter\tEnter\t0\t0\t1"] {
+        assert !on(mut s,.Key,web.Event.text(web.EVENT_KEYDOWN,value),mut cmds)
+        assert s.last_submit==0 && s.composer=="草稿"
+    }
+    assert s.input_flow.composing
+    let _=on(mut s,.Writing(false),web.Event.text(web.EVENT_KEYDOWN,""),mut cmds)
+    assert !s.input_flow.composing && !s.continue_list
+}
+
+test "input queue edits and pending settings invalidate older polls while preserving the event cursor" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    s.busy=true
+    s.offset=89
+    poll(mut s,mut cmds)
+    let previous=s.last_poll
+    apply_settings(mut s,mut cmds,parse(r#"{"model":"first"}"#))
+    let prior=s.last_config
+    apply_settings(mut s,mut cmds,parse(r#"{"model":"second"}"#))
+    let active=s.last_config
+    accept(mut s,active,parse(r#"{"pending":{"model":"second","reasoning_effort":"high"}}"#),mut cmds)
+    assert s.last_config==0 && s.last_poll!=previous && s.last_poll!=0
+    accept(mut s,previous,parse(r#"{"pending":{},"done":true}"#),mut cmds)
+    accept(mut s,prior,parse(r#"{"pending":{"model":"first"}}"#),mut cmds)
+    assert s.busy && s.offset==89 && s.deferred.s("model")=="second"
+    click(mut s,"dequeue","old",mut cmds)
+    let change=s.input_flow.queue_action
+    accept(mut s,change,parse(r#"{"id":"a","key":"old","queue":[],"taken":[],"questions":[]}"#),mut cmds)
+    assert s.deferred.s("reasoning_effort")=="high" && s.input_flow.retired.contains("old")
+}
+
+test "input stop confirmation is independent of metadata writes and a finished turn is not a failure" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="chat"
+    s.busy=true
+    click(mut s,"stop","",mut cmds)
+    let stop=s.last_action
+    assert stop!=0 && s.input_flow.stopping
+    s.last_action=send(mut s,mut cmds,"meta",Value {})
+    let meta=s.last_action
+    assert flow_failed(mut s,stop,parse(r#"{"code":"turn_finished"}"#),mut cmds)
+    assert s.last_action==meta && !s.input_flow.stopping && s.last_poll!=0 && s.error.is_empty()
+}

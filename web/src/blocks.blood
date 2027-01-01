@@ -1,0 +1,121 @@
+namespace bloodhand_web
+
+@derive(Copy)
+priv struct Marker {
+    priv indent:u64=0
+    priv offset:u64=0
+    priv ordered:bool=false
+    priv number:u64=1
+}
+
+priv fn leading_spaces(row:str) -> u64 {
+    let at=0u64
+    while at<row.len() && row.byte(at)==' ' {at+=1}
+    at
+}
+
+priv fn list_marker(row:str) -> Marker {
+    let start=leading_spaces(row)
+    if start+2>=row.len() {return Marker {}}
+    let at=start
+    while at<row.len() && row.byte(at)>='0' && row.byte(at)<='9' {at+=1}
+    if at+2>=row.len() || row.byte(at+1)!=' ' || at-start>9 {return Marker {}}
+    let c=row.byte(at)
+    if at>start {
+        if c!='.' && c!=')' {return Marker {}}
+        return Marker {indent:start,offset:at+2,ordered:true,number:std.num.parse_u64(row[start..at].clone()) ?? 1}
+    }
+    if c=='-' || c=='*' || c=='+' {return Marker {indent:start,offset:at+2}}
+    Marker {}
+}
+
+priv fn list_body(rows:[str],mut at:u64,mark:Marker) -> Vec<str> {
+    let body:Vec<str>=[rows[at][mark.offset..rows[at].len()].clone()]
+    at+=1
+    while at<rows.len {
+        let row=rows[at]
+        if row.trim().is_empty() {body.push("");at+=1;continue}
+        let indent=leading_spaces(row)
+        if indent<=mark.indent {break}
+        let strip=std.num.min<u64>(indent,mark.offset)
+        body.push(row[strip..row.len()].clone())
+        at+=1
+    }
+    body
+}
+
+priv fn markdown_list(s:State,turn:u64,mut v:web.View<Msg>,rows:[str],mut at:u64,depth:u64) {
+    let outer=list_marker(rows[at])
+    let _=v.open(if outer.ordered {"ol"} else {"ul"})
+    if outer.ordered && outer.number!=1 {v.attr("start","${outer.number}")}
+    while at<rows.len {
+        let mark=list_marker(rows[at])
+        if mark.offset==0 || mark.indent!=outer.indent || mark.ordered!=outer.ordered {break}
+        let body=list_body(rows,mut at,mark)
+        let _=v.open("li")
+        if body[0].starts_with("[ ] ") || body[0].starts_with("[x] ") || body[0].starts_with("[X] ") {
+            v.class("check-item")
+            let complete=body[0].byte(1)!=' '
+            v.span {v=>
+                v.class(if complete {"check-box done"} else {"check-box"})
+                v.role("img")
+                v.attr("aria-label",if complete {"已完成"} else {"待完成"})
+            }
+            body[0]=body[0][4..body[0].len()].clone()
+        }
+        markdown_level(s,turn,mut v,std.text.join(body,"\n"),depth+1)
+        v.close()
+    }
+    v.close()
+}
+
+priv struct MathBlock {
+    priv body:str=""
+    priv after:str=""
+    priv next:u64=0
+    priv align:bool=false
+}
+
+priv fn math_block(rows:[str],at:u64) -> MathBlock {
+    let line=rows[at].trim()
+    let begin=""
+    let close=""
+    let align=false
+    if line.starts_with(r#"$$"#) {begin=r#"$$"#;close=r#"$$"#}
+    else if line.starts_with(r#"\["#) {begin=r#"\["#;close=r#"\]"#}
+    else if line.starts_with(r#"\begin{"#) {
+        for env in ["equation","equation*","align","align*","aligned","gather","gather*"] {
+            if line=="\\begin{$env}" {
+                begin=line.clone()
+                close="\\end{$env}"
+                align=env.starts_with("align") || env.starts_with("gather")
+                break
+            }
+        }
+    }
+    if begin.is_empty() {return MathBlock {}}
+    let i=at
+    let body:Vec<str>=[]
+    while i<rows.len {
+        let current=rows[i].trim()
+        if i!=at && (current.is_empty() || !fence_marker(current).is_empty()) {break}
+        let start=if i==at {begin.len()} else {0u64}
+        let end=current.find_from(close,start) ?? current.len()
+        if end<current.len() {
+            let tail=current[end+close.len()..current.len()].trim()
+            if !tail.is_empty() && !".,!?。！？，；：;:".contains(tail) {break}
+            body.push(current[start..end].clone())
+            let source=std.text.join(body,"\n").trim()
+            if source.is_empty() {break}
+            return MathBlock {body:source,after:tail,next:i+1,align}
+        }
+        body.push(current[start..current.len()].clone())
+        i+=1
+    }
+    MathBlock {}
+}
+
+priv fn render_math_block(mut v:web.View<Msg>,block:MathBlock) {
+    show_formula(mut v,block.body,true)
+    if !block.after.is_empty() {v.text(block.after)}
+}

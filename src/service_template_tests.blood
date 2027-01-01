@@ -1,0 +1,125 @@
+namespace bloodhand
+
+priv fn template_named(app:App,name:str) -> J needs {std.sys.Env,std.sys.Fs} fails {Problem} {
+    for preset in connection_presets(app).list() {
+        if preset.s("id")==name {return preset.clone()}
+    }
+    fail problem("Missing service template $name")
+}
+
+priv fn preset_cli(mut app:App,args:[str],expected:str) needs {Local} fails {Problem} {
+    let result=cli_probe(app,env("BLOODHAND_TEST_ENGINE"),args,"test-only-value\n")?
+    if !(result.status is .Code(0)) || !result.stdout.contains(expected) {
+        line("Failed preset ${arg_at(args,1)}: ${head(result.stderr,180)}")
+        fail problem("Preset login failed.")
+    }
+    assert !result.stdout.contains("test-only-value") && !result.stderr.contains("test-only-value")
+    load_preferences(mut app)
+}
+
+test "service template AI ML API follows OpenRouter and uses its bearer key and model only on the selected service" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-aiml")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let names:Vec<str>=[]
+        for item in connection_presets(app).list() {names.push(item.s("id"))}
+        let matched=false
+        for i in 1..names.len() {if names[i]=="aimlapi" {matched=names[i-1]=="openrouter"}}
+        assert matched
+        let item=template_named(app,"aimlapi")?
+        let cfg=item.get("config")
+        assert item.s("name")=="AI/ML API" && connection_label(app,cfg)==item.s("name") && service_of(app,cfg)=="aimlapi"
+        let expected=parse(r#"{"provider":"openai-chat","api_key_env":"AIMLAPI_API_KEY","api_base":"https://api.aimlapi.com/v1","model":"anthropic/claude-opus-5.5","auth":"api_key"}"#)
+        assert cfg.size()==expected.size()
+        for key in expected.keys() {assert cfg.get(key)==expected.get(key)}
+        let _=named_profile(mut app,"AI/ML API",cfg,"trial",true)?
+        assert auth_store(app)?.get("api_keys").s("AIMLAPI_API_KEY")=="trial"
+        let opened=new_config(app,app.cwd,true,J {})?
+        assert opened.s("provider")==CHAT && opened.s("api_key_env")=="AIMLAPI_API_KEY"
+        assert request_url(opened)=="https://api.aimlapi.com/v1/chat/completions"
+        assert model_headers(opened,"trial","").s("Authorization")=="Bearer trial"
+        assert chat_request(opened,"s",[],arr([])).s("model")=="anthropic/claude-opus-5.5"
+    }
+}
+
+test "service template login saves a key but keeps another default unless explicitly switched" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-default-login")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        preset_cli(mut app,["login","aimlapi"],"New sessions use AI/ML API")?
+        let cfg=new_config(app,app.cwd,true,J {})?
+        assert cfg.s("provider")==CHAT && cfg.s("model")=="anthropic/claude-opus-5.5"
+        assert auth_store(app)?.get("api_keys").s("AIMLAPI_API_KEY")=="test-only-value"
+        let other=std.r#test.TempDir.with_prefix("bh-keep-default")?
+        defer other.close_quiet()
+        let app2=temporary_app(other.path())?
+        set_key(app2,"OPENAI_API_KEY","previous")?
+        preset_cli(mut app2,["login","aimlapi"],"bloodhand login aimlapi --default")?
+        assert new_config(app2,app2.cwd,true,J {})?.s("provider")==RESPONSES
+        preset_cli(mut app2,["login","aimlapi","--default"],"New sessions use AI/ML API")?
+        assert app2.settings.s("provider")==CHAT && app2.settings.s("api_base")=="https://api.aimlapi.com/v1"
+        assert auth_store(app2)?.get("api_keys").s("OPENAI_API_KEY")=="previous"
+    }
+}
+
+test "service template Azure deployment and Foundry use separate headers paths and valid resource names" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-azure")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let azure=template_named(app,"azure")?
+        assert azure.get("places").get("resource").s("value").is_empty() && azure.flag("deployment",false)
+        assert azure.s("address")=="https://{resource}.openai.azure.com/openai/v1"
+        assert !azure.get("config").has("deployment") && azure.get("config").s("api_base")==azure.s("address")
+        let .Err(problematic)=try valid_connection(azure.get("config")) else {fail problem("Azure without resource.")}
+        assert problematic.message.contains("resource")
+        assert (try named_profile(mut app,"Azure",azure.get("config"),"unused",true)).is_err()
+        assert !file(join(app.home,"auth.json")) && !file(join(app.home,"config.json"))
+        let response=azure.get("config")
+        response.put("api_base",js(azure.s("address").replace("{resource}","contoso-ai")))
+        response.put("model",js("prod-gpt"))
+        assert service_of(app,response)=="azure" && connection_label(app,response)=="Azure OpenAI"
+        assert service_of(app,parse(r#"{"provider":"openai-responses","auth":"api_key"}"#))=="openai"
+        assert request_url(response)=="https://contoso-ai.openai.azure.com/openai/v1/responses"
+        assert model_headers(response,"trial","").s("Authorization")=="Bearer trial"
+        let body=parse(responses_request(response,"s",[],arr([]),"id",false))
+        assert body.s("model")=="prod-gpt" && !body.flag("store",true)
+        let claude=template_named(app,"azure-claude")?.get("config")
+        claude.put("api_base",js(claude.s("api_base").replace("{resource}","contoso-ai")))
+        assert service_of(app,claude)=="azure-claude" && connection_label(app,claude)=="Azure Foundry Claude"
+        assert request_url(claude)=="https://contoso-ai.services.ai.azure.com/anthropic/v1/messages"
+        assert model_headers(claude,"test","").s("x-api-key")=="test"
+        assert claude.s("model")=="claude-opus-5-5"
+        for url in ["https://contoso-ai.openai.azure.com.evil.com/openai/v1","https://gateway.example/v1","https://.openai.azure.com/openai/v1"] {
+            response.put("api_base",js(url))
+            assert service_of(app,response).is_empty() && connection_label(app,response)=="Current connection"
+        }
+    }
+}
+
+test "service template Azure CLI validates every resource before reading or writing a credential" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-azure-cli")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for value in ["","evil.com/x","contoso.evil","-dash","Contoso_AI"] {
+            let args:Vec<str>=["login","azure"]
+            if !value.is_empty() {args.push("--resource=$value")}
+            let out=cli_probe(app,env("BLOODHAND_TEST_ENGINE"),args,"unused\n")?
+            assert !(out.status is .Code(0)) && out.stderr.contains("resource name like my-resource")
+            assert out.stderr.contains("--resource")==value.is_empty()
+            assert !file(join(app.home,"auth.json")) && !file(join(app.home,"config.json"))
+        }
+        preset_cli(mut app,["login","azure","--resource","contoso-ai","--deployment","prod-gpt"],"New sessions use Azure OpenAI")?
+        assert app.settings.s("api_key_env")=="AZURE_OPENAI_API_KEY" && app.settings.s("model")=="prod-gpt"
+        assert app.settings.s("api_base")=="https://contoso-ai.openai.azure.com/openai/v1"
+        preset_cli(mut app,["login","azure-claude","--resource","contoso-ai","--default"],"New sessions use Azure Foundry Claude")?
+        let c=new_config(app,app.cwd,true,J {})?
+        assert c.s("provider")==CLAUDE && c.s("api_key_env")=="ANTHROPIC_FOUNDRY_API_KEY"
+        assert c.s("model")=="claude-opus-5-5" && c.n("context_window")==1000000
+    }
+}

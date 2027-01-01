@@ -1,0 +1,71 @@
+namespace bloodhand
+
+priv fn case_match(path:str) -> Option<bool> needs {std.sys.Fs} {
+    let name=leaf(path)
+    let lower=std.text.lower(name)
+    let other=if lower==name {std.text.upper(name)} else {lower.clone()}
+    if other==name {return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else {return .None}
+    let .Ok(peer)=try std.sys.Fs.lstat(join(parent(path),other)) else {return .Some(false)}
+    .Some(st.file_id().is_some() && st.file_id()==peer.file_id())
+}
+
+priv fn snapshot_ignores_case(path:str) -> bool needs {std.sys.Fs} {
+    let .Ok(children)=try std.sys.Fs.list(path) else {return false}
+    for i in 0..std.num.min<u64>(200,children.len()) {
+        if case_match(join(path,children[i].name)) is .Some(result) {return result}
+    }
+    case_match(path) ?? false
+}
+
+priv fn warm_location(app:App,path:str) -> str needs {std.sys.Fs} {
+    if !absolute(path) || path.replace("\\","/").starts_with("//") {return ""}
+    let cwd=real(path)
+    let home=real(app.home)
+    if !directory(cwd) || home.is_empty() || inside(cwd,home) || inside(home,cwd) || trust(app,cwd)!="trusted" {return ""}
+    let repo=join(home,"snapshots/${leaf(cwd)}-${head(fingerprint(cwd),16)}")
+    if file(join(repo,"HEAD")) {return ""}
+    cwd
+}
+
+priv fn begin_warm(app:App,path:str) needs {Local} fails {Problem} {
+    let cwd=warm_location(app,path)
+    if cwd.is_empty() || folded(profile()?)!=folded(app.home) {return}
+    let executable=std.sys.Process.self_path() catch {_=>fail problem("Snapshot warmup worker unavailable.")}
+    let _=launch_detached(command(executable,["snapshot-warm",cwd],app.cwd,0),"")?
+}
+
+priv fn warm_snapshot(app:App,path:str) needs {Local} fails {Problem} {
+    let cwd=warm_location(app,path)
+    if cwd.is_empty() {return}
+    let store=snapshot_store(app,"",cwd)?
+    let .Ok(lock)=try acquire(join(store.repo,"bloodhand.lock"),false) else {return}
+    defer close_file(move lock)
+    if file(join(store.repo,"HEAD")) || !private_subtree(store).is_empty() {return}
+    let cached=join(store.repo,"warm-index")
+    store.env.push("GIT_INDEX_FILE=$cached")
+    store.warming=true
+    errdefer {erase_file(cached);erase_file("$cached.lock")}
+    let _=bounded_snapshot(store,"",0,false)?
+}
+
+priv fn adopt_warm(store:Store) -> bool needs {Local} fails {Problem} {
+    let cached=join(store.repo,"warm-index")
+    let index=join(store.repo,"index")
+    if store.warming || !file(cached) || file(index) {return false}
+    if folded(real(cached))!=folded(cached) {fail problem("Unsafe snapshot cache.")}
+    let .Ok(st)=try std.sys.Fs.lstat(cached) else {return false}
+    if !(st.kind is .File) {return false}
+    if (try std.sys.Fs.rename(cached,index)) is .Err(err) {
+        if file(index) {fail problem("Snapshot index changed while adopting the prepared cache.")}
+        erase_file(cached)
+        if exists(cached) {fail problem("Cannot discard the unavailable snapshot cache: ${err.kind}")}
+        return false
+    }
+    if (try snapshot_git(store,["write-tree"])).is_err() {
+        erase_file(index)
+        erase_file(join(store.repo,"index.lock"))
+        return false
+    }
+    true
+}

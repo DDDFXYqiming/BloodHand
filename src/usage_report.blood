@@ -1,0 +1,120 @@
+namespace bloodhand
+
+priv struct UsageSummary {
+    priv grouped:bool
+    priv since:f64
+    priv rates:J
+    priv cached:J
+    priv groups:J=J {}
+    priv sessions:Set<str>=Set.new()
+}
+
+priv fn usage_add(mut summary:UsageSummary,tool:str,id:str,model:str,usage:J) {
+    let name=if summary.grouped { "$tool · ${first(model,"None")}" } else { tool.clone() }
+    let group=summary.groups.get(name)
+    let sid="${name.len()}:$name$id"
+    if !summary.sessions.contains(sid) {
+        let _=summary.sessions.insert(sid)
+        group.bump("sessions",1)
+    }
+    for key in ["model_calls","input_tokens","cached_tokens","cache_write_tokens","output_tokens"] {
+        let n=usage.n(key)
+        if n<=std.u64.MAX-group.n(key) { group.bump(key,n) }
+    }
+    let cost=usage.num("cost_usd")
+    if !usage.flag("cost_known",false) {
+        let rate=summary.rates.get(model)
+        if !rate.raw.is_object() { rate=summary.rates.get(base_model(model)) }
+        if !rate.raw.is_object() { rate=summary.cached.get(model).get("pricing") }
+        if rate.raw.is_object() { cost=cache_charge(usage,rate) }
+        else { group.bump("unpriced",usage.n("input_tokens")) }
+    }
+    group.put("cost_usd",jf(group.num("cost_usd")+cost))
+    summary.groups.put(name,move group)
+}
+
+priv fn usage_log(mut summary:UsageSummary,path:str,codex:bool) needs {std.sys.Fs} {
+    if file_timestamp(path)<summary.since { return }
+    let seen:Set<str>=Set.new()
+    let model=""
+    let calls:u64=0
+    let totals=J {}
+    let raw=read(path)
+    for line in std.text.lines_views(raw) {
+        let item=parse(line)
+        if codex {
+            let payload=item.get("payload")
+            if item.s("type")=="turn_context" && !payload.s("model").is_empty() { model=payload.s("model") }
+            if item.s("type")!="event_msg" || payload.s("type")!="token_count" || payload.get("info").size()==0 { continue }
+            calls+=1
+            let total=payload.get("info").get("total_token_usage")
+            if total.size()>0 { totals=move total }
+        } else {
+            if item.s("type")!="assistant" { continue }
+            let msg=item.get("message")
+            let usage=msg.get("usage")
+            if usage.size()==0 { continue }
+            let key=strings([msg.s("id"),item.s("requestId")]).json()
+            if seen.contains(key) { continue }
+            let _=seen.insert(key)
+            let fields=normalize_usage(usage,CLAUDE)
+            fields.put("model_calls",jn(1))
+            usage_add(mut summary,"Claude Code",leaf(path),msg.s("model"),fields)
+        }
+    }
+    if codex && totals.size()>0 {
+        totals.put("cached_tokens",totals.get("cached_input_tokens"))
+        totals.put("cache_write_tokens",totals.get("cache_write_input_tokens"))
+        totals.put("model_calls",jn(calls))
+        usage_add(mut summary,"Codex",leaf(path),model,totals)
+    }
+}
+
+priv fn local_usage(app:App,home:str,days:f64,grouped:bool) -> J needs {Local} {
+    let summary=UsageSummary {grouped,since:now()-days*86400.0,rates:app.catalog.get("pricing"),cached:model_directory(app).get("models")}
+    for session in overview(app,false,"") {
+        if session.num("updated")<summary.since { continue }
+        let id=session.s("id")
+        let dir=join(app.home,"sessions/$id")
+        let meta=load(join(dir,".state/meta.json"))
+        if !meta.has("cost_known") { meta.put("cost_known",jb(true)) }
+        usage_add(mut summary,"BloodHand",id,load(join(dir,"config.json")).s("model"),meta)
+    }
+    if absolute(home) {
+        for codex in [true,false] {
+            let root=join(home,if codex {".codex/sessions"} else {".claude/projects"})
+            if !directory(root) { continue }
+            let pending:Vec<str>=[root.clone()]
+            while !pending.is_empty() {
+                let .Ok(dir)=try pending.pop() else { break }
+                for child in entries(dir) {
+                    let path=join(dir,child.name)
+                    if child.kind is .Dir && (codex || dir==root) { pending.push(path.clone()); continue }
+                    if !(child.kind is .File) || !child.name.ends_with(".jsonl") { continue }
+                    if codex && !child.name.starts_with("rollout-") || !codex && dir==root { continue }
+                    usage_log(mut summary,path,codex)
+                }
+            }
+        }
+    }
+    summary.groups
+}
+
+priv fn cli_stats(app:App,opt:Options) needs {Local} fails {Problem} {
+    let days=std.num.parse_f64(first(flag_value(opt.args,"--days"),"7")) catch { _=>fail problem("Invalid --days.") }
+    if !days.is_finite() || days<0.0 { fail problem("Expected non-negative --days.") }
+    let groups=local_usage(app,user_home(),days,member(opt.args,"--by-model"))
+    if opt.json || member(opt.args,"--json") { line(obj([("days",jf(days)),("groups",groups)]).pretty()); return }
+    line("Token use in the last $days days (BloodHand sessions, Codex and Claude Code from their local logs)")
+    if groups.size()==0 { line("Nothing recorded in this period."); return }
+    line("tool / model    sessions    calls    input    cached    output    est. cost at API prices")
+    let names=groups.keys()
+    names.sort_by_key(|name| -groups.get(name).num("input_tokens").to_i64())
+    for name in names {
+        let row=groups.get(name)
+        let percent=if row.n("input_tokens")==0 { "-" } else { "${decimal(100.0*row.num("cached_tokens")/row.num("input_tokens"),0)}%" }
+        let missing=if row.n("unpriced")>0 { " + unpriced" } else { "" }
+        line("$name    ${row.n("sessions")}    ${row.n("model_calls")}    ${decimal(row.num("input_tokens")/1000000.0,2)}M    $percent    ${decimal(row.num("output_tokens")/1000000.0,3)}M    USD ${decimal(row.num("cost_usd"),2)}$missing")
+    }
+}
+

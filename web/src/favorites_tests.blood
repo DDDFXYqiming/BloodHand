@@ -1,0 +1,232 @@
+namespace bloodhand_web
+
+test "route scope reload restores a first pick only on the same connection and consumes it once" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"models_scope":"one","config":{"model":"base","reasoning_effort":"low"}}"#)
+    s.connection="source"
+    choose_model(mut s,mut cmds,"explicit","high")
+    let saved=saved_route(s)
+    for scope in ["one","two",""] {
+        let other=State.open("local")
+        other.state=obj([("models_scope",val(scope)),("config",s.state.get("config"))])
+        other.model="base"
+        load_route(mut other,saved)
+        assert other.model==if scope=="one" {"explicit"} else {"base"}
+        assert other.effort=="high"
+        assert other.connection==if scope=="one" {"source"} else {""}
+        reset(mut other,mut cmds)
+        assert other.model==if scope=="one" {"explicit"} else {"base"}
+        assert other.effort=="high"
+        consume_route(mut other,mut cmds)
+        reset(mut other,mut cmds)
+        assert other.model=="base" && other.effort=="low" && saved_route(other).is_empty()
+    }
+    let first=State.open("local")
+    first.model="base"
+    load_route(mut first,r#"{"model":"not safe","effort":"high"}"#)
+    assert first.model=="base" && first.effort=="high"
+}
+
+test "route scope overview and project changes keep a draft pick until the connection is edited in place" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let data=parse(r#"{"settings":{"active_connection":"a"},"models_scope":"original","config":{"model":"base","reasoning_effort":"low"}}"#)
+    s.state=data.clone()
+    s.connection="b"
+    choose_model(mut s,mut cmds,"manual","high")
+    click(mut s,"project","new",mut cmds)
+    let seq=s.last_state
+    accept(mut s,seq,data,mut cmds)
+    assert s.model=="manual" && s.connection=="b" && s.effort=="high"
+    refresh(mut s,mut cmds)
+    let next=s.last_state
+    accept(mut s,next,parse(r#"{"settings":{"active_connection":"a"},"models_scope":"new","config":{"model":"updated","reasoning_effort":"low"}}"#),mut cmds)
+    assert s.model=="updated" && s.connection.is_empty() && s.effort=="high"
+    reset(mut s,mut cmds)
+    assert s.model=="updated" && s.effort=="high"
+}
+
+test "message path refreshed default drops a pending model but preserves effort and never reroutes an open chat" {
+    for opened in [false,true] {
+        let s=favorite_state()
+        let cmds=web.Cmds.new<u32>()
+        if opened {s.chosen="one"}
+        s.connection="a"
+        s.model="picked"
+        s.last_state=22
+        accept(mut s,22,parse(r#"{"settings":{"active_connection":"b"},"config":{"model":"fresh","reasoning_effort":"low"}}"#),mut cmds)
+        assert s.effort=="high"
+        assert current_connection(s)==if opened {"a"} else {"b"}
+        assert s.model==if opened {"picked"} else {"fresh"}
+        reset(mut s,mut cmds)
+        assert current_connection(s)=="b" && s.model=="fresh" && s.effort=="low"
+    }
+}
+
+test "message path model picker prefers an exact group ID over a default prefix and the active connection over a starred namesake" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"settings":{"active_connection":"a"},"connections":[{"id":"a","models":["d-twox","shared"]},{"id":"b","models":["d-two","shared"]}]}"#)
+    s.model="d-twox"
+    s.input="d-two"
+    let rows=picker_rows(s)
+    assert rows.len()==2 && rows[0].name=="d-twox"
+    assert rows[highlighted(s,rows)].id==model_id("b","d-two")
+    s.input="shared"
+    s.favorites=parse(r#"{"b":["shared"]}"#)
+    let same=picker_rows(s)
+    assert same[0].star && same[highlighted(s,same)].id==model_id("a","shared")
+    assert model_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert s.connection=="a" && s.model=="shared"
+}
+
+test "message path model picker ignores late lists after switching away and back or closing" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    browse_models(mut s,"a",mut cmds)
+    let stale=s.last_model
+    browse_models(mut s,"b",mut cmds)
+    let other=s.last_model
+    browse_models(mut s,"a",mut cmds)
+    let current=s.last_model
+    for id in [other,stale] {accept(mut s,id,parse(r#"{"models":["wrong"]}"#),mut cmds)}
+    assert s.models.is_empty() && s.last_model==current
+    accept(mut s,current,parse(r#"{"models":["right"]}"#),mut cmds)
+    assert s.models==["right"] && s.last_model==0
+    browse_models(mut s,"b",mut cmds)
+    let closed=s.last_model
+    dismiss(mut s)
+    accept(mut s,closed,parse(r#"{"models":["wrong"]}"#),mut cmds)
+    assert s.models.is_empty()
+}
+
+priv fn favorite_state() -> State {
+    let s=State.open("local")
+    s.state=parse(r#"{"settings":{"active_connection":"a"},"connections":[{"id":"a","name":"Cloud","models":["alpha","beta","shared"]},{"id":"b","name":"Gateway","models":["substrate-gpt-4.1","copilot-gpt-4.1","shared"]}]}"#)
+    s.model="beta"
+    s.effort="high"
+    s.menu="model"
+    s.client="device"
+    s
+}
+
+test "favorite stars keep the picker open select the same row and preserve reasoning and custom model names" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    let original=picker_rows(s)
+    assert original.len()==3 && original[0].name=="alpha" && original[1].current
+    click(mut s,"star-model",original[1].id,mut cmds)
+    let starred=picker_rows(s)
+    assert starred[0].name=="beta" && starred[0].star && highlighted(s,starred)==0
+    assert s.menu=="model" && s.effort=="high" && s.model=="beta" && s.last_config==0
+    assert model_key(mut s,web.KeyEvent.parse("d\tKeyD\t2\t0\t0"),mut cmds)
+    assert s.favorites.get("a").texts().is_empty() && s.effort=="high"
+    s.input="custom-name"
+    let custom=picker_rows(s)
+    assert custom.len()==1 && custom[0].custom
+    click(mut s,"pick-model",custom[0].id,mut cmds)
+    assert s.model=="custom-name" && s.effort=="high" && s.menu=="model"
+    assert model_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert s.menu.is_empty()
+}
+
+test "model clicks keep reasoning available but only the search box accepts the highlighted model on Enter" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    let _=s.input_flow.cached_models.put("a",parse(r#"{"models":["alpha","beta"],"efforts":{"alpha":["low","medium"]}}"#))
+    let key=web.KeyEvent.parse("Enter\tEnter\t0\t0\t0")
+    assert !global_key(mut s,key,mut cmds)
+    assert !model_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t1"),mut cmds)
+    assert s.model=="beta" && s.menu=="model" && s.metadata_id==0
+    click(mut s,"pick-model",model_id("a","alpha"),mut cmds)
+    assert s.model=="alpha" && s.menu=="model" && offered_levels(s)==["low","medium"]
+    let seq=s.metadata_id
+    accept(mut s,seq,parse(r#"{"model":"alpha","efforts":["low","medium"],"reasoning_effort":"medium"}"#),mut cmds)
+    assert s.next_route.effort=="medium" && s.menu=="model"
+    click(mut s,"highlight-model",model_id("a","beta"),mut cmds)
+    assert model_key(mut s,key,mut cmds)
+    assert s.model=="beta" && s.menu.is_empty()
+}
+
+test "pending model identity includes the selected connection without rewriting the running turn" {
+    let s=favorite_state()
+    s.busy=true
+    s.chosen="session"
+    s.connection="a"
+    s.picker_connection="b"
+    s.deferred=parse(r#"{"connection_id":"b","model":"shared","reasoning_effort":"medium"}"#)
+    let rows=picker_rows(s)
+    assert rows[2].current && highlighted(s,rows)==2
+    assert composer_model(s).contains("Gateway") && selected_effort(s)=="medium"
+    assert current_connection(s)=="a" && s.model=="beta" && s.effort=="high"
+}
+
+test "favorite stars use the conversation connection isolate shared IDs and restore per source" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    toggle_star(mut s,model_id("a","shared"),mut cmds)
+    assert picker_rows(s)[0].name=="shared" && picker_rows(s)[0].star
+    s.chosen="conversation"
+    s.connection="b"
+    s.picker_connection="b"
+    let other=picker_rows(s)
+    assert other.len()==3 && !other[2].star && other[0].source=="Gateway › substrate"
+    toggle_star(mut s,other[1].id,mut cmds)
+    assert picker_rows(s)[0].name=="copilot-gpt-4.1"
+    let patch=favorite_patch(s,"b",["copilot-gpt-4.1"]).get("patch")
+    assert patch.get(FAVORITE_KEY).get("b").texts()==["copilot-gpt-4.1"] && !patch.get(FAVORITE_KEY).has("a")
+    s.connection="a"
+    s.picker_connection="a"
+    assert picker_rows(s)[0].name=="shared" && s.favorites.get("b").texts()==["copilot-gpt-4.1"]
+    assert !s.favorites.raw.encode().contains("recent")
+}
+
+test "favorite grouped routes highlight by source and name and source search retains both copies" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.input="shared"
+    let options=picker_rows(s)
+    assert options.len()==2 && options[0].id!=options[1].id
+    toggle_star(mut s,options[1].id,mut cmds)
+    let updated=picker_rows(s)
+    assert updated[highlighted(s,updated)].id==options[1].id
+    assert updated[0].star && !updated[1].star
+    s.input="GATEWAY"
+    let routes=picker_rows(s)
+    assert routes.len()==3 && routes[1].source=="Gateway › substrate"
+    s.input="SUBSTRATE"
+    assert picker_rows(s).len()==1
+    choose_row(mut s,picker_rows(s)[0].id,mut cmds)
+    assert s.connection=="b" && s.model=="substrate-gpt-4.1"
+    assert composer_model(s).contains("Gateway › substrate")
+}
+
+test "favorite picker never moves models to recents and reloads preferences after a new window" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    let stored=parse(r#"{"client":"x","data":{"bloodhand.favoriteByConnection":"{\"a\":[\"shared\"]}","bloodhand.recentByConnection":"{\"a\":[\"beta\"]}"}}"#)
+    ui_loaded(mut s,stored,mut cmds)
+    let rows=picker_rows(s)
+    assert rows[0].name=="shared" && rows[1].name=="alpha" && rows[2].name=="beta"
+    toggle_star(mut s,rows[1].id,mut cmds)
+    restore_stars(mut s)
+    assert s.favorites.get("a").texts()==["shared"]
+    choose_row(mut s,rows[2].id,mut cmds)
+    let again=picker_rows(s)
+    assert again[0].name=="shared" && again[1].name=="alpha" && again[2].name=="beta"
+}
+
+test "favorite picker changes neither connection nor draft on a star and chooses another connection in a single request" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="conversation"
+    s.connection="a"
+    s.composer="pending"
+    s.input="copilot"
+    let id=picker_rows(s)[0].id.clone()
+    toggle_star(mut s,id,mut cmds)
+    assert s.connection=="a" && s.last_config==0 && s.composer=="pending"
+    choose_row(mut s,id,mut cmds)
+    assert s.last_config>0 && s.composer=="pending" && s.effort=="high"
+}

@@ -1,0 +1,64 @@
+namespace bloodhand_web
+
+test "skill import is only a review until saved, shared entries stay read only, overwrite checks the existing hash" {
+    let s=State.open("local")
+    s.composer="unrelated draft"
+    s.state=parse(r#"{"skills":[{"source":"shared","name":"shared-check","description":"A"},{"source":"project","name":"project-check","description":"B"}]}"#)
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","skills",mut cmds)
+    let data=parse(r#"{"items":[{"name":"brief","text":"old","hash":"original"}],"instructions":"C:/fixture/AGENTS.md"}"#)
+    accept(mut s,s.prefs.load,data,mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains("C:/fixture/AGENTS.md") && html.contains("project-check") && html.contains("shared-check")
+    assert html.split("readonly-skill").len()==3 && html.split("移除…").len()==2
+    click(mut s,"tools-import","",mut cmds)
+    let request=s.upload.request
+    assert workspace_request_body(cmds,request).yes("skill")
+    let input=parse(r#"{"items":[{"name":"SKILL.md","text":"---\nname: brief\ndescription: \"Test\"\n---\nhello"}]}"#)
+    assert upload_reply(mut s,request,input,mut cmds)
+    assert s.form.field("name")=="brief" && s.form_id==0 && s.files.is_empty() && s.composer=="unrelated draft"
+    assert skill_metadata(s.form.field("content"),"description")=="Test"
+    click(mut s,"tools-save","",mut cmds)
+    assert s.prefs.replacement=="brief" && s.form_id==0
+    click(mut s,"tools-save","replace",mut cmds)
+    let sent=workspace_request_body(cmds,s.form_id)
+    assert sent.s("op")=="skill" && sent.yes("replace") && sent.s("hash")=="original" && sent.s("text").ends_with("hello")
+}
+
+test "MCP add distinguishes command variables from HTTP headers, requires replace and does not lose the editor on error" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","mcp",mut cmds)
+    accept(mut s,s.prefs.load,parse(r#"{"items":[{"name":"agent","command":"old"}]}"#),mut cmds)
+    s.form.edit("name","agent")
+    s.form.edit("command_line","http://127.0.0.1:32990/mcp")
+    s.form.edit("pairs_line","X-Review=yes")
+    click(mut s,"tools-server","",mut cmds)
+    assert s.form_id==0 && s.prefs.replacement=="agent"
+    click(mut s,"tools-server","replace",mut cmds)
+    let submitted=workspace_request_body(cmds,s.form_id)
+    let args=submitted.get("args").texts()
+    assert submitted.yes("replace") && args[0]=="--header" && args[2]=="--url"
+    assert form_result(mut s,s.form_id,parse(r#"{"error":"retry"}"#),mut cmds)
+    assert s.form.field("pairs_line")=="X-Review=yes" && !s.form.waiting
+    s.form.edit("name","new")
+    s.form.edit("command_line","runner \"task name\"")
+    s.form.edit("pairs_line","AREA=test")
+    click(mut s,"tools-server","",mut cmds)
+    let shell=workspace_request_body(cmds,s.form_id)
+    let argv=shell.get("args").texts()
+    assert !shell.yes("replace") && argv[0]=="--env" && argv[2]=="--" && argv[4]=="task name"
+}
+
+test "switching settings panels before the import returns cannot attach a skill to the conversation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","skills",mut cmds)
+    accept(mut s,s.prefs.load,parse(r#"{"items":[]}"#),mut cmds)
+    click(mut s,"tools-import","",mut cmds)
+    let pending=s.upload.request
+    click(mut s,"settings-tab","appearance",mut cmds)
+    assert s.old_reads.contains(pending) && !s.upload.skill
+    assert !upload_reply(mut s,pending,parse(r#"{"items":[{"text":"draft","name":"SKILL.md"}]}"#),mut cmds)
+    assert s.files.is_empty() && s.composer.is_empty()
+}

@@ -1,0 +1,82 @@
+namespace bloodhand_web
+
+test "document tabs preserve the original HTML frame and Markdown source and ignore closed reads" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    click(mut s,"reply-file","readme.md",mut cmds)
+    let md=s.last_work
+    accept(mut s,md,obj([("text",val("# Hello"))]),mut cmds)
+    click(mut s,"doc-source","0",mut cmds)
+    assert s.documents.tabs.len()==1 && s.documents.tabs[0].source
+    click(mut s,"reply-file","example.html",mut cmds)
+    let html=s.last_work
+    accept(mut s,html,parse(r#"{"url":"http://127.0.0.1:12345/preview/example","filename":"example.html"}"#),mut cmds)
+    click(mut s,"doc-select","0",mut cmds)
+    assert s.filename=="readme.md" && s.panel=="markdown" && s.last_work==0
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.split("role=\"tab\"").len()==3 && page.contains("preview-source")
+    assert page.contains("sandbox=\"allow-scripts\"") && page.contains("preview-html")
+    click(mut s,"doc-select","1",mut cmds)
+    click(mut s,"doc-source","1",mut cmds)
+    let request=s.documents.source
+    assert request!=0
+    accept(mut s,request,parse(r#"{"text":"<script>invalid()</script>"}"#),mut cmds)
+    let source=web.View.new<Msg>()
+    document_preview(s,mut source)
+    let body=source.render_html(.Static)
+    assert !body.contains("<script>") && !body.contains("<iframe") && body.contains("invalid")
+    click(mut s,"refresh-file","example.html",mut cmds)
+    let pending=s.last_work
+    click(mut s,"doc-close","1",mut cmds)
+    accept(mut s,pending,parse(r#"{"filename":"late.html"}"#),mut cmds)
+    assert s.documents.tabs.len()==1 && s.filename=="readme.md" && s.draft=="# Hello"
+}
+
+test "document tabs use the resolved type for an image alias keep the PDF and offer unsupported files inline" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="live"
+    click(mut s,"reply-file","report.pdf",mut cmds)
+    let pdf=s.last_work
+    accept(mut s,pdf,parse(r#"{"url":"/resource/one","filename":"report.pdf"}"#),mut cmds)
+    click(mut s,"doc-controls","0",mut cmds)
+    let v=web.View.new<Msg>()
+    document_preview(s,mut v)
+    assert v.render_html(.Static).contains("toolbar=1")
+    click(mut s,"reply-file","alias.txt",mut cmds)
+    let info=s.documents.metadata
+    assert info!=0
+    accept(mut s,info,parse(r#"{"path":"/repo/figure.png","name":"figure.png"}"#),mut cmds)
+    assert s.pic.file=="/repo/figure.png" && s.pic.request!=0 && s.documents.tabs.len()==1 && s.panel=="pdf"
+    let _=picture_input(mut s,"Escape",mut cmds)
+    click(mut s,"open-file","budget.xlsx",mut cmds)
+    let sheet=s.documents.metadata
+    accept(mut s,sheet,parse(r#"{"path":"/repo/budget.xlsx","can_open":true}"#),mut cmds)
+    let unsupported=web.View.new<Msg>()
+    document_preview(s,mut unsupported)
+    let body=unsupported.render_html(.Static)
+    assert body.contains("preview-unavailable") && body.contains("用默认应用打开") && s.panel=="unavailable"
+    let changed=refreshed_media(mut s,parse(r#"{"id":"live","replaced":{"/resource/one":"/resource/new"}}"#))
+    assert changed && s.documents.tabs[0].page.s("url")=="/resource/new"
+    select_session(mut s,mut cmds,"other")
+    assert s.documents.tabs.is_empty()
+}
+
+test "document tables preserve real rows columns margins and one based CSV row numbers with a read only limit" {
+    let s=State.open("local")
+    s.panel="csv"
+    s.filename="rows.csv"
+    s.work=parse(r#"{"rows":[["Name","Value"],["one","A"],["two","B"]],"cut":true}"#)
+    let v=web.View.new<Msg>()
+    document_preview(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("data-table") && page.contains("前 1000 行、100 列")
+    assert page.contains("<th scope=\"row\">3</th><td>two</td><td>B</td>")
+    let table=web.View.new<Msg>()
+    markdown(s,0,mut table,"|场景|操作|\n|---|---|\n|外部 PR|检查|")
+    let md=table.render_html(.Static)
+    assert md.contains("md-table") && md.contains("<thead>") && md.contains("<tbody>") && md.contains("<td>外部 PR</td><td>检查</td>")
+}

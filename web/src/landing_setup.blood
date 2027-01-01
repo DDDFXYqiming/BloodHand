@@ -1,0 +1,32 @@
+namespace bloodhand_web
+
+priv fn model_setup(s:State,mut v:web.View<Msg>) {
+    v.h2 {v=>v.class("setup-title");v.text(page_label(s,"连接模型即可开始","Connect a model to start"))}
+    v.p {v=>v.class("setup-lede");v.text(page_label(s,"选择你已有账户的服务。","Pick the service you have an account with."))}
+    v.div {v=>
+        v.class("setup-tiles")
+        for (key,maker,name,detail) in [
+            ("chatgpt","openai","ChatGPT",page_label(s,"使用你的 ChatGPT 订阅","Use your ChatGPT plan")),
+            ("openai","openai","OpenAI",page_label(s,"API 密钥","API key")),
+            ("anthropic","anthropic","Anthropic",page_label(s,"Claude 系列模型","Claude models")),
+            ("pick","",page_label(s,"更多服务","More services"),"DeepSeek, Gemini, Kimi…")] {
+            v.button {v=>
+                v.class("setup-tile")
+                v.type_attr("button")
+                v.on_click(.Click("settings-service",key.clone()))
+                if maker.is_empty() {icon(mut v,"plus")}
+                else {v.img("/api/model-icons/$maker.svg","") {v=>v.class("setup-mark")}}
+                v.span {v=>
+                    v.class("setup-words")
+                    v.strong {v=>v.text(name)}
+                    v.small {v=>v.text(detail)}
+                }
+                icon(mut v,"down")
+            }
+        }
+    }
+    v.p {v=>
+        v.class("setup-note")
+        v.text(page_label(s,"BloodHand 直接连接服务，使用你自己的账户或密钥。","BloodHand talks to the service directly, with your own account or key."))
+    }
+}

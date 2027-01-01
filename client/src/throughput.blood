@@ -1,0 +1,19 @@
+namespace handui
+
+pub fn bench_navigation(mut b:std.perf.Bencher) -> u64 {
+    let items=std.buf.new<std.json.Value>()
+    let ids:Vec<str>=[]
+    for i in 0..1000u64 {
+        let id="row-$i"
+        items.push(object([("id",text(id)),("interactive",.Bool(true)),("title",text("第 $i 个会话")),("project",text("P"))]))
+        ids.push(id)
+    }
+    let groups=std.buf.one(object([("name",text("Project")),("path",text("P")),("ids",strings(ids))]))
+    let data=object([("projects",.List(groups)),("sessions",.List(items))])
+    let total=0u64
+    while b.step() {
+        let shown=navigation(data,"","row-855","P",Browse {})
+        total+=shown.len()
+    }
+    total
+}

@@ -1,0 +1,134 @@
+namespace bloodhand
+
+priv fn linear_terminal_color(value:u8) -> f64 {
+    let x=value.to_f64()/255.0
+    if x<=0.04045 {x/12.92} else {std.f64.pow((x+0.055)/1.055,2.4)}
+}
+
+priv fn terminal_luminance(color:terminal.Color) -> f64 {
+    let .Rgb {r,g,b}=color else {assert false;return 0.0}
+    0.2126*linear_terminal_color(r)+0.7152*linear_terminal_color(g)+0.0722*linear_terminal_color(b)
+}
+
+priv fn terminal_contrast(one:terminal.Color,two:terminal.Color) -> f64 {
+    let a=terminal_luminance(one)+0.05
+    let b=terminal_luminance(two)+0.05
+    std.f64.max(a,b)/std.f64.min(a,b)
+}
+
+test "terminal surface both theme palettes meet contrast thresholds against ground band and diff backgrounds" {
+    for light in [false,true] {
+        let ground=style_for("text",!light).fg
+        let band=style_for("band",light).fg
+        let text=style_for("text",light).fg
+        for role in ["text","dim","accent","ok","err","warn","code","shell","str","num"] {
+            let color=style_for(role,light).fg
+            assert terminal_contrast(color,ground)>=4.0 && terminal_contrast(color,band)>=3.5
+        }
+        for change in ["add","del"] {
+            let back=style_for("${change}_bg",light).fg
+            assert terminal_contrast(style_for(change,light).fg,back)>=4.0 && terminal_contrast(text,back)>=7.0
+        }
+        let rule=terminal_contrast(style_for("rule",light).fg,ground)
+        assert rule>=1.5 && rule<terminal_contrast(style_for("dim",light).fg,ground)
+        for i in 0..8 {assert terminal_contrast(meter_ink(i,8,light).fg,ground)>=2.0}
+    }
+}
+
+test "terminal surface background reports decode short long and malformed colors without consuming user input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for (value,expected) in [("0/0/0",false),("f/f/f",true),("00/00/00",false),("ff/ff/ff",true),
+            ("0000/0000/0000",false),("FFFF/FFFF/FFFF",true)] {
+            for end in ["\x07","\x1b\\"] {
+                let c=terminal_fixture()
+                let screen=sample_screen(80,20)
+                terminal_feed(mut c,mut screen,"\x1b]11;rgb:$value${end}draft")?
+                assert c.reported && c.light==expected && c.draft=="draft" && c.job.is_empty()
+                console_menu(mut c,"resume")
+                c.choices=["earlier"]
+                console_view(mut screen,c,1)
+                assert terminal.cell_style(screen.grid,1,1).fg==style_for("dim",expected).fg
+                assert terminal.cell_style(screen.grid,1,16).fg==style_for("accent",expected).fg
+            }
+        }
+        for raw in ["rgb:/0/0","rgb:gg/ff/ff","rgb:fffff/0/0","not a color"] {
+            let c=terminal_fixture()
+            let screen=sample_screen(80,20)
+            terminal_feed(mut c,mut screen,"\x1b]11;$raw\x07draft")?
+            assert !c.reported && c.draft=="draft"
+        }
+    }
+}
+
+priv fn capture_vt(text:[u8],split:u64) -> Vec<terminal.Event> {
+    let screen=sample_screen(80,20)
+    let events:Vec<terminal.Event>=[]
+    for i in 0..2 {
+        let part=if i==0 {text[0..split]} else {text[split..text.len]}
+        screen.keys_from_start()
+        loop {
+            let event=screen.read_event_at(part,10000000+i)
+            if event is .None {break}
+            events.push(event)
+        }
+    }
+    events
+}
+
+test "terminal surface split keyboard text mouse cursor paste and alternate keys preserve the original events" {
+    for input in ["普通文字\x1b[A\x1b[Dend","\x1b[1;1R\x1b[<0;2;3M","\x1b[13;2u\x1b[3~","\x1b]8;link\x07\x1bp","\x1b[200~pasted text\x1b[201~"] {
+        let expected=capture_vt(input,0)
+        assert !expected.is_empty()
+        for i in 0..(input.len()+1) {assert capture_vt(input,i)==expected}
+    }
+}
+
+test "terminal surface a partial color report survives a delayed frame and Escape retains its own deadline" {
+    let screen=sample_screen(80,20)
+    screen.keys_from_start()
+    assert screen.read_event_at("\x1b[?997;",1000000) is .None
+    screen.keys_from_start()
+    assert screen.read_event_at("2n",90000000) is .Background {light:true,..}
+    screen.keys_from_start()
+    assert screen.read_event_at("\x1b",100000000) is .None
+    let deadline=screen.wait_deadline(0)
+    assert deadline>100000000 && deadline<700000000
+    screen.keys_from_start()
+    assert screen.read_event_at("",deadline+1) is .Key {code,..} && code==terminal.KEY_ESCAPE
+    screen.keys_from_start()
+    assert screen.read_event_at("\x1bp",deadline+2) is .Key {code,mods,..} && code==112 && (mods & terminal.MOD_ALT)!=0
+}
+
+test "terminal surface a real shell prints a frame before completion while navigation reads earlier messages" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stream-jump")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let c=Console {app:app.clone(),overrides:J {},terminal:true,dir:dir.clone()}
+        let cfg=read_object(join(dir,"config.json"))?
+        let script="printf 'ready-%s\\n' 42; for i in {1..80}; do test -f release && break; sleep .05; done; printf 'done-%s\\n' 42"
+        let child=user_process(dir,cfg,script)?
+        let bytes=std.bytes.Bytes.new()
+        let begin=ticks()
+        let shown=false
+        let complete=false
+        size_console(mut c,64,12)
+        for i in 0..12 {push_line(mut c,"user","question $i")}
+        let prior=0u64
+        while !complete && ticks()-begin<9000 {
+            complete=read_shell_stream(mut child,mut bytes) catch {e=>{child.abort();fail e.clone()}}
+            shell_frame(mut c,script,bytes.view_of())
+            let text=command_screen(c,62)
+            if !shown && text.contains("ready-42") && !text.contains("done-42") {
+                shown=true
+                jump_question(mut c,true)
+                prior=c.page
+                write(join(app.cwd,"release"),"ok") catch {e=>{child.abort();fail e.clone()}}
+            }
+        }
+        if !complete {child.abort();fail problem("Shell output did not complete.")}
+        let status=child.close_exit() catch {e=>fail problem(e.kind.message())}
+        assert exit_number(status)==0 && shown && prior>0 && command_screen(c,62).contains("done-42")
+    }
+}

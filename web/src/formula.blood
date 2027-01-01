@@ -1,0 +1,78 @@
+namespace bloodhand_web
+
+priv fn tex_seq(mut p:Tex,display:bool,depth:u64,stop:str) -> str fails {BadMath} {
+    if depth>24 {fail BadMath {}}
+    let out=""
+    let large=display
+    loop {
+        let op=peek_tex(mut p)
+        if op==stop || op.is_empty() || op=="&" || op=="\\\\" {break}
+        if op=="\\displaystyle" || op=="\\textstyle" || op=="\\scriptstyle" {
+            large=op=="\\displaystyle"
+            p.i+=1
+            continue
+        }
+        let atom=tex_atom(mut p,large,depth+1)?
+        let limits=large && (op=="\\sum" || op=="\\prod" || op=="\\lim" || op=="\\min" || op=="\\max") || op=="\\underbrace" || op=="\\overbrace"
+        let spec=peek_tex(mut p)
+        if spec=="\\limits" || spec=="\\nolimits" {
+            limits=spec=="\\limits"
+            p.i+=1
+        }
+        let sup=""
+        let sub=""
+        let primes=""
+        loop {
+            let t=peek_tex(mut p)
+            if t=="'" {
+                if !sup.is_empty() {fail BadMath {}}
+                p.i+=1
+                primes.push("′")
+            } else if t=="^" && sup.is_empty() {p.i+=1;sup=tex_atom(mut p,false,depth+1)?}
+            else if t=="_" && sub.is_empty() {p.i+=1;sub=tex_atom(mut p,false,depth+1)?}
+            else {break}
+        }
+        if !primes.is_empty() {
+            sup=if sup.is_empty() {"<mo>$primes</mo>"} else {"<mrow><mo>$primes</mo>$sup</mrow>"}
+        }
+        if sup.is_empty() && sub.is_empty() {out.push(atom);continue}
+        if limits && atom.starts_with("<mo>") {atom=atom.replace("<mo>","<mo movablelimits=\"false\">")}
+        let tag=if limits {if sup.is_empty() {"munder"} else if sub.is_empty() {"mover"} else {"munderover"}}
+            else {if sup.is_empty() {"msub"} else if sub.is_empty() {"msup"} else {"msubsup"}}
+        out.push("<$tag>$atom$sub$sup</$tag>")
+    }
+    out
+}
+
+priv fn tex_body(source:str,block:bool,depth:u64) -> str fails {BadMath} {
+    if depth>24 {fail BadMath {}}
+    let p=tokenize_tex(source)?
+    let value=tex_seq(mut p,block,depth,"")?
+    if p.i<p.tokens.len() {
+        if !block || peek_tex(mut p)!="\\\\" && peek_tex(mut p)!="&" {fail BadMath {}}
+        p.i=0
+        return tex_table(mut p,"aligned",depth+1,"")?
+    }
+    value
+}
+
+priv fn native_math(source:str,block:bool) -> str {
+    let body=tex_body(source,block,0) ?? ""
+    if body.is_empty() {return ""}
+    let mode=if block {"block"} else {"inline"}
+    "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"$mode\"><semantics><mrow>$body</mrow><annotation encoding=\"application/x-tex\">${math_escape(source)}</annotation></semantics></math>"
+}
+
+priv fn show_formula(mut v:web.View<Msg>,source:str,block:bool) {
+    let html=native_math(source,block)
+    let cls=if block {"formula block math display"} else {"formula math"}
+    v.span {v=>
+        v.class(if html.is_empty() {"$cls m-src"} else {cls.clone()})
+        v.attr("role","math")
+        v.attr("translate","no")
+        v.attr("aria-label",source)
+        v.attr("title",source)
+        if html.is_empty() {v.text(source)}
+        else {v.raw_html(web.SafeHtml.raw_trusted(html.clone()))}
+    }
+}

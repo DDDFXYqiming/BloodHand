@@ -1,0 +1,18 @@
+namespace bloodhand
+
+test "unclosed headers cannot make skills automatic" {
+    let h = header("---\nname: demo\ndescription: >\n  first\n  second")
+    assert h.fields.s("description") == "first second"
+    assert !h.complete
+}
+
+test "command expansion respects fenced examples, explicit skills, reserved names" {
+    let cmd = obj([("kind", js("file")), ("body", js(r"fix $ARGUMENTS"))])
+    let skill = obj([("kind", js("skill")), ("path", js("p/SKILL.md"))])
+    let cmds = obj([("fix", cmd.clone()), ("quit", cmd.clone()), ("demo", skill.clone())])
+    assert expand_command(cmds, "/fix 22") == "fix 22"
+    assert expand_command(cmds, "/quit") == "/quit"
+    assert expand_command(cmds, "Use `/demo` here") == "Use `/demo` here"
+    assert expand_command(cmds, "please /demo").contains("p/SKILL.md")
+    assert expand_command(cmds, "/demo help").ends_with("\n\nhelp")
+}

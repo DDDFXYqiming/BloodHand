@@ -1,0 +1,40 @@
+namespace bloodhand
+
+test "model picker resolves host and model aliases without assuming gateway support" {
+    let table=parse(r#"{"openai":{"gpt-test":"medium high"},"api.openai.com":{"gpt-test":"max"},"service":{"fixed":""}}"#)
+    let cfg=obj([("model",js("org/gpt-test@v1")),("api_base",js("https://us.api.openai.com/v1"))])
+    assert (published_efforts(table,cfg) ?? [])==["medium","high"]
+    cfg.put("api_base",js("https://fakeapi.openai.com/v1"))
+    assert published_efforts(table,cfg).is_none()
+    cfg.put("model",js("fixed"))
+    cfg.put("api_base",js("https://service/v1"))
+    assert published_efforts(table,cfg).is_some() && (published_efforts(table,cfg) ?? ["unexpected"]).is_empty()
+}
+
+test "nearest thinking level breaks ties upward and never substitutes long running mode" {
+    assert fit_effort("high",["medium","xhigh"])=="xhigh"
+    assert fit_effort("high",["xhigh","medium"])=="xhigh"
+    assert fit_effort("low",["none","high","persistent"])=="high"
+    assert fit_effort("high",["persistent"])=="high"
+    assert fit_effort("medium",["none"])=="none"
+    assert fit_effort("low",[])=="low"
+    assert fit_effort("persistent",["persistent","low"])=="persistent"
+}
+
+test "offline capability lookup filters arbitrary fields and caps token limits" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp=std.r#test.TempDir.with_prefix("bh-cap")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let model="org/local-test"
+        write(join(app.home,"models.json"),r#"{"models":{"org/local-test":{"api_key":"unused","max_output_tokens":100000001,"reasoning":true,"context_window":24000,"input_modalities":["text","image","text"]}},"efforts":{"127.0.0.1":{"local-test":"low high"}}}"#)?
+        let meta=model_capabilities(app,model)
+        assert meta.s("api_key").is_empty() && !meta.has("max_output_tokens") && meta.n("context_window")==24000
+        assert meta.get("input_modalities")==strings(["image","text"]) && meta.flag("reasoning",false)
+        let cfg=obj([("model",js(model)),("api_base",js("http://127.0.0.1:3425/v1")),("reasoning_effort",js("medium"))])
+        fit_config(app,mut cfg,false)
+        assert cfg.s("reasoning_effort")=="high"
+        cfg.put("model",js("group/deepseek-v4.1-flash"))
+        assert model_efforts(app,cfg)==["low","medium","high","xhigh","max"]
+    }
+}

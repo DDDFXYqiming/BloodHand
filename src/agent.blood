@@ -1,0 +1,577 @@
+namespace bloodhand
+
+priv fn context_full(s:Session) -> Problem {
+    let n=s.cfg.n("context_window")
+    let window=if n==0 {""} else {" of ${commas(n)}"}
+    let last=commas(s.meta.n("last_context_tokens"))
+    invalid("context_full","the context no longer fits the model's window$window tokens (last request: $last tokens before this turn)")
+}
+
+priv fn invalid_budget(field:str,value:J) -> Problem {
+    let kind=if value.raw.is_str() || value.raw.is_number() {"ValueError"} else {"TypeError"}
+    invalid("invalid_budget","$kind: invalid $field in config.json")
+}
+
+priv fn turns_allowed(value:J) -> u64 fails {Problem} {
+    if value.raw.is_null() || value.raw.is_str() && value.text().is_empty() ||
+        (value.raw.is_array() || value.raw.is_object()) && value.size()==0 {return 1000000000}
+    if value.raw.as_bool() is .Some(on) {return if on {1} else {1000000000}}
+    if value.raw.as_u64() is .Some(n) {return or_num(n,1000000000)}
+    if value.raw.as_f64() is .Some(f) {
+        if f==0.0 {return 1000000000}
+        if f<1.0 {return 0}
+        if !f.is_finite() || f>=18446744073709551616.0 {fail invalid_budget("max_turns",value)}
+        return f.to_u64()
+    }
+    let n=std.num.parse_i64(value.text().trim()) catch {_=>fail invalid_budget("max_turns",value)}
+    if n<0 {0} else {n.to_u64()}
+}
+
+priv fn cost_limit(value:J) -> f64 fails {Problem} {
+    if value.raw.as_bool() is .Some(on) {return if on {1.0} else {0.0}}
+    let n=if value.raw.is_str() {std.num.parse_f64(value.text().trim()) catch {_=>fail invalid_budget("max_cost_usd",value)}}
+        else {let .Some(cost)=value.raw.as_f64() else {fail invalid_budget("max_cost_usd",value)};cost}
+    if !n.is_finite() {fail invalid_budget("max_cost_usd",value)}
+    n
+}
+
+priv fn limit_label(value:J) -> str {
+    if value.raw.is_str() {value.text()} else {value.json()}
+}
+
+priv fn check_budget(s: Session, taken: u64) fails { Problem } {
+    let turns=s.cfg.get("max_turns")
+    if taken>=turns_allowed(turns)? {
+        fail Problem { code: "max_turns", status: 1, message: "max_turns=${limit_label(turns)} reached" }
+    }
+    if !s.cfg.get("max_cost_usd").raw.is_null() {
+        let amount=s.cfg.get("max_cost_usd")
+        let cap=limit_label(amount)
+        if !s.meta.flag("cost_known", true) {
+            fail Problem {code:"max_cost",status:1,message:"Cannot enforce max_cost_usd=$cap: past spending is unknown. Start a new session with known pricing (pricing_per_token) and a remaining budget. Setting prices now cannot recover past costs."}
+        }
+        if s.meta.num("cost_usd") >= cost_limit(amount)? {
+            fail Problem { code: "max_cost", status: 1, message: "max_cost_usd=$cap reached" }
+        }
+    }
+}
+
+priv fn submit(app: App, mut s: Session, task: str, images: [str]) needs { Local } fails { Problem } {
+    let cwd = s.cfg.s("workdir")
+    let trusted = s.cfg.flag("project_instructions", false) && trust(app, cwd) == "trusted"
+    let provider = s.cfg.s("provider")
+    let original = if s.interactive { task.clone() } else { task.trim() }
+    let text = original.clone()
+    if !s.out.resolved_input && (!s.out.page_input || original.starts_with("/")) && command_lookup(original) &&
+        !(s.interactive && literal_slash(original)) {
+        text = expand_command(list_commands(app, cwd, trusted), original)
+    }
+    if text.trim().is_empty() && images.len == 0 { fail invalid("empty_task", "The task is empty.") }
+    let first_turn=s.items.is_empty() || s.interactive && s.meta.flag("needs_initial_context",false)
+    if first_turn {
+        let context = if s.out.mode=="acp-worker" {
+            session_context_block(app,cwd,trusted,live_names(session_servers(app,s.dir)?))
+        } else {context_block(app,cwd,trusted)}
+        text = "$context$text"
+        if !s.interactive {
+            text.push("\n")
+            write(join(s.dir, "task.md"), text)?
+        }
+    } else {
+        let added = repair_pairs(mut s.items, provider)
+        if !s.out.refresh.is_empty() {
+            text = "${s.out.refresh}\n\n$text"
+        }
+        if added > 0 {
+            add_note(mut s.items, s.cfg, "[harness] $added tool call(s) had no result because the agent process stopped before they returned; each got an error result. Re-run them if still needed.")
+            journal(s.dir, s.meta.n("turn"), "tool_result_repair", obj([("added", jn(added))]))?
+        }
+    }
+    s.out.refresh = ""
+    if s.meta.has("needs_initial_context") {s.meta=s.meta.omit(["needs_initial_context"])}
+    if s.interactive { record_boundary(s, original)? }
+    let attached = attachment_paths(s.dir,s.cfg,images)?
+    s.items.push(user_message(provider, text, attached))
+    let _=freeze_history(s.dir,s.cfg,mut s.items)
+    remember_pending_user(mut s)
+    let refs: Vec<str> = []
+    if images.len > 0 {
+        for part in s.items[s.items.len() - 1].get("content").list() {
+            if member(["input_image", "image", "image_url"], part.s("type")) { refs.push(image_url(part)) }
+        }
+    }
+    if !s.out.diagnostic || !first_turn || images.len > 0 || s.interactive {
+        let entry=obj([("text",js(original)),("images",strings(refs))])
+        if first_turn && !s.interactive {entry.put("initial",jb(true))}
+        if s.interactive {keep_pictures(s.dir,mut entry)?}
+        journal(s.dir,s.meta.n("turn"),"user",entry)?
+    }
+    mark_activity(mut s, original)?
+    s.meta.put("status", js("running"))
+    erase_file(join(s.dir,".state/workbench.json"))
+    s.meta.put("finish_summary", js(""))
+    checkpoint(mut s)?
+}
+
+priv service TurnSource {
+    fn response(app: App, mut s: Session, prompt: str, tools: J) -> Answer from {} fails { Problem };
+    fn command_result(app: App, mut s: Session, args: J, index: u64) -> Execution from {} fails { Problem };
+}
+
+priv layer Connected: TurnSource needs { Local } {
+    fn response(app: App, mut s: Session, prompt: str, tools: J) -> Answer fails { Problem } {
+        call_model(app,s.cfg,prompt,s.items,tools,s.meta.s("session_id"),s.out,mut s.trace,mut s.cloud,s.pending)?
+    }
+    fn command_result(app: App, mut s: Session, args: J, index: u64) -> Execution fails { Problem } {
+        run_bash(app,s.cfg,s.dir,args,index,s.out,mut s.cache,s.meta,mut s.trace.sdk) catch { e => {
+            if e.code=="interrupted" { fail e.clone() }
+            fail invalid("tool_exception",e.message)
+        } }
+    }
+}
+
+priv fn tool_failure(s:Session,name:str,e:Problem) -> str needs {Local} fails {Problem} {
+    if e.code=="interrupted" { fail e.clone() }
+    let kind=if e.code=="question_argument" {"ValueError"} else {"Problem"}
+    let text="$name: the tool call failed ($kind: ${e.message})"
+    journal(s.dir,s.out.turn,"tool_error",obj([("tool",js(name)),("error",js(prefix_chars(text,3000)))]))?
+    text
+}
+
+priv fn run_call(app: App, mut s: Session, call: J, index: u64) needs { Local, TurnSource } fails { Problem } {
+    if stopped(s.out) { fail interrupted() }
+    let name = call.s("name")
+    let raw = first(call.s("arguments"), "{}")
+    let result=call.s("invalid")
+    let args=match try std.json.Value.parse(raw) {
+        .Ok(value)=>J {raw:value}
+        .Err(e)=>{
+            result="$name: arguments are not valid JSON (${e.format_in(raw)})"
+            obj([])
+        }
+    }
+    if result.is_empty() && !args.raw.is_object() { result="$name: arguments must be a JSON object; nothing was run" }
+    if result.is_empty() && name=="bash" {result=invalid_bash_args(args)}
+    let id = call.s("call_id")
+    let fields = obj([("name", js(name)), ("args", args.clone()), ("call_id", js(id))])
+    fields.put("output",if name=="bash" && result.is_empty() {js(bash_output_file(s.dir,s.out.turn,index))} else {J {}})
+    if name=="request_user_input" {fields.put("asked_at",jf(now()))}
+    journal(s.dir, s.out.turn, "tool_call", obj([("tool", js(name)), ("args", js(args.json())), ("call_id", js(id))]))?
+    s.meta.bump("tool_calls", 1)
+    emit(s.out, "tool_start", fields)
+    fields=fields.omit(["output"])
+    if result.is_empty() {
+        if name == "bash" {
+            await_snapshot(mut s)?
+            if stopped(s.out) {fail interrupted()}
+            let execution=try TurnSource.command_result(app,mut s,args,index)
+            if !s.cache.charges.is_empty() { apply_refresh(mut s) }
+            if execution is .Err(e) && e.code=="tool_exception" { result=tool_failure(s,name,e)? }
+            else {
+                let executed=(move execution)?
+                if executed.ran {
+                    s.meta.bump("bash_calls",1)
+                    journal(s.dir,s.out.turn,"tool_result",obj([("tool",js("bash")),("exit_code",jn(executed.code)),
+                        ("killed",jb(executed.killed)),("duration_s",jf(executed.seconds)),("chars",jn(executed.chars)),
+                        ("output",js(executed.path)),("call_id",js(id))]))?
+                }
+                result=executed.result
+            }
+        } else if name == "request_user_input" && permitted_questions(s) {
+            let group=if !args.s("request_id").is_empty() && !s.out.control.is_empty() {
+                load(question_state(s.out)).get(args.s("request_id"))
+            } else {args.clone()}
+            match try ask_user(mut s,args) {
+                .Err(e)=>result=tool_failure(s,name,e)?
+                .Ok(reply)=>{
+                    result=reply
+                    let response=parse(result)
+                    fields.merge(question_receipt(response))
+                    fields.put("question_text",js(question_text(group,response)))
+                    journal(s.dir,s.out.turn,"question",obj([("args",args.clone()),("result",js(result)),
+                        ("call_id",js(id)),("asked_at",fields.get("asked_at")),("text",js(result))]))?
+                }
+            }
+        } else {
+            result = "unknown tool $name"
+        }
+    }
+    s.items.push(tool_result(s.cfg.s("provider"), id, result))
+    if s.step_from.is_some() {
+        if s.pending {s.tail.push(s.items[s.items.len()-1].clone())}
+        checkpoint_tools(mut s)?
+    }
+    fields.put("result", js(result))
+    emit(s.out, "tool_end", fields)
+}
+
+priv fn recover_rejection(mut s: Session, err: Problem) -> bool needs { Local } fails { Problem } {
+    let rejected=rejects_edit(err)
+    if !rejected && !rejects_images(err) {return false}
+    let detail = std.text.lower(err.message)
+    if err.code=="http_400" && (contains_token(detail,"effort") || contains_token(detail,"reasoning_effort")) {return false}
+    let reason = if err.code.starts_with("http_") { "HTTP ${without(err.code, "http_")}" } else { "stream validation" }
+    if rejected && !s.meta.has("summary_archive") && revert_context(mut s, reason, err.message)? { return true }
+    if err.code == "http_400" && unpaired_rejection(detail) && repair_pairs(mut s.items, s.cfg.s("provider")) > 0 {
+        checkpoint(mut s)?
+        return true
+    }
+    if rejects_images(err) && remove_images(mut s.items, s.cfg.s("provider")) > 0 {
+        if err.code.starts_with("http_") {
+            add_note(mut s.items, s.cfg, "[harness] the API rejected an attached image ($reason), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: ${prefix_chars(err.message, 1000)}")
+        }
+        journal(s.dir, s.out.turn, "image_strip", obj([("error", js(prefix_chars(err.message, 1000)))]))?
+    } else if err.code == "http_400" && (detail.contains("reasoning") || detail.contains("thinking") || detail.contains("signature") ||
+        detail.contains("encrypted") || detail.contains("thought")) && remove_reasoning(mut s.items) {
+        add_note(mut s.items, s.cfg, "[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: ${prefix_chars(err.message, 1000)}")
+        journal(s.dir, s.out.turn, "reasoning_strip", obj([("error", js(prefix_chars(err.message, 1000)))]))?
+    } else {
+        if rejected && restore_summary(mut s)? {
+            journal(s.dir, s.out.turn, "transcript_revert", obj([("reason", js("compaction")), ("error", js(prefix_chars(err.message, 1500)))]))?
+            fail problem("The service rejected the compacted conversation. Restored the original and stopped to avoid repeated summary charges. ${err.message}")
+        }
+        return false
+    }
+    checkpoint(mut s)?
+    true
+}
+
+priv fn retry_empty(mut s:Session,answer:Answer,persistent:bool,mut empty:u64) -> bool needs {Local} fails {Problem} {
+    if !answer.calls.is_empty() || !answer.text.trim().is_empty() || answer.incomplete {
+        empty=0
+        return false
+    }
+    empty+=1
+    for item in answer.items {if persistent || item.s("role")=="user" {s.items.push(item.clone())}}
+    if persistent {prune_transformed(mut s.items,answer.transformations,answer.items)}
+    else {prune_transformed(mut s.items,answer.transformations,[])}
+    checkpoint(mut s)?
+    if empty>=3 {fail invalid("empty_response","the model returned no assistant text or tool calls in 3 consecutive responses; no final answer was received")}
+    append(join(s.dir,"log/harness.log"),"${stamp()} model returned no assistant text or tool calls; retrying in 0.2s ($empty/2)\n")?
+    emit(s.out,"retry",obj([("reason",js("the model sent an empty reply")),("attempt",jn(empty)),("wait_s",jf(0.2)),
+        ("max_retries",jn(2)),("status",J {}),("layer",js("empty"))]))
+    true
+}
+
+priv fn start_attempt(mut s:Session) {
+    s.out.turn=s.meta.n("turn")+1
+    s.meta.put("turn",jn(s.out.turn))
+    s.stream_at=.None
+}
+
+priv fn begin_stream(mut s:Session) needs {std.sys.Fs,std.sys.Stdio} {
+    s.stream_at=.Some(s.items.len())
+    let fields=obj([("turn",jn(s.out.turn))])
+    if !s.out.path.is_empty() {fields.put("journal_at",jn(journal_size(s.dir)))}
+    emit(s.out,"model_call",fields)
+}
+
+priv fn usage_checkpoint(s:Session,prompt:str,tools:J) -> J {
+    if !s.cfg.get("compaction").flag("enabled",false) {return J {}}
+    obj([("count",jn(s.items.len())),("prefix",js(fingerprint(frame_json(J {},s.items,false,false)))),
+        ("request",js(request_fingerprint(s.cfg,prompt,tools)))])
+}
+
+priv fn record_checkpoint(mut s:Session,move point:J) {
+    if point.raw.is_null() {return}
+    point.put("tokens",s.meta.get("last_context_tokens"))
+    s.meta.put("compaction_usage",move point)
+}
+
+priv fn context_exhausted(answer:Answer) -> bool {
+    answer.incomplete && member(["model_context_window_exceeded","context_window_exceeded","context_length_exceeded"],answer.reason)
+}
+
+priv fn retain_accepted_input(mut s:Session,answer:Answer,persistent:bool) needs {Local} fails {Problem} {
+    for item in answer.items {
+        if item.s("role")=="user" || persistent && item.s("type")=="reasoning_deadline" {s.items.push(item.clone())}
+    }
+    prune_transformed(mut s.items,answer.transformations,answer.items)
+    checkpoint(mut s)?
+}
+
+priv fn final_reply(answer:Answer) -> bool {
+    answer.calls.is_empty() && !answer.incomplete
+}
+
+priv fn recover_failure(app:App,mut s:Session,prompt:str,tools:J,err:Problem) needs {Local} fails {Problem} {
+    let persistent=s.cfg.s("reasoning_effort")=="persistent"
+    let remote = first(err.remote, err.code)
+    if remote == "reasoning_deadline_exceeded" && persistent { fail problem("The Persistent reasoning deadline expired.") }
+    let detail=std.text.lower(err.message)
+    if persistent && member(["http_400","http_422","stream_failure"],err.code) &&
+        (detail.contains("persistent") || detail.contains("clock") || detail.contains("reasoning_deadline")) {
+        fail problem("Persistent reasoning was rejected: ${err.message}")
+    }
+    if err.code=="http_400" && (contains_token(detail,"effort") || contains_token(detail,"reasoning_effort")) {fail display_problem(s.cfg,err,s.interactive)}
+    if remote == "subscription_sharing_usage_limit_exceeded" {
+        fail invalid("stopped_usage_limit", "Usage limit reached on your ChatGPT plan (or on BloodHand's share of it). Manage usage: https://chatgpt.com/settings/usage")
+    }
+    if overflow_error(err) {
+        if !s.meta.has("summary_archive") && compact_context(app, mut s, prompt, tools, true)? { return }
+        fail context_full(s)
+    }
+    if err.code=="http_413" {fail display_problem(s.cfg,err,s.interactive)}
+    let archived=s.meta.has("summary_archive")
+    let repaired=recover_rejection(mut s, err) catch {e=>{
+        if archived && !s.meta.has("summary_archive") {s.context_estimate=context_size(s,prompt,tools)}
+        fail e.clone()
+    }}
+    if repaired {return}
+    if detail.contains("context length") || detail.contains("context window") {fail context_full(s)}
+    fail display_problem(s.cfg,err,s.interactive)
+}
+
+priv fn accept_context(mut s:Session) {
+    if s.meta.has("summary_archive") || s.meta.has("rejected_compaction") {
+        s.meta=s.meta.omit(["summary_key","summary_archive","summary_pending","summary_tail_count","rejected_compaction"])
+    }
+    s.pending=false
+    s.tail.clear()
+}
+
+priv fn answer_loop(app: App, mut s: Session) -> str needs { Local, TurnSource } fails { Problem } {
+    let turn_start = s.meta.n("turn")
+    let persistent = s.cfg.s("reasoning_effort") == "persistent"
+    let clock = if persistent && !s.interactive { last_clock(s.items) } else { J {} }
+    let reminder = Reminder { since: ticks() }
+    let empty: u64 = 0
+    let questions=permitted_questions(s)
+    let prompt=model_prompt(app,s.dir,s.cfg,questions)?
+    let provider=s.cfg.s("provider")
+    let tools=model_tools(app,provider,s.interactive,questions)
+    loop {
+        let previous = s.meta.n("turn")
+        check_budget(s, previous - turn_start)?
+        if stopped(s.out) { fail interrupted() }
+        apply_sdk_limit(mut s)
+        reload_context(mut s, "before the call")?
+        if !clock.raw.is_null() && last_clock(s.items) != clock {
+            fail problem("The edited transcript changed the Persistent deadline. Restore it to continue.")
+        }
+        if freeze_history(s.dir,s.cfg,mut s.items) {checkpoint(mut s)?}
+        flush_notes(mut s)
+        let _ = deliver_inbox(mut s)?
+        start_attempt(mut s)
+        let _ = compact_context(app, mut s, prompt, tools, false)?
+        check_budget(s, previous - turn_start)?
+        progress_note(app,mut s,mut reminder,ticks())?
+        begin_stream(mut s)
+        let step=s.saved_count
+        let point=usage_checkpoint(s,prompt,tools)
+        let start = ticks()
+        let called = try TurnSource.response(app,mut s,prompt,tools)
+        if s.out.steerable && called.is_err() { erase_file(join(s.out.control,"steering.json")) }
+        if called is .Err(err) {
+            recover_failure(app,mut s,prompt,tools,err)?
+            continue
+        }
+        let answer = (move called)?
+        s.stream_at=.None
+        if s.out.diagnostic { s.meta.bump("stream_events",answer.stream_events) }
+        let recovering=s.meta.has("summary_archive")
+        accept_context(mut s)
+        collect_steered(mut s,answer.steered)?
+        if s.out.steerable { erase_file(join(s.out.control,"steering.json")) }
+        for record in answer.earlier {
+            let previous=Answer {usage:normalize_usage(record.get("usage"),RESPONSES),model:record.s("model"),incomplete:record.s("status")=="incomplete"}
+            account(mut s,previous,0.0)?
+        }
+        for summary in answer.summaries {
+            journal(s.dir,s.out.turn,"reasoning",obj([("text",js(summary))]))?
+            if s.out.mode=="plain" {
+                let shown=render_reasoning(summary,thinking_mode(app.settings),true,false)
+                if !shown.is_empty() {warn(shown)}
+            }
+        }
+        if !s.cache.disabled {
+            s.cache.body=std.mem.replace(mut answer.cached_wire,"")
+            s.cache.started=answer.sent_at
+            s.cache.tokens=answer.usage.n("cached_tokens")+answer.usage.n("cache_write_tokens")
+        }
+        account(mut s, answer, (ticks() - start).to_f64() / 1000.0)?
+        if !s.out.path.is_empty() {
+            let totals=usage(s.meta)
+            totals.merge(s.meta.pick(["last_context_tokens","auth"]))
+            emit(s.out,"context_usage",totals)
+        }
+        record_checkpoint(mut s,move point)
+        refuse_turn(s, answer)?
+        if persistent { clock = next_clock(clock, answer)? }
+        if answer.transformations.size() > 0 {
+            journal(s.dir, s.out.turn, "input_transformations", obj([("entries", answer.transformations.clone())]))?
+        }
+        if context_exhausted(answer) {
+            retain_accepted_input(mut s,answer,persistent)?
+            if !recovering && compact_context(app,mut s,prompt,tools,true)? {continue}
+            fail context_full(s)
+        }
+        if retry_empty(mut s,answer,persistent,mut empty)? {
+            retry_wait(s.out, 200)?
+            continue
+        }
+        observe_progress(mut reminder,ticks(),answer.text)
+        let response_start=s.items.len()
+        if answer.incomplete {s.notes.push("[harness] the model response was cut off: ${legacy_wire(answer.details.json())}")}
+        for item in answer.items { s.items.push(item.clone()) }
+        if !answer.text.is_empty() {
+            journal(s.dir, s.out.turn, "assistant", obj([("text", js(answer.text))]))?
+        }
+        if !answer.calls.is_empty() {
+            s.step_from=.Some(step)
+            checkpoint_tools(mut s)?
+        }
+        for i in 0..answer.calls.len() {
+            run_call(app,mut s,answer.calls[i],i+1)?
+        }
+        if !answer.calls.is_empty() && s.cfg.s("provider")==COPILOT {
+            s.context_estimate=s.meta.n("last_context_tokens")+token_guess(s.items[std.num.min<u64>(response_start,s.items.len())..])
+        }
+        reload_context(mut s, "mid-turn")?
+        s.step_from=.None
+        prune_transformed(mut s.items, answer.transformations, answer.items)
+        if s.pending {let _=freeze_history(s.dir,s.cfg,mut s.items)}
+        flush_notes(mut s)
+        if s.cfg.flag("status_line", true) {
+            let meter = status_line(s)
+            add_note(mut s.items, s.cfg, meter)
+            append(join(s.dir, "log/harness.log"), "${stamp()} $meter\n")?
+        }
+        checkpoint(mut s)?
+        if final_reply(answer) {
+            return answer.text.clone()
+        }
+    }
+}
+
+priv fn run_exit(status:str,interactive:bool) -> u8 {
+    if status=="interrupted" {return 130}
+    if status=="done" || status=="replied" {return 0}
+    if interactive || status=="error" || status=="stopped_usage_limit" {return 1}
+    0
+}
+
+priv fn finish(mut s: Session, status: str, text: str) needs { Local } fails { Problem } {
+    if member(["replied","done"],status) { s.meta.put("suggestion_turn",js(random_id(16)?)) }
+    let idle = status=="replied" || s.interactive && member(["interrupted","done"],status)
+    s.meta.put("status", js(if idle { "idle" } else { status.clone() }))
+    s.meta.put("finish_summary", if idle { J {} } else { js(text) })
+    write(join(s.dir, "log/result.md"), "# $status\n\n$text\n")?
+    journal(s.dir, s.out.turn, "finish", obj([("status", js(status)), ("summary", js(head(text, 2000)))]))?
+    mark_activity(mut s, "")?
+    save_meta(s)?
+    let fields = obj([("status", js(status)), ("summary", js(text)), ("session", js(s.dir)),
+        ("model", s.cfg.get("model")), ("usage", usage(s.meta))])
+    let marker=obj([("outcome",js(status)),("time",jf(now())),("turn_id",s.meta.get("suggestion_turn")),("summary",js(prefix_chars(text,300)))])
+    save(join(s.dir,".state/workbench.json"),marker) ?? ()
+    emit(s.out, "result", fields)
+}
+
+priv fn resume_failed(mut s:Session,turn:u64) needs {Local} fails {Problem} {
+    if s.items.is_empty() || s.meta.s("status")!="error" || s.meta.n("turn")!=turn {
+        fail invalid("stale_retry","This failed request is no longer current.")
+    }
+    let _=repair_pairs(mut s.items,s.cfg.s("provider"))
+    journal(s.dir,s.out.turn,"turn_resume",J {})?
+    emit(s.out,"turn_resume",J {})
+}
+
+priv fn begin_turn_input(app:App,mut s:Session,task:str,images:[str],retry:Option<u64>) needs {Local} fails {Problem} {
+    offline_edit(mut s)?
+    if retry is .Some(turn) {resume_failed(mut s,turn)?}
+    if retry.is_none() && s.interactive && s.items.is_empty() {s.meta.put("needs_initial_context",jb(true))}
+    flush_notes(mut s)
+    let notes=join(s.dir,".state/notes.json")
+    let queued:Vec<str>=[]
+    for item in load(notes).list() {if !item.text().is_empty() {queued.push(item.text())}}
+    if !queued.is_empty() {add_note(mut s.items,s.cfg,std.text.join(queued,"\n"))}
+    if retry.is_none() {submit(app,mut s,task,images)?}
+    else {checkpoint(mut s)?}
+    if !queued.is_empty() {erase_file(notes)}
+}
+
+priv fn execute(app: App, dir: str, overrides: J, task: str, images: [str], out: Output, interactive: bool, retry: bool)
+    -> u8 needs { Local } fails { Problem } {
+    let lock = session_lock(dir) catch {e=>{
+        if !interactive && e.code=="session_busy" {fail invalid("session_busy","This session is already running.")}
+        fail e.clone()
+    }}
+    defer close_file(move lock)
+    if stopped(out) {fail interrupted()}
+    let s = open_session(dir,interactive,out) catch {e=>{
+        if member(["invalid_json","invalid_transcript"],e.code) {
+            write(join(dir,".state/last_error.txt"),"${e.code}: ${e.message}\n")?
+        }
+        fail e.clone()
+    }}
+    begin_preferences(app,mut s)?
+    let prior=s.meta.s("suggestion_turn")
+    if !prior.is_empty() {
+        if s.cfg.flag("next_question",false) {
+            let _=suggest(app,dir,obj([("turn",js(prior)),("cancel",jb(true))])) ?? J {}
+        }
+        s.meta.put("suggestion_turn",J {})
+    }
+    if !out.diagnostic { s.trace = start_trace(app, leaf(dir))? }
+    s.out.session = leaf(dir)
+    s.out.steerable=interactive && !out.control.is_empty() && out.mode!="acp-worker"
+    let resumed = !s.items.is_empty()
+    if !s.cfg.get("pricing_per_token").raw.is_object() {
+        let rates = app.catalog.get("pricing").get(base_model(s.cfg.s("model")))
+        if rates.raw.is_object() {
+            s.cfg.put("pricing_per_token", move rates)
+            s.cfg.put("catalog_pricing", jb(true))
+        }
+    }
+    apply_run_overrides(app,mut s.cfg,overrides)
+    s.byok_rate=byok_fallback(app.catalog,s.cfg.s("model"))
+    verify_endpoint(s.cfg)?
+    session_event(s, resumed)
+    let cwd = s.cfg.s("workdir")
+    if !directory(cwd) { fail invalid("workdir", "Working directory is unavailable: $cwd") }
+    if !interactive && !out.diagnostic {let _=hook(app,dir,cwd,"on_session_start",J {})}
+    let began=ticks()
+    if stopped(s.out) {fail interrupted()}
+    let before=s.items.len()
+    begin_turn_input(app,mut s,task,images,if retry {.Some(overrides.n("retry_turn"))} else {.None})?
+    if interactive {
+        s.gate = checkpoint_start(app, s, task, retry) catch { e => { checkpoint_warning(s, e.message); Gate {} } }
+    }
+    let headless=if !interactive && !retry && !out.diagnostic {headless_begin(app,s,task,before)?} else {""}
+    s.trace.sdk.enabled=s.cfg.s("provider")==COPILOT
+    let outcome=provide { Connected } { try answer_loop(app,mut s) }
+    sdk_expire(mut s.trace.sdk)
+    headless_finish(app,s,headless)
+    let status = if interactive || resumed { "replied" } else { "done" }
+    let text = ""
+    match outcome {
+        .Ok(summary) => text = summary.clone()
+        .Err(err) => {
+            status = if err.status == 130 { "interrupted" } else if member(["max_turns", "max_cost"], err.code) { "stopped_${err.code}" }
+                else if member(["context_full","stopped_refusal","stopped_usage_limit"], err.code) { err.code.clone() } else { "error" }
+            text = err.message.clone()
+            if err.code=="invalid_budget" {
+                s.meta.bump("crashes",1)
+                write(join(s.dir,".state/last_error.txt"),"$text\n")?
+                text="harness process crashed; see .state/last_error.txt"
+            }
+            if err.status == 130 { keep_interrupted(mut s)? }
+            checkpoint(mut s)?
+        }
+    }
+    if interactive { end_snapshot(app, s) catch { e => checkpoint_warning(s, e.message) } }
+    finish(mut s, status, text)?
+    let rc=run_exit(status,interactive)
+    if member(["done","replied"],status) && s.out.control.is_empty() { expire_questions(s.out)? }
+    if interactive {
+        let elapsed=(ticks()-began+50)/100
+        let _=hook(app,dir,cwd,"post_turn",obj([("status",js(status)),("elapsed_s",jf(elapsed.to_f64()/10.0))]))
+    }
+    if out.mode == "plain" {
+        if rc == 0 {line(if std.sys.Stdio.is_tty(1) {safe_terminal_text(text)} else {text.clone()})}
+        else {warn(safe_terminal_text(text))}
+    } else if out.mode == "interactive" {
+        if rc == 0 { line("") } else { warn(text) }
+    }
+    rc
+}

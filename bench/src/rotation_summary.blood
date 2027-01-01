@@ -1,0 +1,98 @@
+namespace trials
+
+@derive(Copy, std.Json)
+priv struct Distribution {
+    priv mean:f64=0.0
+    priv median:f64=0.0
+    priv sample_sd:f64=0.0
+    priv min:i64=0
+    priv max:i64=0
+}
+
+priv fn distribution(values:[i64]) -> Distribution {
+    if values.len==0 {return Distribution {}}
+    let stats=Distribution {median:median(values),min:values[0],max:values[0]}
+    let sum=0.0
+    let n=0u64
+    for value in values {
+        n+=1
+        let delta=value.to_f64()-stats.mean
+        stats.mean+=delta/n.to_f64()
+        sum+=delta*(value.to_f64()-stats.mean)
+        if value<stats.min {stats.min=value}
+        if value>stats.max {stats.max=value}
+    }
+    if n>1 {stats.sample_sd=std.f64.sqrt(sum/(n-1).to_f64())}
+    stats
+}
+
+@derive(std.Json)
+priv struct RotationSummary {
+    priv task:str
+    priv harness:str
+    priv attempts:u64=0
+    priv timed:u64=0
+    priv verified:u64=0
+    priv passed:u64=0
+    priv intact:u64=0
+    priv requests:u64=0
+    priv tools:u64=0
+    priv failed_tools:u64=0
+    priv elapsed_ms:Distribution=Distribution {}
+    priv model_ms:Distribution=Distribution {}
+    priv tools_ms:Distribution=Distribution {}
+    priv remaining_ms:Distribution=Distribution {}
+}
+
+priv fn summarize_run(data:Rotation,task:str,harness:str) -> RotationSummary {
+    let wall:Vec<i64>=[]
+    let model:Vec<i64>=[]
+    let tools:Vec<i64>=[]
+    let residual:Vec<i64>=[]
+    let summary=RotationSummary {task:task.clone(),harness:harness.clone()}
+    for row in data.samples {
+        if row.harness!=harness || task!="all" && task!=row.task {continue}
+        summary.attempts+=1
+        summary.tools+=row.tool_calls
+        summary.failed_tools+=row.failed_tools
+        let .Some(m)=row.measured else {continue}
+        wall.push(m.elapsed_ms.to_i64())
+        model.push(m.model_ms.to_i64())
+        tools.push(m.tools_ms.to_i64())
+        residual.push(m.remaining_ms)
+        summary.timed+=1
+        summary.requests+=m.request_count
+        if m.verified_bytes && row.phase!="input-mismatch" {summary.verified+=1}
+        if m.official_checks && m.status=="done" {summary.passed+=1}
+        if m.worktree_intact {summary.intact+=1}
+    }
+    summary.elapsed_ms=distribution(wall)
+    summary.model_ms=distribution(model)
+    summary.tools_ms=distribution(tools)
+    summary.remaining_ms=distribution(residual)
+    summary
+}
+
+priv fn rotation_summary(source:str,dest:str) needs {std.sys.Fs} fails {Fault} {
+    let data=std.json.decode<Rotation>(read(source)) catch {_=>fail bad("Invalid rotation report")}
+    if data.source!=REVISION || data.model!=GROUP || data.reasoning!="high" || data.samples.len()!=36 {fail bad("Unexpected rotation report")}
+    let records:Vec<RotationSummary>=[]
+    for name in ["all",FIX_GIT,LOGS,SCHEDULE,RECOVER] {
+        for edition in [Edition.Reference,Edition.Previous,Edition.Candidate] {
+            let summary=summarize_run(data,name,edition_name(edition))
+            if summary.attempts!=(if name=="all" {12u64} else {3u64}) {fail bad("Incomplete rotation")}
+            records.push(move summary)
+        }
+    }
+    let raw=std.json.encode(records)
+    write(dest,"${std.json.format_pretty(raw) ?? raw}\n")?
+}
+
+test "signed timings include outliers, overlapping clocks and single observations" {
+    let values:Vec<i64>=[-1,0,1]
+    let summary=distribution(values)
+    assert summary.median==0.0 && summary.mean==0.0 && summary.sample_sd==1.0
+    assert summary.min== -1 && summary.max==1
+    assert distribution([19i64]).sample_sd==0.0
+    assert distribution([1i64,2i64,3i64,94i64]).mean==25.0
+}

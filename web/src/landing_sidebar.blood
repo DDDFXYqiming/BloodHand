@@ -1,0 +1,124 @@
+namespace bloodhand_web
+
+priv fn nav_action(s:State,mut v:web.View<Msg>,event:Binding,pic:str,label:str,current:bool) {
+    v.button {v=>
+        v.type_attr("button")
+        v.class("navitem")
+        if event.arg=="search" {v.id("quick-search")}
+        if current {v.attr("aria-current","page")}
+        v.on_click(.Click(event.name.to_owned(),event.arg.to_owned()))
+        if event.name=="activity" {v.id("inbox");v.attr("aria-expanded",if current {"true"} else {"false"})}
+        icon(mut v,pic)
+        v.span {v=>v.text(label)}
+        if event.name=="new" || event.arg=="search" {
+            let hint=if event.name=="new" {key_label(s,"new","n")} else {key_label(s,"search","k")}
+            if !hint.is_empty() {v.custom("kbd") {v=>v.text(hint)}}
+        }
+        if event.name=="activity" {
+            for (key,n,title) in [("asks",task_count(s,"answers"),page_label(s,"待回答","Questions")),
+                ("running",live_count(s),page_label(s,"运行中","Running")),
+                ("unread",task_count(s,"unread"),page_label(s,"待查看","Unread"))] {
+                if n>0 {
+                    v.small {v=>
+                        v.class("nav-badge $key")
+                        v.attr("aria-label","$title $n")
+                        v.attr("title","$title $n")
+                        if key=="asks" {icon(mut v,"question")}
+                        v.text(if n>99 {"99+"} else {"$n"})
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn side_label(s:State,mut v:web.View<Msg>,kind:str) {
+    let expanded=!s.project_rail.folded.contains(kind)
+    let label=match kind {
+        "projects"=>page_label(s,"项目","Projects")
+        "pinned"=>page_label(s,"已置顶","Pinned")
+        _=>page_label(s,"会话","Conversations")
+    }
+    v.div {v=>
+        v.key("section-$kind")
+        v.class("section-label rail-section")
+        v.button {v=>
+            v.type_attr("button")
+            v.class("rail-fold")
+            v.attr("aria-expanded",if expanded {"true"} else {"false"})
+            v.on_click(.Click("rail-section",kind.clone()))
+            v.text(label)
+            if !expanded && kind=="conversations" {project_dot(s,mut v,"")}
+            icon(mut v,"down")
+        }
+        if kind=="projects" {action(mut v,binding("add-project",""),"plus",page_label(s,"添加项目","Add a project"))}
+        else if kind=="conversations" {action(mut v,binding("new-conversation",""),"plus",page_label(s,"新建不属于项目的会话","New conversation without a project"))}
+    }
+}
+
+priv fn session_entry(s:State,mut v:web.View<Msg>,line:SidebarLine) {
+    let item=line.entry
+    let busy=if item.key==s.chosen {s.busy} else {item.busy}
+    let cls=if item.key==s.chosen {"session active"} else {"session"}
+    let count=if item.key==s.chosen {0u64} else {item.questions}
+    if count>0 {cls.push(" has-question")} else if busy {cls.push(" running")} else if item.unread {cls.push(" unseen")}
+    let name=item.title.clone()
+    let draft=item.drafted && !item.unread && !busy && count==0
+    let label=if draft {page_label(s,"草稿 · $name","Draft · $name")} else {name.clone()}
+    let open=s.menu=="sidebar-session" && line.key==s.side_session.anchor
+    let anchor=side_session_id(line.key)
+    let meta=if s.filter=="search" && !s.query.trim().is_empty() {side_record(s,item.key)} else {Value {}}
+    let detail=first(line.detail,first(meta.s("project_name"),side_age(s,item.age)))
+    v.div {v=>
+        v.key(anchor)
+        v.class(if open {"session-row menu-open"} else {"session-row"})
+        if s.filter!="trash" {context_trigger(mut v,"side-context",line.key)}
+        v.button {v=>
+            v.type_attr("button")
+            v.class(cls)
+            v.id(anchor)
+            v.attr("title",label)
+            if draft {v.attr("aria-label",label);v.span {v=>v.class("sidebar-draft");v.aria_hidden();icon(mut v,"compose")}}
+            if s.navigation.target==item.key {v.attr("aria-busy","true")}
+            if item.key==s.chosen {v.attr("aria-current","page")}
+            v.on_keydown(.SideKey(line.key.clone()))
+            v.on_click(.Click(if s.filter=="trash" {"restore"} else {"open"},item.key.clone()))
+            if s.filter=="trash" {icon(mut v,"history")}
+            else if item.pinned {icon(mut v,"pin")}
+            v.span {v=>
+                v.class("session-copy")
+                v.span {v=>v.class("ellipsis");v.text(name)}
+                if !meta.s("line").is_empty() {
+                    v.small {v=>v.class("session-hit");quick_excerpt(mut v,meta.s("line"),std.text.lower(s.query.trim()))}
+                }
+            }
+            if count>0 {v.small {v=>v.class("session-age");v.text(page_label(s,"$count 个问题","$count to answer"))}}
+            else if !detail.is_empty() {v.small {v=>v.class("session-age");v.text(detail)}}
+        }
+        if s.filter!="trash" {
+            v.button {v=>
+                v.id("$anchor-more")
+                v.class("iconbtn session-more")
+                v.type_attr("button")
+                v.attr("aria-label",page_label(s,"$name 的会话菜单","Menu of $name"))
+                v.attr("title",page_label(s,"会话操作","Session menu"))
+                menu_trigger(mut v,open)
+                v.on_click(.Click("side-menu",line.key.clone()))
+                icon(mut v,"dots")
+            }
+        }
+    }
+}
+
+priv fn session_groups(s:State,mut v:web.View<Msg>) {
+    if s.filter=="search" {sidebar_search(s,mut v)}
+    let lines=sidebar_rows(s)
+    for line in lines {
+        if line.kind=="section" {side_label(s,mut v,line.key)}
+        else if line.kind=="project" {project_heading(s,mut v,line.entry)}
+        else if line.kind=="search-project" {button(mut v,"choice group-heading",binding("project",line.key),"folder",line.detail)}
+        else if line.kind=="more" {button(mut v,"choice more-sessions",binding("sidebar-page",line.key),"",line.entry.title)}
+        else if line.kind=="empty" {v.p {v=>v.class("muted group-empty");v.text(line.detail)}}
+        else {session_entry(s,mut v,line)}
+    }
+}

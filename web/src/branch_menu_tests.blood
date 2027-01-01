@@ -1,0 +1,69 @@
+namespace bloodhand_web
+
+test "branch picker excludes the current head filters all branch names and stages a worktree without changing the draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="/tmp/repository"
+    s.standalone=false
+    s.state=parse(r#"{"git":true}"#)
+    s.composer="Keep this draft"
+    click(mut s,"branch-menu","",mut cmds)
+    let request=s.branches.request
+    assert request!=0 && s.menu=="branches"
+    let names:Vec<str>=[]
+    for i in 0..205 {names.push("feature/$i")}
+    names.push("main")
+    accept(mut s,request,obj([("branch",val("feature/0")),("branches",strings(names))]),mut cmds)
+    assert handui.branch_matches(s.branches.data.raw,"").len()==205
+    s.branches.query=" URE/20 "
+    assert handui.branch_matches(s.branches.data.raw,s.branches.query).len()==6
+    let key=web.KeyEvent.parse("Enter\tEnter\t0\t0\t0")
+    s.branches.query="not a branch"
+    let _=branch_key(mut s,std.u64.MAX,key,mut cmds)
+    assert s.menu=="branches" && s.modal.is_empty()
+    s.branches.query="  mAIn "
+    let _=branch_key(mut s,std.u64.MAX,web.KeyEvent.parse("Enter\tEnter\t0\t0\t1"),mut cmds)
+    assert s.menu=="branches" && s.modal.is_empty()
+    let _=branch_key(mut s,std.u64.MAX,key,mut cmds)
+    assert s.modal=="tree" && s.extra=="main" && s.branches.action==0
+    s.input="bloodhand/from-main"
+    click(mut s,"tree-set","",mut cmds)
+    assert s.tree_name=="bloodhand/from-main" && s.tree_base=="main"
+    click(mut s,"branch-menu","",mut cmds)
+    let v=web.View.new<Msg>()
+    branch_menu(s,mut v)
+    assert s.branches.query.is_empty() && v.render_html(.Static).contains("aria-current=\"false\"")
+    click(mut s,"branch-local","",mut cmds)
+    assert s.tree_name.is_empty() && s.tree_base.is_empty() && s.composer=="Keep this draft"
+}
+
+test "branch picker isolates an existing session switch from late replies and keeps actions in a one branch repo" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="existing"
+    s.cwd="/repo"
+    s.standalone=false
+    s.state=parse(r#"{"git":true}"#)
+    click(mut s,"branch-menu","",mut cmds)
+    let request=s.branches.request
+    accept(mut s,request,parse(r#"{"branch":"main","branches":["main"]}"#),mut cmds)
+    let v=web.View.new<Msg>()
+    branch_menu(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("没有其他分支") && page.contains("新建分支…") && page.contains("打开 Git 面板")
+    click(mut s,"branch-new","",mut cmds)
+    assert s.modal=="new-branch"
+    click(mut s,"dismiss","",mut cmds)
+    click(mut s,"branch-menu","",mut cmds)
+    let next=s.branches.request
+    accept(mut s,next,parse(r#"{"branch":"main","branches":["main","topic"]}"#),mut cmds)
+    click(mut s,"pick-branch","topic",mut cmds)
+    let switching=s.branches.action
+    assert switching>next && s.menu.is_empty() && s.branches.data.s("branch")=="main"
+    accept(mut s,switching,parse(r#"{"output":"done"}"#),mut cmds)
+    assert s.branches.data.s("branch")=="topic" && s.branches.request>switching
+    let stale=s.branches.request
+    select_session(mut s,mut cmds,"new")
+    accept(mut s,stale,parse(r#"{"branch":"topic"}"#),mut cmds)
+    assert s.branches.data.raw.is_null()
+}

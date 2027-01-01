@@ -1,0 +1,164 @@
+namespace bloodhand
+
+priv fn change_profile(mut app:App,request:J) -> str needs {Local} fails {Problem} {
+    let result=api(app,obj([("op",js("connection")),("request",request.clone())]))?
+    load_preferences(mut app)
+    result.s("id")
+}
+
+priv fn named_profile(mut app:App,name:str,cfg:J,key:str,active:bool) -> str needs {Local} fails {Problem} {
+    let request=obj([("name",js(name)),("config",cfg.clone()),("default",jb(active))])
+    if !key.is_empty() {request.put("key",js(key))}
+    change_profile(mut app,request)?
+}
+
+priv fn select_profile(mut app:App,id:str) needs {Local} fails {Problem} {
+    let _=change_profile(mut app,obj([("operation",js("activate")),("id",js(id))]))?
+}
+
+priv fn profile_row(app:App,id:str) -> J needs {Local} fails {Problem} {
+    let result=api(app,parse(r#"{"op":"connections"}"#))?
+    for row in result.get("items").list() {if row.s("id")==id {return row.clone()}}
+    fail problem("Missing saved connection.")
+}
+
+test "connection contract reading legacy settings is side effect free and explicit migration preserves unknown fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-legacy")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let before=r#"{"provider":"openai-chat","model":"legacy","auth":"none","api_base":"http://localhost:9000/v1","bash_timeout_s":39,"unknown":"keep"}"#
+        let path=join(app.home,"config.json")
+        write(path,before)?
+        load_preferences(mut app)
+        let view=connection_overview(app)?
+        assert view.get("items").size()==1 && view.s("active")=="current" && read(path)==before
+        let id=change_profile(mut app,model_profile("Work","","custom"))?
+        assert app.settings.s("model")=="legacy" && app.settings.s("unknown")=="keep" && app.settings.n("bash_timeout_s")==39
+        assert profile_row(app,"current")?.get("config").s("model")=="legacy"
+        select_profile(mut app,id)?
+        assert new_config(app,app.cwd,true,J {})?.s("model")=="custom"
+        select_profile(mut app,"current")?
+        assert new_config(app,app.cwd,true,J {})?.s("model")=="legacy"
+    }
+}
+
+test "connection contract same model on two endpoints has independent saved variables and does not expose credentials" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-endpoints")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let first=named_profile(mut app,"A",parse(r#"{"provider":"openai-chat","api_base":"https://a.example/v1","model":"shared"}"#),"first-secret",false)?
+        let second=named_profile(mut app,"B",parse(r#"{"provider":"openai-chat","api_base":"https://b.example/v1","model":"shared"}"#),"other-secret",false)?
+        let view=connection_overview(app)?
+        let a=profile_row(app,first)?
+        let b=profile_row(app,second)?
+        assert a.get("config").s("api_key_env")!=b.get("config").s("api_key_env")
+        assert a.get("credential").s("source")=="saved" && b.get("credential").flag("saved",false)
+        for secret in ["first-secret","other-secret"] {assert !view.json().contains(secret) && !read(join(app.home,"config.json")).contains(secret)}
+        for (id,host) in [(first,"a"),(second,"b")] {
+            select_profile(mut app,id)?
+            let cfg=new_config(app,app.cwd,true,J {})?
+            assert cfg.s("connection_id")==id && cfg.s("api_base")=="https://$host.example/v1"
+        }
+    }
+}
+
+test "connection contract advanced settings and command line changes stay synchronized with the active profile" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-active")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let id=named_profile(mut app,"Work",model_profile("Work","","original").get("config"),"",true)?
+        let _=advanced_settings(app,parse(r#"{"values":{"model":"advanced","reasoning_effort":"low"}}"#))?
+        update_settings(app,obj([("model",js("cli"))]))?
+        select_profile(mut app,"current")?
+        select_profile(mut app,id)?
+        assert app.settings.s("model")=="cli" && app.settings.s("reasoning_effort")=="low"
+    }
+}
+
+test "connection contract builtin actions reuse the saved service model and restore only its own options" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-service-selection")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let spec=app.catalog.get("services").get("deepseek").omit(["label"])
+        let cfg=spec.clone()
+        cfg.put("auth",js("api_key"))
+        cfg.put("model",js("custom-deepseek"))
+        let id=named_profile(mut app,"Saved DeepSeek",cfg,"",false)?
+        default_connection(app,CHAT,spec,"DeepSeek")?
+        load_preferences(mut app)
+        assert app.settings.s("active_connection")==id && app.settings.s("model")=="custom-deepseek"
+        update_settings(app,parse(r#"{"model":"mine","request_extra":{"temperature":0.4}}"#))?
+        default_connection(app,CLAUDE,obj([]),"Anthropic")?
+        load_preferences(mut app)
+        assert !app.settings.has("request_extra")
+        default_connection(app,CHAT,spec,"DeepSeek")?
+        load_preferences(mut app)
+        assert app.settings.s("model")=="mine" && app.settings.get("request_extra")==parse(r#"{"temperature":0.4}"#)
+    }
+}
+
+test "connection contract reopening a legacy profile makes its implicit provider explicit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-provider-fallback")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"model":"custom-gpt"}"#))?
+        default_connection(app,CLAUDE,obj([]),"Anthropic")?
+        default_connection(app,RESPONSES,obj([]),"OpenAI")?
+        let saved=read_object(join(app.home,"config.json"))?
+        assert saved.s("provider")==RESPONSES && saved.s("model")=="custom-gpt"
+    }
+}
+
+test "connection contract invalid profiles leave both settings and the credential store untouched" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-invalid-profile")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"theme":"dark"}"#))?
+        let before=read(join(app.home,"config.json"))
+        for raw in [r#"{"provider":"typo"}"#,r#"{"api_base":"http://remote.example/v1"}"#,r#"{"auth":"chatgpt","api_base":"https://proxy.example/v1"}"#,
+            r#"{"provider":"openai-chat","auth":"chatgpt"}"#,r#"{"api_key_env":"BAD NAME"}"#,r#"{"context_window":true}"#,r#"{"max_output_tokens":0}"#,
+            r#"{"model_options":{"private":{"headers":{"secret":"not-supported"}}}}"#,r#"{"model_options":{"private":{"context_window":-1}}}"#,
+            r#"{"image_max_bytes":4000001}"#,r#"{"model_options":{"private":{"image_max_bytes":false}}}"#] {
+            assert (try named_profile(mut app,"Bad",parse(raw),"must-not-store",false)).is_err()
+            assert read(join(app.home,"config.json"))==before && !file(join(app.home,"auth.json"))
+        }
+    }
+}
+
+test "release 022 completing a preset preserves newer choices and rejects a replaced or removed target before credentials" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-complete-profile")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=parse(r#"{"provider":"anthropic","auth":"api_key","api_key_env":"FIXTURE_TEAM","model":"old"}"#)
+        let id=named_profile(mut app,"Original",cfg,"",false)?
+        let newer=cfg.clone()
+        newer.put("model",js("new"))
+        newer.put("context_window",jn(64000))
+        let edited=obj([("name",js("Updated")),("id",js(id)),("config",newer.clone())])
+        let _=change_profile(mut app,edited)?
+        let request=obj([("id",js(id)),("name",js("Original")),("config",cfg),("default",jb(true)),("preset",obj([("model",js("preset"))]))])
+        let _=change_profile(mut app,request)?
+        let row=profile_row(app,id)?
+        assert row.s("name")=="Updated" && app.settings.s("active_connection")==id
+        let actual=row.get("config")
+        assert actual.size()==newer.size()
+        for field in newer.keys() {assert actual.get(field)==newer.get(field)}
+        assert app.settings.s("model")=="new" && app.settings.n("context_window")==64000
+        newer.put("api_key_env",js("CHANGED_FIXTURE"))
+        edited.put("config",newer)
+        let _=change_profile(mut app,edited)?
+        request.put("key",js("fixture-only"))
+        let before=read(join(app.home,"config.json"))
+        assert (try change_profile(mut app,request)).is_err() && read(join(app.home,"config.json"))==before
+        let _=named_profile(mut app,"Local",model_profile("Local","","custom").get("config"),"",true)?
+        let _=change_profile(mut app,obj([("operation",js("delete")),("id",js(id)),("confirm",jb(true))]))?
+        assert (try change_profile(mut app,request)).is_err() && !file(join(app.home,"auth.json"))
+    }
+}

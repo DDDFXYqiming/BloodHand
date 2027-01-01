@@ -1,0 +1,114 @@
+namespace bloodhand_web
+
+priv struct SignIn {
+    priv service:str=""
+    priv request:u32=0
+    priv status:Value=Value {}
+    priv create:bool=false
+}
+
+priv fn close_signin(mut s:State) {
+    if s.prefs.signin.request!=0 {let _=s.old_reads.insert(s.prefs.signin.request)}
+    s.prefs.signin=SignIn {}
+}
+
+priv fn begin_signin(mut s:State,service:str,consent:bool,create:bool,mut cmds:web.Cmds<u32>) {
+    if s.prefs.signin.service==service && (s.prefs.signin.request!=0 || !consent && s.prefs.signin.status.s("error").is_empty()) {return}
+    close_signin(mut s)
+    let req=send_to(mut s,mut cmds,"signin",obj([("service",val(service)),("consent",bit(consent))]),"")
+    s.prefs.signin=SignIn {service:service.clone(),request:req,create}
+    cmds.scroll_to_sel("#signin-notice",false)
+}
+
+priv fn poll_signin(mut s:State,mut cmds:web.Cmds<u32>) {
+    let state=s.prefs.signin
+    if state.request!=0 || s.modal!="settings" || state.service.is_empty() || state.status.s("attempt").is_empty() || !state.status.s("error").is_empty() {return}
+    let message=obj([("service",val(state.service)),("attempt",state.status.get("attempt"))])
+    s.prefs.signin.request=send_to(mut s,mut cmds,"signin-status",message,"")
+}
+
+priv fn signin_result(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.prefs.signin.request {return false}
+    s.prefs.signin.request=0
+    let service=s.prefs.signin.service.clone()
+    if s.modal!="settings" || s.prefs.tab!="account" || !data.s("service").is_empty() && data.s("service")!=service {
+        close_signin(mut s)
+        return true
+    }
+    let changed=s.prefs.signin.status.s("url")!=data.s("url") || s.prefs.signin.status.s("consent")!=data.s("consent")
+    if data.raw.is_null() || !data.s("error").is_empty() {
+        let message=first(data.s("error"),page_label(s,"登录失败，请重试。","Sign-in failed. Try again."))
+        s.prefs.signin.status=obj([("error",val(message))])
+        cmds.scroll_to_sel("#signin-notice",false)
+    } else if data.yes("done") {
+        let create=s.prefs.signin.create
+        close_signin(mut s)
+        if create {
+            let req=obj([("service",val(service))])
+            s.form_op="connection"
+            s.form_id=send_to(mut s,mut cmds,"signin-connection",req,"")
+        } else {
+            start_preferences(mut s,"account",mut cmds)
+            refresh(mut s,mut cmds)
+        }
+    } else {
+        s.prefs.signin.status=data.clone()
+        if changed {cmds.scroll_to_sel("#signin-notice",false)}
+        if data.s("consent").is_empty() {cmds.timeout(77,850)}
+    }
+    true
+}
+
+priv fn signin_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="signin-close" {close_signin(mut s);return true}
+    if name=="signin-agree" || name=="signin-start" {
+        let create=name=="signin-agree" && s.prefs.signin.create
+        begin_signin(mut s,arg,name=="signin-agree",create,mut cmds)
+        return true
+    }
+    if name=="form-preset" && s.modal=="settings" {
+        let row=Value {raw:(s.form.data.get("presets") ?? .Null).at(std.num.parse_u64(arg) ?? std.u64.MAX) ?? .Null}
+        let service=row.s("id")
+        if service=="chatgpt" || service=="copilot" {begin_signin(mut s,service,false,true,mut cmds);return true}
+    }
+    if name.starts_with("form-") || name=="settings-connection" {close_signin(mut s)}
+    false
+}
+
+priv fn signin_notice(s:State,mut v:web.View<Msg>) {
+    let state=s.prefs.signin
+    if state.service.is_empty() {return}
+    let data=state.status
+    let link=data.s("url")
+    v.div {v=>
+        v.id("signin-notice")
+        v.class("card signin-notice")
+        v.attr("role",if data.s("error").is_empty() {"status"} else {"alert"})
+        if !data.s("error").is_empty() {small_text(mut v,"preferences-error",data.s("error"))}
+        else if !data.s("consent").is_empty() {
+            v.p {v=>v.text(data.s("consent"))}
+            button(mut v,"solid",binding("signin-agree",state.service),"",page_label(s,"继续","Continue"))
+        } else if link.starts_with("https://auth.openai.com/api/accounts/authorize?") || link=="https://github.com/login/device" {
+            v.a(link) {v=>v.attr("target","_blank");v.attr("rel","noopener noreferrer");v.text(page_label(s,"打开登录页面","Open sign-in page"))}
+            if !data.s("code").is_empty() {v.code {v=>v.text(data.s("code"))}}
+        } else {small_text(mut v,"muted",page_label(s,"正在准备登录…","Starting sign-in…"))}
+        button(mut v,"soft",binding("signin-close",""),"",page_label(s,"取消","Cancel"))
+    }
+}
+
+test "release 022 sign in reuses an outstanding request and ignores cancelled and unrelated results" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.modal="settings"
+    s.prefs.tab="account"
+    begin_signin(mut s,"chatgpt",false,true,mut cmds)
+    let first_id=s.prefs.signin.request
+    begin_signin(mut s,"chatgpt",false,true,mut cmds)
+    assert first_id!=0 && first_id==s.prefs.signin.request
+    close_signin(mut s)
+    assert s.old_reads.contains(first_id) && !signin_result(mut s,first_id,parse(r#"{"service":"chatgpt","done":true}"#),mut cmds)
+    begin_signin(mut s,"copilot",false,true,mut cmds)
+    let id=s.prefs.signin.request
+    assert signin_result(mut s,id,parse(r#"{"service":"chatgpt","done":true}"#),mut cmds)
+    assert s.form_id==0 && s.prefs.signin.service.is_empty()
+}

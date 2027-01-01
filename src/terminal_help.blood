@@ -1,0 +1,69 @@
+namespace bloodhand
+
+priv struct TerminalCommand {
+    priv group:str
+    priv name:str
+    priv about:str
+}
+
+priv fn terminal_commands() -> Vec<TerminalCommand> {
+    let entries:Vec<TerminalCommand>=[]
+    for (group,name,about) in [
+        ("对话","diff","查看上条消息后的文件变化，/diff all 查看整个会话，/diff PATH 查看单个文件"),
+        ("对话","undo","还原上条消息之前的文件"),
+        ("对话","copy","复制最近回复，/copy 2 复制上一条，/copy code 选择代码块"),
+        ("对话","fork","复制当前对话并在新会话继续，也可用 /branch"),
+        ("对话","context","在外部编辑器中编辑模型上下文"),
+        ("对话","thinking","选择推理摘要显示方式"),
+        ("对话","export","导出为网页或 Markdown"),
+        ("会话","new","在当前目录开始新会话，也可用 /clear"),
+        ("会话","resume","切换会话，Ctrl+A 切换目录范围，Ctrl+R 改名，Ctrl+D 移至回收站"),
+        ("会话","rename","设置会话标题"),
+        ("会话","status","查看模型、凭据、上下文与费用"),
+        ("会话","quit","退出，也可用 /exit 或 Ctrl+D"),
+        ("模型","model","切换模型与连接"),
+        ("模型","effort","选择当前模型支持的推理等级"),
+        ("模型","usage","查看会话用量、费用与订阅用量入口"),
+        ("设置","login","登录账户或保存 API 密钥"),
+        ("设置","logout","移除登录状态或密钥"),
+        ("设置","mcp","查看 MCP 服务及其工具"),
+        ("设置","skills","查看当前目录新会话可见的技能"),
+        ("设置","add-dir","添加 @ 文件补全目录"),
+        ("设置","remove-dir","移除额外的补全目录"),
+        ("设置","theme","切换浅色、深色或跟随终端"),
+        ("设置","vim","切换 Vim 键位"),
+        ("设置","mouse","切换鼠标滚动与拖动复制"),
+        ("设置","help","查看命令与快捷键")
+    ] {entries.push(TerminalCommand {group:group.clone(),name:name.clone(),about:about.clone()})}
+    entries
+}
+
+priv fn terminal_shortcuts() -> Vec<(str,str)> {
+    [("/","命令"),("@","项目文件"),("!","运行命令"),("Enter","发送"),("Alt+Enter","换行"),
+        ("↑ ↓","历史输入"),("Ctrl+R","搜索历史"),("Ctrl+G","外部编辑"),("Alt+P","切换模型"),
+        ("Esc","停止模型"),("Esc Esc","回退或清空"),("Ctrl+O","展开输出"),("Ctrl+V","粘贴图片"),
+        ("PgUp PgDn","滚动"),("Ctrl+F","搜索对话"),("Alt+↑ ↓","浏览提问"),("Ctrl+L","重绘"),("Ctrl+D","退出")]
+}
+
+priv fn shortcut_lines(width:u64) -> Vec<str> {
+    let columns=if width>=92 {3u64} else if width>=52 {2u64} else {1u64}
+    let cell=width/columns
+    let entries=terminal_shortcuts()
+    let lines:Vec<str>=[]
+    let count=(entries.len()+columns-1)/columns
+    for i in 0..count {
+        let line_text=""
+        for j in 0..columns {
+            let index=j*count+i
+            if index>=entries.len() {break}
+            let entry=entries[index]
+            let offset=std.num.min<u64>(11,cell/2)
+            let pad=std.num.max<u64>(offset,ui.tokens.str_width_with(entry.0,.Unicode)+1)-ui.tokens.str_width_with(entry.0,.Unicode)
+            let value=ui.tokens.fit("${entry.0}${" ".repeat(pad)}${entry.1}",cell,.Right)
+            line_text.push(value)
+            if j+1<columns {line_text.push(" ".repeat(cell-ui.tokens.str_width_with(value,.Unicode)))}
+        }
+        lines.push(line_text.trim_end())
+    }
+    lines
+}

@@ -1,0 +1,17 @@
+namespace bloodhand
+
+test "page theme is applied before WASM boot and follows saved changes across reloads" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-theme")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        assert initial_page(app,"")?.contains("data-theme=\"dark\"")
+        for theme in ["light","dark","auto"] {
+            let _=api(app,obj([("op",js("preferences")),("patch",obj([("theme",js(theme))]))]))?
+            let html=initial_page(app,"ticket")?
+            if theme=="auto" {assert !html.contains("data-theme")}
+            else {assert html.contains("data-theme=\"$theme\"")}
+            assert html.contains("data-bw-state=\"ticket\"")
+        }
+    }
+}

@@ -1,0 +1,211 @@
+namespace bloodhand_web
+
+priv fn workspace_request_body(cmds:web.Cmds<u32>,id:u32) -> Value {
+    for entry in cmds.host {
+        if entry.kind!=web.CMD_FETCH_EX || entry.req_id!=id {continue}
+        let raw=std.text.from_utf8_lossy(entry.payload)
+        let .Ok(start)=try raw.find("\n\n") else {return Value {}}
+        return parse(raw[start+2..])
+    }
+    Value {}
+}
+
+test "workbench folder parents and breadcrumbs remain in the selected root across Windows and POSIX paths" {
+    let s=State.open("local")
+    s.chosen="session"
+    s.panel="files"
+    for (root,path,expected) in [("C:\\work\\","c:/Work/图稿\\一/", "c:/Work/图稿"),("C:\\","C:\\图稿","C:\\"),
+        ("/","/reports/","/"),("/work/","/work/docs","/work"),("/work","/work",""),("/work","/work2/reports",""),
+        ("C:/work","C:/work/../outside",""),("/docs","/docs/sub/../..","")] {
+        s.work=obj([("root",val(root)),("path",val(path)),("parent",val("/outside"))])
+        assert folder_parent(s)==expected
+        let list=web.View.new<Msg>()
+        workspace(s,mut list)
+        assert list.render_html(.Static).contains("上级目录")== !expected.is_empty()
+        for binding in list.bindings {
+            if binding.msg is .Click(op,arg) && op=="files" && arg!=path {assert folder_inside(arg,root)}
+        }
+    }
+    s.area="session"
+    s.work=obj([("root",val("/sessions/s")),("path",val("/sessions/s/.state"))])
+    assert folder_parent(s)=="/sessions/s"
+    let cmds=web.Cmds.new<u32>()
+    let up=folder_parent(s)
+    click(mut s,"files",up,mut cmds)
+    assert s.area=="session" && s.filename=="/sessions/s" && s.last_work!=0
+    let body=workspace_request_body(cmds,s.last_work)
+    assert body.s("op")=="files" && body.s("area")=="session" && body.s("path")==up
+}
+
+test "workbench directory row actions do not request file metadata and preserve the current scope" {
+    let s=State.open("local")
+    s.chosen="one"
+    s.panel="files"
+    let cmds=web.Cmds.new<u32>()
+    s.work=parse(r#"{"root":"/work","path":"/work","items":[{"name":"docs","directory":true,"path":"/work/docs"},{"name":"draft.md","path":"/work/draft.md"}]}"#)
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    let found:Vec<str>=[]
+    for b in v.bindings {
+        if b.msg is .Click(name,path) && (name=="folder-more" || name=="file-row-more") {found.push(path.clone())}
+    }
+    assert found==["/work/docs","/work/draft.md"]
+    let before=s.seq
+    click(mut s,"folder-more","/work/docs",mut cmds)
+    assert s.menu=="file" && s.file_info.pending==0 && s.seq==before
+    let popup=web.View.new<Msg>()
+    selector(s,mut popup)
+    let html=popup.render_html(.Static)
+    assert html.contains("用编辑器打开") && html.contains("复制路径") && !html.contains("下载")
+    click(mut s,"folder-editor","/work/docs",mut cmds)
+    assert s.menu.is_empty() && s.seq==before+1 && s.panel=="files" && s.last_work==0
+    let editor=workspace_request_body(cmds,s.seq)
+    assert editor.s("op")=="editor" && editor.s("path")=="/work/docs" && !editor.s("editor").is_empty()
+    s.area="session"
+    click(mut s,"folder-more","/sessions/s/docs",mut cmds)
+    let session=web.View.new<Msg>()
+    selector(s,mut session)
+    assert !session.render_html(.Static).contains("用编辑器打开")
+    click(mut s,"folder-open","/sessions/s/docs",mut cmds)
+    assert s.menu.is_empty() && s.filename=="/sessions/s/docs" && s.area=="session" && s.last_work!=0
+}
+
+test "workbench row save as accepts a new path only once and handles cancellation or a failed copy" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.panel="files"
+    let path="C:\\work\\report.md"
+    click(mut s,"file-row-more",path,mut cmds)
+    let request=s.file_info.pending
+    accept(mut s,request,obj([("path",val(path))]),mut cmds)
+    let v=web.View.new<Msg>()
+    selector(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("另存为") && html.contains("反馈") && html.contains("下载")
+    click(mut s,"file-save-as",path,mut cmds)
+    assert s.modal=="destination" && s.menu.is_empty() && s.export_source==path && s.file_op==0
+    click(mut s,"destination","",mut cmds)
+    assert s.modal=="destination" && s.file_op==0
+    s.input="\"C:\\docs\\new name.md\""
+    click(mut s,"destination","",mut cmds)
+    let copy=s.file_op
+    assert s.modal.is_empty() && copy>request && s.input=="C:\\docs\\new name.md"
+    let saved=workspace_request_body(cmds,copy)
+    assert saved.s("op")=="save-as" && saved.s("id")=="one" && saved.s("path")==path && saved.s("destination")==s.input
+    click(mut s,"destination","",mut cmds)
+    assert s.file_op==copy && s.seq==copy
+    let _=notify(mut s,.FetchErr(copy,"error"),mut cmds)
+    assert s.file_op==0 && !s.error.is_empty()
+    click(mut s,"save-as",path,mut cmds)
+    click(mut s,"dismiss","",mut cmds)
+    click(mut s,"destination","",mut cmds)
+    assert s.file_op==0 && s.modal.is_empty()
+}
+
+test "workbench desktop save does not replace a pending source or deliver a native destination to another conversation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.window_bridge.enabled=true
+    s.chosen="one"
+    s.panel="files"
+    click(mut s,"save-as","a.txt",mut cmds)
+    let request=s.window_bridge.request
+    assert request!=0 && s.export_type=="save-as" && s.export_source=="a.txt"
+    click(mut s,"save-as","b.txt",mut cmds)
+    assert s.window_bridge.request==request && s.export_source=="a.txt"
+    s.chosen="two"
+    assert window_reply(mut s,request,obj([("path",val("C:\\out.txt"))]),mut cmds)
+    assert s.file_op==0
+    click(mut s,"save-as","c.txt",mut cmds)
+    let picker=s.window_bridge.request
+    assert window_reply(mut s,picker,obj([("path",val("C:\\copy.txt"))]),mut cmds)
+    assert s.file_op>picker && s.export_source=="c.txt" && s.input=="C:\\copy.txt"
+    let body=workspace_request_body(cmds,s.file_op)
+    assert body.s("id")=="two" && body.s("path")=="c.txt" && body.s("destination")=="C:\\copy.txt"
+}
+
+test "workbench file feedback goes before the existing draft and keeps attachments without sending it" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="selected"
+    s.panel="files"
+    s.composer="existing"
+    s.files=["attachment.md"]
+    let path="/work/report.md"
+    click(mut s,"file-row-more",path,mut cmds)
+    let id=s.file_info.pending
+    accept(mut s,id,obj([("path",val(path))]),mut cmds)
+    click(mut s,"file-feedback",path,mut cmds)
+    assert s.modal=="document-actions" && s.menu.is_empty()
+    let v=web.View.new<Msg>()
+    dialog(s,mut v)
+    assert v.render_html(.Static).contains("添加到草稿")
+    click(mut s,"file-add-feedback",path,mut cmds)
+    assert s.modal=="document-actions" && s.composer=="existing"
+    let _=on(mut s,.Input("input"),web.Event.text(web.EVENT_INPUT,"检查格式"),mut cmds)
+    click(mut s,"file-add-feedback",path,mut cmds)
+    assert s.modal.is_empty() && s.composer=="Review: /work/report.md\n检查格式\n\nexisting"
+    assert s.last_submit==0 && s.files==["attachment.md"] && stored_draft(s,"selected").s("text")==s.composer
+    click(mut s,"file-row-more",path,mut cmds)
+    let later=s.file_info.pending
+    accept(mut s,later,obj([("path",val(path))]),mut cmds)
+    s.chosen="other"
+    click(mut s,"file-save-as",path,mut cmds)
+    assert s.modal.is_empty() && s.file_op==0
+}
+
+test "workbench editor ignores duplicate saves and can retry without losing edits or changing the parent" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.cwd="C:/work"
+    click(mut s,"file","file:///C:/work/notes%20here/test.md",mut cmds)
+    let request=s.last_work
+    click(mut s,"save","",mut cmds)
+    assert s.last_save==0
+    accept(mut s,request,obj([("path",val("C:\\work\\notes here\\test.md")),("hash",val("old")),("text",val("one"))]),mut cmds)
+    s.draft="two"
+    click(mut s,"save","",mut cmds)
+    let first=s.last_save
+    s.draft="three"
+    click(mut s,"save","",mut cmds)
+    assert first>request && s.last_save==first && s.sending_file=="two"
+    let _=notify(mut s,.FetchErr(first,"failure"),mut cmds)
+    assert s.hash=="old" && s.last_save==0 && s.draft=="three"
+    click(mut s,"save","",mut cmds)
+    let again=s.last_save
+    assert again>first && s.sending_file=="three" && s.error.is_empty()
+    let body=workspace_request_body(cmds,again)
+    assert body.s("op")=="write" && body.s("path")=="C:\\work\\notes here\\test.md"
+    assert body.s("text")=="three" && body.s("hash")=="old"
+    accept(mut s,again,obj([("hash",val("new"))]),mut cmds)
+    assert s.hash=="new" && s.last_save==0
+    click(mut s,"files","file:///C:/work/notes%20here",mut cmds)
+    assert s.filename=="C:\\work\\notes here" && s.panel=="files"
+}
+
+test "unsaved files require a deliberate discard when closing, changing sessions or switching panels" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    click(mut s,"file","a.md",mut cmds)
+    accept(mut s,s.last_work,obj([("text",val("saved")),("hash",val("h"))]),mut cmds)
+    s.draft="pending"
+    for action in ["close","panel","files","new","open","reply-file","dev-preview"] {
+        click(mut s,action,"two",mut cmds)
+        assert s.modal=="discard-edit" && s.panel=="file" && s.draft=="pending" && s.navigation.history==0
+        click(mut s,"keep-edit","",mut cmds)
+        assert s.modal.is_empty() && s.draft=="pending"
+    }
+    click(mut s,"save","",mut cmds)
+    let id=s.last_save
+    s.draft="newer"
+    click(mut s,"close","",mut cmds)
+    assert s.panel=="file" && s.last_save==id
+    accept(mut s,id,obj([("hash",val("h2"))]),mut cmds)
+    assert s.work.s("text")=="pending" && s.draft=="newer"
+    click(mut s,"open","two",mut cmds)
+    click(mut s,"discard-edit","",mut cmds)
+    assert s.navigation.target=="two" && s.navigation.history>id && s.draft=="pending"
+}

@@ -1,0 +1,156 @@
+namespace bloodhand
+
+priv fn writes_path(command:str) -> bool {
+    if contains_token(command,"tee") {return true}
+    let words=std.text.split_whitespace(command)
+    for i in 0..words.len() {
+        if i>0 && member(["-delete","-exec"],words[i]) {return true}
+        if words[i]=="sed" {
+            let j=i+1
+            while j<words.len() && words[j].starts_with("-") {
+                if words[j].starts_with("-i") {return true}
+                j+=1
+            }
+        }
+    }
+    let at=0u64
+    while at<command.len() {
+        at=command.find_from(">",at) ?? command.len()
+        if at==command.len() {break}
+        let prior=if at==0 {0u8} else {command.byte(at-1)}
+        at+=1
+        if at<command.len() && command.byte(at)=='>' {at+=1}
+        if prior>='0' && prior<='9' || prior=='&' {continue}
+        while at<command.len() && command.byte(at)<=32 {at+=1}
+        if at>=command.len() || command.byte(at)=='&' {continue}
+        if command[at..].starts_with("/dev/null") && (at+9==command.len() || !diagnostic_word(command.byte(at+9))) {continue}
+        return true
+    }
+    false
+}
+
+priv fn command_kind(command:str) -> str {
+    if writes_path(command) {return "run"}
+    for segment in command.replace("&&","\n").replace(";","\n").replace("|","\n").lines() {
+        let words=std.text.split_whitespace(segment)
+        if words.is_empty() || member(["cd","export","set","source",".","pushd","popd"],words[0]) {continue}
+        let word=words[0]
+        if member(["grep","rg","ag","ack","find","fd"],word) || word=="git" && words.len()>1 && words[1]=="grep" {return "search"}
+        if member(["cat","head","tail","less","more","nl","wc","bat"],word) {return "read"}
+        if member(["ls","tree","du","exa","eza"],word) {return "list"}
+        return "run"
+    }
+    "run"
+}
+
+priv fn command_counts(commands:[str],active:bool) -> str {
+    let counts=obj([])
+    for command in commands {counts.bump(command_kind(command),1)}
+    let output=""
+    for (kind,doing,did,one,many) in [("search","Searching for","Searched for","pattern","patterns"),
+        ("read","Reading","Read","file","files"),("list","Listing","Listed","directory","directories"),
+        ("run","Running","Ran","shell command","shell commands")] {
+        let n=counts.n(kind)
+        if n==0 {continue}
+        let verb=if active {doing} else {did}
+        if output.is_empty() {output.push(verb)} else {output.push(", ${std.text.lower(verb)}")}
+        output.push(" $n ${if n==1 {one} else {many}}")
+    }
+    if active && !output.is_empty() {output.push("…")}
+    output
+}
+
+priv fn bash_parts(text:str) -> (str,bool,str) {
+    let at=text.rfind("\n") ?? text.len()
+    let (body,last)=if at==text.len() {("",text.clone())} else {(text[0..at].clone(),text[at+1..].clone())}
+    if !last.starts_with("[") {return (text.clone(),false,"not run")}
+    let ok=last.starts_with("[exit 0")
+    let parts=untrail(without(last,"["),"]").split(", ")
+    let status=std.text.join(parts.slice(if ok {1} else {0},parts.len())," · ")
+    (body,ok,status)
+}
+
+priv fn command_header(event:J,expanded:bool) -> str {
+    let value=event.s("text").trim()
+    let lines=value.lines()
+    let head=if expanded || lines.is_empty() {value.clone()} else {lines[0].clone()}
+    if !expanded && lines.len()>1 {head.push(" +${lines.len()-1} ${if lines.len()==2 {"line"} else {"lines"}}")}
+    let time=if event.has("timeout_s") {event.n("timeout_s")} else {parse(event.s("args")).n("timeout_s")}
+    if time>0 {head.push(" · timeout ${export_duration(time)}")}
+    "$$ $head"
+}
+
+priv fn command_excerpt(text:str,verbose:bool) -> Vec<str> {
+    let (body,ok,status)=bash_parts(text)
+    let rows:Vec<str>=[]
+    let lines=strip_linefeeds(body).lines()
+    if body.is_empty() {rows.push("(no output)")}
+    for i in 0..lines.len() {
+        if !verbose && lines.len()>6 && i>=3 && i<lines.len()-2 {
+            if i==3 {rows.push("… +${lines.len()-5} lines")}
+        } else {rows.push(lines[i].clone())}
+    }
+    if !ok || verbose {rows.push(status)}
+    rows
+}
+
+priv fn command_row(mut rows:Vec<TextRow>,lead:str,text:str,width:u64,style:terminal.Style) {
+    let base=rows.len()
+    console_wrap(mut rows,"$lead$text",width,style)
+    rows[base].skip=lead.len()
+}
+
+priv fn failed_command(mut rows:Vec<TextRow>,call:J,result:str,width:u64,light:bool) {
+    let (body,_,status)=bash_parts(result)
+    let caption=command_header(call,false)
+    command_row(mut rows,"  │    ","$caption  $status",width,style_for("error",light))
+    let lines=strip_linefeeds(body).lines()
+    let start=if lines.len()>8 {lines.len()-7} else {0u64}
+    let style=style_for("tool_result",light)
+    if start>0 {
+        let hint=if width>=56 {" (ctrl+o for all of it)"} else {" (ctrl+o)"}
+        command_row(mut rows,"  │      ","… +$start earlier lines$hint",width,style)
+    }
+    for i in start..lines.len() {command_row(mut rows,"  │      ",lines[i],width,style)}
+}
+
+priv fn command_run(mut rows:Vec<TextRow>,c:Console,first:u64,upper:u64,width:u64) -> u64 {
+    let commands:Vec<str>=[]
+    let failures:Vec<u64>=[]
+    let active=false
+    let stopped=false
+    let i=first
+    while i<upper {
+        if c.log[i].s("kind")=="reasoning" && !c.show_thinking {i+=1;continue}
+        if c.log[i].s("kind")!="tool_call" {break}
+        let event=c.log[i]
+        if !member(["bash",""],event.s("tool")) {break}
+        commands.push(event.s("text"))
+        i+=1
+        if i==upper || c.log[i].s("kind")!="tool_result" {
+            let next=i
+            while next<upper && member(["meta","command"],c.log[next].s("kind")) {next+=1}
+            active=next==upper && !c.job.is_empty() && event.s("status")!="stopped"
+            if !active {stopped=true}
+            break
+        }
+        let result=c.log[i].s("text")
+        if result=="[interrupted by the user before this finished]" {stopped=true}
+        else if !bash_parts(result).1 {failures.push(i)}
+        i+=1
+    }
+    if commands.is_empty() {return first}
+    let text=command_counts(commands,active)
+    if !failures.is_empty() {text.push(" · ${failures.len()} failed")}
+    if stopped {text.push(" · stopped")}
+    let kind=if active {"tool_call"} else {"meta"}
+    command_row(mut rows,"  ├─ ",text,width,style_for(kind,c.light))
+    for n in 0..std.num.min<u64>(3,failures.len()) {
+        let at=failures[n]
+        failed_command(mut rows,c.log[at-1],c.log[at].s("text"),width,c.light)
+    }
+    if failures.len()>3 {
+        command_row(mut rows,"  │    ","… and ${failures.len()-3} more failed (ctrl+o for every command)",width,style_for("error",c.light))
+    }
+    i
+}

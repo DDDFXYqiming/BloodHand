@@ -1,0 +1,52 @@
+namespace bloodhand
+
+priv struct WebSpan {
+    priv start:u64
+    priv end:u64
+    priv url:str
+}
+
+priv fn web_address(url:str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len()>2000 {return false}
+    for i in 0..url.len() {if url.byte(i)<=32 || url.byte(i)==127 {return false}}
+    let host=cut(cut(cut(cut(url,"://").1,"/").0,"?").0,"#").0
+    !host.is_empty() && !host.contains("@") && !url.contains("\\") && !url.contains("\"")
+}
+
+priv fn web_span(mut spans:Vec<WebSpan>,url:str,from:u64,end:u64) {
+    if from<end && web_address(url) {spans.push(WebSpan {start:from,end,url:url.clone()})}
+}
+
+priv fn intersect_links(source:[WebSpan],from:u64,size:u64,lead:u64) -> Vec<WebSpan> {
+    let spans:Vec<WebSpan>=[]
+    for part in source {
+        if part.start>=from+size || part.end<=from {continue}
+        spans.push(WebSpan {start:std.num.max<u64>(from,part.start)-from+lead,end:std.num.min<u64>(from+size,part.end)-from+lead,url:part.url.clone()})
+    }
+    spans
+}
+
+priv fn terminal_link_style(light:bool,full:bool) -> terminal.Style {
+    let color=if light {if full {terminal.rgb(0,115,135)} else {terminal.rgb(0,95,135)}}
+        else if full {terminal.rgb(0,150,175)} else {terminal.rgb(0,175,215)}
+    terminal.style_full(color,.Default,terminal.ATTR_UNDERLINE)
+}
+
+priv fn draw_links(mut screen:terminal.Screen,at:u64,row:TextRow,light:bool,full:bool) {
+    let width=screen.cols.to_u64()
+    for span in row.links {
+        if span.start>=span.end || span.end>row.text.len() {continue}
+        let x=1+ui.tokens.str_width_range_with(row.text,0,span.start,screen.grid.width_method,0)
+        if x>=width-1 {continue}
+        let _=terminal.put_str_range(mut screen.grid,x,at,width-1-x,row.text,span.start,span.end,terminal_link_style(light,full))
+    }
+}
+
+priv fn follow_link(mut c:Console) needs {Local} fails {Problem} {
+    let url=std.mem.take(mut c.selection.link)
+    if !web_address(url) {return}
+    let desktop=env("SSH_CONNECTION").is_empty() && env("SSH_TTY").is_empty() && (windows() || std.os.target() is .MacOs || !env("DISPLAY").is_empty() || !env("WAYLAND_DISPLAY").is_empty())
+    if desktop && (try open_link(url)).is_ok() {return}
+    console_copy(url)?
+    c.info="Copied the web address"
+}

@@ -1,0 +1,84 @@
+namespace bloodhand_desktop
+
+priv enum QuitPhase { Open, Checking, Terminals(Data), Saving, Confirming, Done }
+
+priv fn refuse_quit(mut s:Model,reason:str) {
+    s.quitting=.Open
+    s.show_requested=true
+    s.hide_requested=false
+    s.error=reason.clone()
+}
+
+priv fn begin_quit(mut s:Model) {
+    if !(s.quitting is .Open) || s.maintenance_pending || s.restart_requested {return}
+    if s.disconnected || !s.ready || s.client.is_empty() {refuse_quit(mut s,"无法连接本机服务，请稍后重试。");return}
+    if s.modified {refuse_quit(mut s,"还有未保存的编辑，请先保存或放弃修改。");return}
+    if s.busy || s.sending || s.submitting || !s.shell_job.is_empty() {
+        refuse_quit(mut s,"请先结束正在运行的任务并关闭内置终端，再完全退出 BloodHand。")
+        return
+    }
+    s.error=""
+    s.hide_requested=false
+    s.quitting=.Checking
+    request(mut s,"desktop-maintenance",object([("action",text("prepare-quit")),("web_host",flag(s.web_host))]))
+}
+
+priv fn finish_web_quit(mut s:Model,approved:Data) {
+    s.quitting=.Confirming
+    request(mut s,"desktop-maintenance",object([("action",text("quit")),("only_if_idle",flag(true)),
+        ("web_host",flag(true)),("close_terminals",approved.clone())]))
+}
+
+priv fn answer_terminal_quit(mut s:Model,accepted:bool) {
+    let .Terminals(terms)=s.quitting else {return}
+    if !accepted {refuse_quit(mut s,"");return}
+    finish_web_quit(mut s,terms.clone())
+}
+
+priv fn ask_terminal_quit(mut s:Model,hwnd:u64) needs {TraySys} {
+    let .Terminals(terms)=s.quitting else {return}
+    let count=terms.raw.len()
+    show_tray_window(hwnd)
+    let message=std.sys.utf8_to_utf16_nul("还有 $count 个内置终端打开。\n\n关闭这些终端会中断其中的命令，未保存的内容可能丢失。\n\n要关闭这些终端并完全退出 BloodHand 吗？")
+    let title=std.sys.utf8_to_utf16_nul("完全退出 BloodHand")
+    let yes_no_warning_default_no=0x134u32
+    let choice=TraySys.prompt(hwnd,message,title,yes_no_warning_default_no)
+    answer_terminal_quit(mut s,choice==6)
+}
+
+priv fn quit_reply(mut s:Model,req:Request,data:Data) -> bool {
+    if s.quitting is .Open || s.quitting is .Terminals(_) {return false}
+    let maintenance=req.name=="desktop-maintenance"
+    if !maintenance && !(s.quitting is .Saving && req.name=="ui_state") {return false}
+    let action=decode(req.body)
+    if s.quitting is .Checking && action.s("action")!="prepare-quit" {return false}
+    if s.quitting is .Saving && action.n("seq")!=s.draft_seq {return false}
+    if s.quitting is .Confirming && action.s("action")!="quit" {return false}
+    if !data.yes("ok") || req.generation!=s.generation {
+        let fallback=if s.quitting is .Saving {"未能保存草稿，请检查草稿后重试。"} else {"未能停止本机服务，请检查是否有任务或终端正在运行。"}
+        refuse_quit(mut s,first(data.s("error"),fallback))
+        return true
+    }
+    match s.quitting {
+        .Checking=>{
+            if s.web_host {
+                let terms=data.get("terminals")
+                if terms.raw.len()>0 {s.quitting=.Terminals(terms)}
+                else {finish_web_quit(mut s,Data {})}
+                return true
+            }
+            s.quitting=.Saving
+            persist_draft(mut s,"")
+        }
+        .Saving=>{
+            s.quitting=.Confirming
+            request(mut s,"desktop-maintenance",object([("action",text("quit")),("only_if_idle",flag(true))]))
+        }
+        .Confirming=>{
+            if data.yes("quit") {s.quitting=.Done}
+            else {refuse_quit(mut s,"本机服务没有确认退出。")}
+        }
+        _=>return false
+    }
+    true
+}

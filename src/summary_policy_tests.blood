@@ -1,0 +1,149 @@
+namespace bloodhand
+
+priv fn summary_session(app:App,provider:str) -> Session needs {Local} fails {Problem} {
+    let s=tool_session(app)?
+    s.cfg.put("provider",js(provider))
+    s.cfg.put("model",js("chosen-model"))
+    s.cfg.put("context_window",jn(120000))
+    s.cfg.put("mid_turn_steering",js("on"))
+    s.cfg.put("compaction",parse(r#"{"enabled":true,"threshold_tokens":1000,"keep_recent_tokens":0}"#))
+    s.items=[user_message(provider,"earlier task",[]),assistant_message(provider,"old material ".repeat(1800)),user_message(provider,"recent request",[])]
+    s.trace.request_ends=[1,2]
+    s.out.session=leaf(s.dir)
+    s.out.steerable=true
+    save(join(s.dir,"config.json"),s.cfg)?
+    checkpoint(mut s)?
+    s
+}
+
+priv fn ready_summary(s:Session) -> CompactionPlan needs {Local} fails {Problem} {
+    let .Some(plan)=compaction_plan(s,"main",arr([]),false)? else {fail problem("No summary candidate.")}
+    plan.clone()
+}
+
+test "summary policy keeps the provider and native tail and restricts the summary request to one private input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-wire")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let prompts=app.catalog.get("summary")
+        for provider in [RESPONSES,CHAT,CLAUDE] {
+            let s=summary_session(app,provider)?
+            let before=arr(s.items)
+            let plan=ready_summary(s)?
+            let .Some(part)=summary_part(s,prompts,plan.split,false)? else {assert false;return}
+            assert part.prompt==prompts.s("system") && !part.prompt.is_empty()
+            assert part.input.len()==1 && part.cfg.s("mid_turn_steering")=="off" && s.cfg.s("mid_turn_steering")=="on"
+            assert !part.out.steerable && part.out.path.is_empty() && part.out.control==s.out.control
+            let request=parse(request_body(part.cfg,part.prompt,part.input,arr([]),"",false))
+            assert request.s("model")==s.cfg.s("model") && request.get("tools").size()==0
+            assert request.json().contains("earlier task") && !request.json().contains("recent request")
+            assert arr(s.items)==before && s.trace.request_ends==[1u64,2]
+            let tools=model_tools(app,provider,true,true)
+            assert apply_summary(mut s,plan,"main",tools,"saved")?
+            let archive=join(s.dir,"log/outputs/${s.meta.s("summary_archive")}")
+            assert load(archive).get("items")==before && s.trace.request_ends.is_empty()
+            assert s.items[1]==before.at(2) && content_text(s.items[0].get("content"))=="${SUMMARY_START}saved$SUMMARY_END"
+            assert s.context_estimate==context_size(s,"main",tools)
+            assert parse(request_body(s.cfg,"main",s.items,tools,"",false)).get("tools").size()==2
+        }
+    }
+}
+
+test "summary policy strips obsolete signatures without modifying retained assistant text or tool history" {
+    let thought=parse(r#"{"type":"thinking","thinking":"private","signature":"old-signature"}"#)
+    let redacted=parse(r#"{"type":"redacted_thinking","data":"old-redaction"}"#)
+    let progress=parse(r#"{"type":"text","text":"progress"}"#)
+    let tool=parse(r#"{"type":"tool_use","id":"c","name":"bash","input":{"command":"true"}}"#)
+    let msg=obj([("role",js("assistant")),("content",arr([thought,redacted,progress.clone(),tool.clone()]))])
+    let result=tool_result(CLAUDE,"c","output")
+    let claude:Vec<J>=[user_message(CLAUDE,"old",[]),msg,result.clone()]
+    let kept=continuation_items(claude,1,CLAUDE,false,"summary")
+    assert kept.len()==3 && kept[1].get("content")==arr([progress,tool]) && kept[2]==result
+    assert claude[1].get("content").size()==4 && !arr(kept).json().contains("old-signature")
+    let call=tool_input("bash",r#"{"command":"echo progress"}"#)
+    call.put("type",js("function_call"))
+    let old=parse(r#"{"type":"reasoning","encrypted_content":"old prefix","summary":[]}"#)
+    let original:Vec<J>=[user_message(RESPONSES,"before",[]),old,assistant_message(RESPONSES,"progress"),call,tool_result(RESPONSES,"first","result")]
+    let current=continuation_items(original,1,RESPONSES,false,"checkpoint")
+    assert current.len()==4 && current[1]==original[2] && current[2]==original[3] && current[3]==original[4]
+    assert !arr(current).json().contains("old prefix") && original[1].s("encrypted_content")=="old prefix"
+    current.push(parse(r#"{"type":"reasoning","encrypted_content":"new prefix","summary":[]}"#))
+    let wire=request_body(parse(r#"{"provider":"openai-responses","model":"m"}"#),"",current,arr([]),"",false)
+    assert wire.contains("new prefix") && !wire.contains("old prefix")
+}
+
+test "summary policy guards exact threshold unknown window disabled fallback and persisted usage" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-threshold")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        let original=arr(s.items)
+        let tools=arr([])
+        let n=context_size(s,"main",tools)
+        s.cfg.put("compaction",parse(r#"{"enabled":false,"threshold_tokens":1,"keep_recent_tokens":0}"#))
+        s.cfg.put("context_window",J {})
+        assert !compact_context(app,mut s,"main",tools,false)?
+        assert arr(s.items)==original && !s.meta.has("compaction_usage") && entries(join(s.dir,"log/outputs")).is_empty()
+        assert usage_checkpoint(s,"main",tools).raw.is_null()
+        let .Some(forced)=compaction_plan(s,"main",tools,true)? else {assert false;return}
+        assert forced.reason=="overflow" && forced.fallback
+        s.cfg.put("context_window",jn(n+16384))
+        assert compaction_plan(s,"main",tools,false)?.is_none()
+        s.cfg.put("context_window",jn(n+16383))
+        let .Some(edge)=compaction_plan(s,"main",tools,false)? else {assert false;return}
+        assert edge.reason=="fallback" && edge.fallback
+        s.cfg.put("context_window",jn(120000))
+        s.cfg.put("compaction",obj([("enabled",jb(true)),("threshold_tokens",jn(n)),("keep_recent_tokens",jn(0))]))
+        assert !compact_context(app,mut s,"main",tools,false)?
+        s.meta.put("last_context_tokens",jn(7777))
+        let point=usage_checkpoint(s,"main",tools)
+        record_checkpoint(mut s,move point)
+        save(join(s.dir,"config.json"),s.cfg)?
+        checkpoint(mut s)?
+        let reopened=open_session(s.dir,true,Output {})?
+        assert context_size(reopened,"main",tools)==7777 && reopened.cfg.get("compaction").n("threshold_tokens")==n
+    }
+}
+
+test "summary policy concurrent transcript edits take precedence over summary publication" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-edited")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        let plan=ready_summary(s)?
+        let changed=arr([user_message(RESPONSES,"edit while summarizing",[])])
+        let path=join(s.dir,"transcript.json")
+        save(path,obj([("items",changed.clone())]))?
+        assert !apply_summary(mut s,plan,"main",arr([]),"saved")?
+        assert s.items[0]==changed.at(0) && load(path).get("items")==changed
+        assert !s.meta.has("summary_archive") && entries(join(s.dir,"log/outputs")).is_empty()
+    }
+}
+
+test "summary policy cancellation reaches isolated transport without consuming queued text" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-queue")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=summary_session(app,RESPONSES)?
+        let before=arr(s.items)
+        let plan=ready_summary(s)?
+        let .Some(part)=summary_part(s,app.catalog.get("summary"),plan.split,false)? else {assert false;return}
+        let payload=obj([("text",js("a follow-up while summarizing"))])
+        let _=queue_message(s.out.control,payload)?
+        assert !stopped(part.out) && !part.out.steerable && !part.out.watch_stream
+        let marker=join(s.out.control,"interrupt")
+        write(marker,"")?
+        assert stopped(part.out)
+        let .Err(err)=try apply_summary(mut s,plan,"main",arr([]),"saved") else {assert false;return}
+        assert err.status==130 && arr(s.items)==before && inbox(s.out.control).len()==1
+        erase_file(marker)
+        assert apply_summary(mut s,plan,"main",arr([]),"saved")?
+        assert inbox(s.out.control).len()==1 && !arr(s.items).json().contains("a follow-up")
+        assert deliver_inbox(mut s)? && !deliver_inbox(mut s)?
+        assert arr(s.items).json().split("a follow-up while summarizing").len()==2
+    }
+}

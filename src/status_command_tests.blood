@@ -1,0 +1,131 @@
+namespace bloodhand
+
+test "footer command only accepts user strings and objects and respects the legacy setting" {
+    let cfg=obj([])
+    assert footer_config(cfg).script.is_empty()
+    cfg.put("status_line",js("  echo hi  "))
+    assert footer_config(cfg).script=="echo hi" && footer_config(cfg).timeout==5000 && footer_config(cfg).refresh==0
+    cfg.put("status_line",parse(r#"{"command":" echo hi ","timeout_s":2.5,"refresh_s":30}"#))
+    assert footer_config(cfg).timeout==2500 && footer_config(cfg).refresh==30000
+    for raw in [jb(true),js(" "),jn(2),obj([("command",jn(9))]),J {}] {
+        cfg.put("status_line",raw.clone())
+        assert footer_config(cfg).script.is_empty()
+    }
+    cfg.put("footer_command",parse(r#"{"command":"echo legacy","timeout_s":"bad","refresh_s":-5}"#))
+    assert footer_config(cfg).script=="echo legacy" && footer_config(cfg).timeout==5000 && footer_config(cfg).refresh==0
+}
+
+test "footer command and hook timeouts have distinct floors and positive refresh waits a second" {
+    for key in ["footer_command","status_line"] {
+        let values:Vec<(f64,u64)>=[(0.001,1000u64),(0.0,0u64),(-1.0,0u64),(2.5,2500u64)]
+        for pair in values {
+            let spec=obj([("command",js("true")),("refresh_s",jf(pair.0))])
+            assert footer_config(obj([(key.clone(),spec)])).refresh==pair.1
+        }
+    }
+    for pair in [(jn(0),1000u64),(jf(-5.0),1000u64),(jf(0.2),1000u64),(jn(10),10000u64),
+        (js("300"),120000u64),(js("invalid"),15000u64),(jf(1.25),1250u64)] {
+        assert command_timeout(obj([("timeout_s",pair.0.clone())]),false)==pair.1
+    }
+    assert command_timeout(obj([("timeout_s",jf(0.02))]),true)==100
+}
+
+test "footer command strips terminal controls retains bold blue glyphs and clips whole wide characters" {
+    let row="\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x07 \x1b[1;34m中文测试row\x1b[0m extra"
+    let screen=sample_screen(20,12)
+    let c=terminal_fixture()
+    c.footer=row
+    console_view(mut screen,c,10)
+    assert terminal.cell_text(screen.grid,1,10)=="l" && terminal.cell_text(screen.grid,6,10)=="中"
+    let style=terminal.cell_style(screen.grid,6,10)
+    assert style.attr.bits==terminal.ATTR_BOLD.bits && style.fg==terminal.ansi(4)
+    assert terminal.cell_text(screen.grid,18,10)=="e" && terminal.cell_text(screen.grid,19,10).trim().is_empty()
+    assert terminal.cell_text(screen.grid,1,11)=="E"
+    c.mode="menu"
+    console_view(mut screen,c,10)
+    assert terminal.cell_text(screen.grid,1,10)!="l"
+    let fragments=footer_fragments("a\x1b]52;c;evil\x1b\\\x1b[2Jb\x07")
+    assert fragments.len()==2 && fragments[0].text=="a" && fragments[1].text=="b"
+}
+
+priv fn footer_finish(mut c:Console,mut runner:FooterRunner,mut io:Option<std.sys.IoChild>) needs {Local} {
+    let start=ticks()
+    while runner.running && ticks()-start<6000 {
+        pause(10)
+        let _=footer_step(mut c,mut runner,mut io,ticks())
+    }
+}
+
+test "footer command emits just the first line and clears on failure blank output and timeout" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-footer-output")?
+        defer temp.close_quiet()
+        let c=terminal_fixture()
+        c.app=temporary_app(temp.path())?
+        c.dir=c.app.cwd.clone()
+        let io:Option<std.sys.IoChild> = .None
+        let runner=FooterRunner {}
+        defer close_footer(move io,runner.base)
+        for item in [("echo first; echo second","first"),("echo failure; exit 2",""),("printf '\\nsecond\\n'",""),("sleep 3; echo late","")] {
+            let slow=item.0.starts_with("sleep")
+            let spec=obj([("command",js(item.0)),("timeout_s",jf(if slow {0.2} else {5.0}))])
+            save(join(c.app.home,"config.json"),obj([("status_line",spec)]))?
+            runner.pending=true
+            c.footer="previous"
+            let start=ticks()
+            let _=footer_step(mut c,mut runner,mut io,start)
+            assert runner.running
+            if slow {assert ticks()-start<1000}
+            footer_finish(mut c,mut runner,mut io)
+            assert !runner.running && c.footer==item.1
+            if slow {assert ticks()-start<2000}
+        }
+    }
+}
+
+test "footer command start idle and post turn JSON stay separate from the transcript and local project" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-footer-session")?
+        defer temp.close_quiet()
+        let c=terminal_fixture()
+        c.app=temporary_app(temp.path())?
+        c.dir=c.app.cwd.clone()
+        c.config.put("provider",js(RESPONSES))
+        c.config.put("context_window",jn(400000))
+        c.config.put("status_line",js("echo project"))
+        let settings=join(c.app.home,"config.json")
+        let runner=FooterRunner {}
+        let io:Option<std.sys.IoChild> = .None
+        defer close_footer(move io,runner.base)
+        let _=footer_step(mut c,mut runner,mut io,ticks())
+        assert !runner.running && c.footer.is_empty()
+        let spec=obj([("command",js("cat; echo hidden")),("refresh_s",jn(60))])
+        save(settings,obj([("status_line",spec)]))?
+        runner.pending=true
+        let _=footer_step(mut c,mut runner,mut io,ticks())
+        footer_finish(mut c,mut runner,mut io)
+        let initial=parse(c.footer)
+        assert initial.size()==12 && initial.s("session")==leaf(c.dir) && initial.s("cwd")==c.app.cwd
+        assert initial.s("effort")=="high" && initial.s("model")==c.config.s("model") && initial.n("context_window")==400000
+        assert initial.s("provider")==RESPONSES && initial.n("last_context_tokens")==0 && initial.s("status")=="idle"
+        let earlier=runner.wake-1
+        let _=footer_step(mut c,mut runner,mut io,earlier)
+        assert !runner.running
+        c.job="running"
+        let due=runner.wake
+        let _=footer_step(mut c,mut runner,mut io,due)
+        assert !runner.running && runner.pending
+        c.usage=parse(r#"{"input_tokens":12,"output_tokens":9,"elapsed_s":3.2,"last_context_tokens":42,"cost_usd":0.1}"#)
+        c.job=""
+        let _=footer_step(mut c,mut runner,mut io,ticks())
+        assert runner.running
+        footer_finish(mut c,mut runner,mut io)
+        let last=parse(c.footer)
+        assert last.n("last_context_tokens")==42 && last.n("input_tokens")==12 && last.n("output_tokens")==9
+        assert last.s("status")=="idle" && last.num("elapsed_s")>0.0 && last.num("cost_usd")>0.0
+        assert c.log.is_empty() && c.draft.is_empty() && c.live.is_empty()
+        let next=runner.wake
+        let _=footer_step(mut c,mut runner,mut io,next)
+        assert runner.running
+    }
+}

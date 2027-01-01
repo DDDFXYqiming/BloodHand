@@ -1,0 +1,106 @@
+namespace bloodhand
+
+test "model icons select family before gateway and support newer aliases dates loose makers and absent catalogs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-model-icons")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let art=ModelIcons {}
+        load_art(mut art,app.assets)
+        for (name,expected) in [("claude-opus-4-5","claude-color"),("claude-opus-9-1","claude-color"),
+            ("acme-dev-anthropic-claude-opus-4-5-20260101","claude-color"),("us.anthropic.claude-sonnet-4-5-20250929-v1:0","claude-color"),
+            ("gpt-5.2","openai"),("gpt-6.1-codex","openai"),("acme-gpt-6.1-sol","openai"),("o3-mini","openai"),
+            ("gpt-oss-120b","openai"),("llama-3.3-70b-versatile","meta-color"),("grok-4","grok"),("qwen3-coder-plus","qwen-color"),
+            ("mistral-large-latest","mistral-color"),("openrouter/anthropic/claude-opus-4.5","claude-color"),
+            ("group/deepseek-v4.1-flash","deepseek-color"),("totally-unknown-model",""),("","")] {
+            let slug=model_mark(art,name)
+            if slug!=expected {fail problem("Unexpected local brand for $name: $slug instead of $expected")}
+        }
+        assert icon_base("~Claude_Opus.5-2026-10-01-exp-preview:free")==["claude","opus","5"]
+        let simple=ModelIcons {}
+        simple.icons=["claude-color","anthropic","openai","xiaomimimo-color"]
+        assert model_mark(simple,"claude-opus-4-5")=="claude-color" && model_mark(simple,"mystery-7b")==""
+        assert model_mark(simple,"openai/unknown")=="openai" && model_mark(ModelIcons {},"gpt-5")==""
+        assert brand_variant(simple.icons,"xiaomi",true)=="xiaomimimo-color"
+    }
+}
+
+test "model icons every offered service has an offline symbol and all bundled SVGs have inert content" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-logo-assets")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let art=ModelIcons {}
+        load_art(mut art,app.assets)
+        let names:Vec<str>=["openai","claude","moonshot","ollama","lmstudio","vertexai"]
+        for id in app.catalog.get("services").keys() {
+            if !member(["kimi","vertex"],id) {names.push(untrail(id,"-cn"))}
+        }
+        for name in names {
+            if !icon_svg(art,model_mark(art,name)).starts_with("<svg") {fail problem("No offline asset for $name")}
+        }
+        assert art.icons.len()==99 && art.svg.size()==art.icons.len()
+        for key in art.icons {
+            let source=std.text.lower(icon_svg(art,key))
+            assert source.starts_with("<svg") && !source.contains("<script") && !source.contains("javascript:") && !source.contains("<foreignobject")
+            for attr in source.split(" ") {
+                if attr.starts_with("on") && attr.contains("=") {fail problem("Unexpected event handler in $key")}
+            }
+        }
+        assert required(join(app.assets,"model-icons.LICENSE"))?.contains("MIT License")
+    }
+}
+
+priv layer BusyArt(path:str,block:bool):std.sys.Fs needs {std.sys.Fs} {
+    fn read(file:str) -> Vec<u8> fails {std.sys.IoError} {
+        if file.ends_with("model-icons.json") {
+            if block {fail std.sys.io(.Denied,"unavailable")}
+            if (try std.sys.Fs.stat(path)).is_err() {
+                std.sys.Fs.write_atomic(path,b"once")?
+                fail std.sys.io(.Denied,"sharing violation")
+            }
+        }
+        std.sys.Fs.read(file)?
+    }
+    ..
+}
+
+test "model icons a transient Windows sharing violation retries and a denied catalog is readable on the next request" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-logo-retry")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let marker=join(app.home,"denied")
+        let art=ModelIcons {}
+        provide {BusyArt(marker,true)} {load_art(mut art,app.assets)}
+        assert model_mark(art,"claude").is_empty()
+        provide {BusyArt(marker,false)} {load_art(mut art,app.assets)}
+        if !windows() {load_art(mut art,app.assets)}
+        assert read(marker)=="once" && model_mark(art,"claude")=="claude-color"
+        provide {BusyArt(marker,true)} {load_art(mut art,app.assets)}
+        assert !icon_svg(art,"claude-color").is_empty()
+    }
+}
+
+test "model icons server maps requested names in one batch and serves only known sandboxed assets on its own host" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-logo-host")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let payload=r#"{"op":"model-icons","models":["claude-opus-4-5","gpt-5.2","nobody-1"]}"#
+        let headers=local_headers("POST",web.host,"api",web_post_headers(web,web.token),payload.len())?
+        let reply=web_packet(listener,mut web,mut app,headers,payload)?
+        assert reply.status==200 && parse(reply.body).get("icons")==parse(r#"{"claude-opus-4-5":"claude-color","gpt-5.2":"openai","nobody-1":""}"#)
+        for name in ["claude-color","not-an-icon","..%2Fauth"] {
+            let get=local_headers("GET",web.host,"api/model-icons/$name.svg",obj([]),0)?
+            let result=web_packet(listener,mut web,mut app,get,"")?
+            if name=="claude-color" {
+                assert result.status==200 && result.body.starts_with("<svg") && result.headers.s("content-type")=="image/svg+xml"
+                assert result.headers.s("content-security-policy").contains("sandbox")
+            } else {assert result.status==404}
+        }
+    }
+}

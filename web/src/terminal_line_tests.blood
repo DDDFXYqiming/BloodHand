@@ -1,0 +1,14 @@
+namespace bloodhand_web
+
+test "web terminal application arrows and UTF8 paint spans keep the caret on a cell boundary" {
+    let up=web.KeyEvent.parse("ArrowUp\tArrowUp\t0\t0\t0")
+    assert terminal_keys(up,false)=="\x1b[A" && terminal_keys(up,true)=="\x1bOA"
+    assert terminal_keys(web.KeyEvent.parse("c\tKeyC\t2\t0\t0"),true)=="\x03"
+    let spans=parse(r#"[{"row":1,"from":0,"to":3,"css":"color:#cd3131;"}]"#).entries()
+    let v=web.View.new<Msg>()
+    let paint=0u64
+    terminal_line(mut v,"中e\u{301}!",1,6,spans,mut paint)
+    let html=v.render_html(.Static)
+    assert html.contains("color:#cd3131;") && html.contains(">中</span>e\u{301}<span class=\"caret\"")
+    assert html.ends_with("</span>!") && paint==1
+}

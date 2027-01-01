@@ -1,0 +1,88 @@
+namespace bloodhand
+
+priv fn open_question(mut s:Session,title:str) -> str needs {Local} fails {Problem} {
+    let q=obj([("title",js(title)),("options",strings(["CSV","JSON"]))])
+    let reply=ask_user(mut s,obj([("append",jb(true)),("questions",arr([q]))]))?
+    parse(reply).s("request_id")
+}
+
+test "question turn asynchronous answer wins against a late wait and reaches the next request once" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-question-once")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let id=open_question(mut s,"Format?")?
+        let reply=obj([("id",js(id)),("answers",strings([" CSV "]))])
+        let _=send_answer(s.out.control,reply)?
+        assert load(question_state(s.out)).size()==0
+        assert (try send_answer(s.out.control,reply)).is_err()
+        let status=ask_user(mut s,obj([("request_id",js(id)),("wait",jb(true))]))?
+        assert parse(status).s("status")=="not_pending"
+        let count=s.items.len()
+        assert deliver_inbox(mut s)? && !deliver_inbox(mut s)? && s.items.len()==count+1
+        assert content_text(s.items[count].get("content")).contains("Reply to $id:\nFormat?\nCSV")
+        assert inbox(s.out.control).is_empty()
+    }
+}
+
+test "question turn taking an answer back restores its draft and can be done again after skipping" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-reopen")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let id=open_question(mut s,"Format?")?
+        for answers in [strings(["JSON"]),J {}] {
+            let _=send_answer(s.out.control,obj([("id",js(id)),("answers",answers.clone())]))?
+            let queue=inbox(s.out.control)
+            assert queue.len()==1
+            let _=change_queue(s.out.control,queue[0].s("id"),"remove",J {})?
+            expire_questions(s.out)?
+            let group=load(question_state(s.out)).get(id)
+            assert group.s("id")==id && group.get("draft")==answers && inbox(s.out.control).is_empty()
+        }
+    }
+}
+
+test "question turn drafted questions survive their own turn while untouched groups expire" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-question-expiry")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let id=open_question(mut s,"Format?")?
+        let other=open_question(mut s,"Destination?")?
+        let _=send_answer(s.out.control,obj([("id",js(id)),("draft",jb(true))]))?
+        expire_questions(s.out)?
+        let questions=load(question_state(s.out))
+        assert questions.has(id) && !questions.has(other)
+        let _=send_answer(s.out.control,obj([("id",js(id)),("draft",jb(false))]))?
+        expire_questions(s.out)?
+        assert load(question_state(s.out)).has(id)
+    }
+}
+
+test "question turn wait promotes its own group and cancellation rejects a late answer" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-question-wait")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let first=open_question(mut s,"One?")?
+        let id=open_question(mut s,"Two?")?
+        let request=register_question(s.out,obj([("request_id",js(id)),("wait",jb(true))]))?
+        assert request.flag("wait",false)
+        let groups=load(question_state(s.out))
+        assert groups.keys()[0]==id && groups.has(first)
+        write(join(s.out.control,"interrupt"),"stop")?
+        assert (try send_answer(s.out.control,obj([("id",js(id)),("answers",strings(["CSV"]))]))).is_err()
+        assert (try ask_user(mut s,obj([("request_id",js(id)),("wait",jb(true))]))).is_err()
+    }
+}
+
+test "question turn validation rejects controls blank titles and mixed request shapes" {
+    for raw in [r#"{"questions":[{"title":"   "}]}"#,r#"{"questions":[{"title":"Hi\u0001"}]}"#,
+        r#"{"questions":[{"title":"Title","options":[" "]}]}"#,r#"{"wait":true,"request_id":"id","questions":[]}"#,
+        r#"{"wait":true,"request_id":"id","append":false}"#,r#"{"request_id":"id","wait":false}"#,
+        r#"{"questions":[{"title":"x"}],"append":0}"#,r#"{"questions":[{"title":"x"}],"wait":1}"#] {
+        assert (try validate_questions(parse(raw))).is_err()
+    }
+    validate_questions(parse(r#"{"request_id":"unknown id","wait":true}"#))?
+}

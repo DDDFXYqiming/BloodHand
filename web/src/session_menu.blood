@@ -1,0 +1,140 @@
+namespace bloodhand_web
+
+priv struct MenuEntry {
+    priv label:str
+    priv action:str
+    priv arg:str
+    priv icon:str
+    priv section:bool=false
+    priv group:str=""
+    priv choice:bool=false
+    priv checked:bool=false
+}
+
+priv fn menu_entry(label:str,event:Binding,icon:str) -> MenuEntry {
+    MenuEntry {label:label.clone(),action:event.name.to_owned(),arg:event.arg.to_owned(),icon:icon.clone()}
+}
+
+priv fn menu_entries(s:State) -> Vec<MenuEntry> {
+    if s.menu=="find-scope" {return search_scope_entries(s)}
+    if s.menu=="side-project" {return project_entries(s)}
+    if s.menu=="file" {return file_entries(s)}
+    if s.menu=="folder-options" {return folder_entries(s)}
+    if s.menu=="git-options" {return git_entries(s)}
+    if s.menu=="workspace" || s.menu=="git-menu" {return workspace_entries(s)}
+    let rows:Vec<MenuEntry>=[]
+    let side=s.menu=="sidebar-session"
+    if s.menu=="conversation-more" {
+        rows.push(menu_entry(page_label(s,"撤销更改","Undo those changes"),binding("review","undo"),"history"))
+        rows.push(menu_entry(page_label(s,"回到之前的消息","Go back to an earlier message"),binding("modal","rewind-pick"),"history"))
+        rows.push(menu_entry(page_label(s,"查看模型上下文","Look inside the model's context"),binding("panel","context"),"doc"))
+        rows.push(menu_entry(page_label(s,"复制最后一条回复","Copy the last reply"),binding("copy-last",""),"copy"))
+        rows.push(MenuEntry {section:true,..menu_entry(page_label(s,"复制工作目录","Copy working directory"),binding("copy",s.cwd),"folder")})
+    }
+    if s.menu=="conversation-more" || side && s.side_session.exporting {
+        let action=if side {"side-action"} else {"export-session"}
+        rows.push(MenuEntry {section:!side,..menu_entry(page_label(s,"导出为网页","Export as a web page"),binding(action,"html"),"globe")})
+        rows.push(menu_entry(page_label(s,"导出为 Markdown","Export as Markdown"),binding(action,"md"),"doc"))
+        return rows
+    }
+    let info=if side {side_record(s,s.side_session.id)} else {side_record(s,s.chosen)}
+    let archived=info.yes("archived")
+    rows.push(menu_entry(page_label(s,"重命名","Rename"),binding(if side {"side-action"} else {"modal"},"rename"),"compose"))
+    if !archived {
+        let pinned=info.yes("pinned")
+        let pin=if pinned {page_label(s,"取消置顶","Unpin")} else {page_label(s,"置顶","Pin to the top")}
+        if side {rows.push(menu_entry(pin,binding("side-action",if pinned {"unpin"} else {"pin"}),"pin"))}
+        else {rows.push(menu_entry(pin,binding("pin",""),"pin"))}
+        let busy=if side {side_busy(s,s.side_session.id)} else {s.busy}
+        if !busy && !info.yes("unread") {rows.push(menu_entry(page_label(s,"标为未读","Mark as unread"),binding(if side {"side-action"} else {"mark"},"unread"),"chat"))}
+    }
+    let archive=if archived {page_label(s,"取消归档","Unarchive")} else {page_label(s,"归档","Archive")}
+    if side {
+        rows.push(menu_entry(archive,binding("side-action",if archived {"unarchive"} else {"archive"}),"archive"))
+        rows.push(menu_entry(page_label(s,"导出…","Export…"),binding("side-action","export"),"doc"))
+    } else {
+        rows.push(menu_entry(archive,binding("archive",""),"archive"))
+        rows.push(menu_entry(page_label(s,"更多操作…","More actions…"),binding("menu","conversation-more"),"dots"))
+    }
+    let trash=page_label(s,"移到回收站","Delete")
+    rows.push(MenuEntry {section:true,..menu_entry(trash,binding(if side {"side-action"} else {"trash"},if side {"trash"} else {""}),"bin")})
+    rows
+}
+
+priv fn menu_navigation(mut s:State,index:u64,count:u64,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || count==0 {return false}
+    if key.mods & (web.MOD_CTRL | web.MOD_META | web.MOD_ALT)!=0 {return global_key(mut s,key,mut cmds)}
+    if key.key=="Tab" {return close_popup(mut s,true,mut cmds)}
+    if std.text.char_count(key.key)==1 && !key.key.trim().is_empty() {
+        let next=std.text.lower(key.key)
+        if s.popup.prefix!=next {s.popup.prefix.push(next)}
+        s.seq+=1
+        s.popup.prefix_timer=4000+s.seq%1000
+        cmds.timeout(s.popup.prefix_timer,700)
+        cmds.prevent_default()
+        cmds.stop_propagation()
+        let rows=menu_entries(s)
+        if rows.len()!=count {return false}
+        let start=if index>=count {0u64} else {index+1}
+        for offset in 0..count {
+            let target=(start+offset)%count
+            if std.text.lower(rows[target].label.trim()).starts_with(s.popup.prefix) {
+                cmds.focus_sel("#session-item-$target")
+                break
+            }
+        }
+        return false
+    }
+    if key.key!="ArrowDown" && key.key!="ArrowUp" && key.key!="Home" && key.key!="End" {return global_key(mut s,key,mut cmds)}
+    let next=if key.key=="Home" {0u64} else if key.key=="End" {count-1}
+        else if key.key=="ArrowDown" {if index>=count {0u64} else {(index+1)%count}}
+        else {if index==0 || index>=count {count-1} else {index-1}}
+    cmds.prevent_default()
+    cmds.focus_sel("#session-item-$next")
+    false
+}
+
+priv fn conversation_menu(s:State,mut v:web.View<Msg>) {
+    let more=s.menu=="conversation-more"
+    let rows=menu_entries(s)
+    let count=rows.len()
+    v.div {v=>
+        v.class(if more {"popup top-actions expanded-actions"} else {"popup top-actions"})
+        popup_attrs(s,mut v,if more {page_label(s,"更多操作","More actions")} else {page_label(s,"会话操作","Session menu")})
+        v.on_keydown(.MenuKey(count,count))
+        if more {
+            let usage=s.active.get("usage")
+            let used=usage.n("last_context_tokens")
+            let max=s.active.get("config").n("context_window")
+            if used!=0 || max!=0 {
+                let n=short_tokens(used)
+                let limit=short_tokens(max)
+                let caption=if max!=0 {page_label(s,"上下文已用 $n / $limit 个 token","$n of $limit tokens in context")} else {page_label(s,"上下文中有 $n 个 token","$n tokens in context")}
+                small_text(mut v,"menu-note",caption)
+            }
+        }
+        menu_items(rows,mut v)
+    }
+}
+
+priv fn menu_items(rows:[MenuEntry],mut v:web.View<Msg>) {
+    let count=rows.len
+    for i in 0..count {
+        let row=rows[i]
+        if row.section {v.div {v=>v.class("popup-separator");v.role("separator")}}
+        if !row.group.is_empty() {small_text(mut v,"menu-note",row.group)}
+        v.button {v=>
+            v.id("session-item-$i")
+            v.role(if row.choice {"menuitemradio"} else {"menuitem"})
+            if row.choice {v.attr("aria-checked",if row.checked {"true"} else {"false"})}
+            v.type_attr("button")
+            v.class(if row.action=="trash" || row.arg=="trash" {"choice danger"} else {"choice"})
+            v.attr("tabindex","-1")
+            v.on_click(.Click(row.action.clone(),row.arg.clone()))
+            v.on_keydown(.MenuKey(i,count))
+            if !row.icon.is_empty() {icon(mut v,row.icon)}
+            v.span {v=>v.text(row.label)}
+            if row.checked {v.span {v=>v.class("menu-tick");icon(mut v,"check")}}
+        }
+    }
+}

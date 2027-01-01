@@ -1,0 +1,41 @@
+namespace bloodhand
+
+test "manual resume persists until the first real reply, stop, or second failure" {
+    assert resume_phase(false,"turn_resume")
+    assert resume_phase(true,"model_call")
+    for kind in ["text","reasoning","tool_start","retry_end","result","stopping"] {assert !resume_phase(true,kind)}
+}
+
+test "Bash defaults and both settings surfaces share the documented limits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for seconds in [0u64,1u64,86400u64,86401u64] {
+            let cfg=obj([("bash_timeout_s",jn(seconds))])
+            for global in [true,false] {
+                assert (try validate_session_patch(cfg,global)).is_ok()==(seconds>=1 && seconds<=86400)
+            }
+        }
+        let cache=CacheRefresh {}
+        let lease=SdkLease {}
+        let result=run_bash(sample_app(),parse(r#"{"bash_timeout_s":86401}"#),"",parse(r#"{"command":"echo skipped"}"#),1,Output {},mut cache,J {},mut lease)?
+        assert !result.ran && result.result.contains("between 1 and 86400")
+    }
+}
+
+test "Copilot idle lease is reclaimed while Bash is waiting without a subsequent provider request" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-expire")?
+        defer temp.close_quiet()
+        let cwd=temp.path()
+        create_layout(cwd)?
+        let child=std.sys.spawn_io(command(find_bash(),["-c","exit 0"],cwd,0),std.sys.SpawnOptions.piped())?
+        let handle=match std.hot.try_box_new(move child) { .Ok(value)=>value, .Err(other)=>{other.abort();fail problem("No handle")} }
+        let lease=SdkLease {handle,enabled:true,until:ticks()}
+        defer sdk_expire(mut lease)
+        let before=lease.until-1
+        sdk_idle(mut lease,before)
+        assert lease.handle==handle
+        let cache=CacheRefresh {}
+        let result=run_bash(sample_app(),obj([("workdir",js(cwd))]),cwd,parse(r#"{"command":"printf done"}"#),1,Output {turn:1},mut cache,J {},mut lease)?
+        assert result.code==0 && lease.handle==0
+    }
+}

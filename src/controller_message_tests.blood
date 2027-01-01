@@ -1,0 +1,84 @@
+namespace bloodhand
+
+test "controller input image only web messages use the exact placeholder and retain the original picture" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-controller-picture")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for supplied in [""," \n ","  Keep this  "] {
+            let s=opening_session(app)?
+            let expected=if supplied.trim().is_empty() {"(see the image)"} else {"Keep this"}
+            let attachment=obj([("name",js("shot.png")),("data",js(PHOTO_PNG))])
+            let body=obj([("op",js("send")),("id",js(leaf(s.dir))),("text",js(supplied)),("images",arr([attachment]))])
+            let waiting=api(app,body)?
+            assert waiting.s("text")==expected && waiting.s("mode")=="steer"
+            assert deliver_inbox(mut s)?
+            let wire=parse(request_with_images(s.dir,s.cfg,"",s.items,arr([]),"",false))
+            let content=wire.get("input").at(0).get("content")
+            assert content.at(0).s("text")==expected && content.at(1).s("type")=="input_image"
+            assert image_url(content.at(1))=="data:image/png;base64,$PHOTO_PNG"
+            assert timeline(s.dir)[1].get("pictures")==strings(["0001.png"])
+            assert body.s("text")==supplied
+            assert !arr(s.items).json().contains("shot.png")
+        }
+        assert (try controller_message(parse(r#"{"text":" "}"#))).is_err()
+        assert user_message(RESPONSES,"",["file.png"]).get("content").size()==1
+    }
+}
+
+test "controller input trust and authentication failures precede worker launch and never expose a configured key name" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-controller-ready")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let req=parse(r#"{"op":"new"}"#)
+        let .Err(folder)=try api(app,req) else {fail problem("Unknown folder accepted")}
+        assert folder.code=="needs_trust" && request_status(folder.code)=="409 Conflict"
+        assert session_ids(join(app.home,"sessions")).is_empty()
+        let _=api(app,parse(r#"{"op":"trust","allow":false}"#))?
+        load_preferences(mut app)
+        let opened=api(app,req)?
+        let id=opened.get("info").s("id")
+        let dir=session_dir(app,id)?
+        let path=join(dir,"config.json")
+        let config=read_object(path)?
+        let name="BH_LOCAL_${random_id(16)?}"
+        config.merge(obj([("provider",js(RESPONSES)),("api_base",js(OPENAI_URL)),("auth",js("api_key")),("api_key_env",js(name))]))
+        save(path,config)?
+        let task=obj([("op",js("send")),("id",js(id)),("text",js("hello"))])
+        let .Err(err)=try api(app,task) else {fail problem("Missing credentials accepted")}
+        assert request_status(err.code)=="409 Conflict" && err.message.contains("bloodhand login") && !err.message.contains(name)
+        let after=ui_session(app,dir)?
+        assert !after.flag("busy",true) && after.get("messages").size()==0 && current_run(app,id).is_empty()
+        assert !directory(run_folder(app,id)) && asked_count(dir)==0
+        config.put("provider",js(CLAUDE))
+        config.put("api_base",js(ANTHROPIC_URL))
+        let notice=controller_credentials(config,J {})
+        assert notice.contains("bloodhand login anthropic") && notice.contains("the configured key variable") && !notice.contains(name)
+        let saved=obj([("api_keys",obj([(name.clone(),js("test-only"))]))])
+        assert controller_credentials(config,saved).is_empty()
+        config.put("api_base",js("https://example.invalid/v1"))
+        assert controller_credentials(config,J {}).is_empty()
+        config.put("provider",js(CHAT))
+        assert controller_credentials(config,J {}).is_empty()
+        for bad in ["no-such-session","..","../",""] {
+            let .Err(missing)=try api(app,obj([("op",js("open")),("id",js(bad))])) else {fail problem("Missing session opened")}
+            assert request_status(missing.code)=="404 Not Found"
+        }
+    }
+}
+
+test "controller input a locked session refuses work before a detached job is created" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-controller-lock")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let guard=session_lock(dir)?
+        defer close_file(move guard)
+        let id=leaf(dir)
+        let .Err(error)=try api(app,obj([("op",js("send")),("id",js(id)),("text",js("message"))])) else {fail problem("Unexpected worker")}
+        assert error.code=="session_busy" && error.message.contains("another BloodHand window")
+        assert asked_count(dir)==0 && !directory(run_folder(app,id))
+    }
+}

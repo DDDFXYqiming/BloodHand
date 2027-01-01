@@ -1,0 +1,136 @@
+namespace bloodhand
+
+test "dial alternates address families in resolver order and rejects mixed private address sets" {
+    for preferred in [true,false] {
+        let names:Vec<str>=if preferred {["::1","::2","::3","127.0.0.1","127.0.0.2"]} else {["127.0.0.1","127.0.0.2","127.0.0.3","::1","::2"]}
+        let ordered=dial_addresses(names,443,true)?
+        let expected=[0u64,3u64,1u64,4u64,2u64]
+        for i in 0..expected.len {
+            assert ordered[i].ip()==std.sys.IpAddr.parse(names[expected[i]])?
+            assert ordered[i].port()==443
+        }
+    }
+    assert (try dial_addresses(["8.8.8.8","127.0.0.1"],443,false)).is_err()
+    assert (try dial_addresses(["::1"],443,false)).is_err()
+    assert (try dial_addresses(["bad address"],443,true)).is_err()
+    assert (try dial_addresses([],443,true)).is_err()
+}
+
+test "dial each address receives a chance before the same short deadline" {
+    let stop=300000000u64
+    let second=next_dial(0,stop,2)
+    let third=next_dial(second,stop,1)
+    assert second==100000000 && third==200000000 && next_dial(third,stop,0)==stop
+    assert next_dial(0,2000000000,4)==250000000
+    assert next_dial(900,800,1)==800
+}
+
+test "dial CONNECT uses bracketed IPv6 and only sends percent decoded authentication to the proxy" {
+    for host in ["2001:db8::1","[2001:db8::1]"] {
+        let text=tunnel_request(host,443,"")?
+        assert text=="CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
+    }
+    let header=tunnel_request("api.example.test",443,"u%73er:p%61ss")?
+    assert header=="CONNECT api.example.test:443 HTTP/1.1\r\nHost: api.example.test:443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
+    assert (try tunnel_request("target\r\nbad",443,"")).is_err()
+    for host in ["localhost","127.0.0.1","[::1]","a.example.test","example.test","internal"] {
+        assert skip_proxy(host,443,".EXAMPLE.TEST, internal:443")
+    }
+    assert !skip_proxy("notexample.test",443,".example.test")
+    assert !skip_proxy("internal",443,"internal:80")
+}
+
+test "dial writable refusal falls through to the winning socket and CONNECT preserves tunneled payload" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port=std.sys.Net.local_port(listener)?
+        let spare=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1})?
+        let closed=std.sys.Net.local_port(spare) catch {e=>{std.sys.Net.close_quiet(move spare);fail network(e)}}
+        std.sys.Net.close_quiet(move spare)
+        let deadline=http.read_deadline(std.sys.Clock.now(),3000)
+        let fd=dial_tcp([std.sys.SocketAddr.localhost(closed),std.sys.SocketAddr.localhost(port)],Output {},deadline)?
+        defer std.sys.Net.close_quiet(move fd)
+        let server=std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.send(server,b"HTTP/1.1 200 Connection established\r\n\r\nHELLO")?
+        let header=tunnel_request("api.example.test",443,"test:only")?
+        tunnel_connect(fd,header,deadline,Output {})?
+        let payload=std.bytes.Bytes.new()
+        let _=std.sys.Net.recv_upto(fd,mut payload,5)?
+        assert payload.into_str_lossy()=="HELLO"
+        let received=std.bytes.Bytes.new()
+        let _=std.sys.Net.recv(server,mut received)?
+        assert received.into_str_lossy()==header
+    }
+}
+
+test "dial a refused WebSocket endpoint records one fallback and preserves the HTTP network error" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-ws-refuse")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let spare=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1})?
+        let port=std.sys.Net.local_port(spare) catch {e=>{std.sys.Net.close_quiet(move spare);fail network(e)}}
+        std.sys.Net.close_quiet(move spare)
+        let cfg=obj([("provider",js(RESPONSES)),("api_base",js("http://127.0.0.1:$port/v1")),("mid_turn_steering",jb(true))])
+        let out=Output {steerable:true,path:join(tmp.path(),"events.jsonl")}
+        let trace=Trace {}
+        let response=try exchange_transport(app,cfg,"",Credential {},"{}",out,[],mut trace)
+        assert response.is_err() && trace.ws_off
+        if response is .Err(error) {assert error.code=="network"}
+        let lines=read(out.path).lines()
+        assert lines.len()==1 && parse(lines[0]).s("type")=="transport_fallback"
+    }
+}
+
+priv layer HoldDial:std.sys.Net needs {std.sys.Net} {
+    fn connect_start(addr:std.sys.SocketAddr) -> std.os.TcpConnectStart fails {std.sys.IoError} {
+        let fd=std.sys.Net.connect(addr,.Some(std.os.Timespec {sec:1,nsec:0}))?
+        .InProgress {fd}
+    }
+    ..
+}
+
+priv layer DelayDial:std.sys.Poll needs {std.sys.Poll,std.sys.Clock} {
+    fn wait(mut _poll:std.sys.Poller,mut _events:Vec<std.sys.PollEvent>,timeout_ns:Option<u64>) -> u64 fails {std.sys.IoError} {
+        pause(((timeout_ns ?? 100000000)+999999)/1000000)
+        0
+    }
+    ..
+}
+
+priv fn pending_attempts(addr:std.sys.SocketAddr,out:Output,deadline:u64) needs {Local} fails {Problem} {
+    let fd=provide {HoldDial,DelayDial} {dial_tcp([addr,addr],out,deadline)?}
+    std.sys.Net.close_quiet(move fd)
+    fail problem("Pending sockets cannot be selected without a writable event.")
+}
+
+test "dial stalled peers share one deadline and cancellation closes every pending descriptor" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for cancel in [false,true] {
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port=std.sys.Net.local_port(listener)?
+            let now_ms=ticks()
+            let out=Output {deadline:if cancel {now_ms+460} else {0u64}}
+            let deadline=http.read_deadline(std.sys.Clock.now(),if cancel {5000} else {540})
+            let result=try pending_attempts(std.sys.SocketAddr.localhost(port),out,deadline)
+            assert result.is_err()
+            if result is .Err(e) {
+                if cancel {assert e.status==130}
+                else {assert e.code=="ws_unavailable" && e.message.contains("timed out")}
+            }
+            assert ticks()-now_ms<2000
+            for _ in 0..2 {
+                let peer=std.sys.Net.accept_nonblocking(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let p=watch(peer,false)?
+                defer {std.sys.Poll.close(mut p) ?? ()}
+                assert ready(mut p,2000)?
+                let bytes=std.bytes.Bytes.new()
+                assert std.sys.Net.recv(peer,mut bytes)?==0
+            }
+        }
+    }
+}

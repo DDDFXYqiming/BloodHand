@@ -1,0 +1,121 @@
+namespace bloodhand_web
+
+priv fn run_local(mut s: State, mut cmds: web.Cmds<u32>, intent: handui.Intent) {
+    let name=intent.name
+    if name=="error" { s.error=intent.arg.clone(); return }
+    if name=="shell" {
+        if !s.shell_job.is_empty() { s.error="已有命令在运行"; return }
+        let cfg=obj([("model",val(s.model)),("reasoning_effort",val(s.effort)),("connection_id",val(s.connection))])
+        let body=obj([("command",val(intent.arg)),("share",bit(intent.share)),("cwd",val(s.cwd)),("standalone",bit(s.standalone)),("overrides",cfg),
+            ("expected_scope",val(s.state.s("models_scope"))),("expected_default",val(first(s.state.get("settings").s("active_connection"),"current")))])
+        s.sending=true
+        s.pending_text=s.composer.clone()
+        s.pending_images.clear()
+        s.pending_files.clear()
+        s.last_submit=send(mut s,mut cmds,"shell-start",body)
+        hold_delivery(mut s,mut cmds,true)
+        return
+    }
+    if s.chosen.is_empty() && handui.needs_session(name) { s.error="还没有会话"; return }
+    s.composer=""
+    s.menu=""
+    draft_changed(mut s,mut cmds,true)
+    run_builtin(mut s,mut cmds,intent)
+}
+
+priv fn run_builtin(mut s:State,mut cmds:web.Cmds<u32>,intent:handui.Intent) {
+    let name=intent.name
+    match name {
+        "new" | "pin" | "archive" => click(mut s,name,"",mut cmds)
+        "model" => click(mut s,"menu","model",mut cmds)
+        "effort" => click(mut s,"menu","level",mut cmds)
+        "rename" | "help" | "rewind" => click(mut s,"modal",if name=="rewind" { "rewind-pick" } else { name.clone() },mut cmds)
+        "undo" => click(mut s,"review","undo",mut cmds)
+        "diff" => click(mut s,"panel","changes",mut cmds)
+        "export" => click(mut s,"export-session","html",mut cmds)
+        "context" => click(mut s,"panel",name,mut cmds)
+        "skills" | "mcp" => click(mut s,"settings-tab",name,mut cmds)
+        "login" => click(mut s,"settings-tab","account",mut cmds)
+        "settings" => click(mut s,"settings-tab","defaults",mut cmds)
+        "add-dir" | "remove-dir" => {
+            request_panel(mut s,mut cmds,"search-dirs","")
+            if !intent.arg.is_empty() {
+                let body=obj([("path",val(intent.arg)),("cwd",val(s.cwd)),("standalone",bit(s.standalone)),("action",val(if name=="add-dir" {"add"}else{"remove"}))])
+                s.last_work=send(mut s,mut cmds,"search-dirs",body)
+            }
+        }
+        "copy" => {
+            let n=s.records.len()
+            while n>0 {
+                n-=1
+                if s.records[n].s("kind")=="assistant" { cmds.clipboard_write(s.records[n].s("text")); s.info="已复制"; return }
+            }
+            s.error="还没有可复制的回复"
+        }
+        _ => ()
+    }
+}
+
+priv fn starting_shell(s:State) -> bool {
+    s.last_submit!=0 && (s.deliveries.get(s.last_submit) ?? DraftDelivery {key:"",ticket:"",draft:Value {},shell:false}).shell
+}
+
+priv fn stop_shell(mut s:State,mut cmds:web.Cmds<u32>) {
+    if starting_shell(s) {s.input_flow.shell_stop=true}
+    else {poll_shell(mut s,mut cmds,true)}
+}
+
+priv fn poll_shell(mut s: State, mut cmds: web.Cmds<u32>, cancel: bool) {
+    if s.shell_job.is_empty() || s.shell_id!=0 && !cancel { return }
+    if s.shell_id!=0 { let _=s.old_reads.insert(s.shell_id) }
+    let body=obj([("job",val(s.shell_job)),("cancel",bit(cancel))])
+    s.shell_id=send(mut s,mut cmds,"shell-poll",body)
+}
+
+priv fn shell_response(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
+    s.shell_id=0
+    if !data.s("error").is_empty() || data.s("job")!=s.shell_job {
+        s.error=first(data.s("error"),"命令的连接已中断")
+        s.shell_job=""
+        return
+    }
+    if !data.yes("done") { cmds.timeout(8,180); return }
+    s.shell_job=""
+    let content="$ ${data.s("command")}\n${data.s("text")}\n[exit ${data.n("code")}]"
+    record(mut s,if data.yes("shared") { "shared" } else { "shell" },content)
+    if data.yes("elsewhere") {s.error="另一个窗口正在处理这个会话，本次输出未共享"}
+    refresh_changes(mut s,mut cmds)
+    if s.reading.follow {cmds.scroll_to_sel("#end",false)}
+}
+
+test "local builtins and private commands bypass the model without losing pending attachments" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="current"
+    s.composer="/effort"
+    submit(mut s,mut cmds,false)
+    assert s.menu=="level" && s.last_submit==0
+    s.composer="/unknown"
+    submit(mut s,mut cmds,false)
+    assert s.last_submit==0 && s.composer=="/unknown"
+    s.composer="!! printf private"
+    s.attachments=["image.png"]
+    submit(mut s,mut cmds,false)
+    assert s.sending && s.pending_images.is_empty()
+    submitted(mut s,obj([("id",val("current")),("job",val("job"))]),mut cmds)
+    assert !s.busy && !s.sending && s.attachments.len()==1 && s.shell_job=="job"
+    shell_response(mut s,obj([("job",val("job")),("done",bit(true)),("text",val("private"))]),mut cmds)
+    assert s.records.len()==1 && s.records[0].s("kind")=="shell"
+}
+
+test "web busy session retains unshared shell output and identifies another controller" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="abc"
+    s.shell_job="held"
+    s.composer="next"
+    let result=obj([("job",val("held")),("done",bit(true)),("shared",bit(false)),("elsewhere",bit(true)),("text",val("hi"))])
+    shell_response(mut s,result,mut cmds)
+    assert s.records.len()==1 && s.records[0].s("kind")=="shell" && s.records[0].s("text").contains("hi")
+    assert s.error.contains("未共享") && s.composer=="next" && s.shell_job.is_empty()
+}

@@ -1,0 +1,123 @@
+namespace bloodhand
+
+priv fn legacy_reply_prefix(raw:str) -> str {
+    let key=cut(raw,"\"summary\"").1.trim_start()
+    if !key.starts_with(":") {return ""}
+    let text=without(key,":").trim_start()
+    if !text.starts_with("\"") {return ""}
+    let end=text.len()
+    for n in 0..13 {
+        if end==0 {break}
+        let restored=parse("${text[0..end]}\"")
+        if !restored.raw.is_null() {return restored.text()}
+        end=std.text.char_start_before(text,end)
+    }
+    ""
+}
+
+priv fn recover_terminal_entries(mut log:Vec<J>,dir:str) needs {std.sys.Fs} {
+    let items:Vec<J>=[]
+    let loaded=false
+    for event in mut log {
+        let finish=event.s("kind")=="tool_call" && event.s("tool")=="finish"
+        let mid=event.s("kind")=="assistant" && event.s("text").len()>=4000 && std.text.char_count(event.s("text"))==4000
+        if !finish && !mid {continue}
+        let raw=event.s("args")
+        let saved=parse(raw).s("summary")
+        let partial=finish && saved.is_empty() && std.text.char_count(raw)==3000
+        let prefix=if mid {event.s("text")} else if partial {legacy_reply_prefix(raw)} else {saved.clone()}
+        let value=prefix.clone()
+        if (partial || mid) && !prefix.is_empty() {
+            if !loaded {
+                let transcript=load(join(dir,"transcript.json"))
+                items=if transcript.raw.is_array() {transcript.list()} else {transcript.get("items").list()}
+                loaded=true
+            }
+            for item in items {
+                let candidate=if mid && item.s("role")=="assistant" {content_text(item.get("content"))}
+                    else if finish && item.s("name")=="finish" {parse(item.s("arguments")).s("summary")} else {continue}
+                if !candidate.starts_with(prefix) {continue}
+                if value!=prefix && value!=candidate {value=prefix.clone();break}
+                value=candidate.clone()
+            }
+        }
+        if mid && value==prefix {continue}
+        let incomplete=partial && value==prefix
+        event.put("kind",js("assistant"))
+        event.put("summary",js(value))
+        event.put("partial",jb(incomplete))
+        if incomplete {value.push("\n\n[The rest of this reply was not kept in the log.]")}
+        event.put("text",js(value))
+    }
+}
+
+priv fn terminal_duration(seconds:u64) -> str {
+    if seconds<3600 {return export_duration(seconds)}
+    let m=(seconds/60)%60
+    "${seconds/3600}h ${if m<10 {"0$m"} else {"$m"}}m"
+}
+
+priv fn replay_elapsed(stamp:u64,wall:f64,at:f64) -> u64 {
+    if at<=0.0 || wall<=at {return stamp}
+    let elapsed=std.f64.min(stamp.to_f64(),(wall-at)*1000.0).to_u64()
+    if elapsed>=stamp {1} else {stamp-elapsed}
+}
+
+priv fn replay_terminal(mut c:Console,switching:bool,stamp:u64,wall:f64) {
+    c.receipts=Map.new()
+    c.resumed_at=0
+    c.command_at=0
+    c.running_command=""
+    c.retry_deadline=0
+    c.frame_tick=stamp
+    if switching {c.started=0;c.question_since=0;c.question_wait=0}
+    let started=0.0
+    let last=0.0
+    let open=false
+    let ever=false
+    for i in 0..(c.log.len()+1) {
+        let done=i==c.log.len()
+        let kind=if done {""} else {c.log[i].s("kind")}
+        let begin=kind=="user" && !c.log[i].flag("queued",false)
+        if open && (begin || done && c.job.is_empty()) {
+            let note=if started>0.0 && last>=started {"Worked for ${terminal_duration((last-started).to_u64())}"} else {"Done"}
+            let _=c.receipts.put(i," ╰─ ✓ $note")
+            open=false
+        }
+        if done {break}
+        let ts=c.log[i].num("ts")
+        if begin {
+            started=ts
+            last=ts
+            open=true
+            ever=true
+        }
+        if open && ts>0.0 {last=ts}
+        if member(["interrupt","error"],kind) {open=false}
+        if kind=="tool_call" && !c.log[i].flag("done",false) && !c.job.is_empty() {
+            c.running_command=c.log[i].s("text")
+            c.command_at=replay_elapsed(stamp,wall,ts)
+        } else if member(["user","assistant","tool_result","interrupt","error"],kind) {c.running_command="";c.command_at=0}
+    }
+    if switching && ever {c.resumed_at=c.log.len()}
+    if switching && open && !c.job.is_empty() {c.started=replay_elapsed(stamp,wall,started)}
+}
+
+priv fn resumed_line(c:Console) -> str {
+    "  Resumed · ${c.usage.n("model_calls")} model calls so far · ${c.config.s("model")} · ${c.config.s("reasoning_effort")}"
+}
+
+priv fn terminal_receipt(mut rows:Vec<TextRow>,c:Console,position:u64,width:u64) {
+    if (try c.receipts.get(position)) is .Ok(receipt) {console_wrap(mut rows,receipt,width,style_for("ok",c.light))}
+    if position==c.resumed_at {console_wrap(mut rows,resumed_line(c),width,style_for("meta",c.light))}
+}
+
+priv fn command_activity(c:Console,width:u64,stamp:u64) -> str {
+    let elapsed=if c.command_at>0 && stamp>=c.command_at {(stamp-c.command_at)/1000} else {0u64}
+    let suffix=" · ${terminal_duration(elapsed)}"
+    let lead=" │  $$ "
+    let budget=ui.tokens.str_width_with("$lead$suffix",.Unicode)
+    if width<=budget {return ui.tokens.fit(suffix.trim(),width,.Right)}
+    let command=safe_terminal_text(cut(c.running_command,"\n").0)
+    "$lead${ui.tokens.fit(command,width-budget,.Right)}$suffix"
+}

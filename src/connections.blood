@@ -1,0 +1,150 @@
+namespace bloodhand
+
+priv const COPILOT_URL: str = "https://api.githubcopilot.com"
+
+priv fn same_endpoint(a: J, b: J) -> bool {
+    let provider = first(a.s("provider"),RESPONSES)
+    if provider != first(b.s("provider"),RESPONSES) { return false }
+    let base = untrail(first(a.s("api_base"),endpoint(provider)),"/")
+    if base != untrail(first(b.s("api_base"),endpoint(provider)),"/") || a.get("gateway") != b.get("gateway") { return false }
+    let default_mode = if provider == RESPONSES && base == OPENAI_URL { "auto" } else { "api_key" }
+    let left = if member(["","auto"],a.s("auth")) { default_mode.clone() } else { a.s("auth") }
+    let right = if member(["","auto"],b.s("auth")) { default_mode.clone() } else { b.s("auth") }
+    left == right && key_name(a.omit(["auth"])) == key_name(b.omit(["auth"]))
+}
+
+priv fn connection_label(app: App, cfg: J) -> str {
+    if cfg.s("provider") == COPILOT { return "GitHub Copilot" }
+    if cfg.get("gateway").raw.is_object() { return "Gateway" }
+    let name=service_of(app,cfg)
+    let preset=app.catalog.get("services").get(name)
+    if !name.is_empty() && key_name(cfg)==key_name(preset) {return preset.s("label")}
+    "Current connection"
+}
+
+priv fn materialize(app: App, settings: J) -> J needs { std.sys.Random } fails { Problem } {
+    let profiles = if settings.has("connections") { settings.get("connections") } else { obj([]) }
+    if !profiles.raw.is_object() || profiles.size() > 100 { fail problem("Invalid connection profiles.") }
+    for key in profiles.keys() {
+        let item = profiles.get(key)
+        if !item.get("name").raw.is_str() || !item.get("config").raw.is_object() { fail problem("Each connection needs a name and configuration.") }
+    }
+    let selected = settings.s("active_connection")
+    let config = connection_settings(settings)
+    if selected.is_empty() || !profiles.has(selected) {
+        if profiles.size() >= 100 { fail problem("Choose an active connection first.") }
+        selected = if profiles.has("current") { random_id(6)? } else { "current" }
+    }
+    let actual = profiles.get(selected)
+    if !actual.has("name") { actual.put("name",js(connection_label(app,config))) }
+    actual.put("config",config)
+    profiles.put(selected,actual)
+    let result = settings.clone()
+    result.put("active_connection",js(selected))
+    result.put("connections",profiles)
+    result
+}
+
+priv fn activate(mut settings: J, cid: str) fails { Problem } {
+    let profiles = settings.get("connections")
+    if !profiles.has(cid) { fail invalid("connection_missing","Connection not found.") }
+    let config = profiles.get(cid).get("config")
+    settings = settings.omit(connection_settings(settings).keys())
+    settings.merge(config)
+    if settings.s("provider").is_empty() { settings.put("provider",js(RESPONSES)) }
+    settings.put("active_connection",js(cid))
+}
+
+priv fn default_connection(app: App, provider: str, extra: J, label: str) needs { Local } fails { Problem } {
+    let lock = acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let path = join(app.home,"config.json")
+    let settings = materialize(app,read_object(path)?)?
+    let config = extra.clone()
+    config.put("provider",js(provider))
+    let profiles = settings.get("connections")
+    let key = ""
+    for id in profiles.keys() {
+        if same_endpoint(config,profiles.get(id).get("config")) { key = id.clone(); break }
+    }
+    if key.is_empty() {
+        if profiles.size() >= 100 { fail problem("At most 100 connections may be saved.") }
+        key = random_id(6)?
+        profiles.put(key,obj([("name",js(label)),("config",config)]))
+        settings.put("connections",profiles)
+    }
+    activate(mut settings,key)?
+    save(path,settings)?
+}
+
+priv fn clean_models(rows: J) -> J fails { Problem } {
+    if !rows.raw.is_array() { fail problem("models is a list of model IDs.") }
+    let names: Vec<str> = []
+    for row in rows.list() {
+        if !row.raw.is_str() { fail problem("models is a list of model IDs.") }
+        let id = row.text().trim()
+        if id.is_empty() { continue }
+        let count=std.text.char_count(id)
+        if count>1000 {fail problem("Each model ID is 1-1000 characters (got $count).")}
+        for i in 0..id.len() { if id.byte(i) < 32 || id.byte(i) == 127 { fail problem("Each model ID must be a single line without control characters.") } }
+        if !names.contains(id) { names.push(id) }
+    }
+    if names.len()>1000 {fail problem("models is a list of up to 1000 model IDs (got ${names.len()}).")}
+    let size=if names.is_empty() {2u64} else {4*names.len()}
+    for name in names {
+        for i in 0..name.len() {
+            let c=name.byte(i)
+            if c>=240 {size+=12} else if c>=192 {size+=6}
+            else if c<128 {size+=if c==34 || c==92 {2} else {1}}
+        }
+    }
+    if size>100000 {fail problem("models is a list whose JSON is up to 100000 characters (got $size).")}
+    strings(names)
+}
+
+priv fn workbench_url(raw: str) -> bool {
+    if !valid_base(raw) || !mcp_url(raw) { return false }
+    let host=std.text.lower(cut(without(raw,"http://"),"/").0)
+    auth_url(raw) || host=="localhost" || host.starts_with("localhost:")
+}
+
+priv fn valid_connection(cfg: J) -> J fails { Problem } {
+    if !cfg.raw.is_object() || cfg.json().len() > 100000 { fail problem("Invalid connection settings.") }
+    let all = connection_settings(cfg)
+    validate_options(all,false)?
+    if all.size() != cfg.size() { fail problem("Unknown connection setting.") }
+    let value = obj([])
+    for key in all.keys() {
+        if !all.get(key).raw.is_null() { value.put(key,all.get(key)) }
+    }
+    let provider = first(value.s("provider"),RESPONSES)
+    if !member([RESPONSES,CHAT,CLAUDE,COPILOT],provider) { fail problem("Unknown connection provider.") }
+    value.put("provider",js(provider))
+    let mode = first(value.s("auth"),"auto")
+    if !member(["auto","api_key","none","google","chatgpt"],mode) { fail problem("Unknown authentication mode.") }
+    if provider == CLAUDE && mode == "none" { fail problem("Anthropic requires a credential.") }
+    let url = untrail(first(value.s("api_base"),endpoint(provider)),"/")
+    if url.contains("{") {fail problem("Fill in the region, resource or project in the service's address.")}
+    let gateway = value.get("gateway")
+    if gateway.raw.is_object() && (!valid_base(gateway.s("api_base")) || !valid_env(gateway.s("api_key_env"))) { fail problem("Invalid gateway.") }
+    if provider == COPILOT && (mode != "auto" || value.has("gateway") || value.has("request_extra") || value.has("max_output_tokens") || url != COPILOT_URL) {
+        fail problem("Copilot uses the official SDK sign-in.")
+    }
+    if mode == "google" && (!member([CHAT,CLAUDE],provider) || value.has("gateway") || !vertex_endpoint(url)) {
+        fail problem("The Google Cloud sign-in requires a Vertex AI endpoint.")
+    }
+    if mode == "chatgpt" && (provider != RESPONSES || value.has("gateway") || url != OPENAI_URL) { fail problem("ChatGPT requires the official OpenAI endpoint.") }
+    if value.has("api_base") {
+        if !workbench_url(url) { fail problem("Invalid connection endpoint.") }
+        value.put("api_base",js(url))
+    }
+    if value.has("api_key_env") && !valid_env(value.s("api_key_env")) { fail problem("Invalid key variable name.") }
+    for key in ["context_window","max_output_tokens","image_max_bytes"] {
+        if value.has(key) && value.n(key) == 0 { fail problem("$key must be a positive integer.") }
+    }
+    if value.has("model") { let _ = clean_models(arr([value.get("model")]))? }
+    if value.has("reasoning_effort") && !member(["none","low","medium","high","xhigh","max","persistent"],value.s("reasoning_effort")) {
+        fail problem("Invalid reasoning effort.")
+    }
+    value
+}

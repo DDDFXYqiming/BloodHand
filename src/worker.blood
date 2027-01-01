@@ -1,0 +1,183 @@
+namespace bloodhand
+
+priv fn launch_detached(cmd: std.sys.Command, logfile: str) -> u32 needs { std.sys.Process } fails { Problem } {
+    detach_logged(cmd,logfile,false)?
+}
+
+priv fn detach_logged(cmd:std.sys.Command,logfile:str,append:bool) -> u32 needs {std.sys.Process} fails {Problem} {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = if logfile.is_empty() { .Null } else { .File { path: logfile.clone(), append } }
+    options.stderr = .MergeStdout
+    options.detached = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail problem("Cannot start worker: ${e.kind}") }
+    match move child.detach() {
+        .Ok(pid) => pid
+        .Err(e) => {
+            let std.sys.IoDetachError { child: failed, .. } = move e
+            failed.abort()
+            fail problem("Could not detach the worker.")
+        }
+    }
+}
+
+priv fn job_busy(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() || file(join(dir, "complete")) { return false }
+    if file(join(dir, "active.lock")) {
+        match try acquire(join(dir, "active.lock"), false) {
+            .Ok(fd) => close_file(move fd)
+            .Err(_) => return true
+        }
+    }
+    let start = load(join(dir, "run.json")).num("start")
+    start > 0.0 && now() - start < 10.0
+}
+
+priv fn start_job(app: App, dir: str, payload: J) -> str needs { Local } fails { Problem } {
+    start_with_answer(app,dir,payload,J {})?
+}
+
+priv fn start_with_answer(app:App,dir:str,payload:J,response:J) -> str needs {Local} fails {Problem} {
+    if windows() {bash_required("send",find_bash())?}
+    let id = leaf(dir)
+    if !simple_name(id) || !directory(dir) || folded(real(join(app.home, "sessions/$id"))) != folded(real(dir)) {
+        fail problem("Invalid session.")
+    }
+    let root = safe_folder(safe_folder(app.home, "runs")?, id)?
+    let lock = acquire(join(root, "start.lock"), true)?
+    defer close_file(move lock)
+    let last = current_run(app, id)
+    if job_busy(last) { fail invalid("session_busy", "This conversation already has a running task.") }
+    let run = random_id(12)?
+    let control = safe_folder(root, run)?
+    let input = prepare_message(dir,payload.pick(["text","images","image_labels","pictures","retry","mode","overrides","acp_refresh"]))?
+    if input.s("mode")=="terminal" {
+        let cwd=read_object(join(dir,"config.json"))?.s("workdir")
+        if trust(app,cwd)=="trusted" {input.put("trusted_root",js(project_key(cwd)))}
+    }
+    transfer_questions(last,control,response,mut input)?
+    if input.s("text").trim().is_empty() && input.get("images").size() == 0 && !input.flag("retry", false) { fail problem("Enter a task.") }
+    private_write(join(control, "input.json"), input.json())?
+    if input.s("mode")!="acp" {save(join(control,"conversation.json"),global_flags(app,J {}))?}
+    let details = obj([("id", js(id)), ("run", js(run)), ("start", jf(now())),("controller",js(app.owner))])
+    save(join(control, "run.json"), details)?
+    let path = std.sys.Process.self_path() catch { _ => fail problem("Cannot resolve the BloodHand executable.") }
+    let cmd = command(path, ["worker", id.clone(), run.clone()], app.cwd, 0)
+    let pid = launch_detached(cmd, join(control, "worker.log"))?
+    details.put("pid", jn(pid.to_u64()))
+    save(join(control, "run.json"), details)?
+    write(join(root, "current"), run)?
+    if !last.is_empty() {erase_file(join(last,"questions.json"))}
+    control
+}
+
+priv fn job_preferences(instance:App,dir:str,task:J) -> App needs {std.sys.Fs} fails {Problem} {
+    if instance.config_error.is_empty() {return instance.clone()}
+    if task.s("mode")!="terminal" {fail invalid("invalid_json",instance.config_error)}
+    let app=instance.clone()
+    let cfg=read_object(join(dir,"config.json"))?
+    let root=project_key(cfg.s("workdir"))
+    if cfg.flag("project_instructions",false) && !root.is_empty() && task.s("trusted_root")==root {
+        app.settings.put("projects",obj([(root,js("trusted"))]))
+    }
+    app
+}
+
+priv fn execute_job(instance: App, dir: str, control: str, out: Output) -> u8 needs { Local } fails { Problem } {
+    let input = join(control, "input.json")
+    let task = read_object(input)?
+    erase_file(input)
+    let app=job_preferences(instance,dir,task)?
+    let output = out.clone()
+    output.page_input=task.s("mode").is_empty()
+    if task.s("mode")=="terminal" {output.mode="terminal-worker"}
+    if task.s("mode") == "acp" { output.mode = "acp-worker"; output.refresh = task.s("acp_refresh") }
+    if output.mode!="terminal-worker" {
+        let cwd=read_object(join(dir,"config.json"))?.s("workdir")
+        if directory(cwd) {let _=hook(app,dir,cwd,"on_session_start",J {})}
+    }
+    loop {
+        let outcome=try execute(app,dir,task.get("overrides"),task.s("text"),image_inputs(task),output,true,task.flag("retry",false))
+        let ok=outcome is .Ok(0)
+        if ok && output.mode!="acp-worker" {launch_title(app,dir) ?? ()}
+        output.turn=load(join(dir,".state/meta.json")).n("turn")
+        let next=next_with_settings(app,dir,output,ok,task.get("overrides"))?
+        if !ok || next.raw.is_null() {return (move outcome)?}
+        task=next
+        output.resolved_input=true
+        let delivery=task.pick(["text","images","image_labels","id","queued"])
+        if task.has("reply_group") {delivery.put("text",js(delivered_view(task)))}
+        delivery.put("new_turn",jb(true))
+        delivery.put("n",jn(asked_count(dir)))
+        delivery.put("queued",jb(false))
+        emit(output,"delivered",delivery)
+    }
+}
+
+priv fn worker(app: App, id: str, run: str) -> u8 needs { Local } fails { Problem } {
+    if !simple_name(id) || run.len() != 24 || !std.enc.is_lower_hex(run) { fail problem("Invalid session or run id.") }
+    let control = join(run_folder(app, id), run)
+    if !directory(control) || !file(join(control, "input.json")) || file(join(control, "complete")) {
+        fail problem("Run is unavailable.")
+    }
+    let guard = acquire(join(control, "active.lock"), false)?
+    defer close_file(move guard)
+    let out = Output { session: id.clone(), control: control.clone(), path: join(control, "events.jsonl") }
+    let dir = join(app.home, "sessions/$id")
+    let code = execute_job(app, dir, control, out) catch { e => {
+        let status=if e.status==130 {"interrupted"} else {"error"}
+        emit(out, "result", obj([("status", js(status)), ("summary", js(e.message)), ("error_code", js(e.code))]))
+        e.status
+    } }
+    write(join(control, "complete"), "$code")?
+    code
+}
+
+priv fn event_batch(dir: str, offset: u64) -> J needs { std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() { return obj([("done", jb(true)), ("events", arr([])), ("next", jn(0))]) }
+    let done = !job_busy(dir)
+    let path = join(dir, "events.jsonl")
+    let events: Vec<J> = []
+    let start = offset
+    let size = if (try std.sys.Fs.stat(path)) is .Ok(st) { st.len } else { 0 }
+    if size > start && (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+        defer close_file(move fd)
+        let chunk = std.bytes.Bytes.new()
+        let n: u64 = 0
+        while start + n < size {
+            let amount = std.sys.Fs.read_at(fd, start + n, std.num.min<u64>(size - start - n, 2097152), mut chunk) ?? 0
+            if amount == 0 { break }
+            let previous = n
+            n += amount
+            if find_bytes(chunk.view_of(), previous, b"\n") < n { break }
+        }
+        let data = chunk.view_of()
+        let pos: u64 = 0
+        while pos < n && events.len() < 256 {
+            let end = find_bytes(data, pos, b"\n")
+            if end == n { if done && start + n == size { pos = n }; break }
+            let event = parse(std.text.from_utf8_lossy(data[pos..end]))
+            if !done && event.s("type")=="result" && event.s("status")=="interrupted" {break}
+            if event.has("type") { events.push(move event) }
+            pos = end + 1
+        }
+        start += pos
+    }
+    let terminal = done && start >= size
+    let value = obj([("run", js(leaf(dir))), ("done", jb(terminal)), ("events", arr(events)), ("next", jn(start)),
+        ("questions", load(join(dir, "questions.json"))), ("queue", arr(inbox(dir))),("pending",load(join(dir,"pending.json")))])
+    if terminal { value.put("exit", js(first(read(join(dir, "complete")), "crashed"))) }
+    value
+}
+
+priv fn cancel_job(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if dir.is_empty() {fail invalid("turn_finished","No running turn.")}
+    let lock=inbox_lock(dir)?
+    defer close_file(move lock)
+    if !job_busy(dir) { fail invalid("turn_finished", "No running turn.") }
+    if file(join(dir,"interrupt")) {return}
+    let out=Output {control:dir.clone(),path:join(dir,"events.jsonl")}
+    write(join(dir, "interrupt"), "stop")?
+    emit(out,"stopping",J {})
+    clear_questions(out)?
+}

@@ -1,0 +1,90 @@
+namespace bloodhand
+
+priv fn home_skills(root:str) needs {Local} fails {Problem} {
+    let app=temporary_app(root)?
+    app.home=join(root,".bloodhand")
+    let shared=join(root,".agents/skills")
+    let mine=join(app.home,"skills")
+    for base in [shared.clone(),mine.clone()] {
+        mkdir(join(base,"notes"))?
+        write(join(base,"notes/SKILL.md"),"---\nname: release-notes\n---\n")?
+    }
+    let skills=list_skills(app,root,true)
+    assert skills.keys()==["release-notes"]
+    assert skills.get("release-notes").s("path")==join(mine,"notes/SKILL.md")
+    assert skills.get("release-notes").s("source")=="bloodhand"
+    create_skill(shared,"shared-only")?
+    create_skill(mine,"default-only")?
+    app.home=join(root,"custom")
+    create_skill(join(app.home,"skills"),"profile-only")?
+    for trusted in [true,false] {
+        assert list_skills(app,root,trusted).keys()==["profile-only"]
+        let block=context_block(app,root,trusted)
+        assert block.contains("profile-only") && !block.contains("shared-only") && !block.contains("default-only")
+    }
+}
+
+test "skill metadata a trusted home keeps personal precedence and an alternate profile excludes both home directories" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-skill-home")?
+        defer tmp.close_quiet()
+        let root=real(tmp.path())
+        let patch=std.sys.EnvPatch.new().set("HOME",root)?.set("USERPROFILE",root)?
+        provide {std.sys.Env.Overlay(move patch)} {home_skills(root)?}
+    }
+}
+
+test "skill metadata valid directory links retain the alias while broken and cyclic links are ignored" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-skill-link")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let shared=join(app.home,"skills")
+        let library=join(app.cwd,"library")
+        mkdir(library)?
+        mkdir(shared)?
+        write(join(library,"SKILL.md"),"---\ndescription: Shared notes\n---\n")?
+        let alias=join(shared,"notes")
+        let missing=join(shared,"missing")
+        let cyclic=join(shared,"loop")
+        if windows() && (try std.sys.Fs.symlink(library,alias)).is_err() {line("Windows directory symlinks unavailable.");return}
+        if !windows() {std.sys.Fs.symlink(library,alias)?}
+        std.sys.Fs.symlink(join(app.cwd,"absent"),missing)?
+        std.sys.Fs.symlink(cyclic,cyclic)?
+        let skills=list_skills(app,app.cwd,false)
+        assert skills.keys()==["notes"] && skills.get("notes").s("path")==join(alias,"SKILL.md")
+    }
+}
+
+test "skill metadata the logical cursor stops at the closing delimiter across all byte splits" {
+    let leading="﻿---\r\nname: digest\r\ndescription: 中文\r\n---\r\n"
+    let data="${leading}name: later\n${"a".repeat(100000)}"
+    let bytes:[u8]=data
+    for cut_at in 0..=leading.len() {
+        let scan=SkillScan {}
+        skill_boundary(mut scan,bytes[0..cut_at],false)
+        skill_boundary(mut scan,bytes,true)
+        assert scan.from==leading.len() && scan.scanned==leading.len() && scan.complete
+        let meta=header(data[0..scan.from].clone())
+        assert meta.fields.s("name")=="digest" && meta.fields.s("description")=="中文" && meta.body.is_empty()
+    }
+}
+
+test "skill metadata unfinished first field and multibyte comments consume at most 64 KiB" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-skill-budget")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for body in ["name: ${"x".repeat(100000)}","# café\n".repeat(12000)] {
+            let front="description: Notes\n$body\nname: late"
+            skill_with_metadata(app,"notes",front)?
+            let content="---\n$front\n---\n"
+            let scan=SkillScan {}
+            skill_boundary(mut scan,content,true)
+            assert scan.scanned==65536 && !scan.complete
+            let actual=list_skills(app,app.cwd,false)
+            assert actual.keys()==["notes"] && actual.get("notes").s("description")=="Notes"
+            assert !actual.get("notes").flag("model_invocation",true)
+        }
+    }
+}

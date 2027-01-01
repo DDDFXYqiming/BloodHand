@@ -1,0 +1,154 @@
+namespace bloodhand
+
+priv fn worktree_fixture(app:App) -> Repo needs {Local} fails {Problem} {
+    let repo=git_fixture(app)?
+    write(join(app.cwd,"readme.txt"),"base")?
+    let _=repo_commit(repo,"initial",true)?
+    repo
+}
+
+priv fn linked_note(repo:Repo,root:str,branch:str) -> str needs {Local} fails {Problem} {
+    let path=join(root,"$branch - 测试")
+    let _=repo_write(repo,["worktree","add","-b",branch.clone(),path.clone()])?
+    let note=join(path,"发布 报告.md")
+    write(note,"# Release notes")?
+    real(note)
+}
+
+test "worktree files registered after the session opens are readable from each sibling but writes stay local" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-read-worktree")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=worktree_fixture(app)?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let file=join(tmp.path(),"one - 测试/readme.txt")
+        assert (try readable_file(app.cwd,file,false)).is_err()
+        let first=linked_note(repo,tmp.path(),"one")?
+        let second=linked_note(repo,tmp.path(),"two")?
+        assert related_file(app.cwd,file)
+        assert related_file(app.cwd,first)
+        assert related_file(parent(first),second)
+        assert related_file(parent(first),join(app.cwd,"readme.txt"))
+        assert read(readable_file(app.cwd,file,false) ?? "")=="base"
+        let query=obj([("id",js(leaf(dir))),("op",js("markdown")),("path",js(first))])
+        assert (workspace_request(dir,query) ?? J {}).s("text")=="# Release notes"
+        let url="file://${if windows() {"/"} else {""}}${first.replace("\\","/").replace(" ","%20")}"
+        query.put("path",js(url))
+        assert folded(link_name(url) ?? "")==folded(first)
+        assert (workspace_request(dir,query) ?? J {}).s("text")=="# Release notes"
+        assert (try resource_bytes(app,query)).is_ok()
+        assert resource_bytes(app,query)?.to_str()?=="# Release notes"
+        let fork=new_session(app,parent(first),true,true,J {})?
+        for path in [second,join(app.cwd,"readme.txt")] {
+            let item=obj([("op",js("file")),("path",js(path))])
+            let result=workspace_request(fork,item) catch {e=>{warn("Read $path: ${e.message}");fail e.clone()}}
+            assert result.s("text")==read(path)
+            item.merge(parse(r#"{"op":"write","text":"changed"}"#))
+            item.put("hash",result.get("hash"))
+            assert (try workspace_request(fork,item)).is_err() && read(path)==result.s("text")
+            item.put("op",js("file"))
+            item.put("area",js("session"))
+            assert (try workspace_request(fork,item)).is_err()
+        }
+        let outside=new_session(app,"",true,true,J {})?
+        assert (try workspace_request(outside,query)).is_err()
+        assert related_file(app.cwd,first) && related_file(parent(first),join(app.cwd,"readme.txt"))
+    }
+}
+
+test "worktree files HTML grants PDF downloads and image paths are checked again after removal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-worktree-pdf")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=worktree_fixture(app)?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let path=parent(linked_note(repo,tmp.path(),"docs")?)
+        let html=join(path,"index.html")
+        let pdf=join(path,"report.pdf")
+        let png=join(path,"plot.png")
+        write(html,"<h1>Title</h1>")?
+        write(pdf,"%PDF-1.7\n")?
+        let image=std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?
+        std.sys.Fs.write_atomic(png,image)?
+        let docs=Documents {host:"127.0.0.1:1"}
+        let item=obj([("id",js(leaf(dir))),("path",js(html)),("op",js("preview"))])
+        assert related_file(app.cwd,html)
+        let grant=preview_link(mut docs,app,item)?
+        assert grant.s("filename")=="index.html" && docs.keys.len()==1
+        let key=docs.keys[0].clone()
+        assert granted_document(docs,key,"index.html")?==real(html)
+        item.put("op",js("pdf"))
+        item.put("path",js(pdf))
+        assert resource_bytes(app,item)?.to_str()?=="%PDF-1.7\n"
+        assert related_file(app.cwd,png)
+        assert fingerprint(reply_image(dir,app.cwd,png,0)?.view_of())==fingerprint(image)
+        let _=repo_write(repo,["worktree","remove","--force","--",path.clone()]) catch {e=>{warn(e.message);fail e.clone()}}
+        mkdir(path)?
+        write(html,"<h1>unrelated</h1>")?
+        write(pdf,"%PDF-1.7\n")?
+        assert (try granted_document(docs,key,"index.html")).is_err() && (try resource_bytes(app,item)).is_err()
+        assert !related_file(app.cwd,pdf)
+    }
+}
+
+test "worktree files ignore incomplete bare prunable and directory replacement records and unregistered pointers" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-worktree-identity")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=worktree_fixture(app)?
+        let note=linked_note(repo,tmp.path(),"live")?
+        let path=parent(note)
+        let raw="worktree $path\0"
+        assert worktree_access(repo,"$raw\0",note)
+        for tail in ["","bare\0\0","prunable missing\0\0","branch refs/heads/live\0"] {
+            assert !worktree_access(repo,"$raw$tail",note)
+        }
+        let fake=join(tmp.path(),"not-registered")
+        mkdir(fake)?
+        write(join(fake,".git"),read(join(path,".git")))?
+        let secret=join(fake,"secret")
+        write(secret,"private")?
+        assert !related_file(app.cwd,secret) && (try readable_file(app.cwd,secret,false)).is_err()
+        let moved=join(tmp.path(),"moved")
+        std.sys.Fs.rename(path,moved)?
+        mkdir(path)?
+        write(note,"private")?
+        assert !related_file(app.cwd,note) && (try readable_file(app.cwd,note,false)).is_err()
+        let _=repo_write(repo,["init","-b","main",path.clone()])?
+        assert !worktree_access(repo,"$raw\0",note) && (try readable_file(app.cwd,note,false)).is_err()
+        assert (try readable_file(app.cwd,"../not-registered/secret",false)).is_err()
+        if !windows() {
+            let link=join(app.cwd,"out")
+            let status=capture("ln",["-s",fake.clone(),link.clone()],app.cwd,5)?
+            assert status.status is .Code(0)
+            assert (try readable_file(app.cwd,join(link,"secret"),false)).is_err()
+            let away=join(tmp.path(),"away")
+            std.sys.Fs.rename(path,away)?
+            assert capture("ln",["-s",away,path.clone()],app.cwd,5)?.status is .Code(0)
+            assert (try readable_file(app.cwd,note,false)).is_err()
+        }
+    }
+}
+
+test "worktree files keep local reads available without git and reject remote URLs and control bytes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-local-only")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let local=join(app.cwd,"note.md")
+        let other=join(tmp.path(),"else.md")
+        write(local,"hello")?
+        write(other,"external")?
+        let patch=std.sys.EnvPatch.new().set("PATH",app.cwd)?
+        provide {std.sys.Env.Overlay(move patch)} {
+            assert readable_file(app.cwd,"note.md",false)?==real(local)
+            assert (try readable_file(app.cwd,other,false)).is_err()
+            for bad in ["http://example.invalid/a","file://elsewhere/test","//host/file","%00","%0d","%5C%5Chost%5Cfile"] {
+                assert (try link_name(bad)).is_err()
+            }
+        }
+    }
+}

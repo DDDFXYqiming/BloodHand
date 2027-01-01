@@ -1,0 +1,157 @@
+namespace bloodhand
+
+priv struct ImageCandidate {
+    priv raw:str
+    priv shell:bool
+}
+
+priv fn image_suffix(text:str,at:u64) -> u64 {
+    if at+4>text.len() || text.byte(at)!='.' {return 0}
+    let a=text.byte(at+1)|32u8
+    let b=text.byte(at+2)|32u8
+    let c=text.byte(at+3)|32u8
+    if a=='p' && b=='n' && c=='g' || a=='j' && b=='p' && c=='g' || a=='g' && b=='i' && c=='f' {return at+4}
+    if at+5>text.len() {return 0}
+    let d=text.byte(at+4)|32u8
+    if a=='j' && b=='p' && c=='e' && d=='g' || a=='w' && b=='e' && c=='b' && d=='p' {return at+5}
+    0
+}
+
+priv fn ends_image(text:str,from:u64,end:u64) -> bool {
+    end>from+4 && image_suffix(text,end-4)==end || end>from+5 && image_suffix(text,end-5)==end
+}
+
+priv fn image_space(text:str,at:u64) -> bool {
+    let ch=std.text.decode_char(text,at)
+    std.text.is_whitespace(ch.c) && ch.c!=std.text.Char(160) && ch.c!=std.text.Char(8239)
+}
+
+priv fn image_step(text:str,at:u64) -> u64 {
+    let c=text.byte(at)
+    if c==34 || c==39 || image_space(text,at) {return text.len()}
+    if c=='\\' {
+        if at+1>=text.len() || text.byte(at+1)=='\n' {return text.len()}
+        return at+1+std.text.decode_char(text,at+1).len
+    }
+    at+std.text.decode_char(text,at).len
+}
+
+priv fn image_trailer(text:str,at:u64) -> bool {
+    if at==text.len() {return true}
+    let ch=text.byte(at)
+    ch==',' || ch=='.' || ch==';' || ch==':' || ch==')' || ch=='!' || ch=='?' || std.text.is_whitespace(std.text.decode_char(text,at).c)
+}
+
+priv fn image_candidates(text:str) -> Vec<ImageCandidate> {
+    let found:Vec<ImageCandidate>=[]
+    if !text.contains(".") {return found}
+    let best=Vec.from_fn<u64>(text.len()+1,|_| 0u64)
+    let i=text.len()
+    while i>0 {
+        i=std.text.char_start_before(text,i)
+        let next=image_step(text,i)
+        best[i]=best[next]
+        if best[i]==0 {
+            let end=image_suffix(text,i)
+            if end!=0 && image_trailer(text,end) {best[i]=end}
+        }
+    }
+    while i<text.len() {
+        let c=text.byte(i)
+        if c==34 || c==39 {
+            let close=text.find_from(if c==34 {"\""} else {"'"},i+1) ?? text.len()
+            if close<text.len() && ends_image(text,i+1,close) {
+                found.push(ImageCandidate {raw:text[i+1..close].clone(),shell:false})
+                i=close+1
+            } else {i+=1}
+            continue
+        }
+        let end=best[image_step(text,i)]
+        if end!=0 {
+            found.push(ImageCandidate {raw:text[i..end].clone(),shell:true})
+            i=end
+        } else {i+=std.text.decode_char(text,i).len}
+    }
+    found
+}
+
+priv fn windows_image_root(raw:str) -> bool {
+    if raw.len()<3 {return false}
+    let drive=raw.byte(0)|32u8
+    if drive>='a' && drive<='z' && raw.byte(1)==':' && (raw.byte(2)=='\\' || raw.byte(2)=='/') {return true}
+    if !raw.starts_with("\\\\") && !raw.starts_with("//") {return false}
+    let fields=raw[2..].clone().replace("\\","/").split("/")
+    fields.len()>=2 && !fields[0].is_empty() && !fields[1].is_empty()
+}
+
+priv fn shell_image_name(text:str) -> str {
+    let result=""
+    let i=0u64
+    while i<text.len() {
+        if text.byte(i)=='\\' && i+1<text.len() && text.byte(i+1)!='\n' {i+=1}
+        let end=i+std.text.decode_char(text,i).len
+        result.push(text[i..end])
+        i=end
+    }
+    result
+}
+
+priv fn screenshot_alias(path:str) -> str {
+    let pos=path.rfind(".") ?? 0
+    if pos<3 || !path.is_char_boundary(pos-2) || !member(["AM","PM"],path[pos-2..pos]) {return ""}
+    let left=path[0..pos-2].clone()
+    let tail=path[pos-2..].clone()
+    if left.ends_with(" ") {return "${untrail(left," ")}\u{202f}$tail"}
+    if left.ends_with("\u{202f}") {return "${untrail(left,"\u{202f}")} $tail"}
+    ""
+}
+
+priv fn existing_image(raw:str,cwd:str) -> str needs {std.sys.Fs,std.sys.Env} {
+    if raw.is_empty() || raw.contains("\0") || raw.contains("\n") {return ""}
+    if windows() && (raw.starts_with("\\\\") || raw.starts_with("//")) {return ""}
+    let path=if raw.starts_with("~/") {join(user_home(),without(raw,"~/"))} else if absolute(raw) {raw.clone()} else {join(cwd,raw)}
+    if file(path) {return real(path)}
+    let alias=screenshot_alias(path)
+    if !alias.is_empty() && file(alias) {return real(alias)}
+    ""
+}
+
+priv fn translated_image(output:str,success:bool,cwd:str) -> str needs {std.sys.Fs,std.sys.Env} {
+    if !success {return ""}
+    let path=output.clone()
+    while path.ends_with("\n") || path.ends_with("\r") {path=path[0..path.len()-1].clone()}
+    if !absolute(path) || path.contains("\r") || path.contains("\n") {return ""}
+    existing_image(path,cwd)
+}
+
+priv fn image_file(candidate:ImageCandidate,cwd:str) -> str needs {Local} {
+    let raw=candidate.raw
+    if raw.len()>32767 || raw.contains("\0") || raw.contains("\n") {return ""}
+    let literal=existing_image(raw,cwd)
+    if !literal.is_empty() {return literal}
+    if windows() && raw.len()>3 && raw.byte(0)=='/' && raw.byte(2)=='/' {
+        let drive=raw.byte(1)|32u8
+        if drive>='a' && drive<='z' {
+            let local="${raw[1..2]}:${raw[2..]}"
+            return image_file(ImageCandidate {raw:local,shell:candidate.shell},cwd)
+        }
+    }
+    if windows_image_root(raw) {
+        if windows() && candidate.shell && raw.contains("\\ ") {return existing_image(raw.replace("\\ "," "),cwd)}
+        if !(std.os.target() is .Linux) {return ""}
+        let program=std.sys.which("wslpath",.BinaryOnly) ?? ""
+        if program.is_empty() {return ""}
+        let .Ok(out)=try capture(program,["-a","-u",raw.clone()],cwd,2) else {return ""}
+        return translated_image(out.stdout,out.status is .Code(0),cwd)
+    }
+    if candidate.shell && raw.contains("\\") {return existing_image(shell_image_name(raw),cwd)}
+    ""
+}
+
+priv fn pasted_image_path(text:str,cwd:str) -> str needs {Local} {
+    let raw=text.trim()
+    let quote=raw.len()>1 && (raw.byte(0)==34 || raw.byte(0)==39) && raw.byte(raw.len()-1)==raw.byte(0)
+    if quote {raw=raw[1..raw.len()-1].clone()}
+    if raw.contains("\n") || !ends_image(raw,0,raw.len()) {return ""}
+    image_file(ImageCandidate {raw,shell:!quote},cwd)
+}

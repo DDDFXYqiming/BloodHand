@@ -1,0 +1,409 @@
+namespace bloodhand_web
+
+priv fn stats(s:State,mut v:web.View<Msg>) {
+    stats_report(s,s.work,usage_scope(s),mut v)
+}
+
+priv fn stats_report(s:State,data:Value,scope:str,mut v:web.View<Msg>) {
+    let profiles=data.get("services")
+    let report=if scope.is_empty() {data.clone()} else {profiles.get(scope)}
+    let metrics=if report.has("totals") {report.get("totals")} else {report.get("total")}
+    if profiles.raw is .Object {keys,..} {
+        v.div {v=>
+            v.class("tools")
+            for i in 0..keys.len() {
+                let key=keys.get(i)
+                let service=profiles.get(key)
+                let name=handui.connection_name(s.state.raw,service.s("id"))
+                let label=if service.yes("plan") {"$name · 订阅"} else {name.clone()}
+                button(mut v,if key==scope {"chip picked"} else {"chip"},binding("stats-service",key),"",label)
+            }
+        }
+    }
+    let total=usage_cost(metrics)
+    v.div {v=>
+        v.class("setting usage-total")
+        v.text(if report.yes("plan") {"订阅用量折算（按 API 价格）"} else {"最近 7 天预估费用"})
+        v.strong {v=>v.text(usage_dollars(total))}
+    }
+    if metrics.n("unpriced")>0 {
+        let n=metrics.n("unpriced")
+        small_text(mut v,"muted","另有 $n 次请求缺少计价信息")
+    }
+    let models=report.get("models")
+    if models.raw is .Object {keys,..} {
+        let names:Vec<str>=[]
+        for i in 0..keys.len() {names.push(keys.get(i).clone())}
+        names.sort_by_key(|name| -(usage_cost(models.get(name))*1000000.0).to_i64())
+        for name in names {
+            let value=usage_cost(models.get(name))
+            let percent=if total>0.0 {(value*100.0/total+0.5).to_u64()} else {0u64}
+            v.div {v=>
+                v.class("setting usage-model")
+                small_text(mut v,"ellipsis",first(name,"未指定模型"))
+                v.strong {v=>v.text("$percent% · ");v.text(usage_dollars(value))}
+            }
+        }
+    }
+    for (key,label) in [("model_calls","模型请求"),("input_tokens","输入 Token"),("cached_tokens","缓存命中"),
+        ("output_tokens","输出 Token"),("reasoning_tokens","思考 Token")] {
+        let count=metrics.n(key)
+        v.div {v=>v.class("setting");v.text(label);v.strong {v=>v.text("$count")}}
+    }
+}
+
+priv fn heading(name: str) -> str {
+    if !handui.title(name).is_empty() { return handui.title(name) }
+    match name {
+        "trust-choice" => "信任这个项目的文件吗？"
+        "tree" => "在独立工作树中开始"
+        "new-branch" => "新建分支"
+        "confirm-trash" => "移到回收站？"
+        "csv" => "数据预览"
+        "text-preview" => "源文件预览"
+        "unavailable" => "文件预览"
+        "pdf" => "PDF 预览"
+        "markdown" => "Markdown 预览"
+        "preview" => "HTML 预览"
+        "dev-preview" => "网页预览"
+        "download" => "下载文件"
+        "destination" => "选择保存位置"
+        "project" => "选择项目"
+        "project-label" => "项目显示名称"
+        "settings" => "设置"
+        "editor" => "选择编辑器"
+        "document-actions" => "文件操作"
+        "help" => "命令与快捷键"
+        "rewind-pick" => "选择要回到的消息"
+        "rename" | "side-rename" => "重命名会话"
+        "attach" => "添加图片"
+        "upload" => "从本机添加附件"
+        "attach-text" => "添加文本附件"
+        "attach-path" => "引用本机文件"
+        "files" => "项目文件"
+        "browse" => "本机目录"
+        "diff" => "Git 变更"
+        "changes" => "文件变更"
+        "undo" => "撤销本轮文件变更"
+        "revert" => "还原所选文件"
+        "rewind" => "回到这条消息之前"
+        "recover" => "找回覆盖的文件"
+        "status" => "Git 状态"
+        "scripts" => "项目脚本"
+        "branches" => "本地分支"
+        "export" => "导出 Markdown"
+        "context" => "模型的上下文"
+        "stats" => "最近 7 天"
+        "image" => "查看图片"
+        _ => "工作台"
+    }
+}
+
+priv fn restart_entry(s:State,origin:str,mut v:web.View<Msg>) {
+    v.button {v=>
+        v.id("restart-$origin")
+        v.class("soft restart")
+        v.type_attr("button")
+        v.attr("aria-haspopup","dialog")
+        v.disabled(s.window_bridge.request!=0)
+        v.on_click(.Click("restart-open",origin.clone()))
+        v.text(page_label(s,"重启服务…","Restart service…"))
+    }
+}
+
+priv fn dismiss_settings_error(mut s:State) {
+    if s.window_bridge.notice==s.error {s.window_bridge.notice=""}
+    s.error=""
+}
+
+priv fn restart_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if s.modal!="settings" {return false}
+    if name=="settings-error-close" {dismiss_settings_error(mut s);return true}
+    if !s.window_bridge.enabled {return false}
+    if s.prefs.restart.is_empty() {
+        if name!="restart-open" {return false}
+        if s.window_bridge.request!=0 {return true}
+        if (s.prefs.tab=="about" && arg=="about") ||
+            (s.prefs.tab=="defaults" && (arg=="progress_updates" || arg=="request_user_input" || arg=="next_question") && !s.state.get("config").has(arg)) {
+            dismiss_settings_error(mut s)
+            s.prefs.restart=arg.clone()
+            flush_drafts(mut s,mut cmds)
+            cmds.focus_sel("#restart-cancel")
+        }
+        return true
+    }
+    let origin=s.prefs.restart.clone()
+    if name=="restart-cancel" || name=="dismiss" || name=="close-layers" {
+        s.prefs.restart=""
+        cmds.focus_sel("#restart-$origin")
+        return true
+    }
+    if name=="restart-save" {
+        if !s.dirty.is_empty() {dismiss_settings_error(mut s);flush_drafts(mut s,mut cmds)}
+        return true
+    }
+    if name!="restart-confirm" {return true}
+    if s.window_bridge.request!=0 || s.saving_draft.len()!=0 || !s.dirty.is_empty() || s.writing.len()!=0 {return true}
+    s.prefs.restart=""
+    s.window_bridge.notice=""
+    window_request(mut s,"restart",mut cmds)
+    if s.window_bridge.request==0 {s.error=s.window_bridge.notice.clone()}
+    cmds.focus_sel("#restart-$origin")
+    true
+}
+
+priv fn settings_error(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("toast alert")
+        v.id("settings-error")
+        v.role("alert")
+        v.attr("aria-live","assertive")
+        v.text(s.error)
+        action(mut v,binding("settings-error-close",""),"close",page_label(s,"关闭","Close"))
+    }
+}
+
+priv fn restart_dialog(s:State,mut v:web.View<Msg>) {
+    let waiting=s.window_bridge.request!=0 || s.saving_draft.len()!=0 || s.writing.len()!=0
+    v.div {v=>
+        v.class("scrim")
+        dialog_mask(mut v,"settings")
+        v.custom("dialog") {v=>
+            v.attr("open","")
+            v.class("dialog stacked")
+            dialog_inside(mut v)
+            v.attr("aria-labelledby","restart-title")
+            v.attr("aria-describedby","restart-detail")
+            v.h2 {v=>v.id("restart-title");v.text(page_label(s,"重启本地服务？","Restart local service?"))}
+            v.p {v=>
+                v.id("restart-detail")
+                v.text(page_label(s,"智能体任务运行时无法重启。本地终端将关闭。会话和已保存的草稿将保留。","Running agent tasks block restart. Local terminals will be closed. Conversations and saved drafts are kept."))
+            }
+            if waiting {small_text(mut v,"muted",page_label(s,"正在保存草稿…","Saving drafts…"))}
+            v.div {v=>
+                v.class("tools")
+                v.button {v=>
+                    v.id("restart-cancel")
+                    v.type_attr("button")
+                    v.class("soft")
+                    v.on_click(.Click("restart-cancel",""))
+                    v.text(page_label(s,"取消","Cancel"))
+                }
+                if !waiting && !s.dirty.is_empty() {
+                    button(mut v,"soft",binding("restart-save",""),"",page_label(s,"重试","Retry"))
+                }
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class("solid btn ink")
+                    v.disabled(waiting || !s.dirty.is_empty())
+                    v.on_click(.Click("restart-confirm",""))
+                    v.text(page_label(s,"重启","Restart"))
+                }
+            }
+            if !s.error.is_empty() {settings_error(s,mut v)}
+        }
+    }
+}
+
+priv fn dialog(s: State, mut v: web.View<Msg>) {
+    let title=if s.modal=="discard-edit" {page_label(s,"有未保存的修改","Unsaved changes")} else {locale_text(s,heading(s.modal))}
+    if s.modal=="settings" {settings(s,mut v);return}
+    v.div { v =>
+        v.class("scrim")
+        dialog_mask(mut v,s.modal)
+        if s.modal=="search" {quick_view(s,mut v);return}
+        v.div { v =>
+            v.class("dialog")
+            dialog_inside(mut v)
+            v.role("dialog")
+            v.attr("aria-label", title)
+            v.header { v =>
+                v.h2 { v => v.text(title) }
+                action(mut v,binding("close-layers",s.modal),"close",locale_text(s,"关闭"))
+            }
+            if s.modal=="discard-edit" {edit_confirmation(s,mut v)}
+            else if s.modal=="document-actions" {document_actions(s,mut v)}
+            else if s.modal=="confirm-trash" {
+                v.p {v=>v.text(trash_caption(s))}
+                small_text(mut v,"muted","可以稍后从回收站恢复这段会话。")
+                v.div {v=>
+                    v.class("tools")
+                    v.button {v=>v.id("cancel-trash");v.type_attr("button");v.on_click(.Click("dismiss",""));v.text(locale_text(s,"取消"))}
+                    button(mut v,"danger",binding("trash-confirm",""),"bin",locale_text(s,"移到回收站"))
+                }
+            }
+            else if s.modal=="upload" {upload_view(s,mut v)}
+            else if s.modal=="attach-path" {path_field(s,mut v)}
+            else if s.modal=="editor" {
+                small_text(mut v,"path",s.target)
+                let preferred=preferred_editor_name(s)
+                button(mut v,"solid",binding("editor",s.prefs.editor),"code","用 $preferred 打开")
+                for (key,label) in [("code","VS Code"),("cursor","Cursor"),("windsurf","Windsurf"),("zed","Zed")] {
+                    if key==s.prefs.editor {continue}
+                    button(mut v,"choice",binding("editor",key),"code",label)
+                }
+                button(mut v,"soft",binding("copy",s.target),"copy",locale_text(s,"复制路径"))
+            }
+            else if s.modal=="project-label" {
+                small_text(mut v,"path",s.target)
+                v.input { v => v.attr("placeholder","留空恢复默认名称"); v.value_prop(s.input); v.on_input(.Input("input")) }
+                button(mut v,"solid",binding("project-rename",s.target),"check","保存显示名称")
+            }
+            else if s.modal=="help" { v.p { v => v.text(handui.shortcut_help()) } }
+            else if s.modal=="rewind-pick" {
+                let index=s.first_turn
+                for item in s.records {
+                    if handui.user_boundary(item.raw) {
+                        button(mut v,"choice",binding("rewind","$index"),"back",snippet(item.s("text"),120))
+                        index+=1
+                    }
+                }
+            }
+            else if s.modal=="destination" {
+                v.p { v => v.text(if s.export_type=="move-project" { "将移动整个工作区。原会话会保留在空目录中。" } else { "复制到新位置，原文件保留。" }) }
+                v.input { v => v.attr("placeholder","新位置的绝对路径"); v.value_prop(s.input); v.on_input(.Input("input")) }
+                button(mut v,"solid",binding("destination",""),"",if s.export_type=="move-project" { "确认移动" } else { "确认复制" })
+            }
+            else if s.modal=="trust-choice" {
+                v.p { v => v.text(s.cwd) }
+                v.p { v => v.text("信任后会加载项目的 AGENTS.md 和技能。无论如何选择，命令都以你的权限运行。处理不可信代码时请使用容器。") }
+                button(mut v,"choice",binding("decide","allow"),"check",locale_text(s,"信任并继续"))
+                button(mut v,"choice",binding("decide","deny"),"",locale_text(s,"不加载项目指令，继续"))
+            } else if s.modal=="tree" || s.modal=="new-branch" {
+                let tree=s.modal=="tree"
+                if !s.extra.is_empty() {small_text(mut v,"muted",page_label(s,"基于 ${s.extra}","from ${s.extra}"))}
+                v.input { v => v.id("branch-name");v.attr("placeholder",if tree {"新分支名，留空使用原目录"} else {"新分支名"}); v.value_prop(s.input); v.on_input(.Input("input")) }
+                if tree {v.input { v => v.attr("placeholder","基于分支或提交，留空使用 HEAD"); v.value_prop(s.extra); v.on_input(.Input("extra")) }}
+                button(mut v,"solid",binding(if tree {"tree-set"} else {"branch-create"},""),"",locale_text(s,"确定"))
+            }
+            else {
+                let hint = match s.modal {
+                    "attach" => "项目内或系统临时目录的图片路径"
+                    "attach-text" => "项目内的文本文件路径，最多 200 KB"
+                    "project" => locale_text(s,"本机文件夹路径")
+                    _ => locale_text(s,"对话名称")
+                }
+                v.div { v =>
+                    v.class("row")
+                    v.input { v =>
+                        v.id("dialog-field")
+                        v.attr("placeholder", hint)
+                        v.value_prop(s.input)
+                        v.on_input(.Input("input"))
+                    }
+                    button(mut v,"solid",binding(s.modal,""),"",locale_text(s,"确定"))
+                }
+                if s.modal == "project" {
+                    if s.window_bridge.enabled {button(mut v,"choice",binding("desktop","project"),"folder",locale_text(s,"选择本机文件夹…"))}
+                    button(mut v,"choice",binding("project","@"),"compose",locale_text(s,"独立工作区"))
+                    for item in s.state.get("projects").entries() {
+                        let path=item.s("path")
+                        v.div { v =>
+                            v.class("row")
+                            button(mut v,"choice",binding("project",path),"folder",item.s("name"))
+                            button(mut v,"soft",binding("project-label",path),"",locale_text(s,"重命名"))
+                            button(mut v,"soft",binding("project-hide",path),"",locale_text(s,"隐藏"))
+                        }
+                        small_text(mut v,"path",path)
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+priv fn workspace(s: State, mut v: web.View<Msg>) {
+    let file = s.panel == "file"
+    let path = s.work.s("path")
+    v.aside { v =>
+        v.id("workbench")
+        v.class("workspace")
+        v.attr("aria-label",page_label(s,"侧边面板","Side panel"))
+        if rail_covering(s) || s.modal=="settings" || s.modal=="suggestion-consent" || s.modal=="search" {v.attr("inert","");v.attr("aria-hidden","true")}
+        panel_handle(s,"drawer",mut v)
+        workbench_header(s,mut v)
+        v.div { v =>
+            v.class("body")
+            if s.menu=="folder-options" || s.menu=="git-options" || s.menu=="file" && s.file_info.row {v.on_scroll(.MenuBoundary(true))}
+            if s.panel=="tasks" {activity_view(s,mut v)}
+            else if s.panel=="dev-preview" {development_view(s,mut v)}
+            else if (s.panel=="files" || s.panel=="status") && s.chosen.is_empty() {empty_workspace(s,mut v)}
+            else if preview_mode(s.panel) {document_preview(s,mut v)}
+            else if s.work.raw.is_null() { small_text(mut v, "muted", locale_text(s,"加载中…")) }
+            else if !s.work.s("error").is_empty() {
+                small_text(mut v, "muted", s.work.s("error"))
+                button(mut v,"soft",binding("reload-panel",""),"",locale_text(s,"重试"))
+                if s.panel=="files" {button(mut v,"soft",binding("folder-root",""),"folder",page_label(s,"工作目录","Working folder"))}
+            }
+            else if s.panel == "changes" { change_panel(s, mut v) }
+            else if s.panel=="status" && s.form.screen=="status" && s.form.data.get_view("repo") is .Some(.Bool(false)) {empty_git(s,mut v)}
+            else if !handui.title(s.panel).is_empty() {
+                if !s.prefs.uses_form {form_view(s,mut v)}
+            }
+            else if s.panel == "stats" { stats(s, mut v) }
+            else if s.panel=="files" {file_list(s,mut v)}
+            else if s.panel == "browse" {
+                folder_steps(mut v,path,s.panel)
+                button(mut v,"solid",binding("project",path),"folder","选择此目录")
+                if !s.work.s("parent").is_empty() { button(mut v,"choice",binding(s.panel,s.work.s("parent")),"back","上级目录") }
+                for name in s.work.get("directories").texts() {
+                    button(mut v,"choice",binding(s.panel,child_path(path, name)),"folder",name)
+                }
+            } else if s.panel=="download" {
+                document_preview(s,mut v)
+            } else if s.panel == "image" {
+                v.img(s.work.s("url"), basename(s.filename)) { v => v.class("preview") }
+                if s.area.is_empty() && !s.filename.starts_with("bloodhand-image:") && !std.text.lower(s.filename).ends_with(".svg") { button(mut v,"soft",binding("attach",s.filename),"image","添加到消息") }
+            } else if file || s.panel == "context" {
+                let overview= !file && s.work.has("items")
+                v.div { v =>
+                    v.class("tools")
+                    if !file {
+                        v.nav {v=>
+                            v.class("drawer-tabs")
+                            v.attr("aria-label",page_label(s,"模型的上下文","The model's context"))
+                            for (key,label) in [("overview",page_label(s,"概览","Overview")),("transcript",page_label(s,"记录","Transcript")),("prompt",page_label(s,"提示词","Prompt"))] {
+                                v.button {v=>
+                                    v.attr("aria-current",if s.filename==key {"true"} else {"false"})
+                                    v.on_click(.Click("context",key.clone()))
+                                    v.text(label)
+                                }
+                            }
+                        }
+                        if !s.work.s("path").is_empty() {action(mut v,binding("copy",s.work.s("path")),"copy",page_label(s,"复制文件路径","Copy the file's path"))}
+                    } else {
+                        button(mut v,"soft",binding("files",parent_folder(s.filename)),"back",locale_text(s,"返回目录"))
+                        if handui.file_view(s.filename)!="file" {button(mut v,"soft",binding("open-file",s.filename),"doc",locale_text(s,"预览"))}
+                    }
+                    small_text(mut v, "space", "")
+                    if file && s.area.is_empty() { button(mut v,"soft",binding("save-as",s.filename),"",locale_text(s,"另存为")) }
+                    if file && s.area.is_empty() { button(mut v,"soft",binding("editor-picker",s.filename),"code",locale_text(s,"用编辑器打开")) }
+                    if file && s.area.is_empty() && handui.text_name(basename(s.filename)) { button(mut v,"soft",binding("attach-text",s.filename),"doc",locale_text(s,"附到消息")) }
+                    if !overview && (!file || s.area.is_empty()) { button(mut v,"solid",binding("save",""),"check",locale_text(s,"保存")) }
+                }
+                if overview {context_table(s,mut v)}
+                else if file && !s.area.is_empty() {
+                    fenced(s,0,mut v,s.draft,handui.file_language(s.filename),false)
+                } else {
+                    v.textarea { v =>
+                        v.class("editor")
+                        v.attr("aria-label", locale_text(s,"编辑内容"))
+                        v.attr("spellcheck", "false")
+                        v.value_prop(s.draft)
+                        v.on_input(.Input("editor"))
+                    }
+                }
+            } else {
+                if s.panel == "export" { button(mut v,"soft",binding("copy",s.draft),"copy","复制 Markdown") }
+                let empty = if s.work.yes("repository") { "没有变更" } else { "目录未关联 Git 仓库" }
+                if s.panel=="diff" && s.draft.starts_with("diff --git ") {
+                    diff_toolbar(s,mut v)
+                    diff_content(s,mut v,s.draft,[])
+                }
+                else if s.draft.starts_with("diff --git ") {patch_preview(mut v,s.draft)}
+                else {v.pre { v => v.text(first(s.draft, empty)) }}
+            }
+        }
+    }
+}

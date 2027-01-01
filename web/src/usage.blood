@@ -1,0 +1,25 @@
+namespace bloodhand_web
+
+priv fn usage_cost(row:Value) -> f64 {
+    let cost=row.get("cost_usd").raw.as_f64() ?? 0.0
+    if cost>0.0 && cost.is_finite() {cost} else {0.0}
+}
+
+priv fn usage_dollars(cost:f64) -> str {
+    let cents=(cost*100.0+0.5).to_u64()
+    let part=cents%100
+    let whole=cents/100
+    let pad=if part<10 {"0"} else {""}
+    "USD $whole.$pad$part"
+}
+
+priv fn usage_scope(s:State) -> str {
+    let profiles=s.work.get("services")
+    if profiles.has(s.draft) {return s.draft.clone()}
+    let id=current_connection(s)
+    if profiles.has(id) {return id}
+    if profiles.has("$id/plan") {return "$id/plan"}
+    if profiles.raw is .Object {keys,..} && keys.len()>0 {return keys.get(0).clone()}
+    ""
+}
+

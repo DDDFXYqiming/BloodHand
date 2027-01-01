@@ -1,0 +1,59 @@
+namespace bloodhand
+
+test "ACP v1 advertises the same prompt and MCP capabilities" {
+    let ok = acp_initialize(obj([("protocolVersion", jn(3))])) ?? J {}
+    assert ok.n("protocolVersion") == 1 && ok.get("agentInfo").s("name") == "bloodhand"
+    assert ok.get("agentCapabilities").get("promptCapabilities").flag("embeddedContext", false)
+    assert ok.get("agentCapabilities").get("mcpCapabilities").flag("http", false)
+    assert !ok.get("agentCapabilities").get("mcpCapabilities").flag("sse", true)
+    assert (try acp_initialize(parse(r#"{"protocolVersion":true}"#))).is_err()
+    assert (try acp_initialize(parse(r#"{"protocolVersion":1,"clientCapabilities":[]}"#))).is_err()
+}
+
+test "ACP content preserves embedded resource labels, separates blocks, rejects malformed data" {
+    let request = parse(r#"[{"type":"text","text":"read"},{"type":"resource_link","name":"link","uri":"file:///in"},{"type":"resource","resource":{"uri":"doc","text":"汉字"}},{"type":"resource","resource":{"uri":"two","blob":"SGk="}}]"#)
+    let body = acp_content(request) ?? J {}
+    assert body.s("mode") == "acp"
+    assert body.s("text") == "read\n\nlink: file:///in\n\ndoc:\n汉字\n\ntwo:\nHi"
+    for raw in ["[]", "{}", r#"[{"type":"text","text":5}]"#, r#"[{"type":"audio"}]"#, r#"[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]"#, r#"[{"type":"resource","resource":{"uri":"u","blob":"/w=="}}]"#] {
+        assert (try acp_content(parse(raw))).is_err()
+    }
+}
+
+test "ACP bindings are literal, have separate scopes and reject shadowing" {
+    let specs = parse(r#"[{"name":"docs","command":"example","args":["x"],"env":[{"name":"VAR","value":"${HOME}"}]},{"name":"http","type":"http","url":"https://example.com/mcp?a=b","headers":[]}]"#)
+    let servers = acp_servers(specs,"/home/folder",obj([])) ?? J {}
+    assert servers.get("docs").get("env").s("VAR") == r#"${HOME}"#
+    assert servers.get("docs").flag("_literal",false)
+    assert servers.get("http").s("url") == "https://example.com/mcp?a=b"
+    assert (try acp_servers(specs,"/",servers)).is_err()
+    for url in ["https://user:pw@localhost/", "https://host:0/", "file:///x", "http://host/#name", "https://:80/"] { assert !mcp_url(url) }
+    for raw in [r#"[{"name":"a","type":"sse","env":[]}]"#,r#"[{"name":"a/b","command":"ab","args":[],"env":[]}]"#,r#"[{"name":"a","type":"http","url":"https://example.com/","headers":[{"name":"foo","value":"a\nb"}]}]"#] {
+        assert (try acp_servers(parse(raw),"/",obj([]))).is_err()
+    }
+}
+
+test "ACP frame parsing handles UTF-8 boundaries, CRLF and multiple frames" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_bytes("前\n中\r\n后")
+    let lines = rpc_frames(mut buffer, 256) ?? []
+    assert lines.len() == 2 && lines[0] == "前" && lines[1] == "中"
+    buffer.push_bytes("续\n")
+    let after = rpc_frames(mut buffer, 256) ?? []
+    assert after.len() == 1 && after[0] == "后续"
+    buffer.push_bytes("oversize")
+    assert (try rpc_frames(mut buffer, 2)).is_err()
+}
+
+test "ACP finishes exactly once with a client-understood reason" {
+    let c = Conversation { id: "id", dir: ".", servers: J {}, address: J {}, request: js("rid") }
+    for (status,reason) in [("replied","end_turn"),("done","end_turn"),("interrupted","cancelled"),("context_full","max_tokens"),
+        ("stopped_refusal","refusal"),("stopped_max_turns","max_turn_requests")] {
+        c.status = status.clone()
+        let reply = acp_outcome(c)
+        assert reply.s("id") == "rid" && reply.get("result").s("stopReason") == reason
+    }
+    c.status = "error"
+    c.unsent = true
+    assert (acp_outcome(c).get("error").get("code").raw.as_i64() ?? 0) == -32000
+}

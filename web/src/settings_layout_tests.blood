@@ -1,0 +1,215 @@
+namespace bloodhand_web
+
+test "settings usage separates the current plan from other connections and retains its switcher" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.connection="main"
+    click(mut s,"settings-tab","usage",mut cmds)
+    let request=s.prefs.load
+    let data=parse(r#"{"current_service":"main","periods":{"week":{"from":70,"earlier":0,"stop":70}},"items":[{"updated":90,"service":"other","cost":4},{"updated":90,"service":"main","plan":true,"cost":6}]}"#)
+    accept(mut s,request,data,mut cmds)
+    let plan=rendered_preferences(s)
+    assert plan.contains("USD 6.00") && !plan.contains("USD 10.00") && plan.contains("折算")
+    assert preference_input(mut s,"settings-usage-service","other",mut cmds)
+    let paid=rendered_preferences(s)
+    assert paid.contains("USD 4.00") && !paid.contains("USD 6.00") && !paid.contains("折算")
+    assert preference_input(mut s,"settings-usage-service","",mut cmds)
+    assert rendered_preferences(s).contains("USD 10.00") && s.prefs.usage.count==2 && !s.prefs.usage.plan
+}
+
+priv fn rendered_preferences(s:State) -> str {
+    let v=web.View.new<Msg>()
+    dialog(s,mut v)
+    v.render_html(.Static)
+}
+
+test "settings layout has eleven sections one current page and separate controls at mobile and desktop sizes" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"ready":true,"settings":{"notify":"system"},"config":{"progress_updates":true,"request_user_input":true,"next_question":false}}"#)
+    click(mut s,"modal","settings",mut cmds)
+    let page=rendered_preferences(s)
+    assert s.modal=="settings" && s.prefs.tab=="defaults" && s.prefs.load==0
+    assert page.contains("settings-window") && page.contains("settings-select") && page.contains("settings-page")
+    assert page.split("aria-current=\"page\"").len()==2
+    assert page.contains("aria-label=\"进度汇报\" aria-checked=\"true\"")
+    assert page.contains("aria-label=\"下一问建议\" aria-checked=\"false\"")
+    assert page.contains("aria-label=\"回复完成时\" aria-checked=\"true\"")
+    assert page.contains("打开文件方式") && page.contains("命令与网络")
+    assert preference_pages().len()==11 && !page.contains("设置 JSON")
+    for (key,title) in preference_pages() {
+        assert page.contains("data-tab=\"$key\"") && page.contains(title)
+    }
+}
+
+test "settings layout model service deep links and stale response isolation keep the active file open" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="project"
+    s.panel="file"
+    s.filename="draft.md"
+    s.draft="unsaved"
+    s.work=parse(r#"{"path":"draft.md","text":"before"}"#)
+    s.form=handui.panel("tasks",.Null)
+    click(mut s,"settings-tab","mcp",mut cmds)
+    let stale=s.prefs.load
+    click(mut s,"settings-service","chatgpt",mut cmds)
+    let current=s.prefs.load
+    assert current>stale && s.old_reads.contains(stale)
+    accept(mut s,stale,parse(r#"{"items":[]}"#),mut cmds)
+    assert s.prefs.tab=="account" && s.prefs.load==current
+    let data=parse(r#"{"items":[],"presets":[{"id":"chatgpt","name":"ChatGPT","config":{"model":"one","auth":"chatgpt","provider":"openai-responses"}}]}"#)
+    accept(mut s,current,data,mut cmds)
+    assert s.form.screen=="connections" && s.form.mode=="templates" && s.prefs.signin.service=="chatgpt"
+    let auth=s.prefs.signin.request
+    assert auth>current && rendered_preferences(s).contains("signin-notice")
+    click(mut s,"dismiss","",mut cmds)
+    assert s.old_reads.contains(auth) && s.prefs.signin.service.is_empty()
+    assert s.form.screen=="tasks" && s.panel=="file" && s.filename=="draft.md" && s.draft=="unsaved"
+    assert s.work.s("text")=="before" && !s.prefs.uses_form && s.modal.is_empty()
+}
+
+test "settings layout load failure retries in place and close invalidates pending management requests" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.composer="draft"
+    click(mut s,"settings-tab","about",mut cmds)
+    let id=s.prefs.load
+    assert rendered_preferences(s).contains("正在加载")
+    assert flow_failed(mut s,id,parse(r#"{"error":"offline"}"#),mut cmds)
+    let failed=rendered_preferences(s)
+    assert failed.contains("offline") && failed.contains("settings-retry")
+    click(mut s,"settings-retry","",mut cmds)
+    let fresh=s.prefs.load
+    assert fresh>id && s.prefs.tab=="about"
+    click(mut s,"close-layers","settings",mut cmds)
+    accept(mut s,fresh,parse(r#"{"version":"late"}"#),mut cmds)
+    assert s.modal.is_empty() && s.prefs.load==0 && s.composer=="draft" && s.prefs.page.raw.is_null()
+}
+
+test "settings layout supports system appearance editor choice shortcut changes and conflicts" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"settings":{"theme":"auto","font_size":18}}"#)
+    let _=notify(mut s,.Media(33,true),mut cmds)
+    assert preferred_dark(s) && preference_size(s)==18
+    click(mut s,"settings-tab","appearance",mut cmds)
+    assert rendered_preferences(s).contains("跟随系统")
+    assert preference_input(mut s,"settings-editor","zed",mut cmds)
+    assert preferred_editor_name(s)=="Zed"
+    assert preference_input(mut s,"settings-tab","shortcuts",mut cmds)
+    click(mut s,"prefs-key","search",mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("b\tKeyB\t2\t0\t0"),mut cmds)
+    assert !s.prefs.issue.is_empty() && s.prefs.recording=="search"
+    assert global_key(mut s,web.KeyEvent.parse("m\tKeyM\t2\t0\t0"),mut cmds)
+    assert s.prefs.issue.is_empty() && s.prefs.recording.is_empty()
+    click(mut s,"dismiss","",mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("m\tKeyM\t2\t0\t0"),mut cmds)
+    assert s.modal=="search"
+}
+
+test "settings layout account cards preserve model selection activation list and delete actions" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"ready":false}"#)
+    click(mut s,"modal","settings",mut cmds)
+    assert s.prefs.tab=="account"
+    let id=s.prefs.load
+    let page=parse(r#"{"items":[{"id":"a","name":"Source","provider":"openai-chat","model":"v4.1-flash","credential":{"source":"none"}}]}"#)
+    accept(mut s,id,page,mut cmds)
+    let folded=rendered_preferences(s)
+    assert folded.contains("aria-expanded=\"false\"") && folded.contains("设为默认") && !folded.contains("编辑连接")
+    click(mut s,"settings-connection","a",mut cmds)
+    let text=rendered_preferences(s)
+    assert text.contains("aria-expanded=\"true\"")
+    for name in ["Source","v4.1-flash","无需密钥","用于此会话","编辑连接","选择器中的模型","连接图标","设为默认","移除","只显示选中的","思考等级"] {assert text.contains(name)}
+}
+
+test "settings expands only one connection and cancel leaves the same row visible" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","account",mut cmds)
+    let id=s.prefs.load
+    let data=parse(r#"{"active":"a","items":[{"id":"a","name":"One","model":"m1","api_base":"https://a.example","credential":{"ready":false}},{"id":"b","name":"Two","model":"m2","api_base":"https://b.example","credential":{"ready":true,"source":"saved"}}]}"#)
+    accept(mut s,id,data,mut cmds)
+    let active=rendered_preferences(s)
+    assert active.contains("新会话使用") && active.contains("https://a.example") && !active.contains("https://b.example")
+    click(mut s,"settings-connection","b",mut cmds)
+    let next=rendered_preferences(s)
+    assert !next.contains("https://a.example") && next.contains("https://b.example")
+    assert next.split("aria-expanded=\"true\"").len()==2
+    click(mut s,"form-edit","1",mut cmds)
+    assert s.form.mode=="edit"
+    click(mut s,"form-cancel","",mut cmds)
+    assert s.form.mode.is_empty() && rendered_preferences(s).contains("https://b.example")
+    click(mut s,"settings-connection","b",mut cmds)
+    assert !rendered_preferences(s).contains("https://b.example")
+    click(mut s,"dismiss","",mut cmds)
+    assert s.prefs.open_connection.is_empty()
+}
+
+test "settings account with no ready connection starts on service picker and cancel opens the default" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","account",mut cmds)
+    let id=s.prefs.load
+    accept(mut s,id,parse(r#"{"active":"a","items":[{"id":"a","credential":{"ready":false}}],"presets":[{"id":"custom","name":"Custom"},{"id":"one","name":"First"},{"id":"chatgpt","name":"ChatGPT"}]}"#),mut cmds)
+    let page=rendered_preferences(s)
+    assert s.form.mode=="templates" && page.contains("First") && page.contains("profile-services")
+    assert page.split("data-service=\"one\"")[0].contains("data-service=\"chatgpt\"")
+    assert page.split("data-service=\"one\"")[1].contains("data-service=\"custom\"")
+    click(mut s,"form-cancel","",mut cmds)
+    assert s.form.mode.is_empty() && s.prefs.open_connection=="a"
+    click(mut s,"form-templates","",mut cmds)
+    click(mut s,"form-preset","1",mut cmds)
+    assert s.form.mode=="add" && s.form.field("name")=="First"
+}
+
+test "settings calendar period and service changes reuse one snapshot with model costs and earlier period" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","usage",mut cmds)
+    let id=s.prefs.load
+    let data=parse(r#"{"current_service":"a","periods":{"week":{"from":90,"earlier":80,"stop":90},"month":{"from":70,"earlier":40,"stop":65,"bars":[{"start":70,"label":"01-01"},{"start":90,"label":"01-02"}]},"year":{"from":10,"earlier":0,"stop":10}},"items":[{"updated":90,"service":"a","model":"one","cost":2,"input":1300,"output":200},{"updated":80,"service":"a","model":"two","cost":4,"input":14300},{"updated":70,"service":"a","model":"unknown","cost_known":false},{"updated":65,"service":"a","model":"one","cost":10},{"updated":51,"service":"a","model":"one","cost":3},{"updated":10,"service":"a","model":"one","cost":1},{"updated":6,"service":"a","cost":10},{"updated":92,"service":"b","cost":9}]}"#)
+    accept(mut s,id,data,mut cmds)
+    assert s.prefs.usage.count==1 && s.prefs.usage.previous==4.0
+    click(mut s,"settings-period","month",mut cmds)
+    let month=rendered_preferences(s)
+    assert s.prefs.usage.count==3 && s.prefs.usage.cost==6.0 && s.prefs.usage.previous==3.0
+    assert month.contains("↑ 100%") && month.contains("16K") && month.contains("暂无价格") && month.contains("01-02")
+    assert s.prefs.usage.models[0].name=="two" && s.prefs.usage.bars[0].cost==4.0 && s.prefs.usage.bars[1].total==6.0
+    click(mut s,"settings-period","year",mut cmds)
+    assert s.prefs.usage.count==6 && s.prefs.usage.cost==20.0 && s.prefs.usage.previous==10.0
+    assert preference_input(mut s,"settings-usage-service","b",mut cmds)
+    assert s.prefs.usage.period=="year" && s.prefs.usage.cost==9.0
+    click(mut s,"settings-period","week",mut cmds)
+    assert s.prefs.usage.service=="b" && s.prefs.usage.cost==9.0 && s.seq==id
+    click(mut s,"dismiss","",mut cmds)
+    assert s.prefs.usage.choices.is_empty() && s.prefs.usage.models.is_empty()
+}
+
+test "about separates local paths and draft export from safe diagnostic fields" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="test"
+    s.client="window"
+    s.composer="保留草稿"
+    click(mut s,"settings-tab","about",mut cmds)
+    let data=parse(r#"{"pid":158,"version":"0.1.0","home":"C:\\local-data","config_error":"local-only","config_ok":true,"git":true,"extra":"unlisted"}"#)
+    accept(mut s,s.prefs.load,data,mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains("C:\\local-data\\config.json") && html.contains("C:\\local-data\\sessions")
+    assert html.contains("export-draft") && html.contains("PID 158")
+    s.files=[handui.attach_text("notes.md","example")]
+    click(mut s,"export-draft","",mut cmds)
+    let draft=workspace_request_body(cmds,s.seq)
+    assert draft.s("op")=="draft-export" && draft.s("text")=="保留草稿" && draft.children("files")[0].s("text")=="example"
+    assert s.downloads.pending.get(s.seq)?=="bloodhand-draft.json"
+    let copy=health_copy(data)
+    assert copy.contains("158") && !copy.contains("local-data") && !copy.contains("local-only") && !copy.contains("unlisted")
+    click(mut s,"flush-drafts","",mut cmds)
+    let id=s.seq
+    assert s.saving_draft.contains(id) && s.info.is_empty()
+    accept(mut s,id,parse("{}"),mut cmds)
+    assert s.info=="草稿已保存" && s.composer=="保留草稿"
+}

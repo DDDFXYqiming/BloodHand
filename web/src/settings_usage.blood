@@ -1,0 +1,201 @@
+namespace bloodhand_web
+
+priv struct UsageModel {
+    priv name:str=""
+    priv cost:f64=0.0
+    priv priced:bool=false
+    priv count:u64=0
+}
+
+priv struct UsageBar {
+    priv label:str=""
+    priv start:f64=0.0
+    priv end:f64=0.0
+    priv cost:f64=0.0
+    priv total:f64=0.0
+}
+
+priv struct SettingsUsage {
+    priv focus:str=""
+    priv period:str="week"
+    priv service:str=""
+    priv choices:Vec<str>=[]
+    priv models:Vec<UsageModel>=[]
+    priv bars:Vec<UsageBar>=[]
+    priv peak:f64=0.01
+    priv cost:f64=0.0
+    priv previous:f64=0.0
+    priv count:u64=0
+    priv input:u64=0
+    priv output:u64=0
+    priv plan:bool=false
+    priv unpriced:bool=false
+}
+
+priv fn usage_number(row:Value,key:str) -> f64 {
+    let n=row.get(key).raw.as_f64() ?? 0.0
+    if n.is_finite() && n>0.0 {n} else {0.0}
+}
+
+priv fn settings_usage_summary(data:Value,period:str,scope:str) -> SettingsUsage {
+    let window=data.get("periods").get(period)
+    let start=usage_number(window,"from")
+    let earlier=usage_number(window,"earlier")
+    let stop=usage_number(window,"stop")
+    let summary=SettingsUsage {period:period.clone(),service:scope.clone()}
+    let bars=window.get("bars").entries()
+    for i in 0..bars.len() {
+        let end=if i+1<bars.len() {usage_number(bars[i+1],"start")} else {0.0}
+        summary.bars.push(UsageBar {label:bars[i].s("label"),start:usage_number(bars[i],"start"),end})
+    }
+    let rows=data.get("items").entries()
+    let current=data.s("current_service")
+    for row in rows {
+        let service=row.s("service")
+        if service.is_empty() {continue}
+        if summary.choices.is_empty() && !current.is_empty() {summary.choices.push(current.clone())}
+        if !summary.choices.contains(service) {summary.choices.push(service.clone())}
+    }
+    if !summary.choices.contains(scope) {summary.service=""}
+    let amounts:Map<str,UsageModel>=Map.new()
+    let names:Vec<str>=[]
+    for row in rows {
+        if !summary.service.is_empty() {
+            if row.s("service")!=summary.service {continue}
+            if row.yes("plan") {summary.plan=true}
+        }
+        let updated=usage_number(row,"updated")
+        let price=usage_number(row,"cost")
+        if updated>=earlier && updated<stop {summary.previous+=price}
+        if updated<start {continue}
+        summary.count+=1
+        summary.input+=row.n("input")
+        summary.output+=row.n("output")
+        summary.cost+=price
+        let name=row.s("model")
+        let model=amounts.get(name) ?? UsageModel {name:name.clone()}
+        if model.count==0 {names.push(name.clone())}
+        model.count+=1
+        model.cost+=price
+        if !row.has("cost_known") || row.yes("cost_known") {model.priced=true} else {summary.unpriced=true}
+        let _=amounts.put(name.clone(),move model)
+        for bar in mut summary.bars {
+            if updated>=bar.start && (bar.end==0.0 || updated<bar.end) {
+                bar.cost+=price
+                break
+            }
+        }
+    }
+    for name in names {summary.models.push(amounts.get(name) ?? UsageModel {})}
+    summary.models.sort_by_key(|model| -(model.cost*1000000.0).to_i64())
+    let total=0.0
+    for bar in mut summary.bars {total+=bar.cost;bar.total=total;if bar.cost>summary.peak {summary.peak=bar.cost}}
+    summary
+}
+
+priv fn usage_tokens(n:u64) -> str {
+    if n<1000 {return "$n"}
+    if n<1000000 {return "${(n+500)/1000}K"}
+    let (unit,factor)=if n>=1000000000 {("B",100000000u64)} else {("M",100000u64)}
+    let tenths=(n+factor/2)/factor
+    "${tenths/10}.${tenths%10}$unit"
+}
+
+priv fn settings_usage_chart(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
+    if report.cost==0.0 {
+        v.p {v=>
+            v.class("section-note zero-spend")
+            v.text(if report.plan {page_label(s,"本期未使用此订阅。","Nothing used on this plan in this period.")}
+                else {page_label(s,"这段时间没有花费。","Nothing spent in this period.")})
+        }
+        return
+    }
+    let n=report.bars.len()
+    if n==0 {return}
+    v.div {v=>
+        v.class("prefs-chart")
+        v.role("img")
+        v.attr("aria-label",page_label(s,"预估费用趋势","Estimated cost over time"))
+        for i in 0..n {
+            let bar=report.bars[i]
+            let height=if bar.cost>0.0 {std.num.max<u64>(1,(100.0*bar.cost/report.peak+0.5).to_u64())} else {0u64}
+            let at=(i*100+50)/n
+            let amount=usage_dollars(bar.cost)
+            let total=usage_dollars(bar.total)
+            let tip=page_label(s,"${bar.label} · $amount · 累计 $total","${bar.label} · $amount · $total to date")
+            v.div {v=>
+                v.class("prefs-sample")
+                v.attr("style","--height:$height%;--at:$at%")
+                v.attr("data-tip",tip)
+                v.span {v=>v.class("prefs-bar")}
+                if i==0 || i==n-1 || i==(n-1)/2 {
+                    v.span {v=>v.class("prefs-date");v.text(bar.label)}
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_usage_view(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
+    let services:Vec<(str,str)>=[("",page_label(s,"全部服务","All services"))]
+    for service in report.choices {services.push((service.clone(),service.clone()))}
+    if !report.choices.is_empty() {
+        v.div {v=>
+            v.class("usage-service")
+            appearance_options(s,mut v,"settings-usage-service",page_label(s,"服务","Service"),"",services,report.service)
+        }
+    }
+    quota_cards(s,report.service,mut v)
+    let periods:Vec<(str,str)>=[("week",page_label(s,"7 天","7 days")),("month",page_label(s,"本月","This month")),("year",page_label(s,"本年","This year"))]
+    v.div {v=>
+        v.class("prefs-spending settings-cards")
+        v.div {v=>
+            v.class("prefs-period")
+            v.div {v=>
+                v.class("prefs-cost")
+                v.span {v=>v.text(if report.plan {page_label(s,"订阅用量折算（按 API 价格）","Covered by your plan, at API prices")} else {match report.period {"year"=>page_label(s,"本年花费","This year"),"month"=>page_label(s,"本月花费","This month"),_=>page_label(s,"最近 7 天花费","Last 7 days")}})}
+                v.strong {v=>v.text(usage_dollars(report.cost))}
+                if report.previous>0.0 {
+                    let delta=report.cost/report.previous-1.0
+                    let change=if delta<0.0 {"↓ ${(0.5-delta*100.0).to_u64()}%"} else {"↑ ${(0.5+delta*100.0).to_u64()}%"}
+                    let was=match report.period {
+                        "month"=>page_label(s,"较上月同期","vs. the same days last month")
+                        "year"=>page_label(s,"较去年同期","vs. the same days last year")
+                        _=>page_label(s,"较前 7 天","vs. the 7 days before")
+                    }
+                    v.span {v=>v.text("$change $was")}
+                }
+            }
+            v.div {v=>
+                v.class("model-list-mode")
+                v.role("group")
+                v.attr("aria-label",page_label(s,"统计周期","Period"))
+                for (key,label) in periods {
+                    let selected=key==report.period
+                    v.button {v=>
+                        v.type_attr("button")
+                        if selected {v.class("on")}
+                        v.attr("aria-pressed",if selected {"true"} else {"false"})
+                        v.on_click(.Click("settings-period",key.clone()))
+                        v.text(label)
+                    }
+                }
+            }
+        }
+        settings_usage_chart(s,report,mut v)
+        let average=if report.count==0 {"—"} else {usage_dollars(report.cost/report.count.to_f64())}
+        v.div {v=>
+            v.class("prefs-metrics")
+            for (label,value) in [(page_label(s,"会话数","Conversations"),"${report.count}"),(page_label(s,"平均每个会话","Per conversation"),average.clone()),
+                (page_label(s,"输入 tokens","Input tokens"),usage_tokens(report.input)),(page_label(s,"输出 tokens","Output tokens"),usage_tokens(report.output))] {
+                v.div {v=>v.span {v=>v.text(label)};v.strong {v=>v.text(value)}}
+            }
+        }
+    }
+    if !report.models.is_empty() {
+        settings_section(mut v,page_label(s,"按模型","By model"),"")
+        usage_ring(s,report,mut v)
+    }
+    if report.unpriced {small_text(mut v,"section-note",page_label(s,"部分模型暂无价格，未计入预估费用。","Some models have no known price, so the totals leave them out."))}
+    small_text(mut v,"section-note",page_label(s,"按会话最后使用时间整段计入相应周期。费用为本地估算，不代表账单或订阅剩余额度。","A conversation counts in the period it was last used in, whole. These are local estimates, not an invoice or remaining quota."))
+}

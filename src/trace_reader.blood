@@ -1,0 +1,147 @@
+namespace bloodhand
+
+priv fn trace_blobs(dir: str) -> Map<str, str> needs { std.sys.Fs } fails { Problem } {
+    let blobs: Map<str, str> = Map.new()
+    let content = required(join(dir, "blobs.jsonl"))?
+    for row in content.lines() {
+        if row.is_empty() { continue }
+        if row.len() < 78 || !row.starts_with("{\"h\":\"") || row[70..76] != "\",\"v\":" || !row.ends_with("}") {
+            fail problem("Malformed trace blob.")
+        }
+        let hash = row[6..70].clone()
+        let value = row[76..row.len() - 1].clone()
+        if fingerprint(value) != hash { fail problem("Trace content mismatch for $hash.") }
+        let _ = blobs.put(hash, value)
+    }
+    blobs
+}
+
+priv fn legacy_escape(mut out: std.bytes.Bytes, value: u64) {
+    out.push_str("\\u")
+    out.push_byte(std.enc.hex_digit_lower(value >> 12))
+    out.push_byte(std.enc.hex_digit_lower(value >> 8))
+    out.push_byte(std.enc.hex_digit_lower(value >> 4))
+    out.push_byte(std.enc.hex_digit_lower(value))
+}
+
+priv fn legacy_wire(compact: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(compact.len() + 256)
+    let quoted = false
+    let escape = false
+    for c: u32 in compact.chars() {
+        if c >= 0x10000 {
+            let v = c.to_u64() - 0x10000
+            legacy_escape(mut out, 0xd800 + (v >> 10))
+            legacy_escape(mut out, 0xdc00 + (v & 1023))
+        } else if c >= 127 {
+            legacy_escape(mut out, c.to_u64())
+        } else {
+            let b = c.to_u8()
+            out.push_byte(b)
+            if escape { escape = false }
+            else if b == '\\' { escape = true }
+            else if b == '"' { quoted = !quoted }
+            else if !quoted && (b == ',' || b == ':') { out.push_byte(' ') }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn legacy_mark(raw: str) -> str fails { Problem } {
+    let item = parse(raw)
+    let blocks = item.get("content").list()
+    if blocks.is_empty() { fail problem("Invalid cache point.") }
+    let index = blocks.len() - 1
+    blocks[index].put("cache_control", obj([("type", js("ephemeral"))]))
+    item.put("content", arr(blocks))
+    item.json()
+}
+
+priv fn trace_body(rec: J, blobs: Map<str, str>, keys: [str]) -> str fails { Problem } {
+    let frame = blobs.get(rec.s("frame")) catch { _ => fail problem("Trace frame is missing.") }
+    let legacy = !rec.has("offset")
+    let offset = if legacy { trace_slot(frame, rec.s("key"))? } else { rec.n("offset") }
+    if offset > frame.len() || frame.len() - offset < 9 || frame.floor_char_boundary(offset) != offset ||
+        frame.floor_char_boundary(offset + 9) != offset + 9 || frame[offset..offset + 9] != "\"<items>\"" {
+        fail problem("Trace frame offset has changed.")
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(rec.n("bytes"), 4000000))
+    out.push_str(frame[0..offset])
+    out.push_byte('[')
+    let points: Set<u64> = Set.new()
+    for point in rec.get("cache_points").list() {
+        let .Some(index) = point.raw.as_u64() else { fail problem("Invalid cache point index.") }
+        if index >= keys.len { fail problem("Cache point outside trace.") }
+        let _ = points.insert(index)
+    }
+    for i in 0..keys.len {
+        let .Some(item) = blobs.get_view_str(keys[i]) else { fail problem("Trace item is missing.") }
+        if i > 0 { out.push_byte(',') }
+        if points.contains(i) { out.push_str(legacy_mark(item)?) }
+        else { out.push_str(item) }
+    }
+    out.push_byte(']')
+    out.push_str(frame[offset + 9..frame.len()])
+    if legacy {
+        let text = legacy_wire(out.into_str_lossy())
+        if text.len() != rec.n("bytes") || fingerprint(text) != rec.s("sha") { fail problem("Imported request ${rec.n("n")} does not match.") }
+        return text
+    }
+    if out.len() != rec.n("bytes") || fingerprint(out.view_of()) != rec.s("sha") {
+        fail problem("Rebuilt body differs for request ${rec.n("n")}.")
+    }
+    out.into_str_lossy()
+}
+
+priv fn inspect_trace(app: App, args: [str]) needs { Local } fails { Problem } {
+    let prefix = arg_at(args, 0)
+    let source = flag_value(args, "--source")
+    let dir = if source.is_empty() {
+        trace_path(app, leaf(lookup(app, prefix, prefix.is_empty() || prefix.starts_with("-"))?))
+    } else { absolute_input(app, source) }
+    let id = leaf(dir)
+    let req = flag_value(args, "--request")
+    let requested: u64 = if req.is_empty() { 0 } else { std.num.parse_u64(req) ?? 0 }
+    if !req.is_empty() && requested == 0 { fail problem("Choose a positive request number.") }
+    let verbose = requested > 0 || member(args, "--verify")
+    let blobs: Map<str, str> = if verbose { trace_blobs(dir)? } else { Map.new() }
+    let last: Vec<str> = []
+    let count: u64 = 0
+    let failures: u64 = 0
+    let changes: u64 = 0
+    for row in required(join(dir, "requests.jsonl"))?.lines() {
+        let rec = parse(row)
+        let n = rec.n("n")
+        if rec.s("kind") == "edit" {
+            changes += 1
+            if !verbose {
+                line("      edit (${rec.s("when")}): ${rec.get("removed").size()} items removed, ${rec.get("added").size()} written, ${rec.get("after").size()} in the transcript after it")
+            }
+        }
+        if rec.s("kind") == "request" {
+            if n != count + 1 { fail problem("Gap in request trace.") }
+            count += 1
+            trace_apply(mut last, rec)?
+            if verbose && (requested == 0 || requested == n) {
+                let raw = trace_body(rec, blobs, last)?
+                if requested == n {
+                    let path = first(flag_value(args, "-o"), flag_value(args, "--output"))
+                    if path.is_empty() { line(raw) } else { private_write(absolute_input(app, path), raw)? }
+                    return
+                }
+            } else if !verbose {
+                line("$n  turn ${rec.n("turn")} · ${last.len()} items · ${rec.get("add").size()} new · ${commas(rec.n("bytes"))} bytes")
+            }
+        } else if rec.s("kind") == "response" {
+            if !rec.flag("ok", false) { failures += 1 }
+            if !verbose {
+                let usage = rec.get("usage")
+                let status=if rec.flag("ok",false) {"ok"} else if rec.n("status")>0 {"HTTP ${rec.n("status")}"} else {first(rec.s("status"),first(rec.s("error_type"),"failed"))}
+                line("   $status · ${commas(usage.n("input_tokens"))} in · ${commas(usage.n("output_tokens"))} out · ${decimal(rec.num("latency_s"), 2)}s")
+            }
+        }
+    }
+    if requested > 0 || count == 0 { fail problem("No matching request in this session.") }
+    if verbose { line("$count of $count requests rebuild exactly as sent") }
+    else { line("$id · $count requests ($failures failed) · $changes context edits") }
+}

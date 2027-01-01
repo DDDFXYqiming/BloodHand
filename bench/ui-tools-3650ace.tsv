@@ -1,0 +1,28 @@
+scheme	light
+wait	900
+click	focus	#input	#composer
+input	对话草稿
+click	settings	#settings	.rail footer .navitem
+click	skills	nav [data-tab=skills]
+import-skill	trial-brief	.pane input[type=file]	.skill-import input[type=file]
+value	trial-brief	.skill-editor input[type=text]	#skill-name
+snap	skill-editor
+click	save	.skill-editor .ink	.save-skill
+saved-skill	trial-brief
+wait	550
+snap	skill-saved
+pass	E18 Read a skill, review the inferred name and verify the saved content
+click	mcp	nav [data-tab=mcp]
+click	name	.pane form .wb-field:first-child input	#mcp-name
+input	orbit-tasks
+click	target	.pane form .wb-field:nth-child(2) input	#mcp-command_line
+input	http://127.0.0.1:32990/mcp
+click	pairs	.pane form .wb-field:nth-child(3) input	#mcp-pairs_line
+input	X-Review=yes
+click	save	.pane form .ink	.save-server
+saved-server	orbit-tasks
+wait	400
+snap	mcp-saved
+click	close	.settings-close
+value	对话草稿	#input	#composer
+pass	E18 Register a local MCP address with a header and retain the unsent conversation draft

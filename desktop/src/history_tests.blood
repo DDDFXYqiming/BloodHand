@@ -1,0 +1,59 @@
+namespace bloodhand_desktop
+
+test "desktop delivered turns preserve attachment cards and count only new turns after a history page" {
+    let s=Model {chosen:"latest",first_turn:32,busy:true}
+    stream(mut s,decode(r#"{"events":[{"type":"delivered","text":"followup","queued":true},{"type":"delivered","text":"","images":["photo"],"new_turn":true,"n":32}]}"#))
+    assert s.timeline.len()==2 && !starts_turn(s.timeline[0]) && starts_turn(s.timeline[1])
+    assert s.timeline[1].n("n")==32 && s.timeline[1].get("images").at(0).text()=="photo"
+    assert !starts_turn(decode(r#"{"kind":"user","context_only":true}"#))
+}
+
+test "desktop history navigates whole turns including queued notes and tool outputs" {
+    let s=Model {chosen:"one",ready:true}
+    for i in 0..3 {
+        added(mut s,"user","question $i")
+        added(mut s,"tool_call","bash")
+        added(mut s,"tool_result","output")
+        s.timeline.push(decode(r#"{"kind":"user","text":"steer","queued":true}"#))
+        added(mut s,"tool_call","more")
+        added(mut s,"tool_result","more output")
+        added(mut s,"assistant","answer")
+    }
+    let (a,b)=visible_turns(s)
+    assert a==14 && b==21
+    earlier_turns(mut s)
+    let (c,d)=visible_turns(s)
+    assert c==7 && d==14 && starts_turn(s.timeline[c]) && s.timeline[d-1].s("kind")=="assistant"
+    later_turns(mut s)
+    assert s.view_offset==0
+}
+
+test "desktop history loads the previous page once without replacing pending text" {
+    let s=Model {ready:true,chosen:"one",draft:"pending",live:"new",first_turn:2,older:"2:55"}
+    added(mut s,"user","last")
+    earlier_turns(mut s)
+    earlier_turns(mut s)
+    assert s.fetching_history && s.requests.len()==1
+    let req=s.requests[0].clone()
+    let sent=decode(req.body)
+    assert sent.s("history")=="recent" && sent.s("before")=="2:55" && sent.s("id")=="one"
+    let reply=decode(r#"{"info":{"id":"one"},"first":0,"older":null,"messages":[{"kind":"user","text":"first"},{"kind":"assistant","text":"reply"},{"kind":"user","text":"second"}]}"#)
+    receive(mut s,req,reply)
+    assert s.timeline.len()==4 && s.first_turn==0 && s.older.is_empty() && s.view_offset==1
+    assert s.timeline[3].s("text")=="last" && s.draft=="pending" && s.live=="new"
+    later_turns(mut s)
+    assert s.view_offset==0
+    switch_to(mut s,"two")
+    receive(mut s,req,reply)
+    assert s.timeline.is_empty() && s.chosen=="two"
+}
+
+test "desktop history stale cursors reload and find requests the complete journal" {
+    let s=Model {ready:true,chosen:"one",first_turn:5,older:"5:30"}
+    earlier_turns(mut s)
+    let req=s.requests[0].clone()
+    receive(mut s,req,decode(r#"{"code":"history_changed","error":"rewound"}"#))
+    assert s.requests.len()==2 && decode(s.requests[1].body).s("history")=="recent"
+    find_action(mut s,"open")
+    assert s.find.open && s.requests.len()==3 && decode(s.requests[2].body).s("history").is_empty()
+}

@@ -1,0 +1,186 @@
+namespace bloodhand
+
+test "interactive parity partial output belongs to the active attempt and cannot duplicate an already saved item" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-partial")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for provider in [RESPONSES,CHAT,CLAUDE] {
+            for done in [false,true] {
+                let s=tool_session(app)?
+                s.cfg.put("provider",js(provider))
+                s.items.push(user_message(provider,"first",[]))
+                start_attempt(mut s)
+                begin_stream(mut s)
+                emit(s.out,"text",obj([("delta",js("discard"))]))
+                emit(s.out,"retry",obj([]))
+                emit(s.out,"text",obj([("delta",js("discard again"))]))
+                emit(s.out,"transport_fallback",obj([]))
+                emit(s.out,"reasoning",obj([("delta",js("private"))]))
+                emit(s.out,"text",obj([("delta",js("visible"))]))
+                if done {s.items.push(assistant_message(provider,"complete"))}
+                keep_interrupted(mut s)?
+                checkpoint(mut s)?
+                let saved=open_session(s.dir,true,Output {})?
+                assert saved.items.len()==2 && saved.items[1].s("role")=="assistant"
+                assert content_text(saved.items[1].get("content"))==if done {"complete"} else {"visible"}
+                assert !read(join(s.dir,"transcript.json")).contains("private")
+                let events=read(join(s.dir,"log/journal.jsonl"))
+                assert events.contains("visible")==!done && !events.contains("discard")
+                assert load(join(s.dir,".state/notes.json")).at(0).text().contains("interrupted your previous turn")
+            }
+        }
+    }
+}
+
+test "interactive parity interrupt after the first of two tools closes only the unanswered call before resume" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-stop")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        submit(app,mut s,"run two commands",[])?
+        let first=tool_input("bash",r#"{"command":"echo one","description":"Say one"}"#)
+        let second=tool_input("bash",r#"{"command":"echo two > second.txt","description":"Write two"}"#)
+        second.put("call_id",js("second"))
+        s.items.push(tool_item(RESPONSES,first))
+        s.items.push(tool_item(RESPONSES,second))
+        run_call(app,mut s,first,1)?
+        write(join(s.out.control,"interrupt"),"")?
+        let .Err(e)=try run_call(app,mut s,second,2) else {fail problem("Stopped command accepted.")}
+        assert e.status==130 && !exists(join(app.cwd,"second.txt"))
+        keep_interrupted(mut s)?
+        checkpoint(mut s)?
+        finish(mut s,"interrupted","Interrupted")?
+        let next=open_session(s.dir,true,Output {})?
+        assert next.meta.s("status")=="idle" && next.meta.n("bash_calls")==1
+        assert repair_pairs(mut next.items,RESPONSES)==0
+        let outputs=obj([])
+        for item in next.items {
+            if item.s("type")=="function_call_output" {outputs.put(item.s("call_id"),item.get("output"))}
+        }
+        assert outputs.size()==2 && outputs.s("first").contains("one")
+        assert outputs.s("second")=="[interrupted by the user before this finished]"
+        let notes=load(join(s.dir,".state/notes.json"))
+        assert notes.size()==1 && notes.at(0).text().contains("interrupted your previous turn")
+    }
+}
+
+test "interactive parity new input at a tool boundary is persisted and delivered once while queued followups wait" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-midturn")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        submit(app,mut s,"check a",[])?
+        let run=join(run_folder(app,leaf(s.dir)),"job")
+        mkdir(run)?
+        s.out.control=run.clone()
+        start_attempt(mut s)
+        let call=tool_input("bash",r#"{"command":"printf checked","description":"Run a check"}"#)
+        s.items.push(tool_item(RESPONSES,call))
+        let _=queue_message(run,parse(r#"{"text":"also check b"}"#))?
+        let _=queue_message(run,parse(r#"{"text":"next turn","queued":true}"#))?
+        run_call(app,mut s,call,1)?
+        assert deliver_inbox(mut s)? && !deliver_inbox(mut s)?
+        let next=open_session(s.dir,true,Output {})?
+        let outgoing=parse(request_body(next.cfg,"",next.items,arr([]),"",false)).get("input")
+        assert outgoing.at(outgoing.size()-1).s("role")=="user"
+        assert content_text(outgoing.at(outgoing.size()-1).get("content"))=="also check b"
+        assert outgoing.json().split("also check b").len()==2 && !outgoing.json().contains("next turn")
+        assert inbox(run).len()==1 && inbox(run)[0].s("text")=="next turn"
+        assert read(s.out.path).split(r#""type":"delivered""#).len()==2
+    }
+}
+
+test "interactive parity HTTP 400 from incompatible encrypted history removes earlier reasoning and preserves the user" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-model")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.items.push(parse(r#"{"type":"reasoning","id":"rs_old","summary":[],"encrypted_content":"from-another-model"}"#))
+        submit(app,mut s,"hi",[])?
+        let first=request_body(s.cfg,"",s.items,arr([]),"",false)
+        assert first.contains("from-another-model")
+        let err=service_problem(Reply {status:400,body:r#"{"error":{"message":"The encrypted content could not be verified.","param":"input","code":"invalid_encrypted_content"}}"#},Credential {})
+        assert recover_rejection(mut s,err)? && !recover_rejection(mut s,err)?
+        let fresh=open_session(s.dir,true,Output {})?
+        let sent=request_body(fresh.cfg,"",fresh.items,arr([]),"",false)
+        assert !sent.contains("from-another-model") && fresh.items[0].s("role")=="user"
+        assert content_text(fresh.items[0].get("content")).ends_with("hi")
+        assert read(join(s.dir,"log/journal.jsonl")).split(r#""kind":"reasoning_strip""#).len()==2
+    }
+}
+
+test "interactive parity terminal lifecycle hooks use the folder of the session being entered and left" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-hooks")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let elsewhere=join(tmp.path(),"other")
+        mkdir(elsewhere)?
+        let first=new_session(app,app.cwd,true,false,J {})?
+        let second=new_session(app,elsewhere,true,false,J {})?
+        let hooks=obj([("on_session_start",js("cat >> log.jsonl")),("on_session_end",js("cat >> log.jsonl"))])
+        save(join(app.home,"config.json"),obj([("hooks",hooks)]))?
+        let c=Console {app:app.clone(),overrides:J {}}
+        resume_console(mut c,first)?
+        resume_console(mut c,second)?
+        resume_console(mut c,first)?
+        end_console_hooks(c)
+        for (path,dir,count) in [(app.cwd.clone(),first,4u64),(elsewhere,second,2u64)] {
+            let log=read(join(path,"log.jsonl")).trim().lines()
+            assert log.len()==count
+            for i in 0..count {
+                let row=parse(log[i])
+                assert row.s("event")==if i%2==0 {"on_session_start"} else {"on_session_end"}
+                assert row.s("session")==leaf(dir) && folded(row.s("cwd"))==folded(real(path))
+            }
+        }
+    }
+}
+
+test "interactive parity four alternating Web and print mode turns share context and counts without transcript edit notices" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-share")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let words=["hello","Remember the word BANANA.","Which word?","And now?"]
+        for i in 0..words.len() {
+            let lock=session_lock(dir)?
+            defer close_file(move lock)
+            let s=open_session(dir,i%2==0,Output {})?
+            assert !s.pending && s.meta.n("model_calls")==i
+            submit(app,mut s,words[i],[])?
+            assert s.items.len()==i+1 && content_text(s.items[i].get("content")).ends_with(words[i])
+            start_attempt(mut s)
+            account(mut s,Answer {usage:obj([("input_tokens",jn(10))])},1.0)?
+            checkpoint(mut s)?
+            finish(mut s,"replied","")?
+        }
+        let session=open_session(dir,true,Output {})?
+        assert !session.pending && session.meta.n("model_calls")==4 && session.meta.n("input_tokens")==40
+        assert session.meta.s("status")=="idle" && !read(join(dir,"log/journal.jsonl")).contains("transcript_edit")
+        let capture=env("BLOODHAND_HANDOFF")
+        if !capture.is_empty() {
+            for harness in ["BloodHand","FreeHand"] {
+                let folder=join(capture,"$harness/home/sessions")
+                let list=entries(folder)
+                assert list.len()==1
+                let path=join(folder,list[0].name)
+                let cfg=read_object(join(path,"config.json"))?
+                assert cfg.s("model")=="group/deepseek-v4.1-flash" && cfg.s("reasoning_effort")=="high"
+                let items=transcript_data(required(join(path,"transcript.json"))?)?.0
+                let users:Vec<str>=[]
+                for item in items {if item.s("role")=="user" {users.push(content_text(item.get("content")))}}
+                assert users.len()==4 && users[0].contains("BANANA") && users[1].contains("37") && users[2].contains("38")
+                let meta=read_object(join(path,".state/meta.json"))?
+                assert meta.s("status")=="idle" && meta.n("model_calls")>=4 && meta.n("tool_calls")>0
+                assert required(join(capture,"$harness/work/handoff.txt"))?.replace("\r\n","\n")=="BANANA\n37\n"
+                assert !read(join(path,"log/journal.jsonl")).contains("transcript_edit")
+            }
+        }
+    }
+}

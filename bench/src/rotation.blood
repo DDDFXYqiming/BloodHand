@@ -1,0 +1,102 @@
+namespace trials
+
+@derive(Copy,Eq)
+priv enum Edition {Reference,Previous,Candidate}
+
+priv fn edition_name(edition:Edition) -> str {
+    match edition {.Reference=>"FreeHand",.Previous=>"BloodHand-before",.Candidate=>"BloodHand"}
+}
+
+priv fn edition_command(edition:Edition,home:str,dir:str,args:[str]) -> std.sys.Command needs {Host} fails {Fault} {
+    if edition==.Previous {return launch_binary(env("BH_BEFORE"),false,home,dir,args)?}
+    process(edition==.Reference,home,dir,args)?
+}
+
+priv fn order_at(trial:u64,task:u64,position:u64) -> Edition {
+    match (trial+task+position)%3 {0=>.Reference,1=>.Previous,_=>.Candidate}
+}
+
+@derive(std.Json)
+priv struct Observation {
+    priv task:str
+    priv repetition:u64
+    priv position:u64
+    priv harness:str
+    priv prompt:str
+    priv initial:str
+    priv measured:Option<Metric>=.None
+    priv tool_calls:u64=0
+    priv failed_tools:u64=0
+    priv phase:str="setup"
+}
+
+@derive(std.Json)
+priv struct Rotation {
+    priv source:str
+    priv model:str
+    priv reasoning:str
+    priv samples:Vec<Observation>=[]
+}
+
+priv fn rotation(src:str,root:str,dest:str) needs {Host} fails {Fault} {
+    sources(src)?
+    let tasks=[FIX_GIT,LOGS,SCHEDULE,RECOVER]
+    let result=Rotation {source:REVISION,model:GROUP,reasoning:"high"}
+    let files:Map<str,str>=Map.new()
+    let prompts:Map<str,str>=Map.new()
+    let contracts:Map<str,str>=Map.new()
+    let failed=false
+    for trial in 0..3u64 {
+        for n in 0..tasks.len() {
+            let name=tasks[n]
+            for j in 0..3u64 {
+                let edition=order_at(trial,n,j)
+                let label=edition_name(edition)
+                let dir=join(root,"${trial+1}/$name/$label")
+                if std.sys.Fs.exists(dir) ?? false {fail bad("Trial directory is not empty")}
+                make(dir)?
+                let folder=join(dir,"work")
+                let task=prepare(name,src,Sandbox {work:folder.clone(),home:dir.clone()})?
+                let hash=digest(task.prompt)
+                if (files.get_str(name) ?? task.before.clone())!=task.before || (prompts.get_str(name) ?? hash.clone())!=hash {
+                    fail bad("Inputs changed for $name")
+                }
+                let _=files.put(name.clone(),task.before.clone())
+                let _=prompts.put(name.clone(),hash.clone())
+                let row=Observation {task:name.clone(),repetition:trial+1,position:j+1,harness:label,prompt:hash,initial:task.before.clone()}
+                let run=try sample(edition,dir,folder,task,trial+1,j==0)
+                if run is .Ok(sample_data) {
+                    row.tool_calls=sample_data.tool_calls
+                    row.failed_tools=sample_data.failed_tools
+                    let audit=try metric(dir,task)
+                    if audit is .Ok(m) {
+                        let contract=contracts.get_str(name) ?? m.prompt_contract.clone()
+                        if contract!=m.prompt_contract {row.phase="input-mismatch";failed=true}
+                        else if !m.official_checks || m.status!="done" {row.phase="delivery";failed=true}
+                        else {row.phase="verified"}
+                        let _=contracts.put(name.clone(),contract)
+                        row.measured=.Some(m)
+                    } else {row.phase="audit-error";failed=true}
+                } else {row.phase="process-error";failed=true}
+                print_line("${row.harness} $name ${trial+1} ${row.phase}")
+                result.samples.push(move row)
+                let raw=std.json.encode(result)
+                write(dest,"${std.json.format_pretty(raw) ?? raw}\n")?
+            }
+        }
+    }
+    if failed {fail bad("Check all recorded attempts in the rotation report.")}
+}
+
+test "three edition comparison rotates every position on each published task" {
+    for n in 0..4u64 {
+        for x in 0..3u64 {
+            let versions:Set<str>=Set.new()
+            let positions:Set<str>=Set.new()
+            for i in 0..3u64 {
+                assert versions.insert(edition_name(order_at(i,n,x)))
+                assert positions.insert(edition_name(order_at(x,n,i)))
+            }
+        }
+    }
+}

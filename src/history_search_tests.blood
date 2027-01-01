@@ -1,0 +1,138 @@
+namespace bloodhand
+
+priv fn search_fixture(app:App,title:str,at:u64) -> str needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,true,J {})?
+    let info=read_object(join(dir,"session.json"))?
+    info.put("title",js(title))
+    save(join(dir,"session.json"),info)?
+    save(join(dir,"messages.json"),arr([obj([("time",jn(at))])]))?
+    dir
+}
+
+test "history search excludes tools hidden context thinking and noninteractive records" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-search-visible")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let other=new_session(app,app.cwd,false,false,J {})?
+        export_trace(other,"user","hidden",1)?
+        let dir=search_fixture(app,"Project notes",10)?
+        export_trace(dir,"user","<context>hidden</context>\nvisible",1)?
+        export_command(dir,"echo hidden","hidden",2)?
+        export_trace(dir,"reasoning","hidden",3)?
+        journal(dir,1,"user",parse(r#"{"context_only":true,"text":"hidden"}"#))?
+        assert search_history(app,"hidden",40,false).is_empty()
+        let rows=search_history(app,"visible",40,false)
+        assert rows.len()==1 && rows[0].s("line")=="visible"
+    }
+}
+
+test "history search reuses an unchanged database across queries and isolated application restarts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-search-cache")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let d=search_fixture(app,"Meeting",1)?
+        export_trace(d,"user","Screen Recording 视频摘要",1)?
+        let path=join(app.home,"search.sqlite3")
+        let data=search_query(app,search_items(app),"record",40,path)?
+        assert data.len()==1 && data[0].s("line")=="Screen Recording 视频摘要"
+        let db=search_index_db(path)?
+        let changes=search_refresh(mut db,join(app.home,"sessions"),search_items(app)) catch {e=>{bsqlite.Database.close(move db);fail e.clone()}}
+        bsqlite.Database.close(move db)
+        assert changes==0
+        let other=temporary_app(temp.path())?
+        assert search_history(other,"视频摘",40,false).len()==1 && search_history(other,"CORD",40,false).len()==1
+    }
+}
+
+test "history search incomplete tail append replacement and rewind replace precisely the retracted messages" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-search-tail")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let d=search_fixture(app,"Meeting",1)?
+        let log=join(d,"log/journal.jsonl")
+        export_trace(d,"user","First question",1)?
+        export_trace(d,"assistant","First answer",1)?
+        assert search_history(app,"first",40,false).len()==1
+        export_trace(d,"user","Discard",2)?
+        export_trace(d,"assistant","Obsolete",2)?
+        let db=search_index_db(join(app.home,"search.sqlite3"))?
+        let count=search_refresh(mut db,join(app.home,"sessions"),search_items(app)) catch {e=>{bsqlite.Database.close(move db);fail e.clone()}}
+        bsqlite.Database.close(move db)
+        assert count==2
+        assert search_history(app,"obsolete",40,false).len()==1
+        journal(d,1,"rewind",obj([("users",jn(1))]))?
+        export_trace(d,"user","Replacement",3)?
+        assert search_history(app,"obsolete",40,false).is_empty() && search_history(app,"discard",40,false).is_empty()
+        assert search_history(app,"first answer",40,false).len()==1 && search_history(app,"replacement",40,false).len()==1
+        append(log,"{\"kind\":\"assistant\",\"text\":\"unfinished")?
+        assert search_history(app,"unfinished",40,false).is_empty()
+        append(log," reply\"}\n")?
+        assert search_history(app,"unfinished reply",40,false).len()==1
+        write(log,"{\"kind\":\"user\",\"text\":\"restarted\"}\n")?
+        assert search_history(app,"restarted",40,false).len()==1 && search_history(app,"first answer",40,false).is_empty()
+    }
+}
+
+test "history search orders by latest user and removes the cache for deleted conversations" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-search-order")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let first=search_fixture(app,"First",10)?
+        let second=search_fixture(app,"Second",20)?
+        export_trace(first,"user","Screen recording",1)?
+        export_trace(second,"user","recorded",1)?
+        let results=search_history(app,"record",1,false)
+        assert results.len()==1 && results[0].s("title")=="Second"
+        let info=read_object(join(first,"session.json"))?
+        info.put("title",js("My Recording"))
+        save(join(first,"session.json"),info)?
+        save(join(first,"messages.json"),arr([obj([("time",jn(30))])]))?
+        let next=search_history(app,"record",40,false)
+        assert next.len()==2 && next[0].s("title")=="My Recording" && next[0].s("line").is_empty() && next[1].s("line")=="recorded"
+        move_session(app,leaf(first),false)?
+        assert search_history(app,"screen recording",40,false).is_empty()
+        let db=search_index_db(join(app.home,"search.sqlite3"))?
+        defer bsqlite.Database.close(move db)
+        let body=db.query("SELECT body FROM messages")?
+        assert body.len()==1 && ui_text(body,0,0)=="recorded"
+    }
+}
+
+test "history search preserves literal Unicode and punctuation and works when cache is corrupt or unavailable" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-search-corrupt")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let d=search_fixture(app,"Meeting",1)?
+        export_trace(d,"assistant","中文 %_done",1)?
+        let path=join(app.home,"search.sqlite3")
+        write(path,"corrupt")?
+        assert search_history(app,"%_done",40,false).len()==1
+        assert search_history(app,"文",40,false).len()==1 && search_history(app,"%done",40,false).is_empty()
+        assert file("$path.invalid")
+        erase_file(path)
+        mkdir(path)?
+        assert search_history(app,"中文",40,false).len()==1
+    }
+}
+
+test "history search simultaneous queries reuse the cache and cancelled work never creates one" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-search-concurrent")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let d=search_fixture(app,"Meeting",1)?
+        export_trace(d,"user","screen recording",1)?
+        assert search_history(app,"screen",40,true).is_empty() && !file(join(app.home,"search.sqlite3"))
+        let (a,b,c)=all {search_history(app,"record",40,false),search_history(app,"screen",40,false),search_history(app,"other",40,false)}
+        assert a.len()==1 && b.len()==1 && c.is_empty()
+        let db=search_index_db(join(app.home,"search.sqlite3"))?
+        defer bsqlite.Database.close(move db)
+        assert search_refresh(mut db,join(app.home,"sessions"),search_items(app))?==0
+        assert ui_number(db.query("SELECT COUNT(*) FROM messages")?)==1
+    }
+}

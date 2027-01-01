@@ -1,0 +1,81 @@
+namespace bloodhand
+
+priv fn create_skill(base:str,name:str) needs {std.sys.Fs} fails {Problem} {
+    let folder=join(base,name)
+    mkdir(folder)?
+    write(join(folder,"SKILL.md"),"---\nname: $name\ndescription: ship it\n---\nSteps\n")?
+}
+
+test "slash skill catalog prioritizes project files and preserves personal commands and builtin prompts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-cmd")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        mkdir(join(app.home,"commands"))?
+        mkdir(join(app.cwd,".bloodhand/commands"))?
+        write(join(app.home,"commands/fix-issue.md"),"---\ndescription: fix a GitHub issue\n---\nFix issue $$ARGUMENTS, with a test.")?
+        write(join(app.home,"commands/Bad Name.md"),"ignored")?
+        write(join(app.cwd,".bloodhand/commands/fix-issue.md"),"# The project's own\nFix it the project's way.")?
+        create_skill(join(app.cwd,".agents/skills"),"deploy")?
+        let personal=list_commands(app,app.cwd,false)
+        let project=list_commands(app,app.cwd,true)
+        assert project.omit(["review"]).keys()==["deploy","fix-issue","init"]
+        assert project.get("fix-issue").s("description")=="The project's own"
+        assert expand_command(project,"/fix-issue 42")=="# The project's own\nFix it the project's way.\n\n42"
+        assert expand_command(personal,"/fix-issue 42")=="Fix issue 42, with a test."
+        assert expand_command(project,"/deploy staging").contains("${join("deploy","SKILL.md")} first")
+        assert expand_command(personal,"/deploy")=="/deploy"
+        assert expand_command(personal,"/init").starts_with("Look through this repository")
+        assert expand_command(personal,"/review").contains("Do not change any file.")
+        assert expand_command(personal,"/nothing here")=="/nothing here"
+        assert command_summary(header("\n## Heading   with\t spaces"))=="Heading with spaces"
+        assert characters(command_summary(header("猫".repeat(250))))==200
+    }
+}
+
+test "slash skill notes expand once in the middle of prose and skip identifiers paths and code" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-skill")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for name in ["deploy","audit"] {create_skill(join(app.home,"skills"),name)?}
+        let cmds=list_commands(app,app.cwd,false)
+        let result=expand_command(cmds,"please /deploy staging")
+        assert result.starts_with("please /deploy staging") && result.contains("Use the `deploy` skill")
+        assert inline_names("a /deploy /Deploy\n`b` /x-y")==["deploy","x-y"]
+        for message in ["/audit then /deploy and /audit","/audit\n/deploy","check /audit\n/deploy"] {
+            let expanded=expand_command(cmds,message)
+            for name in ["audit","deploy"] {assert expanded.split("Use the `$name` skill").len()==2}
+        }
+        for message in ["show `run /deploy now`","``code ` /deploy ` ``","example\n~~~~\n```\n /deploy\n~~~~",
+            "see /nothing and a/deploy and /usr/bin","x\n```\n/deploy\n```"] {assert expand_command(cmds,message)==message}
+    }
+}
+
+test "slash skill ordinary messages paths and unfinished examples do not trigger a command lookup" {
+    for text in ["hello","see /usr/bin","`run /deploy now`","example\n~~~\n/deploy","/usr/bin","a/b"] {
+        assert !command_lookup(text)
+    }
+    for text in ["  /deploy now","look /audit","check\n/deploy","/fix-issue 42"] {assert command_lookup(text)}
+}
+
+test "slash skill headless resume uses the session directory for project commands and hooks" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-cwd-commands")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let project=join(app.cwd,"proj")
+        mkdir(join(project,".bloodhand/commands"))?
+        write(join(project,".bloodhand/commands/greet.md"),"Say hello to $$ARGUMENTS")?
+        choose_trust(mut app,project,true)?
+        app.settings.put("hooks",obj([("pre_bash",js("cat > hook.json"))]))
+        save(join(app.home,"config.json"),app.settings)?
+        let dir=new_session(app,project,false,false,J {})?
+        let s=open_session(dir,false,Output {turn:1})?
+        submit(app,mut s,"/greet world",[])?
+        assert content_text(s.items[0].get("content")).trim().ends_with("Say hello to world")
+        run_call(app,mut s,tool_input("bash",r#"{"command":"echo run > marker"}"#),1)?
+        assert read(join(project,"marker")).trim()=="run" && !file(join(app.cwd,"marker"))
+        assert same_directory(load(join(project,"hook.json")).s("cwd"),project)
+    }
+}

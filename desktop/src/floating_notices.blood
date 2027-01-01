@@ -1,0 +1,183 @@
+namespace bloodhand_desktop
+
+@derive(Copy)
+priv struct NoticeImage {
+    priv handle:u64=0
+    priv image:ui.ImageId=ui.ImageId.none()
+    priv success:bool=true
+    priv dark:bool=false
+}
+
+@derive(Copy)
+priv struct NoticeScreen {
+    priv right:i32=1024
+    priv top:i32=0
+    priv scale:f32=1.0
+    priv origin:ui.app.Point=ui.app.Point {x:654.0,y:14.0}
+}
+
+priv fn monitor_corner(info:[i32],scale:f32) -> NoticeScreen {
+    let x=info[1].to_f32()+(info[7]-info[1]).to_f32()/scale-370.0
+    let y=info[2].to_f32()+(info[6]-info[2]).to_f32()/scale+14.0
+    NoticeScreen {right:info[7],top:info[6],scale,origin:ui.app.Point {x,y}}
+}
+
+priv fn notice_screen() -> NoticeScreen needs {WebWin,TraySys,Attention} {
+    if !(std.os.target() is .Windows) {return NoticeScreen {}}
+    let pointer:[i32;2]=[0,0]
+    let _=TraySys.cursor(mut pointer)
+    let point=(pointer[0].to_i64().to_u64()&0xffffffff) | (pointer[1].to_i64().to_u64()<<32)
+    let screen=Attention.monitor(point,2)
+    let info:[i32;10]=[0;10]
+    info[0]=40
+    let dx=WebWin.dpi()
+    let dy=dx
+    if screen!=0 && Attention.monitor_info(screen,mut info)!=0 {
+        let _=Attention.monitor_dpi(screen,0,mut dx,mut dy)
+    } else {
+        let area:[i32;4]=[0,0,1024,768]
+        let _=WebWin.workarea(48,0,mut area,0)
+        info[6]=area[1]
+        info[7]=area[2]
+    }
+    monitor_corner(info,if dx==0 {1.0} else {dx.to_f32()/96.0})
+}
+
+priv fn card_name(i:u64) -> str {
+    if i==0 {"BloodHand · 通知"} else {"BloodHand · 通知 ${i+1}"}
+}
+
+priv fn card_handle(i:u64) -> u64 needs {Attention} {
+    let title=std.sys.utf8_to_utf16_nul(card_name(i))
+    let hwnd=0u64
+    loop {
+        hwnd=Attention.find(0,hwnd,0,title)
+        if hwnd==0 {return 0}
+        let pid:[u32;1]=[0]
+        if Attention.owner(hwnd,mut pid)!=0 && pid[0]==Attention.own() {return hwnd}
+    }
+}
+
+priv fn place_cards(s:Model) -> bool needs {Attention,TraySys,WebWin} {
+    if !(std.os.target() is .Windows) {return false}
+    let pos:[i32;2]=[0,0]
+    let cursor=TraySys.cursor(mut pos)!=0
+    let screen=s.notice_screen
+    let hover=false
+    for i in 0..s.notices.len() {
+        let hwnd=card_handle(i)
+        if hwnd==0 {continue}
+        let rect:[i32;4]=[0;4]
+        if Attention.bounds(hwnd,mut rect)==0 {continue}
+        let w=rect[2]-rect[0]
+        let h=rect[3]-rect[1]
+        let x=screen.right-w-(16.0*screen.scale+0.5).to_i32()
+        let y=screen.top+((14.0+84.0*i.to_f32())*screen.scale+0.5).to_i32()
+        if x!=rect[0] || y!=rect[1] {
+            let _=WebWin.position(hwnd,0,x,y,0,0,0x15)
+        }
+        if cursor && pos[0]>=x && pos[0]<x+w && pos[1]>=y && pos[1]<y+h {hover=true}
+    }
+    hover
+}
+
+priv fn notice_hover(mut s:Model,hover:bool,now:u64) -> bool {
+    if hover==s.notice_hover {return false}
+    s.notice_hover=hover
+    if !hover {for note in mut s.notices {note.expires=now+3500000000}}
+    true
+}
+
+priv fn notice_art(art:str,success:bool,dark:bool) -> Vec<u8> {
+    let pixels=std.enc.base64_decode_vec(art,.Standard) ?? []
+    if pixels.len()!=16384 {return []}
+    for y in 30..64u64 {
+        for x in 30..64u64 {
+            let u=x.to_i64()-48
+            let v=y.to_i64()-48
+            let rr=u*u+v*v
+            if rr>256 {continue}
+            let check=success && ((u>= -8 && u<=0 && v-u>=2 && v-u<=6) || (u>= -2 && u<=8 && v+u>=1 && v+u<=5))
+            let bang=!success && u>= -1 && u<=1 && (v>= -7 && v<=1 || v>=4 && v<=6)
+            let color:u32=if rr>169 {if dark {0x1b1b20} else {0xffffff}} else if check || bang {0xffffff}
+                else if !success {0xe5484d} else if dark {0x30a46c} else {0x22a355}
+            let at=(y*64+x)*4
+            pixels[at]=(color>>16).to_u8()
+            pixels[at+1]=((color>>8)&255).to_u8()
+            pixels[at+2]=(color&255).to_u8()
+            pixels[at+3]=255
+        }
+    }
+    move pixels
+}
+
+priv fn prepare_card_art(mut s:Model,first:u64,second:u64,third:u64) -> bool needs {ui.WindowHost} {
+    let handles:[u64;3]=[first,second,third]
+    let changed=false
+    for i in 0..3u64 {
+        let handle=handles[i]
+        if i>=s.notices.len() || handle==0 {s.notice_images[i]=NoticeImage {};continue}
+        let previous=s.notice_images[i]
+        let success=s.notices[i].good
+        let dark=s.notices[i].dark
+        if previous.handle==handle && previous.success==success && previous.dark==dark && !previous.image.is_none() {continue}
+        let rgba=notice_art(s.badge.art,success,dark)
+        if rgba.is_empty() {continue}
+        let old=if previous.handle==handle {previous.image.raw.to_u64()} else {0u64}
+        let image=ui.ImageId {raw:ui.WindowHost.image(handle,old,rgba.view_of(),64,64).to_u32()}
+        if !image.is_none() {s.notice_images[i]=NoticeImage {handle,image,success,dark};changed=true}
+    }
+    changed
+}
+
+priv fn notice_windows(s:Model,mut shell:ui.app.Shell<u64,Msg>) {
+    if !s.web_host {return}
+    for i in 0..s.notices.len() {
+        let note=s.notices[i]
+        let point=ui.app.Point {x:s.notice_screen.origin.x,y:s.notice_screen.origin.y+84.0*i.to_f32()}
+        let spec=ui.app.WindowSpec {kind:.FloatingPanel {size:ui.Size.new(354.0,76.0),origin:.Some(point),focus:.NonActivating},
+            theme:if note.dark {.Dark} else {.Light},capacity:48}
+        shell.window_with(i+1,card_name(i),spec)
+        shell.on_close(.Click("dismiss-notice",note.id.clone()))
+    }
+}
+
+priv fn draw_shell(id:u64,s:Model,mut v:ui.View<Msg>) {
+    if id==0 {draw(ui.app.MAIN,s,mut v);return}
+    if id>s.notices.len() {return}
+    let note=s.notices[id-1]
+    let image=s.notice_images[id-1].image
+    let words=notification_words(note.language)
+    let muted=rgb(if note.dark {0x9b9ba4} else {0x71717a})
+    let background=rgb(if note.dark {0x1b1b20} else {0xffffff})
+    let title=font(mut v,13.5,ui.FACE_SEMIBOLD,rgb(if note.dark {0xededef} else {0x18181b}))
+    let body=font(mut v,12.5,ui.FACE_REGULAR,muted)
+    let when=font(mut v,11.5,ui.FACE_REGULAR,muted)
+    let close=v.style(ui.Style {bg:.Some(rgb(if note.dark {0x303035} else {0xf1f1f2})),color:.Some(muted),radius:10.0,font:ui.Font.sized(15.0,ui.FACE_MEDIUM)})
+    let surface=v.style(ui.Style {bg:.Some(background),border:.Some(rgb(if note.dark {0x343437} else {0xeaeaec})),border_w:1.0,radius:14.0,pad:ui.Insets.xy(12.0,10.0),clip_children:true})
+    v.row("notice",ui.Box {w:.Fill,h:.Fill,gap:12.0,style:surface,align:.Center}) {mut v=>
+        v.on_click(.Click("open-notice",note.id.clone()))
+        if !image.is_none() {v.image("mark",ui.Size.new(40.0,40.0),image)}
+        v.col("copy",ui.Box {w:.Fill,h:.Hug,gap:3.0}) {mut v=>
+            v.row("head",ui.Box {w:.Fill,h:.Fixed(20.0),gap:8.0,align:.Center}) {mut v=>
+                v.text_box("title",note.title,.Fill,.Fixed(20.0),title)
+                if s.notice_hover {v.button_box("dismiss","×",.Fixed(20.0),.Fixed(20.0),close,.Click("dismiss-notice",note.id.clone()))}
+                else {v.text("when",words.1,when)}
+            }
+            v.text_box("body",note.body,.Fill,.Hug,body)
+        }
+    }
+}
+
+priv fn expire_notices(mut s:Model,now:u64) -> bool {
+    let changed=false
+    let expired=false
+    for note in mut s.notices {
+        if note.expires==0 {note.expires=now+7000000000;changed=true}
+        else if !s.notice_hover && note.expires<=now {expired=true}
+    }
+    if !expired {return changed}
+    let previous=std.mem.replace(mut s.notices,[])
+    for note in move previous {if note.expires>now {s.notices.push(move note)}}
+    true
+}

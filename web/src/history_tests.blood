@@ -1,0 +1,43 @@
+namespace bloodhand_web
+
+test "history rewind menu uses absolute positions after pagination and new turn delivery" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.first_turn=32
+    s.chosen="current"
+    s.records=[parse(r#"{"kind":"user","text":"shown"}"#),parse(r#"{"kind":"user","text":"context","context_only":true}"#)]
+    process_events(mut s,parse(r#"{"events":[{"type":"delivered","queued":true,"text":"followup"},{"type":"delivered","new_turn":true,"text":"next","n":33}]}"#),mut cmds)
+    s.modal="rewind-pick"
+    let v=web.View.new<Msg>()
+    dialog(s,mut v)
+    let targets:Vec<str>=[]
+    for binding in v.bindings {
+        if binding.msg is .Click(key,arg) && key=="rewind" {targets.push(arg.clone())}
+    }
+    assert targets==["32","33"] && s.records[3].n("n")==33
+}
+
+test "history pages prepend once without overwriting a live draft and invalidate old session fetches" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let recent=parse(r#"{"info":{"id":"one"},"messages":[{"kind":"user","text":"latest","n":32}],"first":32,"older":"32:4096"}"#)
+    accept_session(mut s,recent,mut cmds)
+    s.composer="do not lose"
+    s.live="streaming"
+    click(mut s,"earlier","",mut cmds)
+    let id=s.earlier_request
+    assert id>0 && s.first_turn==32
+    click(mut s,"earlier","",mut cmds)
+    assert s.earlier_request==id
+    let early=parse(r#"{"info":{"id":"one"},"messages":[{"kind":"user","text":"previous","n":0},{"kind":"reasoning","text":"never show"}],"first":0,"older":null}"#)
+    accept(mut s,id,early,mut cmds)
+    assert s.records.len()==2 && s.records[0].s("text")=="previous" && s.records[1].s("text")=="latest"
+    assert s.first_turn==0 && s.older.is_empty() && s.live=="streaming" && s.composer=="do not lose"
+    accept_session(mut s,recent,mut cmds)
+    click(mut s,"earlier","",mut cmds)
+    let old=s.earlier_request
+    select_session(mut s,mut cmds,"two")
+    assert s.old_reads.contains(old) && s.earlier_request==0 && s.older.is_empty()
+    accept_earlier(mut s,early,mut cmds)
+    assert s.records.is_empty() && s.chosen=="two"
+}

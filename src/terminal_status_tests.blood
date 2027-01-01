@@ -1,0 +1,78 @@
+namespace bloodhand
+
+test "terminal status separates session counts credentials and completion from the first outgoing request" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-terminal-status")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        set_key(app,"BH_STATUS_PRIVATE","private-credential")?
+        let cfg=parse(r#"{"api_base":"http://127.0.0.1:3425/v1","model":"group/deepseek-v4.1-flash","reasoning_effort":"high","auth":"none","progress_updates":true}"#)
+        let dir=new_session(app,app.cwd,true,false,cfg)?
+        let s=open_session(dir,true,Output {})?
+        begin_turn_input(app,mut s,"hello there",[],.None)?
+        let prompt=model_prompt(app,dir,s.cfg,permitted_questions(s))?
+        let body=parse(request_body(s.cfg,prompt,s.items,model_tools(app,RESPONSES,true,permitted_questions(s)),"wire",false))
+        let task=content_text(body.get("input").at(0).get("content"))
+        assert task.starts_with("<context>\n<environment>") && task.ends_with("</context>\n\nhello there")
+        assert body.s("instructions")==prompt && body.get("reasoning").s("summary")=="auto" && body.get("reasoning").s("effort")=="high"
+        s.meta.put("model_calls",jn(1))
+        s.meta.put("tool_calls",jn(2))
+        s.meta.put("transcript_edits",jn(3))
+        finish(mut s,"replied","")?
+        let c=Console {app:app.clone(),overrides:J {}}
+        resume_console(mut c,dir)?
+        let before=read(join(dir,"transcript.json"))
+        run_input(mut c,"/status",false)?
+        let text=command_screen(c,127)
+        assert text.contains("model calls 1 · tool calls 2 · context edits 3") && text.contains("group/deepseek-v4.1-flash")
+        assert text.contains("BH_STATUS_PRIVATE") && !text.contains("private-credential")
+        assert c.job.is_empty() && read(join(dir,"transcript.json"))==before
+        run_input(mut c,"/quit",false)?
+        let saved=terminal_goodbye(c)
+        assert c.done && saved.contains("Session saved") && saved.contains("bloodhand -c") && saved.contains("--resume ${leaf(dir)}")
+    }
+}
+
+test "terminal usage names the plan page and API estimate only for a plan and pluralizes counts" {
+    let meta=parse(r#"{"model_calls":1,"input_tokens":10000,"cached_tokens":3200,"output_tokens":50,"cost_usd":0.125,"auth":"api_key"}"#)
+    let text=terminal_usage(meta)
+    assert text.contains("This session: 1 model call · in 10,000 (32% cached) · out 50")
+    assert !text.contains("chatgpt.com") && !text.contains("at API prices")
+    meta.put("auth",js("chatgpt"))
+    meta.put("model_calls",jn(2))
+    let plan=terminal_usage(meta)
+    assert plan.contains("This session: 2 model calls") && plan.contains("https://chatgpt.com/settings/usage")
+    assert plan.contains("≈$$") && plan.contains("at API prices")
+    meta.put("cost_usd",J {})
+    assert !terminal_usage(meta).contains("≈")
+    assert !terminal_usage(J {}).contains("cached")
+}
+
+test "terminal safety clean text preserves tabs newlines and Unicode while removing clipboard links and control sequences" {
+    let erase="\x1b[2J"
+    let clipboard="\x1b]52;c;cGFzdGVk\x1b\\"
+    let link="\x1b]8;;https://example.invalid\x1b\\"
+    assert safe_terminal_text("a${erase}b${clipboard}c${link}link\x1b]8;;\x1b\\")=="abclink"
+    assert safe_terminal_text("one\ntwo\tthree")=="one\ntwo\tthree"
+    assert safe_terminal_text("中文${clipboard}\t字\n${erase}👋")=="中文\t字\n👋"
+    assert safe_terminal_text("a\x1b]52;c;test\tmore\x1b\\b")=="ab"
+}
+
+test "terminal safety command output and reply escape sequences stay out of the display while raw logs stay intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-safe-shell")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let result=shared_shell(app,dir,r#"printf '\033[2J\033]52;c;cGFzdGVk\033\\\nhello'"#,false)?
+        let raw=result.s("text")
+        assert raw.contains("\x1b") && raw.contains("hello")
+        let c=Console {app,dir,overrides:J {},verbose:true}
+        push_line(mut c,"tool_result",raw)
+        c.live="A \x1b[2Jreply \x1b]8;;https://example.invalid\x1b\\link"
+        let visible=command_screen(c,100)
+        assert visible.contains("reply") && visible.contains("link") && visible.contains("hello")
+        assert !visible.contains("\x1b") && !visible.contains("cGFzdGVk") && !visible.contains("example.invalid")
+        assert c.live.contains("\x1b") && c.log[0].s("text")==raw
+    }
+}

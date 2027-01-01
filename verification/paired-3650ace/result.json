@@ -1,0 +1,127 @@
+{
+  "reference": {
+    "repository": "https://github.com/microsoft/FreeHand",
+    "branch": "main",
+    "version": "0.2.2",
+    "checked": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+    "ported": null,
+    "verified": null
+  },
+  "compiler": "0.0.26",
+  "native_build": "O3 ThinLTO",
+  "web_build": "WASM O3",
+  "upstream_files": true,
+  "upstream_prompt": true,
+  "blood_check": "ok: check",
+  "blood_lint": "ok: 0 lint findings",
+  "version": "bloodhand 0.1.0",
+  "tests": {
+    "verdict_cache": false,
+    "combined_before_reply_fix": {
+      "picked": 1474,
+      "executed": 1474,
+      "passed": 1474,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "desktop": {
+      "picked": 73,
+      "executed": 73,
+      "passed": 73,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "web_and_shared_after_reply_fix": {
+      "picked": 413,
+      "executed": 413,
+      "passed": 413,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "totals": {
+      "core_and_bench": 1062,
+      "web_and_shared": 413,
+      "windows_desktop": 73,
+      "distinct_passed": 1548
+    },
+    "discarded_interrupted_runs": 2
+  },
+  "edge": {
+    "groups": {
+      "primary": {
+        "file": "bench/ui-3650ace.tsv",
+        "operations": 193,
+        "workflow_groups": 11,
+        "screens": 23,
+        "bounds": 21,
+        "equal_bounds": 14,
+        "plan_hash": "d61fc65a82687106679ef216953cc08df74e127d9f96a580fa4f6210f9d5e5cf"
+      },
+      "live": {
+        "file": "bench/ui-live-3650ace.tsv",
+        "operations": 38,
+        "workflow_groups": 2,
+        "screens": 4,
+        "bounds": 1,
+        "equal_bounds": 0,
+        "plan_hash": "0720aba1731fb60decd1bf3bd4d2e78ab758bcc5d92724fa871b676f0f6dddd7"
+      },
+      "images": {
+        "file": "bench/ui-images-3650ace.tsv",
+        "operations": 31,
+        "workflow_groups": 1,
+        "screens": 3,
+        "bounds": 4,
+        "equal_bounds": 4,
+        "plan_hash": "5d6e64a9ece0af2b0d65f60fc1fb94b9ab60541647698a03dd64678e5a195a51"
+      },
+      "tools": {
+        "file": "bench/ui-tools-3650ace.tsv",
+        "operations": 28,
+        "workflow_groups": 2,
+        "screens": 3,
+        "bounds": 0,
+        "equal_bounds": 0,
+        "plan_hash": "426c069c96b9254a39a8417665b9f3dea9334ad32ba20d8d5997a805fde4a726"
+      },
+      "layout": {
+        "file": "bench/ui-layout-3650ace.tsv",
+        "operations": 145,
+        "workflow_groups": 8,
+        "screens": 16,
+        "bounds": 56,
+        "equal_bounds": 34,
+        "plan_hash": "7495c4748c86e77ef6796e957ddd185b0a7221f27138c8382869ea170d5c7c3f"
+      }
+    },
+    "workflows": 24,
+    "steps": 435,
+    "frames": 49,
+    "rectangles": 82,
+    "rectangles_exact": 52,
+    "rectangles_within_2px": 56,
+    "original_groups": 14,
+    "engine": "Microsoft Edge, Chromium headless",
+    "isolated_homes": true,
+    "live_model": "Magpie / group/deepseek-v4.1-flash / high",
+    "reference_bounds_only_exception": "320px reference home send button extends outside the window",
+    "different_pixels_threshold_per_channel": 24
+  },
+  "shortcut": "desktop.json",
+  "package": {
+    "file": "BloodHand-Windows-x64-3650ace-paired.zip",
+    "files_verified": 40,
+    "sha256": "7f6a4e7a5998010e9c01a222c6a5d7a5ad464cf483866e4bebcef8f3d724872f",
+    "size_bytes": 12596716,
+    "components": {
+      "bloodhand.exe": "c52f49cc82995dfc2028081d96d89be8ea24990d330398e3148f3278a2ab796b",
+      "bloodhand-desktop.exe": "c26bff0d0b6fef464701dd4fa1e28ac922138ac611937ea5f4faa431fc3f362f",
+      "assets/app.wasm": "d0cc1878b362a81f505c02d5e21ac6f2deef86a4e077b61bff8000ea483deb8d",
+      "assets/style.css": "50af20dc97d25330b2a35f2306e93d38a182a79f3e281d39eb44db0c9ca359ea",
+      "assets/settings.css": "bce4ca1035da2af74abed338ca73ddb6626ed4634463cd6ba4a9d8585bfc73cb"
+    }
+  }
+}

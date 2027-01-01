@@ -1,0 +1,51 @@
+namespace bloodhand
+
+test "sidebar activity uses the sent message time before and after completion while ignoring later tool writes" {
+    provide {std.sys.Host} {
+        let clock=2600000.0
+        let row=obj([("busy",jb(true)),("asked",jf(clock-530.0)),("updated",jf(clock-4.0))])
+        assert session_age(row,clock)=="8m"
+        row.put("updated",jf(clock))
+        assert session_age(row,clock)=="8m"
+        row.put("since",jf(clock-300.0))
+        assert session_age(row,clock)=="5m"
+        row.put("busy",jb(false))
+        assert session_age(row,clock)=="8m"
+        for (seconds,expected) in [(59u64,"now"),(60u64,"1m"),(119u64,"1m"),(3600u64,"1h"),(8000u64,"2h"),(172799u64,"1d")] {
+            row.put("asked",jf(clock-seconds.to_f64()))
+            assert session_age(row,clock)==expected
+        }
+    }
+}
+
+test "sidebar activity retains long running sessions beyond page one and tracks completion without promoting the row" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-sidebar-late")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let clock=now()
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let id=leaf(dir)
+        save(join(dir,"messages.json"),arr([obj([("time",jf(clock-8000.0)),("text",js("old"))])]))?
+        for i in 0..65u64 {
+            let folder=join(app.home,"sessions/short-$i")
+            mkdir(folder)?
+            save(join(folder,"session.json"),obj([("interactive",jb(true)),("project",js(app.cwd)),("cwd",js(app.cwd)),("title",js("Session $i"))]))?
+            save(join(folder,"messages.json"),arr([obj([("time",jf(clock-i.to_f64())),("text",js("recent"))])]))?
+        }
+        let job=boundary_job(app,dir)?
+        let browse=obj([("kind",js("sessions")),("path",js(app.cwd))])
+        let request=obj([("track",jb(true)),("browse",browse)])
+        for busy in [true,false] {
+            if !busy {write(join(job,"complete"),"0")?}
+            let state=ui_state(app,request)?
+            let page=state.get("sidebar").get("rows")
+            assert page.size()==PAGE_ROWS
+            for row in page.list() {assert row.s("id")!=id}
+            let row=state.get("sessions").at(65)
+            assert row.s("id")==id && row.flag("busy",!busy)==busy
+            assert state.get("activity").n("running")==if busy {1} else {0}
+            if !busy {assert row.s("age")=="2h"}
+        }
+    }
+}

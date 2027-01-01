@@ -1,0 +1,102 @@
+namespace bloodhand
+
+priv fn document_info(path:str,external:bool) -> J needs {std.sys.Fs} {
+    let name=leaf(path)
+    let info=obj([("name",js(name)),("path",js(path)),("external",jb(external)),
+        ("reveal_label",js(if std.os.target() is .MacOs {"Show in Finder"} else {"Show in folder"}))])
+    if external {return info}
+    let ext=if (try name.rfind(".")) is .Ok(dot) && dot>0 {std.text.lower(name[dot+1..])} else {""}
+    let media=member(["pdf","png","jpg","jpeg","gif","webp","tif","tiff","bmp","heic"],ext)
+    let passive=media || member(["txt","md","csv","tsv","json","log","rtf","docx","xlsx","pptx","odt","ods","odp","svg"],ext)
+    let plain=if (try std.sys.Fs.stat(path)) is .Ok(st) {st.kind is .File && (windows() || st.mode&73==0)} else {false}
+    info.put("can_open",jb(passive && plain))
+    info.put("can_preview",jb(media && plain && std.os.target() is .MacOs))
+    info.put("can_browse",jb(member(["html","htm"],ext)))
+    info.put("can_edit",jb(member(["Makefile","Dockerfile"],name) ||
+        member(["txt","md","markdown","json","jsonl","log","csv","tsv","yaml","yml","toml","ini","cfg","xml","svg","css","scss","less","js","mjs","cjs","jsx","ts","tsx","py","pyi","rb","go","rs","java","c","h","cpp","hpp","cs","swift","kt","sh","bash","zsh","sql","r","vue","svelte","html","htm"],ext)))
+    info
+}
+
+priv fn document_location(dir:str,body:J) -> J needs {Local} fails {Problem} {
+    let session=body.s("area")=="session"
+    let root=if session {dir.clone()} else {read_object(join(dir,"config.json"))?.s("workdir")}
+    let raw=body.s("path")
+    let name=link_name(raw)?
+    if absolute(name) && name.replace("\\","/").contains("/../") {fail invalid("outside_root","Choose the exact path.")}
+    if (try readable_file(root,raw,session)) is .Ok(path) && file(path) {return document_info(real(path),false)}
+    if !session && absolute(name) && (body.s("op")=="file-info" || body.s("action")=="reveal") {
+        let path=real(name)
+        if !path.is_empty() && folded(path).replace("\\","/")==folded(name).replace("\\","/") && file(path) {
+            return document_info(path,true)
+        }
+    }
+    fail invalid("outside_root","This file is unavailable.")
+}
+
+priv fn native_file(path:str,action:str) -> J needs {Local} fails {Problem} {
+    let reveal=action=="reveal"
+    let cmd=if windows() {
+        let system=env("SystemRoot")
+        if !absolute(system) || path.contains("\"") {fail problem("Invalid local path.")}
+        if reveal {command(join(system,"explorer.exe"),["/select,$path"],"",0)}
+        else {command(join(system,"System32/rundll32.exe"),["url.dll,FileProtocolHandler",path.clone()],"",0)}
+    } else if std.os.target() is .MacOs {
+        let args:Vec<str>=[]
+        if reveal {args.push("-R")}
+        if action=="preview" {args.push("-a");args.push("Preview")}
+        args.push(path.clone())
+        command("/usr/bin/open",args,"",0)
+    } else {
+        let opener=std.sys.which("xdg-open",.BinaryOnly) ?? ""
+        if opener.is_empty() {fail problem("No opener is available.")}
+        command(opener,[if reveal {parent(path)} else {path.clone()}],"",0)
+    }
+    let _=launch_detached(cmd,"")?
+    obj([("ok",jb(true))])
+}
+
+priv fn validate_document(info:J,action:str,editor:str) fails {Problem} {
+    if action=="reveal" {return}
+    if info.flag("external",false) {fail invalid("outside_root","This file is outside the working directory.")}
+    if action=="open" && info.flag("can_open",false) {return}
+    if action=="preview" && info.flag("can_preview",false) {return}
+    if action=="editor" && info.flag("can_edit",false) && member(["code","cursor","windsurf","zed"],editor) {return}
+    fail invalid("unsupported_file","This type of file cannot be opened with the selected application.")
+}
+
+priv fn document_action(dir:str,body:J) -> J needs {Local} fails {Problem} {
+    let info=document_location(dir,body)?
+    if body.s("op")=="file-info" {return info}
+    let action=body.s("action")
+    let editor=first(body.s("editor"),"code")
+    validate_document(info,action,editor)?
+    let path=info.s("path")
+    if action=="editor" {
+        if std.os.target() is .MacOs {
+            let app=match editor {"cursor"=>"Cursor", "windsurf"=>"Windsurf", "zed"=>"Zed", _=>"Visual Studio Code"}
+            let _=launch_detached(command("/usr/bin/open",["-a",app,path],"",0),"")?
+            return obj([("ok",jb(true))])
+        }
+        return launch_editor("",path,editor,0,false)?
+    }
+    native_file(path,action)?
+}
+
+priv fn settings_document(app:App) -> str needs {Local} fails {Problem} {
+    let path=join(app.home,"config.json")
+    if !exists(path) {
+        if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)) is .Ok(fd) {
+            defer close_file(move fd)
+            std.sys.Fs.write_all(fd,b"{}\n") catch {_=>fail problem("Could not create config.json.")}
+        }
+    }
+    let resolved=real(path)
+    if !file(path) || !inside(real(app.home),resolved) || leaf(resolved)!="config.json" {fail problem("The settings path is not a regular file.")}
+    resolved
+}
+
+priv fn open_preferences(app:App) -> J needs {Local} fails {Problem} {
+    let path=settings_document(app)?
+    validate_document(document_info(path,false),"open","")?
+    native_file(path,"open")?
+}

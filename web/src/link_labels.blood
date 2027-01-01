@@ -1,0 +1,96 @@
+namespace bloodhand_web
+
+priv fn label_end(text:str,from:u64,image:bool) -> u64 {
+    let i=from
+    while i<text.len() {
+        let c=text.byte(i)
+        if c==']' || c=='\n' {break}
+        if c=='`' && (try text.find_from("`",i+1)) is .Ok(end) {i=end+1;continue}
+        if c=='[' {
+            if image || i==from || text.byte(i-1)!='!' {break}
+            let close=text.find_from("](",i+1) ?? text.len()
+            if close==text.len() {break}
+            let stop=destination_end(text,close+2)
+            if stop==text.len() {break}
+            i=stop+1
+            continue
+        }
+        i+=1
+    }
+    i
+}
+
+priv fn destination_end(text:str,start:u64) -> u64 {
+    let end=start
+    let depth=1u64
+    while end<text.len() {
+        let c=text.byte(end)
+        if c=='\n' {break}
+        if c=='(' {depth+=1}
+        if c==')' {depth-=1;if depth==0 {return end}}
+        end+=1
+    }
+    text.len()
+}
+
+priv fn emphasis(text:str,at:u64) -> (str,str,u64) {
+    let c=text.byte(at)
+    let double=at+1<text.len() && text.byte(at+1)==c
+    if c=='~' && !double {return ("","",0)}
+    let word=c=='_' || c=='*' && !double
+    if word && at>0 && (is_word(text.byte(at-1)) || text.byte(at-1)==c) {return ("","",0)}
+    let from=at+if double {2u64} else {1u64}
+    if from>=text.len() || !double && text.byte(from)<=32 {return ("","",0)}
+    let close=text.find_from(text[at..at+1].clone(),from) ?? text.len()
+    let end=close+(from-at)
+    if close==from || end>text.len() || double && text.byte(close+1)!=c {return ("","",0)}
+    if word && end<text.len() && (is_word(text.byte(end)) || text.byte(end)==c) {return ("","",0)}
+    let label=text[from..close].clone()
+    if label.contains("\n") || label.contains("`") || label.contains("![") {return ("","",0)}
+    (if c=='~' {"del"} else if double {"strong"} else {"em"},label,end)
+}
+
+priv fn linked_parts(part:Piece) -> Vec<Piece> {
+    if part.label==part.path {return [Piece {kind:"text",label:part.label.clone()}]}
+    parse_inline(part.label,true)
+}
+
+priv fn label_nodes(s:State,turn:u64,mut v:web.View<Msg>,parts:[Piece]) {
+    for item in parts {
+        match item.kind {
+            "math"=>show_formula(mut v,item.label,item.path=="block")
+            "em" | "del" | "strong" | "code"=>{
+                let _=v.open(item.kind)
+                v.text(item.label)
+                v.close()
+            }
+            "image"=>{
+                let key=markdown_media(s,turn,item.path)
+                let src=s.media.get(key) ?? ""
+                if src.starts_with("/resource/") {
+                    v.img(src,item.label) {v=>v.class("md-img")}
+                } else {v.text(item.label)}
+            }
+            _=>v.text(item.label)
+        }
+    }
+}
+
+priv fn inline_file(s:State,turn:u64,mut v:web.View<Msg>,part:Piece) {
+    let nested=part.label.contains("![")
+    v.span {v=>
+        v.class("file-link")
+        v.button {v=>
+            v.type_attr("button")
+            v.class("inline-file file-open")
+            v.attr("data-file",part.path)
+            let local=if document_number(s,turn) is .Some(index) {s.documents.tabs[index].area=="session"} else {false}
+            v.on_click(.Click(if local {"open-file"} else {"reply-file"},part.path.clone()))
+            file_context_trigger(mut v,"link-context",if local {"${s.chosen}/session/${part.path}"} else {media_key(s.chosen,turn,part.path)})
+            v.attr("title",part.path)
+            icon(mut v,file_icon(part.path))
+            v.span {v=>label_nodes(s,turn,mut v,linked_parts(part))}
+        }
+        if !nested {item_controls(s,mut v,part.path,"file-more")}
+    }
+}

@@ -1,0 +1,184 @@
+namespace bloodhand
+
+test "state recovery missing or non object counters retain history without inventing zero spend" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-recover-state")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for record in ["","null","{}","[]","[1]",r#"{"turn":2}"#,r#"{"turn":-1}"#] {
+            let dir=new_session(app,app.cwd,false,false,J {})?
+            let path=join(dir,".state/meta.json")
+            let rows=[user_message(RESPONSES,"original question",[]),assistant_message(RESPONSES,"prior work")]
+            write(join(dir,"task.md"),"Create hello.txt")?
+            write(join(dir,"transcript.json"),frame_json(J {},rows,false,false))?
+            if record.is_empty() {erase_file(path)} else {write(path,record)?}
+            let s=open_session(dir,false,Output {})?
+            assert s.items.len()==2 && s.items[0]==rows[0] && s.items[1]==rows[1]
+            assert !s.meta.flag("cost_known",true)
+            let body=request_body(s.cfg,"",s.items,arr([]),"",false)
+            assert body.contains("prior work") && !body.contains("Create hello.txt")
+            if record.contains(":2") {assert s.meta.n("turn")==2}
+        }
+    }
+}
+
+test "state recovery a missing ledger with a budget stops before model and tool work" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-recover-cost")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,false,false,parse(r#"{"max_cost_usd":1,"auth":"none","api_base":"http://127.0.0.1:1"}"#))?
+        erase_file(join(dir,".state/meta.json"))
+        let path=join(dir,"transcript.json")
+        let previous=frame_json(J {},[assistant_message(RESPONSES,"previous answer")],false,false)
+        write(path,previous)?
+        let s=open_session(dir,false,Output {})?
+        let .Err(err)=try answer_loop(app,mut s) else {assert false;return}
+        assert err.code=="max_cost" && s.meta.n("model_calls")==0 && s.meta.n("tool_calls")==0 && s.meta.n("turn")==0
+        assert read(path)==previous && !s.meta.flag("cost_known",true)
+    }
+}
+
+test "state recovery accepts object and list transcripts but never overwrites invalid history without a valid backup" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-recover-format")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for wrap in [false,true] {
+            let dir=new_session(app,app.cwd,false,false,J {})?
+            let item=assistant_message(RESPONSES,"kept")
+            let path=join(dir,"transcript.json")
+            let rows=arr([item.clone()])
+            save(path,if wrap {obj([("items",rows.clone())])} else {rows.clone()})?
+            let s=open_session(dir,false,Output {})?
+            assert s.items.len()==1 && s.items[0]==item
+            let invalid=if wrap {r#"{"items":[1]}"#} else {"[1]"}
+            write(path,invalid)?
+            assert (try open_session(dir,false,Output {})).is_err() && read(path)==invalid
+            write(join(dir,".state/transcript.last_good.json"),"[false]")?
+            assert (try open_session(dir,false,Output {})).is_err() && read(path)==invalid
+        }
+    }
+}
+
+test "state recovery hashes original CRLF bytes and validates the last accepted history with no counters" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-recover-crlf")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,false,false,J {})?
+        let path=join(dir,"transcript.json")
+        let good=join(dir,".state/transcript.last_good.json")
+        let raw="{\r\n  \"items\": [{\"role\":\"assistant\",\"content\":\"last accepted\"}]\r\n}"
+        write(path,raw)?
+        erase_file(join(dir,".state/meta.json"))
+        let valid=open_session(dir,false,Output {})?
+        assert valid.saved_hash==fingerprint(raw) && valid.saved_hash!=fingerprint(raw.replace("\r",""))
+        assert !valid.meta.flag("cost_known",true)
+        write(good,raw)?
+        write(path,"{")?
+        let fallback=open_session(dir,false,Output {})?
+        assert fallback.saved_hash.is_empty() && !fallback.meta.flag("cost_known",true)
+        assert fallback.items==valid.items && fallback.items[0].s("content")=="last accepted"
+        assert read(path)=="{" && read(good)==raw && read(join(dir,".state/transcript.invalid.json"))=="{"
+        assert read_delay(.Denied,0,true)==.Some(5) && read_delay(.NotPermitted,19,true)==.Some(5)
+        assert read_delay(.Denied,20,true)==.Some(20) && read_delay(.Denied,38,true)==.Some(20)
+        assert read_delay(.Denied,39,true).is_none() && read_delay(.NotFound,0,true).is_none() && read_delay(.Denied,0,false).is_none()
+    }
+}
+
+test "state recovery real Bash never overwrites old output even when the journal is missing or ends mid record" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-recover-output")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for logs in [true,false] {
+            let s=tool_session(app)?
+            let dir=s.dir.clone()
+            s.items=[user_message(RESPONSES,"first",[])]
+            run_call(app,mut s,tool_input("bash",r#"{"command":"printf previous","description":"First output"}"#),1)?
+            checkpoint(mut s)?
+            let old=join(dir,"log/outputs/t001_c1.txt")
+            let before=required(old)?
+            assert before.contains("previous")
+            let log=join(dir,"log/journal.jsonl")
+            if logs {
+                journal(dir,2,"assistant",parse(r#"{"text":"first reply"}"#))?
+                append(log,"{\"turn\":")?
+            } else {erase_file(log)}
+            let fake=join(dir,"log/outputs/t333_c4.txt.bak")
+            write(fake,"unrelated")?
+            erase_file(join(dir,".state/meta.json"))
+            let next=open_session(dir,true,Output {})?
+            assert next.items==s.items && !next.meta.flag("cost_known",true)
+            start_attempt(mut next)
+            assert next.out.turn==if logs {3u64} else {2u64}
+            run_call(app,mut next,tool_input("bash",r#"{"command":"printf next","description":"Second output"}"#),1)?
+            let new_file=if logs {"t003_c1.txt"} else {"t002_c1.txt"}
+            assert read(join(dir,"log/outputs/$new_file")).contains("next") && read(old)==before
+        }
+    }
+}
+
+test "state recovery malformed metadata or a held lock leaves the original transcript unchanged" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-bad-state")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,false,false,J {})?
+        let path=join(dir,"transcript.json")
+        let saved=r#"{"items":[{"role":"user","content":"keep me"}]}"#
+        write(path,saved)?
+        let meta=join(dir,".state/meta.json")
+        write(meta,"{not json")?
+        let .Err(err)=try execute(app,dir,J {},"ignored",[],Output {},false,false) else {assert false;return}
+        assert err.code=="invalid_json" && err.status==1 && read(join(dir,".state/last_error.txt")).contains("not valid JSON")
+        assert read(path)==saved && read(meta)=="{not json"
+        save(meta,initial_meta()?)?
+        let original=read(meta)
+        let held=session_lock(dir)?
+        defer close_file(move held)
+        assert (try execute(app,dir,J {},"ignored",[],Output {},false,false)).is_err()
+        assert read(path)==saved && read(meta)==original
+    }
+}
+
+test "state recovery listing skips broken session records but keeps saved titles and messages with invalid runtime metadata" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-list-malformed")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        update_session_info(dir,parse(r#"{"title":"Saved"}"#))?
+        save(join(dir,"messages.json"),parse(r#"[{"time":1,"text":"hello"}]"#))?
+        let broken=join(app.home,"sessions/broken")
+        mkdir(broken)?
+        for value in ["null","[]",r#""broken""#,"42"] {
+            write(join(broken,"session.json"),value)?
+            write(join(dir,".state/meta.json"),value)?
+            let list=overview(app,false,"")
+            assert list.len()==1 && list[0].s("id")==leaf(dir) && list[0].s("title")=="Saved"
+            assert list[0].flag("has_messages",false) && session_metadata(dir)?.size()==0
+            assert ui_session(app,dir)?.get("info").s("title")=="Saved"
+        }
+    }
+}
+
+test "state recovery forks bare lists and filters malformed transcript entries without editing the source" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-fork-shapes")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        save(join(dir,"messages.json"),parse(r#"[{"time":1,"text":"hello"}]"#))?
+        let path=join(dir,"transcript.json")
+        for raw in [r#"[{"role":"user","content":"hello from a bare list"}]"#,"null",r#"{"items":5}"#,r#"{"items":[1]}"#,r#"[{"role":"user","content":123}]"#] {
+            write(path,raw)?
+            let title=if raw.contains("hello") {"hello from a bare list"} else {""}
+            assert first_user_text(dir)==title && summary_entry(dir).flag("has_messages",false)
+            let branch=fork_session(app,dir)?
+            let expected=if raw.starts_with("[") {parse(raw)} else {arr([])}
+            assert load(join(branch,"transcript.json"))==obj([("items",expected)]) && read(path)==raw
+        }
+    }
+}

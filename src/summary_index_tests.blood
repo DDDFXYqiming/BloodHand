@@ -1,0 +1,59 @@
+namespace bloodhand
+
+test "summary index revalidates individual session files and never shares transient UI fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-index")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let base=join(app.home,"sessions")
+        mkdir(base)?
+        let dir=join(base,"20261112-184211-100001")
+        mkdir(dir)?
+        mkdir(join(dir,".state"))?
+        let session=join(dir,"session.json")
+        let meta=join(dir,".state/meta.json")
+        let messages=join(dir,"messages.json")
+        write(session,r#"{"title":"alpha","interactive":true}"#)?
+        write(meta,r#"{"turn":1,"status":"done"}"#)?
+        write(messages,r#"[{"time":10}]"#)?
+        let cache=SummaryIndex {}
+        let rows=current_summaries(app,mut cache)
+        assert rows==overview(app,false,"") && rows.len()==1
+        rows[0].put("busy",jb(true))
+        assert !current_summaries(app,mut cache)[0].has("busy")
+        write(session,r#"{"title":"bravo","interactive":true}"#)?
+        assert current_summaries(app,mut cache)[0].s("title")=="bravo"
+        write(meta,r#"{"turn":2,"status":"done"}"#)?
+        assert current_summaries(app,mut cache)[0].n("turns")==2
+        write(messages,r#"[{"time":11}]"#)?
+        assert current_summaries(app,mut cache)[0].num("asked")==11.0
+        erase_file(messages)
+        assert current_summaries(app,mut cache)==overview(app,false,"")
+        erase_file(session)
+        assert current_summaries(app,mut cache).is_empty()
+    }
+}
+
+test "summary index retains stable time ties and refreshes inserted and removed sessions in sorted order" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-order")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let base=join(app.home,"sessions")
+        mkdir(base)?
+        let index=SummaryIndex {}
+        for name in ["z","d","a","m"] {
+            let dir=join(base,name)
+            mkdir(dir)?
+            mkdir(join(dir,".state"))?
+            write(join(dir,"session.json"),r#"{"title":"hello","interactive":true}"#)?
+            write(join(dir,".state/meta.json"),r#"{"turn":1}"#)?
+            write(join(dir,"messages.json"),r#"[{"time":200}]"#)?
+            assert current_summaries(app,mut index)==overview(app,false,"")
+        }
+        erase_file(join(base,"d/session.json"))
+        assert current_summaries(app,mut index)==overview(app,false,"")
+        let query=parse(r#"{"op":"sidebar","kind":"conversations","q":"HELLO"}"#)
+        assert indexed_request(app,query,mut index)?==sidebar_response(app,query)?
+    }
+}

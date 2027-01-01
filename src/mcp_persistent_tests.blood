@@ -1,0 +1,168 @@
+namespace bloodhand
+
+priv fn mcp_test_programs() -> bool needs {std.sys.Env} {
+    !env("BLOODHAND_TEST_ENGINE").is_empty() && !env("BLOODHAND_TEST_MCP").is_empty()
+}
+
+priv fn prepare_counter(app:App,mode:str) -> str needs {Local} fails {Problem} {
+    let spec=counter_server(mode)
+    spec.put("persistent",jb(true))
+    let config=obj([("mcp_servers",obj([("counter",spec.clone())])),("model_catalog_url",J {})])
+    save(join(app.home,"config.json"),config)?
+    join(app.home,"mcp-channels/${channel_id("counter",scoped_server(app.cwd,spec),"")}.json")
+}
+
+priv fn mcp_subprocess(app:App,args:[str]) -> std.sys.IoChild needs {Local} fails {Problem} {
+    let cmd=command(env("BLOODHAND_TEST_ENGINE"),args,app.cwd,16)
+    let envs=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),envs))
+    let options=std.sys.SpawnOptions.piped()
+    options.detached=windows()
+    let proc=std.sys.spawn_io(cmd,options) catch {e=>fail problem(e.kind.message())}
+    proc.close_stdin()
+    move proc
+}
+
+priv fn mcp_result(move proc:std.sys.IoChild,code:u64) -> str needs {Local} fails {Problem} {
+    let res=proc.close() catch {e=>fail problem(e.kind.message())}
+    if exit_number(res.status)!=code {
+        line("Expected $code, got ${exit_number(res.status)}: ${head(res.stderr,280)}")
+        fail problem("Unexpected MCP child exit status.")
+    }
+    if code==0 {res.stdout.trim()} else {res.stderr.trim()}
+}
+
+priv fn counting(app:App,tool:str) -> std.sys.IoChild needs {Local} fails {Problem} {
+    mcp_subprocess(app,["mcp","call","counter",tool.clone(),"--timeout","8"])?
+}
+
+priv fn counter_call(app:App,tool:str,code:u64) -> str needs {Local} fails {Problem} {
+    mcp_result(counting(app,tool)?,code)?
+}
+
+priv fn retire_test_channel(path:str) needs {Local} {
+    erase_file(path)
+    let until=ticks()+3000
+    while ticks()<until {
+        if (try acquire("${untrail(path,".json")}.lock",false)) is .Ok(lock) {close_file(move lock);break}
+        pause(20)
+    }
+}
+
+test "MCP persistent calls queue behind slow tools and a simultaneous start initializes one process" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if !mcp_test_programs() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-start")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=prepare_counter(app,"start")?
+        defer retire_test_channel(path)
+        let first=counting(app,"counter")?
+        let second=counting(app,"counter") catch {e=>{first.abort();fail e.clone()}}
+        let third=counting(app,"counter") catch {e=>{first.abort();second.abort();fail e.clone()}}
+        let a=try mcp_result(move first,0)
+        let b=try mcp_result(move second,0)
+        let c=try mcp_result(move third,0)
+        let calls:Vec<str>=[a?,b?,c?]
+        calls.sort()
+        let pid=cut(calls[0],"/").0
+        if windows() {
+            assert calls[0].ends_with("/1") && calls[1].ends_with("/1") && calls[2].ends_with("/1") && !file(path)
+            return
+        }
+        assert calls==["$pid/1","$pid/2","$pid/3"] && file(path)
+        let worker=counting(app,"slow")?
+        let until=ticks()+4500
+        while !file(join(app.cwd,"counter.busy")) && ticks()<until {pause(20)}
+        let busy=read(join(app.cwd,"counter.busy"))
+        let after=try counter_call(app,"counter",0)
+        let slow=mcp_result(move worker,0)?
+        assert busy==pid && slow=="$pid/4" && after?=="$pid/5"
+    }
+}
+
+test "MCP persistent protocol errors keep state while a child crash retires the channel before restart" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if !mcp_test_programs() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-crash")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=prepare_counter(app,"normal")?
+        defer retire_test_channel(path)
+        let first=counter_call(app,"counter",0)?
+        let old=load(path).s("token")
+        let pid=cut(first,"/").0
+        if windows() {
+            assert first=="$pid/1" && old.is_empty()
+            assert counter_call(app,"no_such_tool",1)?.contains("Unknown tool: no_such_tool")
+            assert counter_call(app,"counter",0)?.ends_with("/1")
+            return
+        }
+        assert first=="$pid/1" && !old.is_empty()
+        assert counter_call(app,"no_such_tool",1)?.contains("Unknown tool: no_such_tool")
+        assert counter_call(app,"counter",0)?=="$pid/2"
+        assert load(path).s("token")==old
+        let crash=counter_call(app,"crash",1)?
+        assert crash.contains("server stopped") && crash.contains("counter crashed")
+        let again=counter_call(app,"counter",0)?
+        assert again.ends_with("/1") && load(path).s("token")!=old
+        assert counter_call(app,"counter",0)?=="${cut(again,"/").0}/2"
+    }
+}
+
+test "MCP persistent idle exit removes the address and starts fresh on the next call" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if !mcp_test_programs() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-idle")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=prepare_counter(app,"normal")?
+        defer retire_test_channel(path)
+        assert counter_call(app,"counter",0)?.ends_with("/1")
+        if windows() {
+            assert !file(path) && counter_call(app,"counter",0)?.ends_with("/1")
+            return
+        }
+        let before=load(path).s("token")
+        assert counter_call(app,"idle",0)?.ends_with("/2")
+        let until=ticks()+3000
+        while file(path) && ticks()<until {pause(20)}
+        assert !file(path)
+        assert counter_call(app,"counter",0)?.ends_with("/1")
+        assert load(path).s("token")!=before
+    }
+}
+
+test "MCP persistent a replacement address survives stale cleanup regardless of profile alphabet" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-中文")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"one.json")
+        save(path,obj([("token",js("first"))]))?
+        save(path,obj([("token",js("replacement"))]))?
+        channel_close(path,"first")
+        assert load(path).s("token")=="replacement"
+        channel_close(path,"replacement")
+        assert !file(path)
+    }
+}
+
+test "release 022 persistent MCP separates projects and plain folders while explicit working directories take priority" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-022-scope")?
+        defer tmp.close_quiet()
+        let repo=safe_folder(tmp.path(),"one")?
+        let _=safe_folder(repo,".git")?
+        let nested=safe_folder(repo,"nested")?
+        let other=safe_folder(tmp.path(),"other")?
+        let spec=obj([("command",js("service")),("persistent",jb(true))])
+        let scoped=scoped_server(repo,spec)
+        assert scoped==scoped_server(nested,spec) && scoped.s("cwd")==real(repo)
+        assert channel_id("test",scoped,"")!=channel_id("test",scoped_server(other,spec),"")
+        spec.put("cwd",js(other))
+        assert scoped_server(nested,spec)==scoped_server(other,spec)
+        spec.put("cwd",js("nested"))
+        assert scoped_server(repo,spec).s("cwd")==real(nested)
+    }
+}

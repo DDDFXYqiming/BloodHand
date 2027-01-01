@@ -1,0 +1,87 @@
+namespace bloodhand
+
+test "retry boundary a disconnect before headers counts as a request and after final headers as a stream failure" {
+    let cfg=parse(r#"{"stream_max_retries":1,"request_max_retries":4}"#)
+    let state=RetryState {}
+    let cut=transfer_failure(56,http_reply("HTTP/1.1 100 Continue\r\n\r\n").status,"read failed")
+    let .Some(request)=next_retry(mut state,cfg,cut,1.0) else {assert false;return}
+    assert request.layer=="request" && request.attempt==1
+    let header=http_reply("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+    for rc in [0u64,18,52,56] {
+        let err=transfer_failure(rc,header.status,"read failed")
+        let s=RetryState {}
+        let .Some(retry)=next_retry(mut s,cfg,err,1.0) else {assert false;return}
+        assert retry.attempt==1 && retry.delay==200 && retry.layer=="stream"
+        assert next_retry(mut s,cfg,err,1.0).is_none()
+    }
+}
+
+test "retry boundary cancellation cuts a long connection wait before the next attempt" {
+    provide {std.sys.Host} {
+        let state=RetryState {}
+        let cfg=parse(r#"{"api_base":"https://models.example/v1","request_max_retries":0}"#)
+        let .Some(step)=next_retry(mut state,cfg,invalid("connect","connection failed"),1.0) else {assert false;return}
+        assert step.layer=="connection" && step.delay>=5000
+        let start=ticks()
+        let .Err(err)=try retry_wait(Output {deadline:start+40},step.delay) else {assert false;return}
+        assert err.status==130 && err.code=="interrupted" && ticks()-start<step.delay
+    }
+}
+
+test "retry boundary a cut reply is removed and failed reasoning does not return after history reload" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-attempt-history")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let job=boundary_job(app,s.dir)?
+        let out=Output {control:job.clone(),path:join(job,"events.jsonl")}
+        let c=terminal_fixture()
+        c.show_thinking=true
+        c.app.settings.put("show_thinking",js("full"))
+        emit(out,"reasoning",parse(r#"{"delta":"**Investigating failed attempt**"}"#))
+        emit(out,"text",parse(r#"{"delta":"Hello th"}"#))
+        emit_retry(out,RetryStep {layer:"stream",attempt:1,limit:5,delay:200},interrupted_stream())
+        for row in event_batch(job,0).get("events").list() {console_batch_event(mut c,row)}
+        assert c.thinking.is_empty() && c.live.is_empty() && c.retry_deadline>0
+        assert console_activity(c,ticks()).contains("重试") && c.status==interrupted_stream().message
+        emit(out,"text",parse(r#"{"delta":"Hello there"}"#))
+        let view=ui_session(app,s.dir)?
+        assert view.s("live")=="Hello there" && view.s("tool").is_empty()
+        journal(s.dir,1,"assistant",obj([("text",js("Hello there"))]))?
+        write(join(job,"complete"),"0")?
+        let history=ui_session(app,s.dir)?.get("messages").json()
+        assert history.split("Hello there").len()==2 && !history.contains("failed attempt")
+        assert summarized_events(s.dir)?.is_empty()
+    }
+}
+
+test "retry boundary executable routes missing credentials and invalid efforts to stderr or a final JSON result" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        assert (try options(["--effort","not-a-level","-p","task"])).is_err()
+        if !exe.is_empty() {
+            let tmp=std.r#test.TempDir.with_prefix("bh-cli-errors")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let policy=parse(r#"{"inherit":"core","ignore_default_excludes":false}"#)
+            let vars=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+            let raw=command(exe,["-p","hi","--json"],app.cwd,15)
+            raw.env=.Some(child_env(policy,vars))
+            let result=std.sys.Process.run_status(raw)?
+            let event=parse(result.stdout.trim())
+            assert result.status is .Code(2) && event.s("type")=="result" && event.s("status")=="error"
+            assert event.s("summary").contains("OPENAI_API_KEY")
+            let plain=command(exe,["-p","hi"],app.cwd,15)
+            plain.env=.Some(child_env(policy,vars))
+            let missing=std.sys.Process.run_status(plain)?
+            assert missing.status is .Code(2) && missing.stdout.is_empty() && missing.stderr.contains("OPENAI_API_KEY")
+            save(join(app.home,"config.json"),kimi_settings())?
+            let unsupported=command(exe,["--effort","medium","-p","hi"],app.cwd,15)
+            unsupported.env=.Some(child_env(policy,vars))
+            let error=std.sys.Process.run_status(unsupported)?
+            assert error.status is .Code(2) && error.stdout.is_empty() && error.stderr.contains("takes the reasoning effort low, high, max")
+            assert session_ids(join(app.home,"sessions")).is_empty()
+        }
+    }
+}

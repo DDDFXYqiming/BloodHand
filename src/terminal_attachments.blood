@@ -1,0 +1,78 @@
+namespace bloodhand
+
+priv struct ComposerImages {
+    priv urls:Vec<str>=[]
+    priv labels:Vec<str>=[]
+    priv problems:Vec<str>=[]
+    priv limit:u64=4000000
+}
+
+priv fn attachment_size(n:u64) -> str {
+    if n<1024 {return "$n bytes"}
+    if n<1048576 {return "${n/1024} KB"}
+    "${decimal(n.to_f64()/1048576.0,1)} MB"
+}
+
+priv fn composer_image(dir:str,mut selection:ComposerImages,label:str,data:[u8]) needs {std.sys.Fs} fails {Problem} {
+    if data.len>MAX_IMAGE {fail problem("too large · limit 20 MB")}
+    if !complete_image(data) {fail problem("not a valid image")}
+    if data.len>selection.limit && selection.limit<1024 {fail problem("too large")}
+    let ready=prepare_attachment(data,selection.limit)?
+    selection.urls.push(store_image(dir,ready)?)
+    selection.labels.push("$label · ${attachment_size(ready.len())}")
+}
+
+priv fn composer_file(dir:str,mut selection:ComposerImages,label:str,path:str) needs {std.sys.Fs} fails {Problem} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,MAX_IMAGE) catch {_=>fail problem("could not read this image within 20 MB")}
+    composer_image(dir,mut selection,label,bytes.view_of())?
+}
+
+priv fn attachment_space(mut selection:ComposerImages) -> bool {
+    if selection.urls.len()<8 {return true}
+    selection.problems.push("Only 8 images can be attached per message.")
+    false
+}
+
+priv fn console_images(c:Console,text:str) -> ComposerImages needs {Local} fails {Problem} {
+    let selected=ComposerImages {limit:std.num.min<u64>(4000000,or_num(c.config.n("image_max_bytes"),4000000))}
+    let seen=Set.new<str>()
+    for path in c.images {
+        if !attachment_space(mut selected) {return selected}
+        if path.starts_with(BLOB) || path.starts_with("data:image/") {
+            selected.urls.push(path.clone())
+        } else {
+            let file=real(path)
+            composer_file(c.dir,mut selected,path,file)?
+            let _=seen.insert(folded(file))
+        }
+    }
+    let labels=Set.new<str>()
+    let at=0u64
+    while at<text.len() {
+        let start=text.find_from("[Image #",at) ?? text.len()
+        if start>=text.len() {break}
+        at=start+1
+        let (_,end)=token_bounds(text,start)
+        if end<=start {continue}
+        let label=text[start..end].clone()
+        if labels.contains(label) {continue}
+        for paste in c.pastes {
+            if !paste.image || paste.label!=label {continue}
+            let _=labels.insert(label.clone())
+            if !attachment_space(mut selected) {return selected}
+            let name="$label ${leaf(paste.value)}"
+            let result=if paste.bytes.is_empty() {try composer_file(c.dir,mut selected,name,paste.value)}
+                else {try composer_image(c.dir,mut selected,name,paste.bytes)}
+            if result is .Err(e) {selected.problems.push("$name was not attached (${e.message})")}
+            break
+        }
+    }
+    for candidate in image_candidates(text) {
+        let path=image_file(candidate,c.app.cwd)
+        if path.is_empty() || seen.contains(folded(path)) {continue}
+        let _=seen.insert(folded(path))
+        if !attachment_space(mut selected) {break}
+        composer_file(c.dir,mut selected,path,path) catch {e=>selected.problems.push("$path was not attached (${e.message})")}
+    }
+    selected
+}

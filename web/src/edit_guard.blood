@@ -1,0 +1,52 @@
+namespace bloodhand_web
+
+priv fn editing_document(s:State) -> bool {
+    (s.panel=="file" && s.area.is_empty() || s.panel=="context" && s.filename!="overview") && !s.hash.is_empty() && s.last_work==0
+}
+
+priv fn protect_editor(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="discard-edit" || name=="keep-edit" {
+        if s.modal!="discard-edit" {return true}
+        let action=std.mem.take(mut s.documents.after_edit)
+        let value=std.mem.take(mut s.documents.after_arg)
+        dismiss(mut s)
+        if name=="keep-edit" || action.is_empty() {cmds.focus_sel("textarea.editor");return true}
+        s.draft=s.work.s("text")
+        click(mut s,action,value,mut cmds)
+        return true
+    }
+    if !editing_document(s) {return false}
+    match name {
+        "close" | "toggle-workbench" | "panel" | "area" | "reload-panel" | "files" | "file" | "open-file" | "file-peek" | "reply-file" | "context" | "dev-preview" | "view_changes" | "toggle-changes" | "project-new" | "scope" | "review" | "rewind" | "new" | "new-conversation" | "project" | "open" | "fork" | "browse" | "add-project"=>()
+        _=>return false
+    }
+    if name=="open" && arg==s.chosen {return false}
+    if (name=="file-peek" || name=="open-file" || name=="reply-file") && handui.file_view(arg)=="image" {return false}
+    if s.last_save!=0 {
+        s.info=page_label(s,"正在保存，请稍后重试。","Saving. Please try again in a moment.")
+        return true
+    }
+    if s.draft==s.work.s("text") {return false}
+    s.documents.after_edit=name.clone()
+    s.documents.after_arg=if name=="project" && arg.is_empty() {s.input.trim().clone()} else {arg.clone()}
+    s.menu=""
+    s.modal="discard-edit"
+    cmds.focus_sel("#keep-edit")
+    true
+}
+
+priv fn edit_confirmation(s:State,mut v:web.View<Msg>) {
+    v.p {v=>v.text(first(s.work.s("path"),s.filename))}
+    small_text(mut v,"muted",page_label(s,"离开会丢失刚才的编辑。要保留修改，请返回并保存。","Leaving will discard your edits. Return to the editor to save them."))
+    v.div {v=>
+        v.class("tools")
+        v.button {v=>
+            v.id("keep-edit")
+            v.type_attr("button")
+            v.class("soft")
+            v.on_click(.Click("keep-edit",""))
+            v.text(page_label(s,"继续编辑","Keep editing"))
+        }
+        button(mut v,"danger",binding("discard-edit",""),"bin",page_label(s,"放弃修改","Discard changes"))
+    }
+}

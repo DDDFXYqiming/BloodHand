@@ -1,0 +1,104 @@
+namespace bloodhand
+
+priv struct Cleanup {
+    priv home:str
+    priv dry:bool
+    priv cutoff:f64
+    priv paths:Vec<str>=[]
+    priv skipped:Vec<str>=[]
+    priv bytes:u64=0
+}
+
+priv fn local_entry(plan:Cleanup,path:str) -> bool needs {std.sys.Fs} {
+    inside(plan.home,path) && folded(path)!=folded(plan.home) && folded(real(path))==folded(path)
+}
+
+priv fn expired(plan:Cleanup,path:str) -> bool needs {std.sys.Fs} {
+    let .Ok(st)=try std.sys.Fs.lstat(path) else { return false }
+    st.modified.ns.to_f64()/1000000000.0<plan.cutoff
+}
+
+priv fn gc_remove(mut plan:Cleanup,path:str) needs {std.sys.Fs} fails {Problem} {
+    if !local_entry(plan,path) { plan.skipped.push(path.clone()); return }
+    let .Ok(st)=try std.sys.Fs.lstat(path) else { return }
+    let size:u64=0
+    if st.kind is .Dir {
+        size=workspace_inventory(path).n("bytes")
+        if !plan.dry { remove_tree(parent(path),path)? }
+    } else if st.kind is .File {
+        size=st.len
+        if !plan.dry { std.sys.Fs.remove(path) catch { _=>fail problem("Cannot remove $path") } }
+    } else { plan.skipped.push(path.clone()); return }
+    plan.bytes+=size
+    plan.paths.push(path.clone())
+}
+
+priv fn gc_session(mut plan:Cleanup,app:App,id:str,dir:str) needs {Local} fails {Problem} {
+    let log=join(dir,"log")
+    let outputs=join(log,"outputs")
+    let meta=join(dir,".state/meta.json")
+    if !local_entry(plan,dir) || !directory(log) || !local_entry(plan,log) || !directory(outputs) || !local_entry(plan,outputs) { return }
+    if !expired(plan,if file(meta) {meta.clone()} else {dir.clone()}) || entries(outputs).is_empty() { return }
+    if file(meta) && (!local_entry(plan,meta) || !read_object(meta)?.s("summary_archive").is_empty()) {plan.skipped.push(outputs);return}
+    if job_busy(current_run(app,id)) || job_busy(shell_path(app,id)) { plan.skipped.push(outputs); return }
+    let lockfile=guard_path(dir,false)
+    if plan.dry && !file(lockfile) { gc_remove(mut plan,outputs)?; return }
+    let .Ok(lock)=try session_lock(dir) else { plan.skipped.push(outputs); return }
+    defer close_file(move lock)
+    if file(meta) && (!local_entry(plan,meta) || !read_object(meta)?.s("summary_archive").is_empty()) {plan.skipped.push(outputs);return}
+    if expired(plan,if file(meta) {meta.clone()} else {dir.clone()}) { gc_remove(mut plan,outputs)? }
+}
+
+priv fn gc_snapshot(mut plan:Cleanup,app:App,repo:str) needs {Local} fails {Problem} {
+    let work=join(repo,"workdir")
+    if !local_entry(plan,repo) || !file(work) || !local_entry(plan,work) { return }
+    let cwd=read(work).trim()
+    if !absolute(cwd) { return }
+    if (try std.sys.Fs.lstat(cwd)) is .Err(std.sys.IoError {kind:.NotFound,..}) && expired(plan,repo) {
+        gc_remove(mut plan,repo)?
+        return
+    }
+    if !file(join(repo,"HEAD")) || !directory(cwd) { return }
+    if leaf(repo)!="${leaf(cwd)}-${head(fingerprint(cwd),16)}" { return }
+    let .Ok(store)=try snapshot_store(app,repo,cwd) else { return }
+    if folded(store.repo)!=folded(repo) { return }
+    if (try maintain_snapshots(mut plan,store,now())).is_err() { plan.skipped.push(repo.clone()) }
+}
+
+priv fn gc_run(app:App,days:f64,dry:bool) -> J needs {Local} fails {Problem} {
+    let plan=Cleanup {home:real(app.home),dry,cutoff:now()-days*86400.0}
+    let keep:Set<str>=Set.new()
+    for area in ["sessions","trash","trace","snapshots"] {
+        let root=join(plan.home,area)
+        if !exists(root) { continue }
+        if !directory(root) || !local_entry(plan,root) { fail problem("Unsafe storage folder: $root") }
+        let children=std.sys.Fs.list(root) catch { _=>fail problem("Cannot read $root") }
+        for child in children {
+            let name=child.name
+            if !simple_name(name) { continue }
+            let dir=join(root,name)
+            if area=="sessions" {
+                let _=keep.insert(name.clone())
+                if child.kind is .Dir { gc_session(mut plan,app,name,dir)? }
+            } else if area=="trash" {
+                let marker=join(dir,".trashed-at")
+                if local_entry(plan,dir) && expired(plan,if file(marker) {marker.clone()} else {dir.clone()}) {
+                    gc_remove(mut plan,dir)?
+                    continue
+                }
+                let _=keep.insert(name.clone())
+                if name.len()>11 && name.byte(name.len()-11)=='-' && (std.num.parse_u64(name[name.len()-10..]) ?? std.u64.MAX)!=std.u64.MAX {
+                    let _=keep.insert(name[0..name.len()-11].clone())
+                }
+            } else if area=="trace" && child.kind is .Dir && !keep.contains(name) {
+                gc_remove(mut plan,dir)?
+            } else if area=="snapshots" && child.kind is .Dir { gc_snapshot(mut plan,app,dir)? }
+        }
+    }
+    for child in entries(plan.home) {
+        if child.kind is .File && child.name.starts_with("web.log.") && simple_name(child.name) {
+            gc_remove(mut plan,join(plan.home,child.name))?
+        }
+    }
+    obj([("dry_run",jb(dry)),("paths",strings(plan.paths)),("bytes",jn(plan.bytes)),("skipped",strings(plan.skipped))])
+}

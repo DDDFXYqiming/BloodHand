@@ -1,0 +1,54 @@
+namespace bloodhand
+
+priv fn sample_dialog(size: u64) -> Vec<J> {
+    let line = "0123456789ABCDEF"
+    let input = line.repeat(size / line.len())
+    let items: Vec<J> = [user_message(RESPONSES, input, [])]
+    for i in 0..12u64 {
+        items.push(assistant_message(RESPONSES, "step $i"))
+        items.push(note(RESPONSES, "meter $i"))
+    }
+    items
+}
+
+priv fn context_workload(mut b: std.perf.Bencher, size: u64) -> u64 {
+    let cfg = obj([("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("high"))])
+    let history = sample_dialog(size)
+    let bytes: u64 = 0
+    while b.step() {
+        let encoded = responses_request(cfg, "hello", history, arr([]), "context", false)
+        bytes += encoded.len().black_box()
+    }
+    bytes
+}
+
+pub fn bench_context_400k(mut b: std.perf.Bencher) -> u64 { context_workload(mut b, 400000) }
+pub fn bench_context_2m(mut b: std.perf.Bencher) -> u64 { context_workload(mut b, 2000000) }
+pub fn bench_context_4m(mut b: std.perf.Bencher) -> u64 { context_workload(mut b, 4000000) }
+
+pub fn bench_tool_pairs(mut b: std.perf.Bencher) -> u64 {
+    let history: Vec<J> = []
+    for i in 0..1000u64 {
+        let id = "id$i"
+        let call = obj([("call_id", js(id)), ("name", js("bash")), ("arguments", js(r#"{"command":"pwd"}"#))])
+        history.push(tool_item(RESPONSES, call))
+        history.push(tool_result(RESPONSES, id, "output"))
+    }
+    let result: u64 = 0
+    while b.step() { result += repair_pairs(mut history, RESPONSES).black_box() }
+    result
+}
+
+pub fn bench_unicode_tool_log(mut b: std.perf.Bencher) -> u64 {
+    let log = "2026 INFO 运行完成，结果写入 output.csv\n".repeat(85000)
+    let total: u64 = 0
+    while b.step() { total += truncate_middle(log, 40000, "log/outputs/t001_c1.txt").len().black_box() }
+    total
+}
+
+pub fn bench_context_count(mut b: std.perf.Bencher) -> u64 {
+    let history = sample_dialog(4000000)
+    let total: u64 = 0
+    while b.step() { total += token_guess(history).black_box() }
+    total
+}

@@ -1,0 +1,218 @@
+namespace bloodhand
+
+priv const BLOB: str = "bloodhand-image:"
+priv const MAX_IMAGE: u64 = 20000000
+
+priv fn image_mime(data: [u8]) -> str {
+    if data.len >= 8 && data[0..8].eq(b"\x89PNG\r\n\x1a\n") { return "image/png" }
+    if data.len >= 3 && data[0..3].eq(b"\xff\xd8\xff") { return "image/jpeg" }
+    if data.len >= 6 && (data[0..6].eq(b"GIF87a") || data[0..6].eq(b"GIF89a")) { return "image/gif" }
+    if data.len >= 12 && data[0..4].eq(b"RIFF") && data[8..12].eq(b"WEBP") { return "image/webp" }
+    ""
+}
+
+priv fn word(data: [u8], at: u64, be: bool) -> u32 {
+    let n: u32 = 0
+    for i in 0..4u64 {
+        let off = if be { i } else { 3 - i }
+        n = (n << 8) | data[at + off].to_u32()
+    }
+    n
+}
+
+priv fn complete_image(data: [u8]) -> bool {
+    let mime = image_mime(data)
+    if mime == "image/png" {
+        if data.len < 16 || word(data, 8, true) != 13 || !data[12..16].eq(b"IHDR") { return false }
+        let pixels = false
+        let at: u64 = 8
+        while at + 12 <= data.len {
+            let n = word(data, at, true).to_u64()
+            let end = at + 8 + n
+            if end + 4 > data.len || std.hash.crc32(data[at + 4..end]) != word(data, end, true) { return false }
+            let kind = data[at + 4..at + 8]
+            if kind.eq(b"IDAT") && n > 0 { pixels = true }
+            if kind.eq(b"IEND") { return pixels && n == 0 }
+            at = end + 4
+        }
+    }
+    if mime == "image/jpeg" { return find_bytes(data, find_bytes(data, 0, b"\xff\xda") + 8, b"\xff\xd9") < data.len }
+    if mime == "image/gif" { return find_bytes(data, find_bytes(data, 13, b",") + 11, b"\x00;") < data.len }
+    if mime == "image/webp" {
+        let end = word(data, 4, false).to_u64() + 8
+        return end > 20 && end <= data.len && member(["VP8 ", "VP8L", "VP8X"], std.text.from_utf8_lossy(data[12..16]))
+    }
+    false
+}
+
+priv fn safe_folder(root: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let folder = join(root, name)
+    mkdir(folder)?
+    let st = std.sys.Fs.lstat(folder) catch { _ => fail problem("Cannot inspect storage directory.") }
+    if !(st.kind is .Dir) || folded(real(folder)) != folded(join(real(root), name)) { fail problem("Invalid storage directory.") }
+    folder
+}
+
+priv fn store_image(dir: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { Problem } {
+    if bytes.len > MAX_IMAGE || !complete_image(bytes) { fail problem("Invalid, incomplete or oversized PNG, JPEG, GIF or WebP.") }
+    let hash = fingerprint(bytes)
+    let folder = safe_folder(dir, "image-blobs")?
+    let dest = join(folder, hash)
+    if !exists(dest) {
+        std.sys.Fs.write_atomic(dest, bytes) catch { _ => fail problem("Cannot save the image.") }
+    }
+    "$BLOB$hash"
+}
+
+priv fn read_image(dir: str, hash: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    if hash.len() != 64 || !std.enc.is_lower_hex(hash) { fail problem("Invalid image snapshot.") }
+    let folder = safe_folder(dir, "image-blobs")?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(join(folder, hash), MAX_IMAGE) catch {
+        _ => fail problem("Image snapshot unavailable.")
+    }
+    if fingerprint(data.view_of()) != hash || !complete_image(data.view_of()) { fail problem("Image snapshot has changed.") }
+    data
+}
+
+priv fn local_image(dir: str, cwd: str, raw: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = raw.clone()
+    if std.text.lower(head(raw, 5)) == "file:" {
+        let end=std.num.min<u64>(raw.find("?") ?? raw.len(),raw.find("#") ?? raw.len())
+        path = raw[5..end].clone()
+        if path.starts_with("//") {
+            let (host, rest) = cut(without(path, "//"), "/")
+            if !member(["", "localhost"], std.text.lower(host)) || !without(path,"//").contains("/") { fail problem("not a local file URL.") }
+            path = "/$rest"
+        }
+        if !path.starts_with("/") { fail problem("not a local file URL.") }
+        path = decoded(path.replace("+", "%2B"))
+        if windows() && path.len() >= 4 && path.byte(2) == ':' && path.byte(3)=='/' { path = without(path, "/") }
+    }
+    if path.contains("\0") {fail problem("local image path contains a NUL byte.")}
+    if path.replace("\\", "/").starts_with("//") { fail problem("not a local file path.") }
+    if path.starts_with("~/") { path = join(user_home(), without(path, "~/")) }
+    let resolved = real(if absolute(path) { path.clone() } else { join(cwd, path) })
+    if resolved.is_empty() || !file(resolved) { fail problem("image does not exist or is not a regular file.") }
+    let tmp = first(env("TMPDIR"), first(env("TEMP"), env("TMP")))
+    let folders: Vec<str> = [cwd.clone(), safe_folder(dir, "images")?]
+    if !tmp.is_empty() { folders.push(tmp.clone()) }
+    if !windows() { folders.push("/tmp") }
+    for folder in folders {
+        if !folder.is_empty() && inside(real(folder), resolved) { return resolved }
+    }
+    fail problem("image is outside the working, attachment and temporary directories.")
+}
+
+priv fn reply_image(dir: str, cwd: str, raw: str, turn: u64) -> std.bytes.Bytes needs { Local } fails { Problem } {
+    let folder = join(dir,"image-blobs")
+    let name = "reply-$turn-${fingerprint(raw)}"
+    let keep = turn > 0 && turn < 10000000000000000
+    if keep && directory(folder) && folded(real(folder)) == folded(join(real(dir),"image-blobs")) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(join(folder,name),MAX_IMAGE)) is .Ok(data) && complete_image(data.view_of()) { return data.clone() }
+    }
+    let path = local_image(dir,cwd,raw) catch {e=>{
+        if folded(cwd)==folded(dir) {fail e.clone()}
+        readable_file(cwd,raw,false)?
+    }}
+    let image = std.sys.Fs.read_regular_bounded_nofollow(path,MAX_IMAGE) catch { _ => fail problem("Image unavailable.") }
+    if !complete_image(image.view_of()) { fail problem("Unsupported image.") }
+    if keep && (try safe_folder(dir,"image-blobs")).is_ok() {
+        std.sys.Fs.write_atomic(join(folder,name),image.view_of()) ?? ()
+    }
+    image
+}
+
+priv fn transform_url(dir: str, cfg: J, url: str, inline: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if url.starts_with(BLOB) || url.starts_with("freehand-image:") {
+        let digest = cut(url, ":").1
+        if !inline { return "$BLOB$digest" }
+        let data = read_image(dir, digest)?
+        return "data:${image_mime(data.view_of())};base64,${std.enc.base64_str(data.view_of(), .Standard)}"
+    }
+    if inline || url.is_empty() { return "" }
+    let limit = std.num.min<u64>(MAX_IMAGE, or_num(cfg.n("image_max_bytes"), MAX_IMAGE))
+    if url.starts_with("data:image/") && url.contains(";base64,") {
+        if url.len() > (limit / 3 + 1) * 4 + 128 { fail problem("Image exceeds the limit.") }
+        let decoded = std.enc.base64_decode_vec(cut(url, ";base64,").1, .Standard) catch { _ => fail problem("Invalid image data.") }
+        if decoded.len() > limit { fail problem("Image exceeds the limit.") }
+        return store_image(dir, decoded)?
+    }
+    if url.contains(":") && !(windows() && url.len() >= 3 && url.byte(1) == ':') && std.text.lower(head(url, 5)) != "file:" { return "" }
+    let data=read_attachment(dir,cfg,url)?
+    store_image(dir, data.view_of())?
+}
+
+priv fn image_blocks(v: std.json.Value) -> bool {
+    if v is .List(parts) {
+        for i in 0..parts.len() {
+            let block = parts.get(i)
+            if block.get_view("type") is .Some(t) {
+                let kind = t.as_str() ?? ""
+                if member(["image_url", "input_image", "image"], kind) { return true }
+                if kind == "tool_result" && block.get_view("content") is .Some(inner) && image_blocks(inner) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_images(item: J) -> bool {
+    if item.s("role") != "user" { return false }
+    if item.raw.get_view("content") is .Some(v) { return image_blocks(v) }
+    false
+}
+
+priv fn map_images(dir: str, cfg: J, mut item: J, step:ImageStep) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let parts = item.get("content").list()
+    let provider = cfg.s("provider")
+    let changed=false
+    for part in mut parts {
+        if part.s("type") == "tool_result" && part.get("content").raw.is_array() {
+            if map_images(dir,cfg,mut part,step) {changed=true}
+            continue
+        }
+        if !member(["image", "input_image", "image_url"], part.s("type")) { continue }
+        let (url,detail)=image_fields(part)
+        let cache = part.pick(["cache_control"])
+        let transformed = try wire_attachment(dir,cfg,part,url,step)
+        if transformed is .Err(err) {
+            changed=true
+            part = text_part(if provider == RESPONSES { "input_text" } else { "text" }, "[harness] image not sent: ${err.message}")
+            part.merge(cache)
+        } else if transformed is .Ok(value) && !value.is_empty() {
+            changed=true
+            part = image_part(provider, value)
+            if member(["auto", "low", "high"], detail) {
+                if member([CHAT,COPILOT],provider) {
+                    let data = part.get("image_url")
+                    data.put("detail", js(detail))
+                    part.put("image_url", move data)
+                } else if provider == RESPONSES { part.put("detail", js(detail)) }
+            }
+            if provider != RESPONSES { part.merge(cache) }
+        }
+    }
+    if changed {item.put("content",take_rows(move parts))}
+    changed
+}
+
+priv fn freeze_history(dir:str,cfg:J,mut items:Vec<J>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let changed=false
+    for item in mut items {
+        if has_images(item) && map_images(dir,cfg,mut item,.History) {changed=true}
+    }
+    changed
+}
+
+priv fn request_with_images(dir: str, cfg: J, prompt: str, items: [J], tools: J, sid: str, plan: bool)
+    -> str needs { std.sys.Fs, std.sys.Env } {
+    let found = for item in items { if has_images(item) { break true } } else { false }
+    if !found { return request_body(cfg, prompt, items, tools, sid, plan) }
+    let outgoing: Vec<J> = []
+    for item in items {
+        let copy = item.clone()
+        if has_images(copy) {let _=map_images(dir,cfg,mut copy,.Send)}
+        outgoing.push(move copy)
+    }
+    request_body(cfg, prompt, outgoing, tools, sid, plan)
+}

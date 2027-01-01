@@ -1,0 +1,95 @@
+namespace handui
+
+priv fn tier_rows(form:Form,mut result:Vec<Row>) {
+    let settings=prop(form.data,"values")
+    result.push(caption("仅影响新对话，不改变模型和推理强度。优先处理可能增加费用，ChatGPT 订阅支持情况尚未确认。"))
+    for (name,title,empty) in [("service_tier","处理档位","未指定（跟随服务端）"),("override","模型处理档位","继承连接设置")] {
+        if name=="override" {
+            result.push(field("model","模型 ID"))
+            result.push(buttons([action("tier-load","读取该模型当前设置","")]))
+            if form.field("model").is_empty() {continue}
+        }
+        result.push(field(name,title))
+        result.push(buttons([action(name,empty,"")]))
+        for pair in [["default","priority"],["auto","flex"],["fast","ultrafast"],["scale",""]] {
+            let choices:Vec<Action>=[]
+            for item in pair {
+                if item.is_empty() {continue}
+                choices.push(if form.field(name)==item {primary(name,item,item)} else {action(name,item,item)})
+            }
+            result.push(buttons(choices))
+        }
+    }
+    if string(settings,"auth")=="chatgpt" {result.push(caption("不支持的档位会由服务返回错误，程序不会自动换账号或降低档位。"))}
+}
+
+priv fn changed_field(data:std.json.Value,key:str,value:std.json.Value) -> std.json.Value {
+    let next=std.json.object()
+    if data is .Object {keys,values} {
+        for i in 0..keys.len() {if keys.get(i)!=key {next.push(keys.get(i),values.get(i))}}
+    }
+    if !value.is_null() {next.push(key,value)}
+    next.finish()
+}
+
+priv fn tier_act(mut form:Form,op:str,key:str) -> Request {
+    let settings=prop(form.data,"values")
+    let models=prop(settings,"model_options")
+    if op=="tier-edit" {
+        change_mode(mut form,op,"")
+        form.edit("service_tier",string(settings,"service_tier"))
+        form.edit("model",string(settings,"model"))
+    }
+    if op=="tier-edit" || op=="tier-load" {
+        let model=form.field("model").trim()
+        form.target=model.clone()
+        form.edit("override",string(prop(models,model),"service_tier"))
+        form.revision+=1
+        return Request {}
+    }
+    if op=="service_tier" || op=="override" {
+        form.edit(op,key)
+        form.revision+=1
+        return Request {}
+    }
+    if op!="apply" {return Request {}}
+    let model=form.field("model").trim()
+    if model!=form.target {form.notice="请先读取该模型的当前设置，再编辑覆盖项。";return Request {}}
+    let selected=form.field("service_tier")
+    let option=form.field("override")
+    let values=object([("service_tier",if selected.is_empty() {.Null} else {text(selected)})])
+    if !model.is_empty() && option!=string(prop(models,model),"service_tier") {
+        let edited=changed_field(prop(models,model),"service_tier",if option.is_empty() {.Null} else {text(option)})
+        values=changed_field(values,"model_options",changed_field(models,model,edited))
+    }
+    Request {op:"advanced",body:object([("values",values),("hash",prop(form.data,"hash"))])}
+}
+
+test "processing tier preserves a future value and clears only the selected override" {
+    let page=std.json.Value.parse(r#"{"hash":"h","values":{"service_tier":"future-tier","model":"a","model_options":{"a":{"service_tier":"flex","context_window":2000},"b":{"service_tier":"fast"}}}}"#)?
+    let form=panel("advanced",page)
+    let _=form.act("tier-edit","")
+    assert !form.display().is_empty() && form.field("service_tier")=="future-tier" && form.field("override")=="flex"
+    let _=form.act("override","")
+    let request=form.act("apply","")
+    let values=prop(request.body,"values")
+    assert string(request.body,"hash")=="h" && string(values,"service_tier")=="future-tier"
+    let models=prop(values,"model_options")
+    assert count(prop(models,"a"),"context_window")==2000 && prop(prop(models,"a"),"service_tier").is_null()
+    assert string(prop(models,"b"),"service_tier")=="fast"
+}
+
+test "processing tier switches explicitly and sends null for an unspecified connection" {
+    let form=panel("advanced",std.json.Value.parse(r#"{"values":{"model":"a","service_tier":"auto"}}"#)?)
+    let _=form.act("tier-edit","")
+    let _=form.act("service_tier","priority")
+    form.edit("model","new")
+    assert form.act("apply","").op.is_empty() && !form.notice.is_empty()
+    let _=form.act("tier-load","")
+    let _=form.act("service_tier","")
+    let _=form.act("override","scale")
+    let values=prop(form.act("apply","").body,"values")
+    assert values.get_view("service_tier").is_some() && prop(values,"service_tier").is_null()
+    assert string(prop(prop(values,"model_options"),"new"),"service_tier")=="scale"
+    assert prop(values,"model").is_null()
+}

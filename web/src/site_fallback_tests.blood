@@ -1,0 +1,56 @@
+namespace bloodhand_web
+
+test "site icons fall back to the globe and remember failed visible hosts across redraws" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let initial=web.View.new<Msg>()
+    inline_text(s,1,mut initial,"[docs](https://pypi.org/a) [same](https://pypi.org/b) [next](https://docs.python.org/c)")
+    watch_sites(mut s.icons,initial,mut cmds)
+    assert s.icons.hosts==["pypi.org","docs.python.org"]
+    let first=s.icons.probes.get(8000)?
+    let second=s.icons.probes.get(8001)?
+    assert first.host==second.host && first.signal!=second.signal
+    let page=initial.render_html(.Static)
+    assert page.contains("id=\"${second.signal}\"")
+    let id=second.signal[6..].clone()
+    assert page.contains("id=\"$id\"") && page.contains("begin=\"${id}.error\"")
+    assert page.contains("attributeName=\"width\"") && !page.contains("onerror=")
+    assert !notify(mut s,.Visible(8001,web.VisibleEvent.parse("1,0.5")),mut cmds)
+    assert notify(mut s,.Measure(8001,web.Rect.parse("20,30,6,2,1")),mut cmds)
+    assert s.icons.failed.contains("pypi.org") && !s.icons.failed.contains("docs.python.org")
+    let redraw=web.View.new<Msg>()
+    inline_text(s,1,mut redraw,"[r](https://pypi.org/b)")
+    let html=redraw.render_html(.Static)
+    assert !html.contains("<img") && html.contains("web-icon globe") && html.contains("href=\"https://pypi.org/b\"")
+    watch_sites(mut s.icons,redraw,mut cmds)
+    assert s.icons.hosts.is_empty() && s.icons.failed.contains("pypi.org")
+    assert State.open("local").icons.failed.is_empty()
+}
+
+test "site icons never infer failure from slow loading zero dimensions hidden icons or stale observations" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let v=web.View.new<Msg>()
+    site_icon(mut v,"https://slow.example.org/page")
+    watch_sites(mut s.icons,v,mut cmds)
+    let next=s.icons.next
+    watch_sites(mut s.icons,v,mut cmds)
+    assert s.icons.next==next
+    for size in ["20,30,0,0,1","0,0,0,0,1","30,40,1,2,2","30,40,16,16,1"] {
+        assert !notify(mut s,.Visible(8000,web.VisibleEvent.parse("1,1")),mut cmds)
+        assert !notify(mut s,.Timeout(8000),mut cmds)
+        assert !notify(mut s,.Measure(8000,web.Rect.parse(size)),mut cmds)
+    }
+    assert !notify(mut s,.Visible(8000,web.VisibleEvent.parse("1,1")),mut cmds)
+    assert !notify(mut s,.Visible(8000,web.VisibleEvent.parse("0,0")),mut cmds)
+    assert !notify(mut s,.Measure(8000,web.Rect.parse("80,90,6,2,1")),mut cmds)
+    assert !notify(mut s,.Visible(8000,web.VisibleEvent.parse("1,1")),mut cmds)
+    let hidden=web.View.new<Msg>()
+    watch_sites(mut s.icons,hidden,mut cmds)
+    assert !notify(mut s,.Measure(8000,web.Rect.parse("80,90,6,2,1")),mut cmds)
+    assert s.icons.failed.is_empty()
+    watch_sites(mut s.icons,v,mut cmds)
+    assert !notify(mut s,.Visible(next,web.VisibleEvent.parse("1,0.5")),mut cmds)
+    assert notify(mut s,.Measure(next,web.Rect.parse("80,90,4.5,1.5,2")),mut cmds)
+    assert s.icons.failed.contains("slow.example.org")
+}

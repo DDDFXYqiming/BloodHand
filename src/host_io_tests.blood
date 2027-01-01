@@ -1,0 +1,193 @@
+namespace bloodhand
+
+priv layer HostDelayRead(marker:str):std.sys.Fs needs {std.sys.Fs} {
+    fn read_text(path:str) -> str fails {std.sys.IoError,std.Malformed} {
+        if !exists(marker) {std.sys.Fs.write_atomic(marker,"once")?;fail std.sys.io(.Denied,path)}
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+priv layer HostDelayPublish(marker:str):std.sys.Fs needs {std.sys.Fs} {
+    fn rename_os(source:std.path.OsPath,target:std.path.OsPath) fails {std.sys.IoError} {
+        let count=read(marker)
+        std.sys.Fs.write_atomic(marker,"${count}x")?
+        if count.len()<2 {fail std.sys.io(.Denied,"destination in use")}
+        std.sys.Fs.rename_os(source,target)?
+    }
+    ..
+}
+
+priv layer InterruptStateWrite:std.sys.Fs needs {std.sys.Fs} {
+    fn write_all(fd:std.os.Fd,bytes:[u8]) fails {std.sys.IoError} {
+        std.sys.Fs.write_all(fd,bytes[0..bytes.len/2])?
+        fail std.sys.io(.BrokenPipe,"interrupted save")
+    }
+    ..
+}
+
+test "host io a missing file fails at once but transient access denial retries without losing state" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-read-busy")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"state.json")
+        let before=ticks()
+        let home=tmp.path().clone()
+        let missing=provide {HostStateFiles(home.clone())} {try required(path)}
+        assert missing.is_err() && ticks()-before<200
+        assert read_object(path)?.size()==0
+        let marker=join(tmp.path(),"read-once")
+        write(path,"saved text")?
+        let result=provide {HostDelayRead(marker.clone())} {provide {HostStateFiles(home)} {required(path)?}}
+        assert result=="saved text" && file(marker)
+        assert read_delay(.NotFound,0,true).is_none() && read_delay(.Denied,39,true).is_none()
+        assert read_delay(.Denied,19,true)==.Some(5) && read_delay(.Denied,20,true)==.Some(20)
+    }
+}
+
+test "host io atomic publication retries the same staged file through two Windows sharing violations" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-share-replace")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"settings")
+        let marker=join(tmp.path(),"attempts")
+        write(path,"old")?
+        provide {HostDelayPublish(marker.clone())} {
+            provide {HostStateFiles(tmp.path().clone())} {std.sys.Fs.write_atomic(path,"new")?}
+        }
+        assert read(path)=="new" && read(marker)=="xxx" && entries(tmp.path()).len()==2
+    }
+}
+
+test "host io a partial session title or messages write leaves the last complete version and no temporary sibling" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-half-write")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let path=join(dir,"messages.json")
+        let session=join(dir,"session.json")
+        update_session_info(dir,obj([("title",js("Before"))]))?
+        save(path,parse(r#"[{"text":"first"}]"#))?
+        let previous=entries(dir).len()
+        let rename=provide {InterruptStateWrite} {try update_session_info(dir,obj([("title",js("After"))]))}
+        let messages=provide {InterruptStateWrite} {try save(path,parse(r#"[{"text":"first"},{"text":"second"}]"#))}
+        assert rename.is_err() && messages.is_err()
+        assert read_object(session)?.s("title")=="Before"
+        assert load(path).size()==1 && load(path).at(0).s("text")=="first"
+        assert entries(dir).len()==previous
+    }
+}
+
+priv fn rewrite_records(path:str,rows:J) needs {std.sys.Fs} fails {Problem} {
+    for _ in 0..80 {save(path,rows)?}
+}
+
+priv fn check_records(path:str,rows:J) -> bool needs {std.sys.Fs} {
+    for _ in 0..180 {if load(path).json()!=rows.json() {return false}}
+    true
+}
+
+test "host io concurrent atomic replacements never decode as missing or partial session messages" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-read-loop")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"messages.json")
+        let items:Vec<J>=[]
+        for i in 0..50 {items.push(obj([("n",jn(i)),("text",js("x".repeat(200)))]))}
+        let rows=arr(items)
+        save(path,rows)?
+        let (complete,result)=provide {HostStateFiles(tmp.path().clone())} {
+            scope {
+                let writes=fork {try rewrite_records(path,rows)}
+                let ok=check_records(path,rows)
+                (ok,writes.join_ok())
+            }
+        }
+        result?
+        assert complete
+    }
+}
+
+test "host io exclusive ownership blocks all other handles while readers share and close releases the lock" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-lock-shared")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"state.lock")
+        let a=acquire(path,false)?
+        defer close_file(move a)
+        let b=std.sys.Fs.open(path,.ReadWriteCreateNoFollow)?
+        defer close_file(move b)
+        assert (try std.sys.Fs.lock(b,.ExclusiveNonBlocking)).is_err()
+        assert (try std.sys.Fs.lock(b,.SharedNonBlocking)).is_err()
+        std.sys.Fs.lock(a,.Unlock)?
+        std.sys.Fs.lock(b,.SharedNonBlocking)?
+        std.sys.Fs.lock(a,.SharedNonBlocking)?
+        std.sys.Fs.lock(a,.Unlock)?
+        std.sys.Fs.lock(b,.Unlock)?
+        let third=acquire(path,false)?
+        close_file(move third)
+        std.sys.Fs.lock(a,.ExclusiveNonBlocking)?
+    }
+}
+
+priv fn wait_acp_lock(home:str) -> u64 needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let folder=join(home,"locks")
+    let end=ticks()+5000
+    while ticks()<end {
+        for entry in entries(folder) {
+            if !entry.name.ends_with(".acp") {continue}
+            let path=join(folder,entry.name)
+            if !held_lease(home,untrail(entry.name,".acp")) {continue}
+            let before=ticks()
+            let lock=acquire(path,true)?
+            defer close_file(move lock)
+            return ticks()-before
+        }
+        pause(5)
+    }
+    fail problem("Did not observe the other controller's lock.")
+}
+
+test "host io a different BloodHand process owns its lease until shutdown and a blocking lock waits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let core=env("BLOODHAND_TEST_ENGINE")
+        if core.is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-other-process")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let child=std.sys.spawn_io(editor_test_command(app,core),std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let waited=scope {
+            let observer=fork {try wait_acp_lock(app.home)}
+            let until=ticks()+5000
+            while entries(join(app.home,"locks")).is_empty() && ticks()<until {pause(10)}
+            pause(650)
+            child.close_stdin()
+            observer.join_ok()
+        }
+        assert waited?>300
+    }
+}
+
+test "host io Windows junctions block nested restoration and unlink without touching the destination" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if !windows() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-junction")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let outside=join(tmp.path(),"outside")
+        mkdir(outside)?
+        let victim=join(outside,"victim.txt")
+        write(victim,"outside data\n")?
+        let link=join(app.cwd,"linked folder")
+        let result=capture("cmd.exe",["/d","/c","mklink","/J","linked folder","..\\outside"],app.cwd,8)?
+        assert result.status is .Code(0)
+        defer {std.sys.Fs.remove(link) ?? ()}
+        let store=Store {cwd:real(app.cwd),profile:app.home.clone(),repo:"",dir:"",git:"",env:[]}
+        assert (try path_for_restore(store,"linked folder/victim.txt")).is_err()
+        assert read(join(link,"victim.txt"))=="outside data\n"
+        std.sys.Fs.remove(link)?
+        assert !exists(link) && read(victim)=="outside data\n"
+    }
+}

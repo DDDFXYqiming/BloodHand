@@ -1,0 +1,64 @@
+namespace bloodhand
+
+test "retry after accepts fractional seconds, immediate retry and a GMT timestamp" {
+    assert retry_after(" 0.125 ", 0.0) == .Some(125)
+    assert retry_after("-5", 0.0) == .Some(0)
+    assert retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 1445412479.25) == .Some(750)
+    assert retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 1445412481.0) == .Some(0)
+    assert retry_after("NaN", 0.0).is_none() && retry_after("not a date", 0.0).is_none()
+}
+
+test "request and stream retries have distinct budgets and respect advice" {
+    let s = RetryState {}
+    let cfg = obj([("request_max_retries", jn(2)), ("stream_max_retries", jn(1))])
+    let fail_5xx = invalid("http_503","busy")
+    let .Some(one) = next_retry(mut s, cfg, fail_5xx, 1.0) else { fail problem("request missing") }
+    assert one.delay == 200 && one.layer == "request" && one.attempt == 1
+    let .Some(two) = next_retry(mut s, cfg, fail_5xx, 1.0) else { fail problem("request missing") }
+    assert two.delay == 400 && two.layer == "request" && two.attempt == 2
+    assert next_retry(mut s, cfg, fail_5xx, 1.0).is_none()
+    fail_5xx.advice = .Some(2350)
+    let .Some(stream) = next_retry(mut s, cfg, fail_5xx, 1.0) else { fail problem("stream missing") }
+    assert stream.delay == 2350 && stream.layer == "stream" && s.requests == 0 && s.waited == 2950
+    assert next_retry(mut s, cfg, interrupted_stream(), 1.0).is_none()
+    assert next_retry(mut s, cfg, fail_5xx, 1.0).is_some()
+}
+
+test "local refusal ends after three tries and a certificate failure is final" {
+    let local = obj([("api_base", js("http://127.0.0.1:3425/v1")), ("unbounded_connection_retries", jb(true))])
+    let s = RetryState {}
+    let refused = invalid("network", "Socket: Connection refused")
+    assert next_retry(mut s, local, refused, 1.0).is_some()
+    assert next_retry(mut s, local, refused, 1.0).is_some()
+    assert next_retry(mut s, local, refused, 1.0).is_none()
+    assert next_retry(mut s, local, invalid("tls_verify","invalid certificate"), 1.0).is_none()
+    assert s.waited == 600
+}
+
+test "no quota, validation, overflow, refusal, or arbitrary 429 retries" {
+    let s = RetryState {}
+    for code in ["insufficient_quota","subscription_sharing_usage_limit_exceeded","context_length_exceeded","content_policy_violation",
+        "invalid_request_error","permission_error","model_not_found","reasoning_deadline_exceeded"] {
+        let err = Problem { code: "http_503", message: "failed", remote: code.clone(), advice: .Some(10) }
+        assert next_retry(mut s, J {}, err, 1.0).is_none()
+    }
+    assert next_retry(mut s, J {}, invalid("http_500", "maximum context length reached"), 1.0).is_none()
+    let limited = invalid("http_429","try later")
+    assert next_retry(mut s, J {}, limited, 1.0).is_none()
+    limited.remote = "rate_limit_exceeded"
+    assert next_retry(mut s, J {}, limited, 1.0).is_some()
+    assert s.waited == 200
+}
+
+test "remote connection loss uses the retry wait cap and explicit legacy budget" {
+    let cfg = obj([("request_max_retries", jn(0)),("retry_budget_s", jn(15))])
+    let s = RetryState {}
+    let loopback = invalid("connect","connection reset")
+    let .Some(first) = next_retry(mut s, cfg, loopback, 1.0) else { fail problem("missing first") }
+    assert first.delay == 5000 && first.layer == "connection"
+    assert next_retry(mut s, cfg, loopback, 1.0).is_some()
+    assert s.waited == 15000 && next_retry(mut s, cfg, loopback, 1.0).is_none()
+    let r = RetryState { connections: 12 }
+    let .Some(last) = next_retry(mut r, obj([("request_max_retries", jn(0))]), loopback, 1.0) else { fail problem("no retry") }
+    assert last.delay == 60000
+}

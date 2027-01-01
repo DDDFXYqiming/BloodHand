@@ -1,0 +1,168 @@
+namespace bloodhand
+
+priv struct SecureProxy {
+    priv outer:http.Socket
+    priv inner:tls.Session
+    priv client:http.WsClient
+    priv rx:std.bytes.Bytes
+    priv pending:Vec<http.WsEvent>=[]
+    priv index:u64=0
+}
+
+priv fn proxy_authority(proxy:str) -> (str,u16,str) fails {Problem} {
+    let parsed=std.url.parse_view(proxy) catch {_=>fail dial_failure()}
+    if parsed.scheme!="https" || parsed.host.is_empty() || parsed.port is .Some(0) {fail dial_failure()}
+    ("${parsed.host}",parsed.port ?? 443,"${parsed.userinfo}")
+}
+
+priv fn secure_route(url:http.Url) -> bool needs {std.sys.Env} {
+    if !(url.scheme is .Https) {return false}
+    let proxy=dial_proxy(url)
+    !proxy.is_empty() && (try proxy_authority(proxy)).is_ok()
+}
+
+priv fn verified_host(host:str) -> tls.ClientConfig needs {std.sys.TlsRoots} fails {Problem} {
+    let name=tls.ServerName.parse(host) catch {_=>fail dial_failure()}
+    let roots=tls.TrustStore.system() catch {_=>fail dial_failure()}
+    tls.ClientConfig {server_name:name,roots,alpn:["http/1.1"]}
+}
+
+priv fn proxy_write(mut socket:http.Socket,data:[u8],deadline:u64) needs {Local} fails {Problem} {
+    socket.write_all(data,deadline) catch {_=>fail dial_failure()}
+    socket.flush(deadline) catch {_=>fail dial_failure()}
+}
+
+priv fn proxy_connect(mut socket:http.Socket,header:str,deadline:u64) needs {Local} fails {Problem} {
+    proxy_write(mut socket,header,deadline)?
+    let first=socket.read_line_str(8192,deadline) catch {_=>fail dial_failure()}
+    let .Some(status)=first else {fail dial_failure()}
+    let fields=status.split(" ")
+    if fields.len()<2 || !(fields[0]=="HTTP/1.1" || fields[0]=="HTTP/1.0") || fields[1]!="200" {fail dial_failure()}
+    let remaining=65536-status.len()
+    while remaining>=2 {
+        let line=socket.read_line_str(remaining,deadline) catch {_=>fail dial_failure()}
+        let .Some(row)=line else {fail dial_failure()}
+        if row.is_empty() {return}
+        if row.len()+2>remaining || !row.contains(":") {fail dial_failure()}
+        remaining-=row.len()+2
+    }
+    fail dial_failure()
+}
+
+priv fn inner_session(mut socket:http.Socket,host:str,mut rx:std.bytes.Bytes,deadline:u64) -> tls.Session needs {Local,std.sys.TlsRoots} fails {Problem} {
+    let config=verified_host(host)?
+    let entropy:[u8;32]=[0u8;32]
+    defer std.mem.volatile_zero(mut entropy)
+    dial_entropy(mut entropy)?
+    let hs=tls.TlsHandshake.client(move config,entropy,std.sys.Clock.wall())
+    let tx=std.bytes.Bytes.new()
+    loop {
+        let progress=hs.step(mut rx,mut tx) catch {_=>fail dial_failure()}
+        match move progress {
+            .NeedMore {hs:next}=>{
+                hs=move next
+                if (try proxy_write(mut socket,tx.view_of(),deadline)).is_err() {
+                    let _=hs.abort()
+                    fail dial_failure()
+                }
+                tx.clear()
+                if (socket.read(mut rx,65536,deadline) ?? 0)==0 {
+                    let _=hs.abort()
+                    fail dial_failure()
+                }
+            }
+            .Established {session,..}=>{
+                errdefer session.abort()
+                proxy_write(mut socket,tx.view_of(),deadline)?
+                return move session
+            }
+        }
+    }
+}
+
+priv fn dispose_tunnel(move channel:SecureProxy) needs {Local} {
+    let SecureProxy {outer,inner,..}=move channel
+    inner.abort()
+    outer.close_before(0)
+}
+
+priv fn transmit_nested(mut channel:SecureProxy,deadline:u64) needs {Local} fails {Problem} {
+    while channel.client.has_tx() {
+        let size=channel.client.tx_view().len
+        let tx=std.bytes.Bytes.with_capacity(tls.sealed_len(size))
+        if channel.inner.seal(channel.client.tx_view(),mut tx).is_err() {fail dial_failure()}
+        proxy_write(mut channel.outer,tx.view_of(),deadline)?
+        channel.client.consume_tx(size)
+    }
+}
+
+priv fn proxy_receive(mut c:SecureProxy,deadline:u64) -> Option<http.WsEvent> needs {Local} fails {http.WsConnError} {
+    loop {
+        if c.index<c.pending.len() {
+            let event=c.pending[c.index].clone()
+            c.index+=1
+            return .Some(move event)
+        }
+        c.pending.clear()
+        c.index=0
+        let plain=std.bytes.Bytes.new()
+        let tx=std.bytes.Bytes.new()
+        let .Ok(step)=try c.inner.open(mut c.rx,mut plain,mut tx) else {return .None}
+        if tx.len()>0 && (try proxy_write(mut c.outer,tx.view_of(),deadline)).is_err() {return .None}
+        if step is .PeerClosed {return .None}
+        if step is .NeedMore {
+            let n=c.outer.read(mut c.rx,65536,deadline) catch {
+                std.sys.IoError {kind:.TimedOut,..}=>fail http.WsConnError.Transport(.Timeout {})
+                _=>fail http.WsConnError.Transport(.Short {})
+            }
+            if n==0 {return .None}
+            continue
+        }
+        if plain.len()==0 {continue}
+        c.client.receive(plain.view_of(),mut c.pending) catch {e=>fail http.WsConnError.Protocol(e)}
+        while c.client.has_pending_reply() {
+            let mask:[u8;4]=[0u8;4]
+            if (try dial_entropy(mut mask)).is_err() || !c.client.encode_next_reply(mask) {return .None}
+            if (try transmit_nested(mut c,std.num.max<u64>(deadline,std.sys.Clock.now()+1000000000))).is_err() {return .None}
+        }
+    }
+}
+
+priv fn dial_secure_proxy(url:http.Url,fields:[(str,str)],opts:http.WsDialConfig,out:Output,cred:Credential) -> SecureProxy
+    needs {Local,http.HostLookup,std.sys.TlsRoots} fails {Problem} {
+    let _=resolve_dial(url.host,url.port,opts.allow_private_ips)?
+    let (host,port,user)=proxy_authority(dial_proxy(url))?
+    let peers=resolve_dial(host,port,true)?
+    let config=verified_host(host)?
+    let entropy:[u8;32]=[0u8;32]
+    defer std.mem.volatile_zero(mut entropy)
+    dial_entropy(mut entropy)?
+    let deadline=http.read_deadline(std.sys.Clock.now(),opts.connect_timeout_ms)
+    let fd=dial_tcp(peers,out,deadline)?
+    let hs=tls.io.Handshake.client_manual(move config,move fd,entropy,std.sys.Clock.wall())
+    let socket=http.Socket.handshake(move hs,deadline) catch {_=>fail dial_failure()}
+    let result=try open_secure_proxy(mut socket,url,user,fields,opts,deadline)
+    let pair=match move result {
+        .Ok(item)=>move item
+        .Err(e)=>{socket.close_before(0);fail e.clone()}
+    }
+    let (inner,client,rx)=move pair
+    let channel=SecureProxy {outer:move socket,inner:move inner,client:move client,rx:move rx}
+    errdefer dispose_tunnel(move channel)
+    transmit_nested(mut channel,deadline)?
+    let event=proxy_receive(mut channel,deadline) catch {e=>fail ws_open_failure(e,cred)}
+    if !(event is .Some(.Opened {..})) {fail dial_failure()}
+    move channel
+}
+
+priv fn open_secure_proxy(mut socket:http.Socket,url:http.Url,user:str,fields:[(str,str)],opts:http.WsDialConfig,deadline:u64)
+    -> (tls.Session,http.WsClient,std.bytes.Bytes) needs {Local,std.sys.TlsRoots} fails {Problem} {
+    proxy_connect(mut socket,tunnel_request(url.host,url.port,user)?,deadline)?
+    let name=if url.port==443 {url.host.clone()} else {dial_authority(url.host,url.port)}
+    let nonce:[u8;16]=[0u8;16]
+    dial_entropy(mut nonce)?
+    let client=http.WsClient.connect(name,url.target,nonce,fields,.None,opts.client) catch {_=>fail dial_failure()}
+    let rx=std.bytes.Bytes.new()
+    let inner=inner_session(mut socket,url.host,mut rx,deadline)?
+    (move inner,move client,move rx)
+}

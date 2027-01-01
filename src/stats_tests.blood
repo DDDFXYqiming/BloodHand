@@ -1,0 +1,21 @@
+namespace bloodhand
+
+test "usage service breakdown separates plan estimates and API calls and retains legacy rows without credentials" {
+    let report=obj([])
+    let services=obj([])
+    let log=std.text.join([
+        r#"{"kind":"model_call","ts":1,"cost_usd":500}"#,
+        r#"{"kind":"assistant","ts":7,"cost_usd":500}"#,
+        r#"{"kind":"model_call","ts":5,"connection_id":"a","request_model":"small","model":"actual","cost_usd":9}"#,
+        r#"{"kind":"model_call","ts":6,"connection_id":"a","auth":"chatgpt","model":"small","cost_usd":2}"#,
+        r#"{"kind":"model_call","ts":7,"model":"large","cost_usd":12}"#,
+        r#"{"kind":"model_call","ts":8,"model":"unpriced","cost_usd":null}"#],"\n")
+    let config=parse(r#"{"connection_id":"b","auth":"api_key","api_base":"https://example.org"}"#)
+    stats_rows(mut report,mut services,log,config,5.0)
+    assert services.get("a").get("totals").num("cost_usd")==9.0
+    assert services.get("a/plan").flag("plan",false) && services.get("a/plan").get("totals").num("cost_usd")==2.0
+    assert services.get("b").get("totals").n("unpriced")==1
+    assert report.get("models").get("small").n("model_calls")==2 && report.get("totals").num("cost_usd")==23.0
+    assert !services.json().contains("example.org")
+    assert stats_connection("https://example.org")=="current" && stats_auth("raw-key").is_empty()
+}

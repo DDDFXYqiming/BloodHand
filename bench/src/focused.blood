@@ -1,0 +1,64 @@
+namespace trials
+
+priv fn review_source(file:str) -> bool {
+    !file.contains("..") && !file.contains(":") && !file.contains("\\") && file.ends_with(".blood") &&
+        (file.starts_with("src/") || file.starts_with("web/src/") || file.starts_with("client/src/") || file.starts_with("desktop/src/") || file.starts_with("bench/src/"))
+}
+
+priv fn focus_record(id:str,row:std.json.Value) -> Review fails {Fault} {
+    let stage=field(row,"state")
+    let owner=field(row,"source")
+    let scope=field(row,"note")
+    let link=field(row,"test")
+    if !id.starts_with("tests/test_") || !id.contains(".py::test_") || scope.trim().is_empty() || !review_source(owner) {
+        fail bad("Missing review evidence $id")
+    }
+    if !(stage=="covered" || stage=="partial" || stage=="gap" || stage=="platform" || stage=="specific") ||
+        stage=="covered" && link.is_empty() || !link.is_empty() && (!review_source(before(link,"::")) || !link.contains("::")) {
+        fail bad("Invalid decision or test for $id")
+    }
+    Review {id:link,owner,scope,stage}
+}
+
+priv fn focused(root:str,targets:std.json.Value,notes:Map<str,str>) -> (Map<str,Review>,std.json.Value) needs {Host} fails {Fault} {
+    let rows=Map.new<str,Review>()
+    let sources=Set.new<str>()
+    let links=targets.encode()
+    links=links[0..links.len()-1].clone()
+    for part in ["core","desktop","dial","terminal","input","work"] {
+        let raw=parse(read(join(root,"verification/$part-514.json")))
+        let .Object {keys,values}=raw else {fail bad("Missing review $part")}
+        for i in 0..keys.len() {
+            let id=keys.get(i)
+            if (try notes.get(id)).is_err() || targets.get_view(id).is_some() || (try rows.get(id)).is_ok() {fail bad("Duplicate or out of scope $id")}
+            let record=focus_record(id,values.get(i))?
+            if !sources.contains(record.owner) {
+                if read(join(root,record.owner)).is_empty() {fail bad("Missing source ${record.owner}")}
+                let _=sources.insert(record.owner.clone())
+            }
+            if !record.id.is_empty() {
+                let file=before(record.id,"::")
+                let title=after(record.id,"::")
+                if !blood_ids(read(join(root,file))).contains(title) {fail bad("Unknown test ${record.id} for $id")}
+            }
+            if record.stage=="covered" {links.push(",${std.json.encode(id)}:${std.json.encode(record.id)}")}
+            let _=rows.put(id.clone(),record)
+        }
+    }
+    if rows.len()!=514 || notes.len()!=658 {fail bad("Expected 514 individual decisions from 658 cases, found ${rows.len()}")}
+    links.push("}")
+    let merged=parse(links)
+    if merged.len()<targets.len() {fail bad("Invalid merged test map")}
+    (rows,merged)
+}
+
+test "followup enforces implementation paths and direct evidence only for linked cases" {
+    let id="tests/test_one.py::test_feature"
+    for record in [r#"{"state":"covered","source":"src/ok.blood","note":"check"}"#,
+        r#"{"state":"gap","source":"src/../oops.blood","note":"check"}"#,
+        r#"{"state":"pass","source":"src/one.blood","note":"check"}"#] {
+        assert (try focus_record(id,parse(record))).is_err()
+    }
+    let row=focus_record(id,parse(r#"{"state":"partial","source":"src/one.blood","note":"file only"}"#))?
+    assert row.stage=="partial" && row.id.is_empty()
+}

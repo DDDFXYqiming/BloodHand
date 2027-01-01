@@ -1,0 +1,90 @@
+namespace bloodhand
+
+test "named connections switch only new sessions and preserve credentials on removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-profiles")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let original = parse(r#"{"provider":"openai-responses","model":"base","api_base":"http://127.0.0.1:3425/v1","auth":"none","theme":"dark"}"#)
+        let path = join(app.home,"config.json")
+        save(path,original)?
+        app.settings = original.clone()
+        let old = new_session(app,app.cwd,true,true,J {})?
+        let request = parse(r#"{"name":"second","key":"test-only","config":{"model":"model-2","provider":"openai-chat","api_base":"https://api.example.invalid/v1"}}"#)
+        let id = modify_connection(app,request)?.s("id")
+        app.settings = read_object(path)?
+        assert app.settings.s("active_connection") == "current"
+        assert !app.settings.json().contains("test-only") && !arr(public_connections(app)).json().contains("test-only")
+        let cfg = new_config(app,app.cwd,false,obj([("connection_id",js(id))]))?
+        assert cfg.s("model") == "model-2" && cfg.s("provider") == CHAT
+        assert cfg.s("api_key_env").starts_with("BLOODHAND_CONNECTION_")
+        assert credentials(app,cfg,false)?.token == "test-only"
+        let ops = obj([("operation",js("activate")),("id",js(id))])
+        let _ = modify_connection(app,ops)?
+        assert load(path).s("theme") == "dark" && load(path).s("model") == "model-2"
+        let delete = obj([("operation",js("delete")),("id",js(id)),("confirm",jb(true))])
+        assert (try modify_connection(app,delete)).is_err()
+        ops.put("id",js("current"))
+        let _ = modify_connection(app,ops)?
+        let _ = modify_connection(app,delete)?
+        assert load(path).s("model") == "base" && !load(path).get("connections").has(id)
+        assert load(join(old,"config.json")).s("model") == "base" && credentials(app,cfg,false)?.token == "test-only"
+    }
+}
+
+test "connection validation distinguishes official sign-ins and external addresses" {
+    for raw in [r#"{"provider":"copilot","auth":"none"}"#,r#"{"provider":"copilot","api_base":"https://proxy.example"}"#,
+        r#"{"provider":"openai-chat","auth":"google","api_base":"https://api.example"}"#,
+        r#"{"provider":"openai-responses","auth":"chatgpt","api_base":"https://api.example"}"#,
+        r#"{"api_base":"http://localhost:0/v1"}"#,r#"{"api_key_env":"BAD KEY"}"#, r#"{"api_key":"secret"}"#] {
+        assert (try valid_connection(parse(raw))).is_err()
+    }
+    assert vertex_endpoint("https://aiplatform.googleapis.com/v1/projects/a-demo/locations/global/endpoints/openapi")
+    assert !vertex_endpoint("https://aiplatform.googleapis.com.example/v1/projects/a/locations/global")
+    assert !vertex_endpoint("http://aiplatform.googleapis.com/v1/projects/a/locations/global")
+    let names = clean_models(strings(["  model ","model","model-2",""])) ?? J {}
+    assert names == strings(["model","model-2"])
+    assert (try clean_models(strings(["bad\nmodel"]))).is_err()
+}
+
+test "dynamic registration reuses bound client IDs and checks issuer, audience, expiry and nonce" {
+    provide { std.sys.Host } {
+        let previous = obj([("client_id",js("bound")),("email",js("test@example.invalid"))])
+        let query = login_params(previous,"host",LoginChallenge {verifier:"verifier",nonce:"nonce",state:"state"},"http://127.0.0.1/callback")
+        assert query.s("client_id") == "bound" && !query.has("agent_name_hint") && query.has("login_hint")
+        assert (try registered_id(previous,parse(r#"{"client_id":"other"}"#))).is_err()
+        assert (try registered_id(J {},J {})).is_err()
+        let claims = obj([("iss",js(AUTH_ORIGIN)),("aud",strings(["bound"])),("nonce",js("one")),("exp",jf(now()+300.0)),("sub",js("account"))])
+        let token = "e30.${b64url(claims.json())}.eA"
+        assert token_claims(token,"bound","one")?.s("sub") == "account"
+        assert (try token_claims(token,"bound","two")).is_err()
+        assert (try token_claims(token,"other","one")).is_err()
+        claims.put("exp",jn(1))
+        assert (try token_claims("e30.${b64url(claims.json())}.eA","bound","one")).is_err()
+    }
+}
+
+test "OAuth endpoints require HTTPS or an exact loopback host and PKCE uses S256" {
+    assert auth_url("https://auth.example/path")
+    assert auth_url("http://127.0.0.1:34800/test")
+    assert !auth_url("http://127.0.0.1.example/path") && !auth_url("http://127.0.0.1:1234@example/path")
+    assert !auth_url("http://example.test/") && !auth_url("https://auth.example/#frag")
+    assert pkce("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let challenge = r#"Bearer realm="a,b", resource_metadata="https://example.test/resource?x=1", scope="files read""#
+    assert challenge_value(challenge,"resource_metadata") == "https://example.test/resource?x=1"
+    assert challenge_value(challenge,"scope") == "files read"
+}
+
+test "MCP tokens stay tied to a single saved server and retain unrotated refresh tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-mcp-auth")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let previous = parse(r#"{"url":"https://example.invalid/a","refresh_token":"old"}"#)
+        let next = mcp_save_token(app,"lab",previous,parse(r#"{"access_token":"new","expires_in":60}"#))?
+        assert next.s("refresh_token") == "old" && next.num("expires_at") > now()
+        assert mcp_credentials(app,"lab","https://example.invalid/a").s("access_token") == "new"
+        assert mcp_credentials(app,"lab","https://example.invalid/b").raw.is_null()
+        assert mcp_forget(app,"lab")? && !mcp_forget(app,"lab")?
+    }
+}

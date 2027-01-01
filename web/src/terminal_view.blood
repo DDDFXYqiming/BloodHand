@@ -1,0 +1,186 @@
+namespace bloodhand_web
+
+priv fn global_key(mut s: State, key: web.KeyEvent, mut cmds: web.Cmds<u32>) -> bool {
+    if !s.pic.sources.is_empty() && picture_shortcut(mut s,key,mut cmds) {return true}
+    if s.modal=="search" && s.pic.sources.is_empty() {return quick_key(mut s,key,mut cmds)}
+    if key.composing || key.repeat {return false}
+    if capture_preference_key(mut s,key,mut cmds) {return true}
+    if s.window_bridge.enabled && key.mods==web.MOD_CTRL && chord(key)=="q" {
+        cmds.prevent_default()
+        cmds.stop_propagation()
+        window_request(mut s,"quit",mut cmds)
+        return true
+    }
+    if s.modal=="trust-choice" {
+        if key.key=="Escape" {cancel_trust(mut s,mut cmds)}
+        else if (key.mods & (web.MOD_CTRL | web.MOD_META)) == 0 {return false}
+        cmds.prevent_default()
+        return true
+    }
+    if !s.pic.sources.is_empty() {
+        if key.mods & (web.MOD_CTRL | web.MOD_META | web.MOD_ALT)!=0 {return false}
+        if s.menu=="file" {
+            if key.key!="Escape" {return false}
+            cmds.prevent_default()
+            let _=close_popup(mut s,false,mut cmds)
+            cmds.focus_sel("#picture")
+            return true
+        }
+        if picture_input(mut s,key.key,mut cmds) {cmds.prevent_default();return true}
+        return false
+    }
+    if !s.modal.is_empty() {
+        if key.key=="Escape" && s.modal=="discard-edit" {click(mut s,"keep-edit","",mut cmds)}
+        else if key.key=="Escape" {click(mut s,"dismiss","",mut cmds)}
+        else if key.key=="Enter" && (s.modal=="rename" || s.modal=="side-rename") {let action=s.modal.clone();click(mut s,action,"",mut cmds)}
+        else if key.key=="Enter" && s.modal=="tree" {click(mut s,"tree-set","",mut cmds)}
+        else if key.key=="Enter" && s.modal=="new-branch" {click(mut s,"branch-create","",mut cmds)}
+        else if key.key=="Enter" && s.modal=="rewind" && s.strategy=="conversation" && can_apply(s) {click(mut s,"apply-history","",mut cmds)}
+        else {return false}
+        cmds.prevent_default()
+        return true
+    }
+    if s.reading.open && s.menu.is_empty() && (key.mods & (web.MOD_CTRL|web.MOD_META))!=0 && (key.mods & web.MOD_ALT)==0 && std.text.lower(key.key)=="g" {
+        cmds.prevent_default()
+        return reading_click(mut s,if key.mods & web.MOD_SHIFT!=0 {"log-prev"} else {"log-next"},"",mut cmds)
+    }
+    if source_menu_key(mut s,key,mut cmds) {cmds.prevent_default();return true}
+    if !s.menu.is_empty() && key.key=="Escape" {
+        cmds.prevent_default()
+        return close_popup(mut s,true,mut cmds)
+    }
+    if key.key=="Escape" {
+        if s.reading.open || s.reading.list {
+            let _=reading_click(mut s,"log-close","",mut cmds)
+            cmds.prevent_default()
+            return true
+        }
+        if rail_covering(s) {click(mut s,"nav","",mut cmds)}
+        else if !s.panel.is_empty() {click(mut s,"close","",mut cmds)}
+        else if starting_shell(s) || !s.shell_job.is_empty() {stop_shell(mut s,mut cmds)}
+        else if s.busy && !s.input_flow.composing {click(mut s,"stop","",mut cmds)}
+        else {return false}
+        cmds.prevent_default()
+        return true
+    }
+    if key.key=="F2" && !s.chosen.is_empty() {
+        start_title(mut s,mut cmds)
+        cmds.prevent_default()
+        return true
+    }
+    route_preference_key(mut s,key,mut cmds)
+}
+
+priv fn key_bytes(key: web.KeyEvent) -> str {
+    let control = (key.mods & web.MOD_CTRL) != 0
+    let shifted = (key.mods & web.MOD_SHIFT) != 0
+    if control && key.key.len() == 1 {
+        let b = std.text.lower(key.key).byte(0)
+        if b >= 'a' && b <= 'z' {
+            let value = ""
+            value.push_char(std.text.Char((b - 96u8).to_u32()))
+            return value
+        }
+    }
+    match key.key {
+        "Enter" => "\r"
+        "Backspace" => "\x7f"
+        "Delete" => "\x1b[3~"
+        "Tab" => if shifted { "\x1b[Z" } else { "\t" }
+        "Escape" => "\x1b"
+        "ArrowUp" => "\x1b[A"
+        "ArrowDown" => "\x1b[B"
+        "ArrowLeft" => if control { "\x1b[1;5D" } else { "\x1b[D" }
+        "ArrowRight" => if control { "\x1b[1;5C" } else { "\x1b[C" }
+        "Home" => "\x1b[H"
+        "End" => "\x1b[F"
+        "PageUp" => "\x1b[5~"
+        "PageDown" => "\x1b[6~"
+        _ => if std.text.char_count(key.key) == 1 { if (key.mods & web.MOD_ALT) != 0 { "\x1b${key.key}" } else { key.key.clone() } } else { "" }
+    }
+}
+
+priv fn tty_key(mut s: State, key: web.KeyEvent, mut cmds: web.Cmds<u32>) -> bool {
+    if key.composing { return false }
+    if terminal_preference_key(mut s,key,mut cmds) {return true}
+    if (key.mods & (web.MOD_CTRL | web.MOD_META)) != 0 {
+        let lower = std.text.lower(key.key)
+        if lower == "v" { return false }
+        if lower == "c" { cmds.prevent_default(); terminal_action(mut s,"tty-stop","",mut cmds); return false }
+    }
+    let bytes = terminal_keys(key,s.term.data.yes("app_cursor"))
+    if bytes.is_empty() { return false }
+    cmds.prevent_default()
+    terminal_write(mut s,mut cmds,bytes)
+    false
+}
+
+priv fn terminal_panel(s: State, mut v: web.View<Msg>) {
+    let term = s.term
+    let output = term.data.s("output")
+    v.div { v =>
+        v.id("termdock")
+        v.class("tty")
+        v.attr("style","flex-basis:${panel_limits(s.sizing,"terminal").2}px")
+        panel_handle(s,"terminal",mut v)
+        v.header {v=>
+            v.div {v=>
+                v.class("tty-tabs")
+                for i in 0..term.tabs.len() {
+                    let tab=term.tabs[i]
+                    let id=tab.s("id")
+                    v.span {v=>
+                        v.class(if id==term.active {"tty-tab selected"} else {"tty-tab"})
+                        v.key(id)
+                        button(mut v,"tty-pick",binding("tty-switch",id),"",first(tab.s("name"),page_label(s,"终端 ${i+1}","Terminal ${i+1}")))
+                        action(mut v,binding("tty-close",id),"close",page_label(s,"关闭此终端","Close this terminal"))
+                    }
+                }
+            }
+            action(mut v,binding("tty-new",""),"plus",page_label(s,"新建终端","New terminal"))
+            small_text(mut v,"space","")
+            v.button {v=>
+                v.type_attr("button")
+                v.class("tty-interrupt")
+                v.attr("title",page_label(s,"发送 Ctrl-C","Send Ctrl-C"))
+                v.on_click(.Click("tty-stop",""))
+                v.text("^C")
+            }
+            button(mut v,"tty-clear",binding("tty-clear",""),"",page_label(s,"清屏","Clear"))
+            action(mut v,binding("tty-toggle",""),"down",page_label(s,"收起终端","Hide the terminal"))
+        }
+        if term.failed {button(mut v,"choice",binding("tty-retry",""),"terminal","终端连接失败，重试")}
+        v.div { v =>
+            v.class("tty-screen")
+            v.on_click(.Click("tty-focus",""))
+            v.pre { v =>
+                let rows = output.lines()
+                let spans=term.data.get("colors").entries()
+                let paint=0u64
+                let boundary = rows.len()
+                while boundary > 0 && boundary > term.data.n("row")+1 && rows[boundary-1].is_empty() { boundary -= 1 }
+                for i in 0..boundary {
+                    let row = rows[i]
+                    if i > 0 { v.text("\n") }
+                    let cursor=if i!=term.data.n("row") || !term.data.yes("visible") {row.len()+10000}
+                        else if term.data.has("cursor_byte") {term.data.n("cursor_byte")} else {term.data.n("col")}
+                    terminal_line(mut v,row,i,cursor,spans,mut paint)
+                }
+                v.span { v => v.id("tty-end"); v.text("") }
+            }
+            v.textarea { v =>
+                v.key("tty-${term.revision}")
+                v.id("tty-in")
+                v.attr("aria-label","终端输入")
+                v.attr("autocomplete","off")
+                v.attr("spellcheck","false")
+                v.on_keydown(.TerminalKey)
+                v.on_input(.Input("tty"))
+            }
+        }
+        let folder=first(term.data.s("cwd"),s.cwd)
+        for tab in term.tabs {if tab.s("id")==term.active {folder=first(tab.s("cwd"),folder);break}}
+        let text=if term.data.get("exit").raw.is_null() {folder.clone()} else {"${page_label(s,"已退出","Exited")} (${term.data.n("exit")}) · $folder"}
+        v.div {v=>v.class("tty-status");v.attr("title",text);v.text(text)}
+    }
+}

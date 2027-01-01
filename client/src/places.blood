@@ -1,0 +1,88 @@
+namespace handui
+
+pub fn valid_place(key: str, value: str) -> bool {
+    if value.is_empty() || value.starts_with("-") || value.ends_with("-") { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    if key == "resource" { return value.len() <= 64 }
+    if key == "project" { return value.len() >= 6 && value.len() <= 30 && value.byte(0) >= 'a' }
+    let words = value.split("-")
+    if key != "region" || words.len() < 3 || words[0].len() != 2 { return false }
+    for i in 0..words.len() - 1 {
+        if words[i].is_empty() { return false }
+        for j in 0..words[i].len() { if words[i].byte(j) < 'a' { return false } }
+    }
+    let last = words[words.len()-1]
+    let found: Option<u64> = try std.num.parse_u64(last)
+    last.len() <= 2 && found.is_some()
+}
+
+priv fn place_label(name:str) -> str {
+    match name {
+        "region"=>"AWS 区域（例如 us-east-1）"
+        "resource"=>"Azure 资源名（例如 my-resource）"
+        _=>"Google Cloud 项目 ID（例如 my-project）"
+    }
+}
+
+priv fn template_fields(mut form:Form,entry:std.json.Value) {
+    let places=prop(entry,"places")
+    let cfg=prop(entry,"config")
+    if string(cfg,"auth")=="google" || string(cfg,"auth")=="chatgpt" || string(cfg,"provider")=="copilot" {
+        form.edit("managed","yes")
+        form.edit("signin",string(entry,"signin"))
+    }
+    if !places.is_object() {return}
+    let address=string(entry,"address")
+    form.edit("address",address)
+    for key in ["resource","region","project"] {
+        if !prop(places,key).is_object() {continue}
+        form.edit(key,string(prop(places,key),"value"))
+    }
+    let deployment=yes(entry,"deployment")
+    if deployment {
+        form.edit("uses_deployment","yes")
+        form.edit("deployment",string(cfg,"model"))
+    }
+    let rest=std.json.object()
+    if cfg is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let key=keys.get(i)
+            if key=="api_base" || deployment && key=="model" {continue}
+            rest.push(key,values.get(i))
+        }
+    }
+    let extra=rest.finish().encode()
+    form.edit("config",std.json.format_pretty(extra) ?? extra)
+}
+
+priv fn template_config(mut form:Form,settings:std.json.Value) -> Option<std.json.Value> {
+    let address=form.field("address")
+    if address.is_empty() {return .Some(settings.clone())}
+    for key in ["resource","region","project"] {
+        let token="{$key}"
+        if !address.contains(token) {continue}
+        let value=form.field(key).trim()
+        if !valid_place(key,value) {form.notice="请填写有效的 ${place_label(key)}。";return .None}
+        address=address.replace(token,value)
+    }
+    let deployment=form.field("uses_deployment")=="yes"
+    let model=form.field("deployment").trim()
+    if deployment && model.is_empty() {form.notice="请填写部署名称。";return .None}
+    let cfg=std.json.object()
+    if settings is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let key=keys.get(i)
+            if key=="api_base" || deployment && key=="model" {
+                form.notice="请使用上方的专用字段填写地址或部署名称。"
+                return .None
+            }
+            cfg.push(key,values.get(i))
+        }
+    }
+    cfg.push("api_base",text(address))
+    if deployment {cfg.push("model",text(model))}
+    .Some(cfg.finish())
+}

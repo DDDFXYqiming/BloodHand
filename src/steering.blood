@@ -1,0 +1,133 @@
+namespace bloodhand
+
+priv struct Steering {
+    priv current:str=""
+    priv pending:Vec<J>=[]
+    priv accepted:Vec<J>=[]
+    priv consumed:Vec<J>=[]
+    priv sent:Set<str>=Set.new()
+    priv frames:Vec<J>=[]
+    priv earlier:Vec<J>=[]
+    priv last:J=J {}
+    priv output:Vec<J>=[]
+    priv summaries:Vec<str>=[]
+    priv streaming:bool=true
+}
+
+priv fn steerable(cfg:J,interactive:bool) -> bool {
+    if !interactive || cfg.s("provider")!=RESPONSES { return false }
+    let mode=cfg.s("mid_turn_steering")
+    if mode=="on" || cfg.flag("mid_turn_steering",false) { return true }
+    if mode=="off" || !cfg.flag("mid_turn_steering",true) { return false }
+    let host=std.text.lower(cut(cut(cut(cfg.s("api_base"),"://").1,"/").0,":").0)
+    let slug=std.text.lower(leaf(cfg.s("model")))
+    if host!="api.openai.com" || !slug.starts_with("gpt-") || slug.len()<5 { return false }
+    let end=4u64
+    while end<slug.len() && slug.byte(end)>='0' && slug.byte(end)<='9' { end+=1 }
+    if end<slug.len() && slug.byte(end)!='-' && slug.byte(end)!='.' { return false }
+    end>=6 || end==5 && slug.byte(4)>='6'
+}
+
+priv fn can_steer(state:Steering,item:J) -> bool {
+    !state.current.is_empty() && state.streaming && !item.flag("queued",false) && !item.s("id").is_empty() &&
+        !item.s("text").is_empty() && item.get("images").size()==0 && !state.sent.contains(item.s("id"))
+}
+
+priv fn steering_payload(state:Steering,item:J) -> J {
+    obj([("type",js("response.steer")),("previous_response_id",js(state.current)),("input",item.get("text"))])
+}
+
+priv fn steering_batch(state:Steering,queue:[J]) -> Vec<J> {
+    let items:Vec<J>=[]
+    for item in queue {
+        if item.flag("queued",false) { continue }
+        if item.get("images").size()>0 { break }
+        if can_steer(state,item) { items.push(item.clone()) }
+    }
+    items
+}
+
+priv fn claim_steering(state:Steering,dir:str) -> Vec<J> needs {Local} fails {Problem} {
+    if !file(inbox_file(dir)) { return [] }
+    let lock=inbox_lock(dir)?
+    defer close_file(move lock)
+    let items=steering_batch(state,inbox(dir))
+    if !items.is_empty() {
+        let path=join(dir,"steering.json")
+        let claims=load(path)
+        for item in items { claims.put(item.s("id"),jb(true)) }
+        save(path,claims)?
+    }
+    items
+}
+
+priv fn steering_event(mut state:Steering,frame:J) -> bool fails {Problem} {
+    let kind=frame.s("type")
+    if kind=="error" { fail stream_error(frame) }
+    if kind=="response.failed" { fail stream_error(frame.get("response")) }
+    if kind=="response.steer.accepted" || kind=="response.steer.failed" {
+        if !state.pending.is_empty() {
+            if kind=="response.steer.accepted" { state.accepted.push(state.pending[0].clone()) }
+            state.pending=state.pending.slice(1,state.pending.len())
+        }
+    } else if kind=="response.created" {
+        if !state.current.is_empty() {
+            for entry in state.accepted {
+                state.output.push(user_message(RESPONSES,entry.s("text"),[]))
+                state.consumed.push(entry.clone())
+            }
+            state.accepted.clear()
+        }
+        state.current=frame.get("response").s("id")
+        state.streaming=true
+        state.frames.clear()
+    } else {
+        state.frames.push(frame.clone())
+        if kind=="response.completed" || kind=="response.incomplete" {
+            let reply=assemble_responses(state.frames)?
+            state.summaries.append_cloned(visible_summaries(state.frames))
+            state.frames.clear()
+            if !state.last.raw.is_null() { state.earlier.push(state.last.pick(["usage","model","status"])) }
+            let calls=false
+            for item in reply.get("output").list() {
+                if item.s("type")=="function_call" { calls=true }
+                state.output.push(item.clone())
+            }
+            state.last=move reply
+            state.streaming=false
+            if calls { return true }
+        }
+    }
+    !state.streaming && state.pending.is_empty() && state.accepted.is_empty()
+}
+
+priv fn steering_answer(state:Steering,keep:bool) -> Answer fails {Problem} {
+    if state.streaming || !state.last.raw.is_object() { fail interrupted_stream() }
+    let reply=state.last.clone()
+    reply.put("output",arr(state.output))
+    let answer=digest(RESPONSES,reply,keep)?
+    answer.streamed=true
+    answer.earlier=state.earlier.clone()
+    answer.steered=state.consumed.clone()
+    answer.summaries=state.summaries.clone()
+    answer
+}
+
+priv fn collect_steered(mut s:Session,entries:[J]) needs {Local} fails {Problem} {
+    if entries.len==0 { return }
+    let lock=inbox_lock(s.out.control)?
+    defer close_file(move lock)
+    let left:Vec<J>=[]
+    for item in inbox(s.out.control) {
+        let consumed=for entry in entries {
+            if entry.s("id")==item.s("id") && entry.s("text")==item.s("text") { break true }
+        } else {false}
+        if !consumed { left.push(item.clone()) }
+    }
+    save(inbox_file(s.out.control),arr(left))?
+    for entry in entries {
+        let data=obj([("id",entry.get("id")),("text",entry.get("text")),("queued",jb(true)),("images",arr([])),("steered",jb(true))])
+        journal(s.dir,s.out.turn,"user",data)?
+        emit(s.out,"delivered",data)
+    }
+}

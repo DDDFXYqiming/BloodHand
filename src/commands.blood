@@ -1,0 +1,219 @@
+namespace bloodhand
+
+priv fn setup_magpie(app: App) needs { Local } fails { Problem } {
+    let config = join(app.home, "config.json")
+    let route = obj([("provider", js(RESPONSES)), ("api_base", js("http://127.0.0.1:3425/v1")),
+        ("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("high")), ("auth", js("none"))])
+    let guard = acquire(join(app.home, ".settings.lock"), true)?
+    defer close_file(move guard)
+    if exists(config) && !read_object(config)?.keys().is_empty() {
+        fail problem("This profile already has settings. Select a connection or use a new BLOODHAND_HOME.")
+    }
+    save(config, route)?
+    line("BloodHand · Magpie · DeepSeek-V4.1 Flash · High")
+}
+
+priv fn read_frame(mut buffer: std.bytes.Bytes) -> str needs { std.sys.Stdio } fails { Problem } {
+    let at: u64 = 0
+    loop {
+        let end = find_bytes(buffer.view_of(), at, b"\n")
+        if end > 134217728 { fail problem("Local request exceeds 128 MiB.") }
+        if end < buffer.len() {
+            let raw = std.text.from_utf8_lossy(buffer.view_of()[0..end])
+            let remaining = std.bytes.Bytes.new()
+            remaining.push_bytes(buffer.view_of()[end + 1..buffer.len()])
+            buffer = remaining
+            return untrail(raw, "\r")
+        }
+        at = end
+        let read = std.sys.Stdio.read_in_max(mut buffer, 65536) catch { _ => fail problem("Local input error.") }
+        if read == 0 {
+            if buffer.len() == 0 { fail invalid("eof", "End of input") }
+            let last = std.text.from_utf8_lossy(buffer.view_of())
+            buffer.clear()
+            return last
+        }
+    }
+}
+
+priv fn controller_failure(e:Problem) -> J {
+    let output=obj([("error",js(e.message)),("code",js(e.code))])
+    if e.code=="checkpoint_read" && !e.detail.is_empty() {output.put("detail",js(e.detail))}
+    output
+}
+
+priv fn command_stream(app: App) -> u8 needs { Local } fails { Problem } {
+    let owner = random_id(16)?
+    let path = join(safe_folder(app.home,"locks")?,"$owner.controller")
+    let guard = acquire(path,false)?
+    defer { close_file(move guard); erase_file(path) }
+    let buffer = std.bytes.Bytes.new()
+    let current = app.clone()
+    current.owner = owner.clone()
+    let summaries=SummaryIndex {}
+    loop {
+        let raw = read_frame(mut buffer) catch {
+            Problem { code: "eof", .. } => return 0
+            e => fail e.clone()
+        }
+        if raw.trim().is_empty() { continue }
+        let request = parse(raw)
+        let _=refresh_directory(mut current)
+        load_preferences(mut current)
+        let response = if request.s("op")=="desktop-maintenance" {
+            desktop_maintenance(current,request) catch { e=>obj([("error",js(e.message)),("code",js(e.code))]) }
+        } else if request.s("op")=="desktop-document" {
+            desktop_document(current,request) catch { e => obj([("error",js(e.message)),("code",js(e.code))]) }
+        } else if request.s("op")=="desktop-preview" {
+            desktop_preview(current,request) catch { e => obj([("error",js(e.message)),("code",js(e.code))]) }
+        } else if request.s("op") == "desktop_image" {
+            desktop_image(current,request) catch { e => obj([("error", js(e.message)), ("code", js(e.code))]) }
+        } else if request.s("op") == "desktop_save" || request.flag("desktop", false) && request.s("op") == "state" {
+            desktop_state(current, request) catch { e => obj([("error", js(e.message)), ("code", js(e.code))]) }
+        } else { indexed_request(current,request,mut summaries) catch {e=>controller_failure(e)} }
+        line(response.json())
+    }
+}
+
+priv fn arg_at(args: [str], index: u64) -> str { if index < args.len { args[index].clone() } else { "" } }
+
+priv fn flag_value(args: [str], name: str) -> str {
+    for i in 0..args.len {
+        if args[i] == name { return arg_at(args, i + 1) }
+        if args[i].starts_with("$name=") { return without(args[i], "$name=") }
+    }
+    ""
+}
+
+priv fn absolute_input(app: App, path: str) -> str {
+    if absolute(path) { normal(path) } else { normal(join(app.cwd, path)) }
+}
+
+priv fn delete_session(app:App,dir:str,confirmed:bool) needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {Problem} {
+    let id=leaf(dir)
+    if !confirmed {
+        let title=first(load(join(dir,"session.json")).s("title"),"untitled")
+        let answer=input_line("Delete session $id (${safe_terminal_text(title)})? [y/N] ") catch {
+            Problem {code:"eof",..}=>fail Problem {status:1,code:"unconfirmed",message:"No answer; nothing was deleted (use -y)."}
+            e=>fail e.clone()
+        }
+        if std.text.lower(answer)!="y" {fail Problem {status:1,code:"unconfirmed",message:"Nothing was deleted."}}
+    }
+    let lock=session_lock(dir) catch {
+        Problem {code:"session_busy",..}=>fail Problem {status:1,code:"session_busy",message:"The model is working in that session in another BloodHand. Stop it there before deleting it."}
+        e=>fail e.clone()
+    }
+    defer close_file(move lock)
+    let gate=lock_for_removal(app,dir,false)?
+    defer close_file(move gate)
+    remove_tree(join(app.home,"sessions"),dir)?
+    let traces=join(app.home,"trace")
+    let data=join(traces,id)
+    if directory(data) {remove_tree(traces,data)?}
+    line("Deleted $id")
+}
+
+priv fn list_history(app: App, args: [str]) needs { Local } fails { Problem } {
+    let verb = arg_at(args, 0)
+    let id = arg_at(args, 1)
+    let json = member(args, "--json")
+    if member(["changes", "undo", "recover", "rewind", "branch", "revert"], verb) {
+        let dir = lookup(app, id, false)?
+        let options = obj([("op", js(verb)), ("id", js(leaf(dir))), ("preview", jb(member(args, "--preview"))), ("force", jb(member(args, "--force")))])
+        if verb == "rewind" || verb == "branch" {
+            let number = std.num.parse_u64(arg_at(args, 2)) ?? 0
+            if number == 0 { fail problem("Choose a message number starting from 1.") }
+            options.put("index", jn(number - 1))
+            options.put("what", js(first(flag_value(args, "--what"), "conversation")))
+        }
+        if verb == "revert" {
+            if args.len < 3 { fail problem("Choose files to restore.") }
+            let paths: Vec<str> = []
+            for i in 2..args.len { if !args[i].starts_with("--") { paths.push(args[i].clone()) } }
+            options.put("paths", strings(paths))
+        }
+        line(api(app, options)?.pretty())
+        return
+    }
+    if verb == "import" {
+        if id.is_empty() { fail problem("Usage: bloodhand sessions import SESSION_FOLDER") }
+        let dir = transfer_session(app, absolute_input(app, id), true)?
+        line(if json { load(join(dir, "session.json")).json() } else { leaf(dir) })
+        return
+    }
+    if verb == "restore" {
+        move_session(app, id, true)?
+        line("Restored $id")
+        return
+    }
+    if member(["export", "rm", "delete", "archive", "unarchive", "rename", "pin", "unpin", "fork", "show"], verb) {
+        let dir = lookup(app, id, false)?
+        if verb == "export" {
+            let output = first(flag_value(args, "-o"), flag_value(args, "--output"))
+            if member(args, "--raw") {
+                if output.is_empty() { fail problem("Raw export requires -o DIRECTORY.") }
+                let dest = absolute_input(app, output)
+                if exists(dest) || inside(app.home, dest) { fail problem("Choose a new directory outside the BloodHand profile.") }
+                let lock = session_lock(dir)?
+                defer close_file(move lock)
+                copy_directory(dir, dest, 0)?
+                line(dest)
+                return
+            }
+            let html = member(args, "--html") || output.ends_with(".html") || output.ends_with(".htm")
+            let text = export_conversation(dir, html)
+            if output.is_empty() { line(text) }
+            else { write(absolute_input(app, output), text)?; line("Exported to $output") }
+        } else if verb == "rm" || verb == "delete" {
+            delete_session(app,dir,member(args,"-y") || member(args,"--yes"))?
+        } else if verb == "show" {
+            line(arr(timeline(dir)).pretty())
+        } else if verb == "fork" {
+            line(leaf(fork_session(app, dir)?))
+        } else if verb == "rename" {
+            let name = arg_at(args, 2).trim()
+            if name.is_empty() { fail problem("Enter a session title.") }
+            update_session_info(dir, obj([("title", js(name))]))?
+        } else if verb == "archive" || verb == "unarchive" {
+            update_session_info(dir, obj([("archived", jb(verb == "archive"))]))?
+        } else { update_session_info(dir, obj([("pinned", jb(verb == "pin"))]))? }
+        return
+    }
+    if verb == "trash" && !id.is_empty() && !id.starts_with("-") {
+        let dir = lookup(app, id, false)?
+        move_session(app, leaf(dir), false)?
+        line("Moved $id to trash.")
+        return
+    }
+    if !verb.is_empty() && !member(["list", "trash", "search", "--all", "--json", "--archived", "--limit"], verb) && !verb.starts_with("--limit=") {
+        fail problem("Usage: bloodhand sessions [--all | search TEXT | show ID | export ID [-o FILE] | import PATH | fork ID | rename ID TITLE | archive ID | trash [ID] | restore ID | rm ID -y]")
+    }
+    let limit = std.num.parse_u64(first(flag_value(args, "--limit"), "30")) catch { _ => fail problem("Invalid --limit") }
+    let all=member(args,"--all")
+    let rows=if verb=="trash" || verb=="search" {
+        overview(app,verb=="trash",if verb=="search" {id.clone()} else {""})
+    } else {
+        recent_history(app,RecentFilter {limit,all,archived:member(args,"--archived")})
+    }
+    let filtered:Vec<J>=[]
+    let shown=0u64
+    for row in move rows {
+        if shown>=limit {break}
+        shown+=1
+        if json {filtered.push(move row)} else {
+            let time = std.time.Timestamp { ns: (row.num("asked") * 1000000000.0).to_i64() }
+            let date = if (try std.time.local(time)) is .Ok(t) { std.time.format_civil(t, "%F %H:%M") } else { "" }
+            let where = if all { "  ${row.s("cwd")}" } else { "" }
+            let title = prefix_chars(first(row.s("title"), "(untitled)"), 60)
+            line("${row.s("id")}  $date  ${row.n("model_calls")} calls  ${decimal(row.num("input_tokens") / 1000000.0, 2)}M in  $title$where")
+        }
+    }
+    if json {line(take_rows(move filtered).json())}
+    else if shown==0 { line("No sessions found.") }
+}
+
+priv fn garbage(app: App,args:[str]) needs {Local} fails {Problem} {
+    let days=std.num.parse_f64(first(flag_value(args,"--days"),"30")) catch { _=>fail problem("Invalid --days") }
+    if !days.is_finite() || days<0.0 { fail problem("Expected a non-negative number of days.") }
+    line(gc_run(app,days,member(args,"--dry-run"))?.pretty())
+}

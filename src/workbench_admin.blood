@@ -1,0 +1,187 @@
+namespace bloodhand
+
+priv fn valid_tier(name:str) -> bool {
+    if name.is_empty() || characters(name)>100 {return false}
+    for space in [" ","\t","\r","\n","\x0b","\x0c","\x1c","\x1d","\x1e","\x1f","\u{85}","\u{a0}","\u{1680}","\u{2000}","\u{2001}","\u{2002}","\u{2003}","\u{2004}","\u{2005}","\u{2006}","\u{2007}","\u{2008}","\u{2009}","\u{200a}","\u{2028}","\u{2029}","\u{202f}","\u{205f}","\u{3000}"] {
+        if name.contains(space) {return false}
+    }
+    true
+}
+
+priv fn clear_other_tiers(mut data:J) {
+    if first(data.s("provider"),RESPONSES)==RESPONSES {return}
+    data=data.omit(["service_tier"])
+    if data.has("model_options") {
+        let models=data.get("model_options")
+        for model in models.keys() {
+            let entry=models.get(model).omit(["service_tier"])
+            models.put(model,entry)
+        }
+        data.put("model_options",models)
+    }
+}
+
+priv fn advanced_keys() -> Vec<str> {
+    ["provider","model","api_base","api_key_env","auth","reasoning_effort","gateway","request_extra","bash_timeout_s",
+     "retry_budget_s","shell_environment_policy","request_max_retries","stream_max_retries","unbounded_connection_retries",
+     "stream_idle_timeout_ms","compaction","context_window","max_output_tokens","image_max_bytes","model_options","service_tier"]
+}
+
+priv fn validate_options(data: J, model: bool) fails { Problem } {
+    let allowed: Vec<str>=if model { ["context_window","max_output_tokens","image_max_bytes","reasoning_effort","request_extra","service_tier"] } else { advanced_keys() }
+    if !data.raw.is_object() || data.json().len()>100000 { fail problem("Invalid settings document.") }
+    for key in data.keys() {
+        if !allowed.contains(key) { fail problem("Unknown setting $key.") }
+        let value=data.get(key)
+        if value.raw.is_null() { continue }
+        let raw=value.text()
+        let n=data.n(key)
+        let ok=match key {
+            "provider" => member([RESPONSES,CHAT,CLAUDE,COPILOT],raw)
+            "auth" => member(["auto","chatgpt","api_key","google","none"],raw)
+            "api_base" => workbench_url(raw)
+            "api_key_env" => valid_env(raw)
+            "gateway" => {
+                let accounts=value.get("accounts")
+                if value.omit(["api_base","anthropic_api_base","api_key_env","accounts"]).size()>0 ||
+                    value.has("accounts") && (!accounts.raw.is_object() || accounts.size()>100) { fail problem("Invalid gateway settings.") }
+                for name in accounts.keys() { if !accounts.get(name).raw.is_str() { fail problem("Invalid gateway account.") } }
+                validate_options(value.pick(["api_base","api_key_env"]),false)?
+                let url=value.s("anthropic_api_base")
+                !value.s("api_base").is_empty() && (!value.has("anthropic_api_base") || workbench_url(url))
+            }
+            "model_options" => {
+                if !value.raw.is_object() || value.size()>200 { fail problem("Expected options for up to 200 models.") }
+                for name in value.keys() {
+                    if name.is_empty() || std.text.char_count(name)>1000 { fail problem("Invalid model name.") }
+                    validate_options(value.get(name),true)?
+                }
+                true
+            }
+            "compaction" => { let _=compaction_settings(data)?; true }
+            "service_tier" => value.raw.is_str() && valid_tier(raw)
+            "context_window" | "max_output_tokens" => n>=1 && n<=100000000
+            "image_max_bytes" => n>=1024 && n<=4000000
+            "request_extra" | "shell_environment_policy" => value.raw.is_object()
+            "bash_timeout_s" | "retry_budget_s" => data.num(key)>=1.0 && data.num(key)<=86400.0
+            "request_max_retries" | "stream_max_retries" => value.raw.as_u64().is_some() && n<=100
+            "unbounded_connection_retries" => value.raw.is_bool()
+            "stream_idle_timeout_ms" => n>=1 && n<=86400000
+            _ => value.raw.is_str() && std.text.char_count(raw)<=1000
+        }
+        if !ok { fail problem("Invalid value for $key.") }
+    }
+}
+
+priv fn sync_default(mut settings: J) {
+    let id=settings.s("active_connection")
+    let profiles=settings.get("connections")
+    if !id.is_empty() && profiles.has(id) {
+        let selected=profiles.get(id)
+        selected.put("config",connection_settings(settings))
+        profiles.put(id,selected)
+        settings.put("connections",profiles)
+    }
+}
+
+priv fn advanced_settings(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let lock=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let path=join(app.home,"config.json")
+    let settings=read_object(path)?
+    let before=settings.pick(advanced_keys())
+    if body.has("hash") && body.s("hash")!=fingerprint(before.json()) { fail invalid("conflict","Configuration changed. Reload settings.") }
+    if body.has("values") {
+        let next=body.get("values")
+        validate_options(next,false)?
+        if body.flag("replace",false) { settings=settings.omit(advanced_keys()) }
+        for key in next.keys() {
+            if next.get(key).raw.is_null() { settings=settings.omit([key.clone()]) }
+            else { settings.put(key,next.get(key)) }
+        }
+        clear_other_tiers(mut settings)
+        sync_default(mut settings)
+        save(path,settings)?
+    }
+    let values=settings.pick(advanced_keys())
+    obj([("values",values.clone()),("hash",js(fingerprint(values.json()))),("text",js(values.pretty())),
+        ("defaults",app.catalog.get("defaults")),("providers",strings([RESPONSES,CHAT,CLAUDE,COPILOT]))])
+}
+
+priv fn user_skills(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let folder=join(app.home,"skills")
+    let lock=acquire(join(app.home,".skills.lock"),true)?
+    defer close_file(move lock)
+    if exists(folder) && folded(real(folder))!=folded(folder) { fail problem("Linked skill directory.") }
+    if body.s("op")=="skill" {
+        let name=body.s("name")
+        if !simple_name(name) || name.len()>81 || !git_word(name,false) || name.starts_with("-") || name.starts_with("_") { fail problem("Invalid skill name.") }
+        let root=safe_folder(app.home,"skills")?
+        let dir=join(root,name)
+        let file=join(dir,"SKILL.md")
+        if (try std.sys.Fs.lstat(dir)) is .Ok(st) && !(st.kind is .Dir) { fail problem("Invalid skill folder.") }
+        if (try std.sys.Fs.lstat(file)) is .Ok(st) && !(st.kind is .File) { fail problem("A linked skill cannot be edited here.") }
+        if body.has("hash") && fingerprint(read(file))!=body.s("hash") { fail invalid("conflict","Skill changed.") }
+        if body.flag("remove",false) {
+            if !body.flag("confirm",false) { fail problem("Confirm removal.") }
+            std.sys.Fs.remove(file) catch { _ => fail problem("Cannot remove this skill.") }
+        } else {
+            if exists(file) && !body.flag("replace",false) { fail invalid("conflict","Confirm replacement.") }
+            let content=body.s("text")
+            if content.is_empty() || content.len()>1000000 { fail problem("Skill text is empty or too large.") }
+            let _=safe_folder(root,name)?
+            write(file,content)?
+        }
+    }
+    let items: Vec<J>=[]
+    for e in entries(folder) {
+        if !(e.kind is .Dir) || !simple_name(e.name) { continue }
+        let file=join(join(folder,e.name),"SKILL.md")
+        if (try text_file(file,1000000)) is .Ok(content) {
+            items.push(obj([("name",js(e.name)),("path",js(file)),("text",js(content)),("hash",js(fingerprint(content)))]))
+        }
+    }
+    items.sort_by_key(|item| item.s("name"))
+    let instructions=join(app.home,"AGENTS.md")
+    obj([("items",arr(items)),("instructions",js(instructions)),("written",jb(file(instructions)))])
+}
+
+priv fn manage_servers(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let known=configured_servers(app)
+    let action=body.s("action")
+    let name=body.s("name")
+    if !action.is_empty() {
+        if !acp_name(name) { fail problem("Invalid MCP server name.") }
+        if action=="tools" {
+            if !known.has(name) { fail problem("Unknown MCP server.") }
+            let payload=obj([("op",js("tools")),("timeout_ms",jn(30000))])
+            return mcp_local(app,name,known.get(name),payload)?
+        }
+        let servers=app.settings.get("mcp_servers")
+        if action=="remove" {
+            if !body.flag("confirm",false) { fail problem("Confirm removal.") }
+            servers=servers.omit([name.clone()])
+            let _=mcp_forget(app,name)?
+        } else if action=="save" {
+            if known.has(name) && !body.flag("replace",false) { fail invalid("conflict","This server already exists.") }
+            let args: Vec<str>=["add",name.clone()]
+            for item in body.get("args").list() {
+                if !item.raw.is_str() || item.text().contains("\0") { fail problem("Invalid server arguments.") }
+                args.push(item.text())
+            }
+            let spec=mcp_options(args)?
+            servers.put(name,spec)
+        } else { fail problem("Unknown server action.") }
+        update_settings(app,obj([("mcp_servers",servers.clone())]))?
+        let updated=app.clone()
+        updated.settings.put("mcp_servers",servers)
+        return manage_servers(updated,J {})?
+    }
+    let items: Vec<J>=[]
+    for key in known.keys() {
+        let spec=known.get(key)
+        items.push(obj([("name",js(key)),("command",js(first(spec.s("command"),cut(spec.s("url"),"?").0))),
+            ("persistent",jb(spec.flag("persistent",false))),("http",jb(!spec.s("url").is_empty()))]))
+    }
+    obj([("items",arr(items))])
+}

@@ -1,0 +1,121 @@
+{
+  "reference": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "product": "BloodHand 0.1.0",
+  "system": "Windows 11 x64",
+  "blood": "0.0.26",
+  "final_tests": {
+    "core": {
+      "picked": 1056,
+      "executed": 1056,
+      "passed": 1056,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "desktop": {
+      "picked": 71,
+      "executed": 71,
+      "passed": 71,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "web": {
+      "picked": 387,
+      "executed": 387,
+      "passed": 387,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    }
+  },
+  "passed": 1514,
+  "verdict_cache": false,
+  "check": "ok",
+  "lint": 0,
+  "preliminary_run": "Bash startup timed out under concurrent load. Incomplete parallel runs excluded. Sequential rerun passed at the original timeout.",
+  "default_widths_css_px": {
+    "columns": [
+      "visible sidebar",
+      "main",
+      "drawer"
+    ],
+    "rows": {
+      "320": [
+        0,
+        320,
+        320
+      ],
+      "390": [
+        0,
+        390,
+        390
+      ],
+      "760": [
+        0,
+        760,
+        640
+      ],
+      "820": [
+        0,
+        476,
+        344
+      ],
+      "1024": [
+        0,
+        594,
+        430
+      ],
+      "1280": [
+        0,
+        742,
+        538
+      ],
+      "1440": [
+        264,
+        571,
+        605
+      ],
+      "1534": [
+        264,
+        626,
+        644
+      ]
+    }
+  },
+  "restore": {
+    "distinct_service_ports": 3,
+    "initial": 644,
+    "after_drag": 900,
+    "after_restart": 900,
+    "double_click_reset": 644,
+    "after_second_restart": 644,
+    "new_or_send_requests": 0
+  },
+  "desktop": {
+    "shortcut": "BloodHand.lnk",
+    "test_profile": "isolated",
+    "window_px": [
+      1918,
+      1018
+    ],
+    "panel_css_px": 900,
+    "without_project_disabled": [
+      true,
+      true,
+      false
+    ],
+    "with_project_disabled": [
+      true,
+      false,
+      false
+    ]
+  },
+  "sha256": {
+    "dist/BloodHand-Windows-x64-3650ace-ui.zip": "1130d6aca4fd9d54bbc48887239dd2598c4fbb949329c8e68d81fe042d11b91a",
+    "assets/style.css": "f25a662df5b4ebb97c17bbaab6b2ba995208efe6addf17e82e4b390f0f423390",
+    "assets/app.wasm": "6a63de21226fda736f84b9a527fb61fa800e12c1100656b2e650a3749cf1d1a7",
+    "dist/BloodHand-Windows-x64-3650ace-ui/bloodhand.exe": "2fc9806390614ffbbc0774d83c5e408d4df450bff66d3c281dc04d294735a699",
+    "dist/BloodHand-Windows-x64-3650ace-ui/bloodhand-desktop.exe": "bd4538696393dfa9b25abf692e3430ceea79a047e36cb1fda0acd3428da030d8"
+  }
+}

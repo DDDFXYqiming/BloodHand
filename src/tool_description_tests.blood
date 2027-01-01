@@ -1,0 +1,107 @@
+namespace bloodhand
+
+priv fn wire_tool(app:App,s:Session,questions:bool,index:u64) -> J needs {std.sys.Fs,std.sys.Env} {
+    let provider=s.cfg.s("provider")
+    let tools=model_tools(app,provider,s.interactive,questions)
+    let body=parse(request_body(s.cfg,"",s.items,tools,"",false))
+    let item=body.get("tools").at(index)
+    if provider==CHAT {item.get("function")} else {item}
+}
+
+priv fn tool_schema(spec:J) -> J {
+    if spec.has("input_schema") {spec.get("input_schema")} else {spec.get("parameters")}
+}
+
+test "tool descriptions require fresh interactive properties with the complete original guidance" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-description")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let tool=model_tools(app,RESPONSES,true,false).at(0)
+        let params=tool.get("parameters")
+        assert params.get("properties").size()==3 && params.get("required")==strings(["command","description"])
+        let details=params.get("properties").get("description")
+        assert details.s("type")=="string"
+        for word in ["active voice","person's language","Do not echo","5–10","pipes","Discard all local changes"] {
+            assert details.s("description").contains(word)
+        }
+        params.put("required",strings(["command"]))
+        params.put("properties",obj([]))
+        let other=model_tools(app,RESPONSES,true,false).at(0).get("parameters")
+        assert other.get("required")==strings(["command","description"]) && other.get("properties").get("description")==details
+    }
+}
+
+test "tool descriptions question options keep the same guidance and expose strict only in Responses" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-question-wire")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        for provider in [RESPONSES,CHAT,CLAUDE] {
+            s.cfg.put("provider",js(provider))
+            let tool=wire_tool(app,s,true,1)
+            assert tool.s("name")=="request_user_input" && tool.s("description").contains("one option or free text")
+            assert tool.s("description").contains("Prefer reasonable assumptions over routine confirmation.")
+            assert tool_schema(tool).get("properties").get("request_id").s("description")=="Pending request ID from an earlier wait=false call. Pass with wait=true and omit questions and append."
+            assert tool.has("strict")==(provider==RESPONSES)
+            if provider==RESPONSES {assert !tool.flag("strict",true)}
+            let group=tool_schema(tool).get("properties").get("questions")
+            assert group.s("description").contains("Do not combine separate facts or decisions")
+            let item=group.get("items")
+            assert item.get("required")==strings(["title"])
+            let fields=item.get("properties")
+            assert fields.get("title").s("description").contains("single fact or decision")
+            for phrase in ["directly answer the question","mutually exclusive","Offer common answers","omit options","Do not include Other"] {
+                assert fields.get("options").s("description").contains(phrase)
+            }
+        }
+    }
+}
+
+test "tool descriptions survive progress toggles and actual command execution with all three wire formats" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-wire-bash")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let args=obj([("command",js("printf actual-output")),("description",js("检查回归测试"))])
+        for provider in [RESPONSES,CHAT,CLAUDE] {
+            let s=tool_session(app)?
+            s.cfg.put("provider",js(provider))
+            for enabled in [true,false] {
+                s.cfg.put("progress_updates",jb(enabled))
+                let spec=wire_tool(app,s,false,0)
+                assert tool_schema(spec).get("required")==strings(["command","description"])
+                assert tool_schema(spec).get("properties").get("description").s("type")=="string"
+                run_call(app,mut s,tool_input("bash",args.json()),if enabled {1u64} else {2u64})?
+            }
+            let starts=0u64
+            let ends=0u64
+            for row in read(s.out.path).lines() {
+                let event=parse(row)
+                if event.s("type")=="tool_start" {starts+=1;assert event.get("args")==args}
+                if event.s("type")=="tool_end" {ends+=1;assert event.s("result").contains("actual-output")}
+            }
+            assert starts==2 && ends==2 && s.meta.n("bash_calls")==2 && s.meta.n("model_calls")==0
+        }
+    }
+}
+
+test "tool descriptions use the current interface when reopening the same session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-switch-ui")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        for interactive in [true,false,true] {
+            let s=open_session(dir,interactive,Output {})?
+            for provider in [RESPONSES,CHAT,CLAUDE] {
+                s.cfg.put("provider",js(provider))
+                s.cfg.put("progress_updates",jb(true))
+                let schema=tool_schema(wire_tool(app,s,false,0))
+                assert schema.get("properties").has("description")==interactive
+                assert schema.get("required")==if interactive {strings(["command","description"])} else {strings(["command"])}
+            }
+        }
+    }
+}

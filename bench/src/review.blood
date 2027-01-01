@@ -1,0 +1,232 @@
+namespace trials
+
+priv struct Review {
+    priv id:str
+    priv owner:str
+    priv scope:str
+    priv stage:str
+}
+
+priv fn decisions(file:str,groups:std.json.Value) -> Vec<Review> fails {Fault} {
+    let rows:Vec<Review>=[]
+    let seen:Set<str>=Set.new()
+    for i in 0..groups.len() {
+        let group=groups.at(i) ?? .Null
+        let owner=field(group,"owner")
+        let scope=field(group,"scope")
+        let stage=field(group,"stage")
+        let tests=group.get("tests") ?? .Null
+        if scope.trim().is_empty() || tests.len()==0 || !(stage=="查" || stage=="环境" || stage=="专属" || stage=="缺") {
+            fail bad("Missing review decision in $file")
+        }
+        if !owner.is_empty() && (!owner.ends_with(".blood") || owner.contains("..") || owner.starts_with("/") ||
+            owner.contains("\\") || owner.contains(":")) {fail bad("Invalid implementation path $owner")}
+        if owner.is_empty() && stage!="专属" {fail bad("Missing implementation area in $file")}
+        for j in 0..tests.len() {
+            let name=(tests.at(j) ?? .Null).as_str() ?? ""
+            let id="${file}::$name"
+            if !name.starts_with("test_") || seen.contains(id) {fail bad("Duplicate or unnamed decision $id")}
+            let _=seen.insert(id.clone())
+            rows.push(Review {id,owner:owner.clone(),scope:scope.clone(),stage:stage.clone()})
+        }
+    }
+    rows
+}
+
+priv fn branch_notes(root:str,data:std.json.Value) -> Map<str,str> needs {Host} fails {Fault} {
+    let notes=Map.new<str,str>()
+    for i in 0..data.len() {
+        let group=data.at(i) ?? .Null
+        let source=field(group,"source")
+        let symbol=field(group,"symbol")
+        let note=field(group,"finding")
+        let cases=group.get("cases") ?? .Null
+        if source.contains("..") || source.contains(":") || source.contains("\\") || !source.ends_with(".blood") ||
+            !(source.starts_with("src/") || source.starts_with("client/src/") || source.starts_with("web/src/") || source.starts_with("desktop/src/")) ||
+            symbol.is_empty() || note.trim().is_empty() || cases.len()==0 {fail bad("Invalid review group $i")}
+        let lines=read(join(root,source)).lines()
+        let line=0u64
+        for j in 0..lines.len() {
+            let code=lines[j].trim()
+            if code.starts_with("priv fn $symbol(") || code.starts_with("pub fn $symbol(") || code.starts_with("fn $symbol(") {line=j+1;break}
+        }
+        if line==0 {fail bad("Missing review anchor $source::$symbol")}
+        for j in 0..cases.len() {
+            let id=(cases.at(j) ?? .Null).as_str() ?? ""
+            if !id.starts_with("tests/test_") || !id.contains(".py::test_") || (try notes.get(id)).is_ok() {fail bad("Duplicate or invalid review case $id")}
+            let _=notes.put(id,"[`$symbol`](../$source#L$line) · $note")
+        }
+    }
+    notes
+}
+
+test "review anchors reject duplicates missing owners and non definitions" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-review")?
+        defer tmp.close_quiet()
+        let root=tmp.path()
+        make(join(root,"src"))?
+        let entry=r#"{"source":"src/unit.blood","symbol":"run","finding":"review","cases":["tests/test_a.py::test_one"]}"#
+        let single=parse("[$entry]")
+        assert (try branch_notes(root,single)).is_err()
+        write(join(root,"src/unit.blood"),"let text=\"fn run(\"\n")?
+        assert (try branch_notes(root,single)).is_err()
+        write(join(root,"src/unit.blood"),"namespace fixture\npriv fn run() {}\n")?
+        assert (try branch_notes(root,parse("[$entry,$entry]"))).is_err()
+        assert (try branch_notes(root,parse("[$entry]".replace("src/unit","src/../src/unit")))).is_err()
+        let links=branch_notes(root,single)?
+        assert (links.get("tests/test_a.py::test_one") ?? "").contains("src/unit.blood#L2")
+    }
+}
+
+priv fn audit_report(root:str,path:str) needs {Host} fails {Fault} {
+    let (dir,rev,inventory)=audit_checkout(root)?
+    let config=parse(read(join(root,"verification/review-map.json")))
+    if field(config,"commit")!=rev {fail bad("Review pinned to a different checkout.")}
+    let files=config.get("files") ?? .Null
+    let .Object {keys,..}=files else {fail bad("Missing review map.")}
+    let original=parse(read(join(root,"verification/test-links.json")))
+    let batch=parse(read(join(root,"verification/review-658.json")))
+    if field(batch,"commit")!=rev {fail bad("Review batch belongs to another reference")}
+    let notes=branch_notes(root,batch.get("groups") ?? .Null)?
+    let (findings,targets)=focused(root,original,notes)?
+    let partial=0u64
+    let focus_gap=0u64
+    let focus_platform=0u64
+    let focus_specific=0u64
+    let located=0u64
+    let linked_batch=0u64
+    let checked:Set<str>=Set.new()
+    let owners:Set<str>=Set.new()
+    let special=0u64
+    let environments=0u64
+    let linked=0u64
+    let gaps=0u64
+    let sections=""
+    let table=""
+    for i in 0..keys.len() {
+        let file=keys.get(i)
+        if inventory.get_view(file).is_none() || !file.starts_with("tests/") {fail bad("Unknown reference $file")}
+        let rows=decisions(file,files.get(file) ?? .Null)?
+        let raw=read(join(dir,file))
+        let sites=test_sites(raw)
+        let label=before(after(file,"tests/test_"),".py")
+        sections.push("\n## $label\n\n")
+        let count=0u64
+        let mapped=0u64
+        for rule in rows {
+            if !rule.owner.is_empty() && !owners.contains(rule.owner) {
+                if read(join(root,rule.owner)).is_empty() {fail bad("No source file ${rule.owner}")}
+                let _=owners.insert(rule.owner.clone())
+            }
+            let name=after(rule.id,"::")
+            let found=false
+            for site in sites {
+                if site.name!=name {continue}
+                if found || checked.contains(rule.id) {fail bad("Ambiguous upstream case ${rule.id}")}
+                found=true
+                let _=checked.insert(rule.id.clone())
+                count+=1
+                let url="https://github.com/microsoft/FreeHand/blob/$rev/$file#L${site.line}-L${site.end}"
+                let text=after(name,"test_").replace("_"," ")
+                let decision=field(targets,rule.id)
+                let finding=findings.get(rule.id) ?? Review {id:"",owner:"",scope:"",stage:""}
+                let evidence=if finding.stage.is_empty() {""} else {
+                    let extra=if finding.id.is_empty() || !decision.is_empty() {""} else {" · [相关测试](../${before(finding.id,"::")})"}
+                    " · [复审](../${finding.owner}) ${finding.scope}$extra"
+                }
+                let result=if !decision.is_empty() {
+                    linked+=1
+                    mapped+=1
+                    let target=before(decision,"::")
+                    let title=after(decision,"::")
+                    let lines=read(join(root,target)).lines()
+                    let line=0u64
+                    for j in 0..lines.len() {if lines[j].starts_with("test \"$title\"") {line=j+1;break}}
+                    if line==0 {fail bad("Stale link $decision")}
+                    "[关联断言](../$target#L$line)"
+                } else if finding.stage=="partial" {partial+=1;"部分覆盖"}
+                else if finding.stage=="gap" {focus_gap+=1;gaps+=1;"差异待补"}
+                else if finding.stage=="platform" {focus_platform+=1;environments+=1;"实机待验"}
+                else if finding.stage=="specific" {focus_specific+=1;special+=1;"原版专属"}
+                else if rule.stage=="专属" {special+=1;"原版专属"}
+                else if rule.stage=="环境" {environments+=1;"实机待验"}
+                else if rule.stage=="缺" {gaps+=1;"差异待补"}
+                else {"待核对"}
+                let area=if rule.owner.is_empty() {""} else {" [${before(rule.owner,".blood")}](../${rule.owner})"}
+                let check=if site.checks.is_empty() {"间接检查"} else {"断言行 ${std.text.join(site.checks,", ")}"}
+                let prefix=if !decision.is_empty() && rule.stage=="缺" {"初审记录（修订前） "} else {""}
+                let annotation=if (try notes.get(rule.id)) is .Ok(detail) {
+                    located+=1
+                    if !decision.is_empty() {linked_batch+=1}
+                    " · $detail"
+                } else {""}
+                sections.push("- $result · [$text]($url)$area · $prefix${rule.scope} · $check${annotation}$evidence\n")
+            }
+            if !found {fail bad("Missing upstream declaration ${rule.id}")}
+        }
+        table.push("| [$label](#$label) | $count | $mapped |\n")
+    }
+    let base=num(config,"initial")
+    if located!=658 || notes.len()!=located {fail bad("Expected 658 distinct indexed cases in the follow-up batch, found $located.")}
+    if base!=checked.len() {fail bad("Expected $base distinct decisions, found ${checked.len()}")}
+    let delta=parse(read(join(root,"verification/review-added.json")))
+    if field(delta,"commit")!=rev {fail bad("Additional test cases pinned to a different reference.")}
+    let extra=delta.get("files") ?? .Null
+    let .Object {keys:updates,..}=extra else {fail bad("Missing additional decisions.")}
+    let covered=0u64
+    let supplement=""
+    for i in 0..updates.len() {
+        let file=updates.get(i)
+        if inventory.get_view(file).is_none() || !file.starts_with("tests/") {fail bad("Unknown additional file $file")}
+        let rows=decisions(file,extra.get(file) ?? .Null)?
+        let sites=test_sites(read(join(dir,file)))
+        for rule in rows {
+            if checked.contains(rule.id) {fail bad("Duplicate additional case ${rule.id}")}
+            if !rule.owner.is_empty() && read(join(root,rule.owner)).is_empty() {fail bad("Missing ${rule.owner}")}
+            let name=after(rule.id,"::")
+            let found=false
+            for site in sites {
+                if site.name!=name {continue}
+                if found {fail bad("Ambiguous case ${rule.id}")}
+                found=true
+                let _=checked.insert(rule.id.clone())
+                let url="https://github.com/microsoft/FreeHand/blob/$rev/$file#L${site.line}-L${site.end}"
+                let title=after(name,"test_").replace("_"," ")
+                let link=field(targets,rule.id)
+                let status=if link.is_empty() {"待核对"} else {covered+=1;"[关联断言](../${before(link,"::")})"}
+                supplement.push("- $status · [$title]($url) · [${rule.scope}](../${rule.owner})\n")
+            }
+            if !found {fail bad("Missing additional case ${rule.id}")}
+        }
+    }
+    let count=checked.len()-base
+    if count!=num(delta,"count") {fail bad("Incorrect number of additional decisions")}
+    sections.push("\n## 上游新增\n\n新增 $count 项，关联断言 $covered 项。单独统计，不改变原始批次。\n\n$supplement")
+    let .Object {keys:all,..}=inventory else {fail bad("No reference inventory")}
+    for i in 0..all.len() {
+        let file=all.get(i)
+        if !file.starts_with("tests/") || !file.ends_with(".py") {continue}
+        for name in test_ids(read(join(dir,file))) {
+            let id="${file}::$name"
+            if !checked.contains(id) && targets.get_view(id).is_none() {fail bad("Unreviewed $id")}
+        }
+    }
+    let pending=base-linked-special-environments-gaps-partial
+    let summary="本批 $base 项，关联断言 $linked 项，部分覆盖 $partial 项，差异待补 $gaps 项，实机待验 $environments 项，原版专属 $special 项，待核对 $pending 项。"
+    let start="# 上游测试逐项索引\n\n$summary\n\n参照 [FreeHand ${rev[0..7]}](https://github.com/microsoft/FreeHand/tree/$rev)。本批固定为首次尚未关联的测试。每行指向上游定义，列出本地负责模块和需要核对的行为。断言行由源码词法扫描提取，不展开参数化、辅助函数、JS 脚本或多行表达式。没有直接断言的条目标为间接检查。关联仅说明存在相关的本地测试，仍应对照两端断言。原版专属项不计为测试通过。\n\n| 文件 | 本批定义 | 关联断言 |\n| --- | ---: | ---: |\n"
+    if linked_batch!=144+514-partial-focus_gap-focus_platform-focus_specific {fail bad("Incorrect batch accounting")}
+    let detail="\n上轮 658 项中已有 144 项关联断言。余下 514 项复审新增关联 ${linked_batch-144} 项，部分覆盖 $partial 项，差异待补 $focus_gap 项，实机待验 $focus_platform 项，原版专属 $focus_specific 项。关联表示有直接相关的断言，运行结果另计。\n"
+    write(path,"$start$table$detail$sections")?
+    print_line(summary)
+}
+
+test "review decisions reject duplicate ids unsupported categories and escaping paths" {
+    for input in [r#"[{"stage":"查","scope":"check","owner":"src/file.blood","tests":["test_a","test_a"]}]"#,
+        r#"[{"stage":"完成","scope":"check","owner":"src/file.blood","tests":["test_a"]}]"#,
+        r#"[{"stage":"查","scope":"check","owner":"../x.blood","tests":["test_a"]}]"#] {
+        assert (try decisions("test_case.py",parse(input))).is_err()
+    }
+    let rows=decisions("test_case.py",parse(r#"[{"stage":"查","scope":"check","owner":"src/a.blood","tests":["test_one","test_two"]}]"#))?
+    assert rows.len()==2 && rows[1].id=="test_case.py::test_two"
+}

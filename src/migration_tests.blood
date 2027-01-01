@@ -1,0 +1,80 @@
+namespace bloodhand
+
+test "profile import copies shared standalone workspaces once and never adopts private identities" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-migrate")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let other = app.clone()
+        other.home = safe_folder(tmp.path(),"source")?
+        let first = new_session(other,"",true,true,J {})?
+        let branch = fork_session(other,first)?
+        let original = read_object(join(first,"session.json"))?
+        let work = original.s("cwd")
+        write(join(work,"result.txt"),"first")?
+        write(join(other.home,"auth.json"),"sensitive-file")?
+        write(join(first,".state/acp-mcp.json"),"transient")?
+        write(join(other.home,"AGENTS.md"),"instructions")?
+        save(join(other.home,"config.json"),parse(r#"{"theme":"dark","auth":"none","api_base":"http://localhost:1234/v1","provider":"openai-chat","model":"fixture","trusted_projects":["ignored"],"hooks":{"before":"inactive"}}"#))?
+        let args: Vec<str> = [other.home.clone(),"--settings","--instructions","--sessions","--hooks","--dry-run"]
+        let plan = migrate_profile(app,args)?
+        assert plan.flag("dry_run",false) && plan.get("sessions").size() == 2 && entries(app.home).is_empty()
+        let result = migrate_profile(app,args[0..args.len()-1])?
+        let staged = session_dir(app,result.get("imported").s(leaf(first)))?
+        let staged_branch = session_dir(app,result.get("imported").s(leaf(branch)))?
+        let path = load(join(staged,"session.json")).s("cwd")
+        assert result.n("workspaces") == 1 && folded(path) != folded(work)
+        assert load(join(staged_branch,"config.json")).s("workdir") == path
+        assert read(join(path,"result.txt")) == "first"
+        write(join(path,"result.txt"),"second")?
+        assert read(join(work,"result.txt")) == "first"
+        assert !file(join(staged,".state/acp-mcp.json")) && !file(join(app.home,"auth.json"))
+        let cfg = load(join(app.home,"config.json"))
+        assert cfg.s("theme") == "dark" && !cfg.has("trusted_projects") && !cfg.has("hooks")
+        assert file(join(app.home,"imports/${result.s("batch")}/hooks.json"))
+        assert read(join(app.home,"AGENTS.md")) == "instructions"
+        assert load(join(first,"session.json")) == original
+        let duplicate = migrate_profile(app,[other.home.clone(),"--sessions"])?
+        assert duplicate.get("imported").size() == 0 && duplicate.get("already_imported").size() == 2
+        assert entries(join(app.home,"sessions")).len() == 2
+    }
+}
+
+test "a malformed source, reserved paths and credentials leave the target profile unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-atomic-import")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let other = app.clone()
+        other.home = safe_folder(tmp.path(),"source")?
+        let _ = new_session(other,other.cwd,true,true,J {})?
+        let damaged = new_session(other,other.cwd,true,true,J {})?
+        write(join(damaged,"transcript.json"),"{")?
+        write(join(other.home,"AGENTS.md"),"old")?
+        let path = join(app.home,"config.json")
+        write(path,"{\"theme\":\"light\"}")?
+        let original = read(path)
+        write(join(other.home,"config.json"),"{\"theme\":\"dark\"}")?
+        let attempt = try migrate_profile(app,[other.home.clone(),"--sessions","--instructions","--settings"])
+        assert attempt.is_err() && read(path) == original
+        assert !exists(join(app.home,"AGENTS.md")) && entries(join(app.home,"sessions")).is_empty()
+        assert entries(join(app.home,"imports")).is_empty()
+        assert (try migrate_profile(app,[app.home.clone(),"--settings"])).is_err()
+        assert (try migrate_profile(app,[other.home.clone(),"--session","../escape"])).is_err()
+        assert imported_secret(parse(r#"{"connections":{"a":{"config":{"request_extra":{"headers":{"Authorization":"Bearer example"}}}}}}"#),0)
+        assert !imported_secret(parse(r#"{"api_key_env":"MY_KEY","env":{"MY_API_KEY":"${MY_KEY}"}}"#),0)
+    }
+}
+
+test "failed publication returns every previously moved entry to the staged import" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-import-rollback")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let stage = safe_folder(tmp.path(),"stage")?
+        write(join(stage,"AGENTS.md"),"new")?
+        let plan = ImportPlan { root:stage.clone(),batch:"receipt",settings:obj([]) }
+        assert (try commit_import(app,plan,stage,["AGENTS.md","missing"])).is_err()
+        assert read(join(stage,"AGENTS.md")) == "new" && !file(join(app.home,"AGENTS.md"))
+    }
+}

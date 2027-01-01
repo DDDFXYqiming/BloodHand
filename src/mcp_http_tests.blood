@@ -1,0 +1,108 @@
+namespace bloodhand
+
+priv fn setup_http_service(app:App,listener:std.os.Fd) needs {Local} fails {Problem} {
+    let port=std.sys.Net.local_port(listener) catch {e=>fail network(e)}
+    let spec=editor_http_spec(port,"explicit-value").omit(["_literal"])
+    save(join(app.home,"config.json"),obj([("model_catalog_url",J {}),("mcp_servers",obj([("docs",spec.clone())]))]))?
+    let _=mcp_save_token(app,"docs",spec,parse(r#"{"access_token":"saved-value"}"#))?
+}
+
+priv fn send_http_redirect(listener:std.os.Fd,status:u64,target:str) needs {Local} fails {Problem} {
+    let incoming=editor_accept(listener)?
+    defer std.sys.Net.close_quiet(move incoming)
+    let req=read_request(incoming)?
+    if req.headers.s("authorization")!="Bearer explicit-value" || req.path!="/mcp" {fail problem("Unexpected first address or credential.")}
+    raw_response(incoming,"$status Redirect","text/plain","","Location: $target\r\n")?
+}
+
+test "MCP HTTP an absolute redirect receives no configured header at its target and a relative location stays relative" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-redirect")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let source=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move source)
+        let target=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move target)
+        let at=std.sys.Net.local_port(target)?
+        setup_http_service(app,source)?
+        let here=watch(source,false)?
+        defer {std.sys.Poll.close(mut here) ?? ()}
+        let other=watch(target,false)?
+        defer {std.sys.Poll.close(mut other) ?? ()}
+        for status in [301u64,302u64,303u64,307u64,308u64] {
+            for location in ["http://127.0.0.1:$at/elsewhere","/service/"] {
+                let proc=mcp_subprocess(app,["mcp","tools","docs","--timeout","2"])?
+                send_http_redirect(source,status,location) catch {e=>{proc.abort();fail e.clone()}}
+                let message=mcp_result(move proc,1)?
+                assert !ready(mut here,10)? && !ready(mut other,10)?
+                assert message.contains("redirected (HTTP $status) to $location;")
+                assert message.contains("Check the complete endpoint with the service provider")
+                assert !message.contains("Set the server's url to that address") && !message.contains("explicit-value")
+            }
+        }
+    }
+}
+
+priv fn mcp_http_init(listener:std.os.Fd) needs {Local} fails {Problem} {
+    editor_http_step(listener,"s-1","explicit-value","initialize")?
+    editor_http_step(listener,"s-1","explicit-value","notifications/initialized")?
+}
+
+priv fn mcp_open_stream(listener:std.os.Fd,failed:bool) -> std.os.Fd needs {Local} fails {Problem} {
+    mcp_http_init(listener)?
+    let incoming=editor_accept(listener)?
+    errdefer std.sys.Net.close_quiet(move incoming)
+    let request=read_request(incoming)?
+    let rpc=parse(request.body)
+    if rpc.s("method")!="tools/call" || rpc.get("params").get("arguments").s("q")!="sandbox" ||
+        request.headers.s("mcp-session-id")!="s-1" || request.headers.s("mcp-protocol-version")!="2025-03-26" ||
+        request.headers.s("authorization")!="Bearer explicit-value" {fail problem("Wrong call, session, protocol or explicit header.")}
+    let id=rpc.get("id")
+    let reply=if failed {rpc_failed(id,rpc_error(-32603,"tool failed"))} else {
+        rpc_reply(id,parse(r#"{"content":[{"type":"text","text":"found: sandbox"}]}"#))
+    }
+    let events="data: {\"method\":\"notifications/progress\"}\n\ndata: {\"id\":750,\"result\":{}}\r\n\r\n"
+    transmit(incoming,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n",events,Output {},2000)?
+    pause(60)
+    transmit(incoming,"event: message\r\ndata: ${reply.json()}\r\n","\r\n",Output {},2000)?
+    move incoming
+}
+
+test "MCP HTTP initialized lists and calls retain protocol session and explicit authorization before a stream closes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-sse")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        setup_http_service(app,listener)?
+        let listing=mcp_subprocess(app,["mcp","tools","docs","--json","--timeout","4"])?
+        mcp_http_init(listener) catch {e=>{listing.abort();fail e.clone()}}
+        editor_http_step(listener,"s-1","explicit-value","tools/list") catch {e=>{listing.abort();fail e.clone()}}
+        assert parse(mcp_result(move listing,0)?).at(0).s("name")=="echo"
+        for failed in [true,false] {
+            let proc=mcp_subprocess(app,["mcp","call","docs","echo",r#"{"q":"sandbox"}"#,"--timeout","4"])?
+            let incoming=mcp_open_stream(listener,failed) catch {e=>{proc.abort();fail e.clone()}}
+            defer std.sys.Net.close_quiet(move incoming)
+            let started=ticks()
+            let text=mcp_result(move proc,if failed {1u64} else {0u64})?
+            assert ticks()-started<3000
+            if failed {assert text.ends_with("tool failed")}
+            else {assert text=="found: sandbox"}
+        }
+    }
+}
+
+test "MCP HTTP SSE completion needs a matching complete event and ignores requests and wrong IDs" {
+    let offset=0u64
+    let prefix="data: {\"id\":88,\"method\":\"ping\"}\n\ndata: {\"id\":87,\"error\":{}}\r\n\r\n"
+    assert !mcp_response_ready(prefix,88,mut offset)
+    assert offset==prefix.len()
+    let start="${prefix}data: {\"id\":88,\"result\":{}}\r\n"
+    assert !mcp_response_ready(start,88,mut offset)
+    assert mcp_response_ready("${start}\r\n",88,mut offset)
+    assert offset==start.len()+2
+}

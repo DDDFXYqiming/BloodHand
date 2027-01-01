@@ -1,0 +1,116 @@
+namespace bloodhand_desktop
+
+@derive(Copy)
+priv struct Tray {
+    priv hwnd:u64=0
+    priv icon:u64=0
+    priv from_file:bool=false
+    priv explained:bool=false
+}
+
+priv fn tray_text(mut words:[u64],byte:u64,limit:u64,value:str) {
+    let units=std.utf16.utf8_to_utf16(value)
+    for i in 0..std.num.min<u64>(limit-1,units.len()) {
+        let pos=byte+2*i
+        words[pos/8]|=units[i].to_u64()<<((pos%8)*8)
+    }
+}
+
+priv fn notification(tray:Tray,what:u32,explain:bool) -> [u64;122] {
+    let data:[u64;122]=[0u64;122]
+    data[0]=976
+    data[1]=tray.hwnd
+    data[2]=TRAY_ID
+    if what==2 {return data}
+    data[2]|=7u64<<32
+    data[3]=TRAY_EVENT.to_u64()
+    data[4]=tray.icon
+    tray_text(mut data,40,128,"BloodHand")
+    if explain {
+        data[2]|=16u64<<32
+        tray_text(mut data,304,256,"BloodHand 仍在运行。右键单击托盘图标可完全退出。")
+        tray_text(mut data,820,64,"BloodHand")
+        data[118]|=17u64<<32
+    }
+    data
+}
+
+priv fn tray_art(art:str) -> u64 needs {Attention} {
+    let data=std.enc.base64_decode_vec(art,.Standard) ?? []
+    if data.len()!=16384 {return 0}
+    let pixels:Vec<u8>=[]
+    pixels.reserve(16384)
+    for pixel in 0..4096u64 {
+        let i=pixel*4
+        pixels.push(data[i+2]);pixels.push(data[i+1]);pixels.push(data[i]);pixels.push(data[i+3])
+    }
+    let mask:[u8;512]=[0u8;512]
+    Attention.icon(0,64,64,1,32,mask,pixels.view_of())
+}
+
+priv fn install_tray(hwnd:u64,assets:str,art:str) -> Tray needs {TraySys,Attention} {
+    if hwnd==0 {return Tray {}}
+    let path=std.sys.utf8_to_utf16_nul("$assets/bloodhand.ico")
+    let loaded=if assets.is_empty() {0u64} else {TraySys.image(0,path,1,TraySys.metric(49),TraySys.metric(50),16)}
+    let icon=if loaded==0 {tray_art(art)} else {loaded}
+    if icon==0 {return Tray {}}
+    let tray=Tray {hwnd,icon,from_file:loaded!=0}
+    let taskbar=TraySys.register(std.sys.utf8_to_utf16_nul("TaskbarCreated"))
+    if TraySys.attach(hwnd,TraySys.callback(),TRAY_ID,taskbar.to_u64())==0 {
+        let _=Attention.destroy(icon)
+        return Tray {}
+    }
+    if TraySys.notify(0,notification(tray,0,false))==0 {
+        let _=TraySys.detach(hwnd,TraySys.callback(),TRAY_ID)
+        let _=Attention.destroy(icon)
+        return Tray {}
+    }
+    tray
+}
+
+priv fn drop_tray(tray:Tray) needs {TraySys,Attention} {
+    if !(std.os.target() is .Windows) {return}
+    if tray.hwnd==0 {return}
+    let _=TraySys.notify(2,notification(tray,2,false))
+    let _=TraySys.detach(tray.hwnd,TraySys.callback(),TRAY_ID)
+    let _=TraySys.take(tray.hwnd,tray_key())
+    if tray.icon!=0 {let _=Attention.destroy(tray.icon)}
+}
+
+priv fn show_tray_window(hwnd:u64) needs {TraySys} {
+    if hwnd==0 {return}
+    let _=TraySys.show(hwnd,if TraySys.minimized(hwnd)!=0 {9} else {5})
+    let _=TraySys.focus(hwnd)
+}
+
+priv fn tray_menu(hwnd:u64) -> i32 needs {TraySys} {
+    let menu=TraySys.menu()
+    if menu==0 {show_tray_window(hwnd);return 0}
+    defer {let _=TraySys.destroy(menu)}
+    let pt:[i32;2]=[0,0]
+    if TraySys.cursor(mut pt)==0 ||
+        TraySys.append(menu,0,1,std.sys.utf8_to_utf16_nul("打开 BloodHand"))==0 ||
+        TraySys.append(menu,2048,0,std.sys.utf8_to_utf16_nul(""))==0 ||
+        TraySys.append(menu,0,2,std.sys.utf8_to_utf16_nul("完全退出 BloodHand"))==0 {
+        show_tray_window(hwnd)
+        return 0
+    }
+    let _=TraySys.focus(hwnd)
+    let selection=TraySys.track(menu,386,pt[0],pt[1],0,hwnd,0)
+    let _=TraySys.post(hwnd,0,0,0)
+    selection
+}
+
+test "tray packet uses the application icon and a silent one time explanation on a normal close" {
+    let tray=Tray {hwnd:17,icon:30}
+    let initial=notification(tray,0,false)
+    assert initial[0]==976 && initial[1]==17 && initial[2]==TRAY_ID|(7u64<<32)
+    assert initial[3]==TRAY_EVENT.to_u64() && initial[4]==30 && initial[5]&65535==66
+    let info=notification(tray,1,true)
+    assert info[38]!=0 && info[2]>>32==23 && info[118]>>32==17
+    assert notification(tray,2,false)[2]==TRAY_ID
+    assert tray_action(TRAY_EVENT,TRAY_ID,514,0)==TRAY_OPEN
+    assert tray_action(TRAY_EVENT,TRAY_ID,517,0)==TRAY_MENU
+    assert tray_action(TRAY_EVENT,TRAY_ID,1029,0)==TRAY_OPEN
+    assert tray_action(TRAY_EVENT,0,514,0)==0 && tray_action(54111,0,0,54111)==TRAY_RELOAD
+}

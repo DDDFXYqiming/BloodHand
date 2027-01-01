@@ -1,0 +1,91 @@
+namespace bloodhand_web
+
+priv struct MathRow {
+    priv cells:Vec<str>=[]
+    priv top:bool=false
+    priv bottom:bool=false
+}
+
+priv fn math_fence(mark:str) -> str {
+    if mark.is_empty() || mark=="." {return ""}
+    "<mo stretchy=\"true\" fence=\"true\">${math_escape(mark)}</mo>"
+}
+
+priv fn tex_table(mut p:Tex,env:str,depth:u64,stop:str) -> str fails {BadMath} {
+    if depth>24 {fail BadMath {}}
+    let style=env.replace("*","")
+    let aligned=style=="align" || style=="aligned" || style=="split"
+    let cases=style=="cases" || style=="dcases"
+    let columns:Vec<str>=[]
+    let rules:Set<u64>=Set.new()
+    if style=="array" {
+        let spec=body_tex(mut p,"{","}")?
+        for i in 0..spec.len() {
+            let c=spec.byte(i)
+            if c=='|' {let _=rules.insert(columns.len());continue}
+            if c==' ' {continue}
+            if c!='c' && c!='l' && c!='r' {fail BadMath {}}
+            columns.push(if c=='l' {"left"} else if c=='r' {"right"} else {"center"})
+        }
+        if columns.is_empty() || columns.len()>64 {fail BadMath {}}
+    } else if !aligned && !cases && style!="eqnarray" && style!="multline" && style!="gather" && style!="gathered" &&
+        style!="matrix" && style!="pmatrix" && style!="bmatrix" && style!="Bmatrix" && style!="vmatrix" && style!="Vmatrix" &&
+        style!="smallmatrix" && style!="equation" && style!="substack" {fail BadMath {}}
+    let rows:Vec<MathRow>=[]
+    let width=0u64
+    while rows.len()<256 {
+        let row=MathRow {}
+        while peek_tex(mut p)=="\\hline" {row.top=true;p.i+=1}
+        if peek_tex(mut p)==stop {
+            if !rows.is_empty() && row.top {rows[rows.len()-1].bottom=true}
+            break
+        }
+        loop {
+            if row.cells.len()>=64 {fail BadMath {}}
+            let value=tex_seq(mut p,style=="dcases" || aligned,depth+1,stop)?
+            row.cells.push("<mrow>$value</mrow>")
+            if peek_tex(mut p)!="&" {break}
+            p.i+=1
+        }
+        if row.cells.len()>width {width=row.cells.len()}
+        rows.push(move row)
+        if peek_tex(mut p)!="\\\\" {break}
+        p.i+=1
+        if peek_tex(mut p)=="*" {p.i+=1}
+        if peek_tex(mut p)=="[" {let _=body_tex(mut p,"[","]")?}
+    }
+    if rows.is_empty() || peek_tex(mut p)!=stop {fail BadMath {}}
+    if !stop.is_empty() {p.i+=1}
+    if stop=="\\end" && body_tex(mut p,"{","}")?!=env {fail BadMath {}}
+    if style=="array" && width>columns.len() {fail BadMath {}}
+    for j in columns.len()..std.num.max<u64>(columns.len(),width) {
+        columns.push(if aligned {if j%2==0 {"right"} else {"left"}} else if cases {"left"}
+            else if style=="eqnarray" {if j==0 {"right"} else if j==1 {"center"} else {"left"}} else {"center"})
+    }
+    let (left,right)=match style {
+        "pmatrix"=>("(",")"),"bmatrix"=>("[","]"),"Bmatrix"=>("{","}"),"vmatrix"=>("|","|"),"Vmatrix"=>("‖","‖")
+        "cases"|"dcases"=>("{","")
+        _=>("","")
+    }
+    let klass=if aligned {" class=\"m-aligned\""} else {""}
+    let out="${math_fence(left)}<mtable$klass columnalign=\"${std.text.join(columns," ")}\">"
+    for i in 0..rows.len() {
+        let row=rows[i]
+        out.push("<mtr>")
+        for j in 0..row.cells.len() {
+            let align=if style=="multline" && i==0 {"left"} else if style=="multline" && i+1==rows.len() {"right"} else {columns[j].clone()}
+            let cls="m-$align"
+            if rules.contains(j) {cls.push(" m-rule-l")}
+            if j+1==columns.len() && rules.contains(j+1) {cls.push(" m-rule-r")}
+            if row.top {cls.push(" m-rule-t")}
+            if row.bottom {cls.push(" m-rule-b")}
+            let cell=row.cells[j]
+            out.push("<mtd class=\"$cls\">")
+            if style=="dcases" {out.push("<mstyle displaystyle=\"true\">$cell</mstyle>")} else {out.push(cell)}
+            out.push("</mtd>")
+        }
+        out.push("</mtr>")
+    }
+    out.push("</mtable>${math_fence(right)}")
+    "<mrow>$out</mrow>"
+}

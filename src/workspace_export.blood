@@ -1,0 +1,96 @@
+namespace bloodhand
+
+priv fn csv_data(data: str, separator: u8) -> J {
+    let records: Vec<J>=[]
+    let row: Vec<str>=[]
+    let field=std.bytes.Bytes.new()
+    let i: u64=0
+    let quoted=false
+    let started=false
+    while i<data.len() {
+        let c=data.byte(i)
+        i+=1
+        if quoted {
+            if c=='"' {
+                if i<data.len() && data.byte(i)=='"' { field.push_byte(c); i+=1 }
+                else { quoted=false }
+            } else { field.push_byte(c) }
+        } else if c=='"' && !started {
+            started=true
+            quoted=true
+        } else if c==separator || c=='\n' || c=='\r' {
+            if row.len()<100 && (started || !row.is_empty() || c==separator) { row.push(std.text.from_utf8_lossy(field.view_of())) }
+            field.clear()
+            started=false
+            if c==separator { continue }
+            if c=='\r' && i<data.len() && data.byte(i)=='\n' { i+=1 }
+            if records.len()>=1000 { return obj([("rows",arr(records)),("cut",jb(true))]) }
+            records.push(strings(row))
+            row.clear()
+        } else { started=true; field.push_byte(c) }
+    }
+    if started || !row.is_empty() {
+        if records.len()>=1000 { return obj([("rows",arr(records)),("cut",jb(true))]) }
+        if row.len()<100 { row.push(std.text.from_utf8_lossy(field.view_of())) }
+        records.push(strings(row))
+    }
+    obj([("rows",arr(records)),("cut",jb(false))])
+}
+
+priv fn csv_preview(path: str) -> J needs { std.sys.Fs } fails { Problem } {
+    let data=without(text_file(path,2000000)?,"﻿")
+    let result=csv_data(data,if std.text.lower(path).ends_with(".tsv") { '\t' } else { ',' })
+    result.put("path",js(path))
+    result
+}
+
+priv fn export_entry(source: str, dest: str, depth: u64) needs { Local } fails { Problem } {
+    if depth>100 { fail problem("Directory tree exceeds the export limit.") }
+    let meta=std.sys.Fs.lstat(source) catch { _ => fail problem("Source file not found.") }
+    if meta.kind is .File {
+        let _=std.sys.Fs.copy_file_with(source,dest,std.sys.CopyOptions { overwrite:.FailIfExists }) catch { _ => fail problem("Could not save file to $dest.") }
+    } else if meta.kind is .Dir {
+        std.sys.Fs.create_dir_mode(dest,448) catch { _ => fail problem("Could not create $dest.") }
+        errdefer { std.sys.Fs.remove_tree(dest) ?? () }
+        let items=std.sys.Fs.list(source) catch { _ => fail problem("Cannot enumerate $source.") }
+        for entry in items {
+            if std.text.lower(entry.name)==".git" { continue }
+            export_entry(join(source,entry.name),join(dest,entry.name),depth+1)?
+        }
+    } else if meta.kind is .Symlink {
+        let link=std.sys.Fs.read_link(source) catch { _ => fail problem("Cannot read symbolic link.") }
+        std.sys.Fs.symlink(link,dest) catch { _ => fail problem("Could not copy symbolic link.") }
+    } else { fail problem("Cannot export this type of file.") }
+}
+
+priv fn workspace_export(app: App, dir: str, data: J) -> J needs { Local } fails { Problem } {
+    let cwd=real(read_object(join(dir,"config.json"))?.s("workdir"))
+    if !directory(cwd) { fail problem("Working directory unavailable.") }
+    let promote=data.s("op")=="promote"
+    let moving=promote && data.flag("move",false)
+    idle_folder(app,cwd,false)?
+    if moving && terminal_exists(app,cwd) { fail invalid("busy","Close the terminal before moving a workspace.") }
+    let source=relative_file(cwd,first(data.s("path"),"."))?
+    let spec=data.s("destination")
+    let raw=if spec.starts_with("~/") || spec.starts_with("~\\") { join(user_home(),spec[2..].clone()) } else { spec.clone() }
+    if raw.contains("\0") || !absolute(raw) || raw.replace("\\","/").starts_with("//") || !directory(parent(raw)) { fail problem("Choose a new absolute path in an existing local folder.") }
+    if (try std.sys.Fs.lstat(raw)) is .Ok(_) { fail invalid("conflict","The destination already exists. Nothing was overwritten.") }
+    if leaf(raw).is_empty() || leaf(raw)=="." || leaf(raw)==".." { fail problem("Choose a new name.") }
+    let target=join(real(parent(raw)),leaf(raw))
+    if inside(source,target) || inside(app.home,target) { fail problem("Choose a destination outside the source and application storage.") }
+    if promote {
+        if !load(join(dir,"session.json")).get("project").raw.is_null() || !same_directory(source,cwd) ||
+            !same_directory(parent(cwd),join(app.home,"workspaces")) { fail problem("Select an entire standalone workspace.") }
+    }
+    if moving {
+        if !data.flag("confirm",false) { fail invalid("needs_confirmation","Confirm moving the files.") }
+        let owners=workspace_owners(app,cwd)
+        if owners.len()!=1 || owners[0].s("id")!=leaf(dir) { fail invalid("busy","Another conversation or Trash entry shares this workspace. Copy it instead.") }
+        if file(join(cwd,".git")) { fail problem("Manage linked worktrees through Git.") }
+        std.sys.Fs.rename(cwd,target) catch { _ => fail problem("Could not move this workspace. Use a copy across volumes.") }
+        mkdir(cwd)?
+    } else { export_entry(source,target,0)? }
+    if promote { let _=project_settings(app,obj([("action",js("add")),("path",js(target))]))? }
+    obj([("path",js(target)),("needs_trust",jb(promote)),("original_kept",jb(!moving))])
+}
+

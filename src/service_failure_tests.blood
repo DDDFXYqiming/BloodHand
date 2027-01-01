@@ -1,0 +1,96 @@
+namespace bloodhand
+
+test "service failure identifies the service and reports only the inner explanation in rejected requests" {
+    provide {std.sys.Host} {
+        let cfg=parse(r#"{"provider":"openai-responses","model":"example","api_base":"http://127.0.0.1:8101/v1","api_key_env":"OPENAI_API_KEY"}"#)
+        let cred=Credential {kind:"api_key",token:"private-example"}
+        for (status,body,words) in [
+            (401u64,r#"{"error":{"message":"Incorrect API key provided: private-example.","code":"invalid_api_key"}}"#,"did not accept the API key (HTTP 401): Incorrect API key provided: [redacted]."),
+            (402u64,r#"{"error":{"message":"Add credits at https://example.com/credits","code":402}}"#,"no credit or quota left (HTTP 402): Add credits at https://example.com/credits"),
+            (403u64,r#"[{"error":{"message":"User location is not supported.","status":"FAILED_PRECONDITION"}}]"#,"refused the request (HTTP 403): User location is not supported."),
+            (404u64,r#"{"error":{"message":"The model `x` does not exist.","code":"model_not_found"}}"#,"does not know the model example or the address (HTTP 404)"),
+            (402u64,r#"{"error":{"message":"litellm.APIError: APIError: OpenAIException - {\"error\":{\"message\":\"You have exceeded your monthly quota\",\"code\":\"quota_exceeded\"}}\n\nLiteLLM: No fallback was attempted."}}"#,"no credit or quota left (HTTP 402): You have exceeded your monthly quota.")
+        ] {
+            let err=service_problem(Reply {status,body:body.clone()},cred)
+            let result=display_problem(cfg,err,false)
+            assert result.message.starts_with("127.0.0.1 ") && result.message.contains(words)
+            assert !result.message.contains("{") && !result.message.contains("private-example") && !result.detail.contains("private-example")
+            if status==401 {assert result.message.contains("$$OPENAI_API_KEY") && result.message.contains("`bloodhand login`")}
+            if status==404 {assert result.message.contains("/model") && result.remote=="model_not_found"}
+            let retries=RetryState {}
+            assert next_retry(mut retries,cfg,err,1.0).is_none()
+        }
+    }
+}
+
+test "service failure preserves clickable links and stops at the correct nested object despite quoted braces" {
+    let explanation=obj([("message",js("Check } \"scope\" { at https://example.com/credits"))])
+    let wrapped=obj([("error",obj([("message",js("gateway ${explanation.json()} and trailing text"))]))])
+    let text=service_sentence(service_detail(wrapped.json()))
+    assert text=="Check } \"scope\" { at https://example.com/credits"
+    assert service_detail(r#"{"detail":"Bad \n  input."}"#)=="Bad input."
+    assert service_detail(r#"{"error_description":"retry now"}"#)=="retry now"
+    assert service_detail(r#"{"error":{"trace":"omit"}}"#)=="no details"
+    assert service_detail("<html><TITLE> 502 Bad Gateway </TITLE><body>more</body></html>")=="502 Bad Gateway"
+}
+
+test "service failure finite request counts and elapsed waits survive a final HTML gateway error" {
+    provide {std.sys.Host} {
+        for cap in [0u64,2,4] {
+            let cfg=parse(r#"{"api_base":"http://127.0.0.1:8101/v1","retry_budget_s":null}"#)
+            if cap!=4 {cfg.put("request_max_retries",jn(cap))}
+            let err=service_problem(Reply {status:502,body:"<title>502 Bad Gateway</title><p>private debug output</p>"},Credential {})
+            let retries=RetryState {}
+            for _ in 0..cap {assert next_retry(mut retries,cfg,err,1.0).is_some()}
+            assert next_retry(mut retries,cfg,err,1.0).is_none() && retries.requests==cap && retries.streams==0
+            err.wait_ms=retries.waited
+            let text=display_problem(cfg,err,false).message
+            assert text.starts_with("127.0.0.1 is failing (HTTP 502)") && text.ends_with(": 502 Bad Gateway.")
+            assert text.contains("still after retrying for")== (cap>0)
+        }
+    }
+}
+
+test "service failure local connection failures get three attempts and a readable message without internal transport data" {
+    for url in ["http://127.0.0.1:8101/v1","http://127.0.0.2","http://[::1]/v1","https://localhost:4000","http://0.0.0.0"] {
+        let cfg=obj([("api_base",js(url))])
+        let state=RetryState {}
+        let err=invalid("connect","HTTP transport failed (7): Error(Connection refused)")
+        assert next_retry(mut state,cfg,err,1.0).is_some()
+        assert next_retry(mut state,cfg,err,1.0).is_some()
+        assert next_retry(mut state,cfg,err,1.0).is_none()
+        err.wait_ms=state.waited
+        let text=display_problem(cfg,err,false).message
+        assert text.starts_with("No answer from ${service_host(cfg)}, still after retrying for")
+        assert text.contains("the connection was refused") && !text.contains("Error(")
+    }
+}
+
+test "service failure new sessions preserve explicit wait caps and advanced retry settings never change an existing session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-retry-advanced")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let first=new_config(app,app.cwd,false,J {})?
+        assert first.has("retry_budget_s") && first.get("retry_budget_s").raw.is_null()
+        app.settings.put("retry_budget_s",jn(30))
+        save(join(app.home,"config.json"),app.settings)?
+        let existing=new_session(app,app.cwd,true,false,J {})?
+        let path=join(existing,"config.json")
+        let original=read(path)
+        assert load(path).n("retry_budget_s")==30
+        let change=parse(r#"{"op":"advanced","values":{"request_max_retries":0,"stream_max_retries":2,"unbounded_connection_retries":false,"stream_idle_timeout_ms":60000,"retry_budget_s":null}}"#)
+        let _=api(app,change)?
+        load_preferences(mut app)
+        let next=new_session(app,app.cwd,true,false,J {})?
+        let cfg=load(join(next,"config.json"))
+        for key in change.get("values").keys() {assert cfg.has(key) && cfg.get(key)==change.get("values").get(key)}
+        assert read(path)==original
+        let saved=read(join(app.home,"config.json"))
+        for (key,value) in [("request_max_retries","-1"),("stream_max_retries","101"),("request_max_retries","true"),("stream_idle_timeout_ms","0"),("unbounded_connection_retries",r#""false""#)] {
+            let rejected=obj([("op",js("advanced")),("values",obj([(key.clone(),parse(value))]))])
+            assert (try api(app,rejected)).is_err()
+            assert read(join(app.home,"config.json"))==saved
+        }
+    }
+}

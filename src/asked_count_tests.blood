@@ -1,0 +1,67 @@
+namespace bloodhand
+
+test "asked count follows rewinds and ignores intervening tool shared and steered events" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-number")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let wanted=0u64
+        for entry in ["one","queued","shared","assistant","tool_call","tool_result","reasoning","transcript_edit","two","three",
+            "back1","replacement","back50","back0","four","queued"] {
+            if entry.starts_with("back") {
+                let n=std.num.parse_u64(without(entry,"back")) ?? 0
+                journal(s.dir,1,"rewind",obj([("users",jn(n))]))?
+                wanted=std.num.min<u64>(wanted,n)
+            } else if member(["assistant","tool_call","tool_result","reasoning","transcript_edit"],entry) {
+                journal(s.dir,1,entry,obj([("text",js("other"))]))?
+            } else {
+                let queued=entry=="queued"
+                let context=entry=="shared"
+                journal(s.dir,1,"user",obj([("text",js(entry)),("queued",jb(queued)),("context_only",jb(context))]))?
+                if !queued && !context {wanted+=1}
+            }
+            assert asked_count(s.dir)==wanted && asked(s.dir).len()==wanted
+        }
+        assert wanted==1
+    }
+}
+
+test "asked count accepts empty missing malformed reordered and compact journal records" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-number-raw")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        assert asked_count(dir)==0 && asked(dir).is_empty()
+        mkdir(join(dir,"log"))?
+        let path=join(dir,"log/journal.jsonl")
+        write(path,"")?
+        assert asked_count(dir)==0 && asked(dir).is_empty()
+        let raw="\nnot json\n{\"kind\":\"user\"\n{\"no_kind\":true}\n{\"kind\":\"unknown\"}\n"
+        raw.push("{\"kind\":\"user\",\"text\":\"first\"}\n{\"kind\":\"rewind\",\"users\":null}\n")
+        raw.push("{\"text\":\"odd order\",\"kind\":\"user\"}\n{\"kind\":\"user\",\"text\":\"compact\"}\n")
+        write(path,raw)?
+        assert asked_count(dir)==2 && asked(dir).len()==2
+    }
+}
+
+test "asked count uses the journal index without rebuilding the timeline for a controller" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-number-index")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let dir=s.dir
+        journal(dir,1,"user",obj([("text",js("one"))]))?
+        journal(dir,1,"user",obj([("queued",jb(true)),("text",js("extra"))]))?
+        journal(dir,1,"user",obj([("context_only",jb(true)),("text",js("context"))]))?
+        journal(dir,1,"transcript_edit",obj([]))?
+        journal(dir,1,"user",obj([("text",js("two"))]))?
+        journal(dir,1,"rewind",obj([("users",jn(1))]))?
+        journal(dir,1,"user",obj([("text",js("three"))]))?
+        assert asked_count(dir)==2 && asked(dir).len()==2
+        let cache=join(dir,".state/history-index.json")
+        assert history_index(read(join(dir,"log/journal.jsonl")),cache).scanned==0
+        assert load(cache).get("turns").at(1).s("text")=="three" && asked_count(dir)==2
+    }
+}

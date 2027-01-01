@@ -1,0 +1,90 @@
+namespace trials
+
+priv fn test_ids(source:str) -> Vec<str> {
+    let out:Vec<str>=[]
+    for raw in source.lines() {
+        let line=raw.trim()
+        let offset=if line.starts_with("async def test_") {10u64} else if line.starts_with("def test_") {4u64} else {continue}
+        let end=line.find_from("(",offset) ?? 0
+        if end>offset {out.push(line[offset..end].clone())}
+    }
+    out
+}
+
+priv fn blood_ids(source:str) -> Vec<str> {
+    let out:Vec<str>=[]
+    for line in source.lines() {
+        if !line.starts_with("test \"") {continue}
+        let end=line.find_from("\"",6) ?? 0
+        if end>6 {out.push(line[6..end].clone())}
+    }
+    out
+}
+
+priv fn coverage_report(root:str,path:str) needs {Host} fails {Fault} {
+    let base=env("FH_SOURCE")
+    if base.is_empty() {fail bad("Set FH_SOURCE to the checked reference src directory.")}
+    let ref=parse(read(join(root,"verification/reference.json")))
+    let rev=field(ref,"commit")
+    let lock=parse(read(join(root,"upstream.lock.json")))
+    if rev.is_empty() || rev!=field(lock.get("reference") ?? .Null,"checked") {fail bad("Inventory is out of date")}
+    let source=ref.get("files") ?? .Null
+    let .Object {keys,..}=source else {fail bad("No reference inventory")}
+    let ids:Vec<str>=[]
+    let scripts:Vec<str>=[]
+    let helpers:Vec<str>=[]
+    for i in 0..keys.len() {
+        let file=keys.get(i)
+        if !file.starts_with("tests/") {continue}
+        if file.ends_with(".js") {scripts.push(file.clone());continue}
+        if !file.ends_with(".py") {continue}
+        let source_path=join(join(base,".."),file)
+        let raw=std.sys.Fs.read_text(source_path) catch {_=>fail bad("Cannot read $file")}
+        let functions=test_ids(raw)
+        if functions.is_empty() {helpers.push(file.clone())}
+        for name in functions {ids.push("${file}::$name")}
+    }
+    let local:Vec<str>=[]
+    for dir in ["src","client/src","web/src","desktop/src","bench/src"] {
+        let entries=std.sys.Fs.list(join(root,dir)) catch {_=>fail bad("Missing $dir")}
+        for entry in entries {
+            if !entry.name.ends_with(".blood") {continue}
+            let rel="$dir/${entry.name}"
+            for name in blood_ids(read(join(root,rel))) {local.push("${rel}::$name")}
+        }
+    }
+    ids.sort()
+    local.sort()
+    scripts.sort()
+    helpers.sort()
+    let batch=parse(read(join(root,"verification/review-658.json")))
+    let notes=branch_notes(root,batch.get("groups") ?? .Null)?
+    let (_,pairs)=focused(root,parse(read(join(root,"verification/test-links.json"))),notes)?
+    let .Object {keys:links,values:targets}=pairs else {fail bad("Missing links")}
+    let mapped:Vec<str>=[]
+    for i in 0..links.len() {
+        let id=links.get(i)
+        let target=targets.get(i).as_str() ?? ""
+        if !ids.contains(id) {fail bad("Unknown reference test $id")}
+        if !local.contains(target) {fail bad("Unknown Blood test $target")}
+        mapped.push(id.clone())
+    }
+    let missing:Vec<str>=[]
+    for name in ids {if !mapped.contains(name) {missing.push(name.clone())}}
+    let summary="${ids.len()} Python declarations, ${scripts.len()} JS files, ${local.len()} Blood declarations, ${mapped.len()} explicit Python links"
+    let result=std.text.join(["{","  \"commit\": ${std.json.encode(rev)},",
+        "  \"scope\": \"$summary\",",
+        "  \"meaning\": \"Links identify related assertions only. Unlinked declarations need review. Parameter instances and JS assertions are not counted.\",",
+        "  \"links\": ${pairs.encode()},",
+        "  \"unlinked_python\": ${std.json.encode(missing)},",
+        "  \"javascript_files\": ${std.json.encode(scripts)},",
+        "  \"python_without_named_tests\": ${std.json.encode(helpers)},",
+        "  \"blood_tests\": ${std.json.encode(local)}","}",""],"\n")
+    write(path,result)?
+    print_line(summary)
+}
+
+test "test inventory separates async methods from helpers and module procedures" {
+    assert test_ids("def helper():\n    async def test_x(a):\ndef test_中文():\n# def test_fake():")==["test_x","test_中文"]
+    assert blood_ids("test \"task\" {\npriv fn helper() {}\n}")==["task"]
+}

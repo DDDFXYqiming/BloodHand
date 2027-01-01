@@ -1,0 +1,206 @@
+namespace handui
+
+priv fn git_label(action: str) -> str {
+    match action {
+        "commit" => "提交已暂存"
+        "commit-all" => "提交全部"
+        "commit-push" => "提交并推送"
+        "push" | "push-auto" => "推送"
+        "create-pr" => "创建拉取请求"
+        "commit-push-pr" => "提交、推送并创建拉取请求"
+        "push-pr" => "推送并创建拉取请求"
+        "view-pr" => "查看拉取请求"
+        "stage" => "暂存"
+        "unstage" => "取消暂存"
+        "discard" => "丢弃未暂存改动"
+        "stash" => "储藏改动及未跟踪文件"
+        "stash-pop" => "恢复最近一次储藏"
+        "fetch" => "获取远端更新"
+        "pull" => "拉取并快进"
+        "remote-add" => "添加远端"
+        "remote-remove" => "移除远端"
+        "merge-back" => "合回主工作树"
+        "worktree-add" => "新建工作树"
+        "worktree-remove" => "移除工作树"
+        "branch" => "新建分支并切换"
+        "switch" => "切换分支"
+        "merge" => "合入当前分支"
+        "branch-delete" => "删除已合并分支"
+        _ => action.clone()
+    }
+}
+
+priv fn target(form: Form) -> str {
+    let remote = form.field("upstream")
+    let branch = string(form.data,"branch")
+    if !remote.is_empty() { return "$remote/$branch" }
+    let name = string(form.data,"push_to")
+    if !name.is_empty() || !string(form.data,"upstream").is_empty() || string(form.data,"remote").is_empty() { return name }
+    "${string(form.data,"remote")}/$branch"
+}
+
+priv fn git_dialog(form: Form) -> Vec<Row> {
+    let items: Vec<Row> = []
+    let op = form.mode
+    items.push(heading(git_label(op)))
+    let branch = first(string(form.data,"branch"),"分离的 HEAD")
+    items.push(caption("当前分支  $branch"))
+    if !form.target.is_empty() { items.push(label(form.target)) }
+    if op == "branch" || op == "worktree-add" { items.push(field("branch","新分支名")) }
+    if op == "worktree-add" { items.push(field("base","基于分支或提交，留空使用 HEAD")) }
+    if op == "remote-add" { items.push(field("name","远端名称")); items.push(field("url","HTTPS 或 SSH 仓库地址")) }
+    if op.starts_with("commit") { items.push(field("message","提交说明")) }
+    if op == "commit" || op.starts_with("commit-") {
+        let staged = op == "commit"
+        items.push(caption(if staged { "只提交已暂存的文件" } else { "以下改动将全部加入提交" }))
+        for file in rows(form.data,"files") {
+            if !staged || string(file,"index") != " " && string(file,"index") != "?" { items.push(label(string(file,"path"))) }
+        }
+    }
+    if op.contains("push") || op == "create-pr" {
+        if op=="push" && string(form.data,"upstream").is_empty() {
+            for remote in rows(form.data,"remotes") {
+                let name = remote.as_str() ?? ""
+                items.push(buttons([action("destination","推送到 $name",name)]))
+            }
+        }
+        items.push(label("推送目标  ${first(target(form),"未设置")}"))
+    }
+    if op.ends_with("-pr") {
+        items.push(caption("合入 ${first(string(form.data,"default"),"默认分支")} · 如有需要会先推送，再创建拉取请求。"))
+        items.push(field("title","标题，留空从提交生成"))
+        items.push(field("body","拉取请求说明"))
+    }
+    if op == "discard" { items.push(label("将用暂存区的版本覆盖工作区中此文件的改动。")) }
+    if op == "merge-back" { items.push(label("合入 ${string(form.data,"main")} 当前分支。")) }
+    if op=="fetch" || op=="pull" { items.push(label(first(string(form.data,"upstream"),string(form.data,"remote")))) }
+    let apply = if op=="discard" || op.ends_with("-remove") || op.ends_with("-delete") { danger("apply","确认${git_label(op)}","") }
+        else { primary("apply","确认${git_label(op)}","") }
+    items.push(buttons([action("cancel","返回",""),apply]))
+    items
+}
+
+priv fn git_files(form: Form, mut result: Vec<Row>) {
+    let files = rows(form.data,"files")
+    let staged = false
+    let dirty = false
+    if files.is_empty() { result.push(caption("工作区干净")) }
+    for file in files {
+        let path = string(file,"path")
+        let index = string(file,"index")
+        let work = string(file,"worktree")
+        let old = string(file,"from")
+        result.push(label(if old.is_empty() { path.clone() } else { "$old → $path" }))
+        if yes(file,"unchecked") { result.push(caption("受 Git 内容过滤器影响，尚未核实")) }
+        if index != " " && index != "?" {
+            staged = true
+            result.push(buttons([action("staged","已暂存 · $index",path),action("unstage","取消暂存",path)]))
+        }
+        if work != " " {
+            let fresh = work=="?"
+            dirty = true
+            let row: Vec<Action> = [action(if fresh { "new-file" } else { "diff" },if fresh { "未跟踪" } else { "工作区 · $work" },path),action("stage","暂存",path)]
+            if !fresh { row.push(danger("discard","丢弃",path)) }
+            result.push(buttons(row))
+        }
+    }
+    if staged || dirty {
+        result.push(field("message","提交说明"))
+        let actions: Vec<Action> = []
+        if staged { actions.push(primary("commit","提交已暂存","")) }
+        if dirty { actions.push(action("commit-all","提交全部","")) }
+        actions.push(action("stash","储藏",""))
+        result.push(buttons(actions))
+    }
+    for stash in rows(form.data,"stashes") { result.push(caption(stash.as_str() ?? "")) }
+    if prop(form.data,"stashes").len()>0 { result.push(buttons([action("stash-pop","恢复最近一次储藏","")])) }
+}
+
+pub fn branch_matches(data:std.json.Value,query:str) -> Vec<str> {
+    let current=string(data,"branch")
+    let filter=std.text.lower(query.trim())
+    let choices:Vec<str>=[]
+    for item in rows(data,"branches") {
+        let name=item.as_str() ?? ""
+        if name.is_empty() || name==current {continue}
+        if filter.is_empty() || std.text.lower(name).contains(filter) {choices.push(name)}
+    }
+    choices
+}
+
+priv fn git_rows(form: Form) -> Vec<Row> {
+    if !form.mode.is_empty() { return git_dialog(form) }
+    if !form.detail.is_null() {
+        let detail: Vec<Row> = [buttons([action("back","返回 Git","")]),label(form.title)]
+        if yes(form.detail,"cut") { detail.push(caption("差异较长，仅显示前 400,000 个字符。")) }
+        detail.push(Row { kind:"code",label:first(string(form.detail,"patch"),"没有差异") })
+        return detail
+    }
+    let page = form.data
+    if !yes(page,"repo") { return [caption("目录未关联 Git 仓库")] }
+    let branch = first(string(page,"branch"),"分离的 HEAD")
+    let upstream = first(string(page,"upstream"),"未跟踪远端")
+    let result: Vec<Row> = [heading(branch),caption("$upstream     ↑ ${count(page,"ahead")}    ↓ ${count(page,"behind")}    ·    ${count(page,"changes")} 项改动")]
+    let tabs: Vec<Action> = []
+    for (name,title) in [("files","改动"),("branches","分支"),("history","历史"),("remote","远端"),("trees","工作树")] {
+        if form.tab == name { tabs.push(primary("tab",title,name)) } else { tabs.push(action("tab",title,name)) }
+    }
+    result.push(buttons(tabs))
+    match form.tab {
+        "branches" => {
+            result.push(field("branch-query","搜索分支"))
+            result.push(buttons([action("branch","新建分支","")]))
+            let query=form.field("branch-query")
+            let matches=branch_matches(page,query)
+            if matches.is_empty() {
+                result.push(caption(if query.trim().is_empty() {"没有其他分支"} else {"没有匹配的分支"}))
+            }
+            for name in matches {
+                result.push(label(name))
+                result.push(buttons([action("switch","切换",name),action("merge","合入",name),danger("branch-delete","删除",name)]))
+            }
+        }
+        "history" => {
+            if string(page,"log").is_empty() { result.push(caption("还没有提交")) }
+            for entry in string(page,"log").lines() {
+                let fields = entry.split("\t")
+                if fields.len()<4 { continue }
+                result.push(caption("${fields[0]} · ${fields[1]} · ${fields[2]}"))
+                result.push(buttons([action("log",fields[3],fields[0])]))
+            }
+        }
+        "remote" => {
+            result.push(buttons([action("remote-add","添加远端","")]))
+            if prop(page,"remotes").len()>0 {
+                result.push(buttons([action("fetch","获取",""),action("pull","拉取",""),action("push","推送","")]))
+                if branch != string(page,"default") { result.push(buttons([action("create-pr","创建拉取请求","")])) }
+            }
+            for remote in rows(page,"remotes") {
+                let name = remote.as_str() ?? ""
+                result.push(label(name))
+                if name == string(page,"remote") && !string(page,"web").is_empty() { result.push(caption(string(page,"web"))) }
+                result.push(buttons([danger("remote-remove","移除远端",name)]))
+            }
+        }
+        "trees" => {
+            result.push(buttons([action("worktree-add","新建工作树","")]))
+            if yes(page,"worktree") { result.push(buttons([primary("merge-back","合回主工作树","")])) }
+            let first_tree = true
+            for tree in rows(page,"worktrees") {
+                let path = string(tree,"worktree")
+                let current = std.text.lower(path.replace("\\","/")) == std.text.lower(string(page,"root").replace("\\","/"))
+                result.push(label(first(string(tree,"branch").replace("refs/heads/",""),"分离的 HEAD")))
+                result.push(caption(path))
+                if !current && !yes(tree,"prunable") {
+                    let ops: Vec<Action> = [action("project","在此新建对话",path)]
+                    if !first_tree { ops.push(danger("worktree-remove","移除工作树",path)) }
+                    result.push(buttons(move ops))
+                }
+                first_tree = false
+            }
+        }
+        _ => git_files(form,mut result)
+    }
+    result.push(buttons([action("refresh","刷新","")]))
+    result
+}

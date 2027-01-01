@@ -1,0 +1,98 @@
+namespace bloodhand
+
+priv fn filter_services(mut c:Console,query:str) {
+    let needle=std.text.lower(query.trim())
+    if c.mode=="signin-services" && c.resume_query==query {return}
+    c.resume_query=query.clone()
+    console_menu(mut c,"signin-services")
+    let services=c.app.catalog.get("services")
+    for id in services.keys() {
+        if member(["openai","anthropic","copilot","chatgpt"],id) {continue}
+        let spec=services.get(id)
+        if !spec.has("api_key_env") && spec.s("auth")!="google" {continue}
+        let label=first(spec.s("label"),id)
+        if std.text.lower("$id $label").contains(needle) {pick_option(mut c,label,id)}
+    }
+    if "gateway 网关或本地服务器".contains(needle) {pick_option(mut c,"网关或本地服务器","gateway")}
+}
+
+priv fn nearest_command(c:Console,name:str) -> str needs {std.sys.Fs,std.sys.Env} {
+    if name.len()<3 || name.len()>128 {return ""}
+    let query=model_letters(name)
+    let best=0.6
+    let match_name=""
+    for key in composer_commands(c).keys() {
+        if key.len()>128 {continue}
+        let other=model_letters(key)
+        let score=2.0*matching_letters(query,other).to_f64()/(query.len()+other.len()).to_f64()
+        if score>best {best=score;match_name=key.clone()}
+    }
+    if match_name.is_empty() {""} else {" Did you mean /$match_name?"}
+}
+
+priv fn start_session_edit(mut c:Console,remove:bool) needs {Local} fails {Problem} {
+    if c.selected>=c.values.len() {return}
+    let id=c.values[c.selected].clone()
+    let dir=session_dir(c.app,id)?
+    let title=read_object(join(dir,"session.json"))?.s("title")
+    c.session_choice=id.clone()
+    if remove {
+        if dir==c.dir {c.info="请先切换到其他会话";return}
+        console_menu(mut c,"resume-delete")
+        fill_draft(mut c,"")
+        pick_option(mut c,"取消","cancel")
+        pick_option(mut c,"移至回收站 · ${first(title,id)}","delete")
+    } else {
+        console_menu(mut c,"resume-rename")
+        fill_draft(mut c,title)
+    }
+}
+
+priv fn return_to_sessions(mut c:Console) needs {Local} {
+    let all=c.all_sessions
+    menu_sessions(mut c,all)
+    for i in 0..c.values.len() {if c.values[i]==c.session_choice {c.selected=i;break}}
+    c.session_choice=""
+}
+
+priv fn read_console_history(mut c:Console) needs {std.sys.Fs} {
+    if c.history_path.is_empty() {return}
+    let local_entries:Vec<str>=[]
+    let other_entries:Vec<str>=[]
+    let entry:Vec<str>=[]
+    let folder=""
+    let content=read(c.history_path)
+    for line_text in "$content\n".split("\n") {
+        if line_text.starts_with("+") {entry.push(without(line_text,"+"));continue}
+        if !entry.is_empty() {
+            if folder==c.app.cwd {local_entries.push(std.text.join(entry,"\n"))}
+            else {other_entries.push(std.text.join(entry,"\n"))}
+            entry.clear()
+        }
+        if line_text.starts_with("# ") {
+            folder=cut(line_text," · ").1.trim()
+        }
+    }
+    other_entries.append_cloned(local_entries)
+    c.history=other_entries
+    c.history_at=c.history.len()
+    c.history_draft=""
+}
+
+priv fn append_history(c:Console,text:str) needs {Local} fails {Problem} {
+    let file_path=c.history_path.clone()
+    let guard=acquire("$file_path.lock",true)?
+    defer close_file(move guard)
+    if !file(file_path) {private_write(file_path,"")?}
+    let folder=c.app.cwd.replace("\n"," ").replace("\r"," ")
+    append(file_path,"\n# ${stamp()} · $folder\n+${text.replace("\n","\n+")}\n")?
+}
+
+priv fn remember_input(mut c:Console,text:str) needs {Local} {
+    let command=split_command(text).0
+    let saved=if command=="/login" || command=="/logout" {command.clone()} else {text.clone()}
+    if !c.history_path.is_empty() {append_history(c,saved) ?? ()}
+    c.history.push(move saved)
+    c.history_at=c.history.len()
+    c.history_draft=""
+}

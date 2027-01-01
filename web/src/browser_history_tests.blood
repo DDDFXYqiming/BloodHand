@@ -1,0 +1,132 @@
+namespace bloodhand_web
+
+priv fn pushes(cmds:web.Cmds<u32>) -> Vec<str> {
+    let items:Vec<str>=[]
+    for cmd in cmds.host {if cmd.kind==web.CMD_PUSH_STATE {items.push(std.text.from_utf8_lossy(cmd.payload))}}
+    items
+}
+
+test "browser history only pushes successful switches and never duplicates a popped entry" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    let _=notify(mut s,.PopState("/#first"),mut cmds)
+    let _=notify(mut s,.Storage(4,"second"),mut cmds)
+    let a=parse(r#"{"info":{"id":"first","cwd":"repo"}}"#)
+    let b=parse(r#"{"info":{"id":"second","cwd":"repo"}}"#)
+    assert s.navigation.target=="first"
+    accept(mut s,s.navigation.history,a,mut cmds)
+    s.composer="draft one"
+    click(mut s,"open","second",mut cmds)
+    assert pushes(cmds).is_empty()
+    accept(mut s,s.navigation.history,b,mut cmds)
+    assert pushes(cmds)==["/#second"]
+    s.composer="draft two"
+    let _=notify(mut s,.PopState("/#first"),mut cmds)
+    accept(mut s,s.navigation.history,a,mut cmds)
+    assert s.chosen=="first" && s.composer=="draft one"
+    let _=notify(mut s,.PopState("/#second"),mut cmds)
+    accept(mut s,s.navigation.history,b,mut cmds)
+    assert s.composer=="draft two" && pushes(cmds).len()==1
+    let _=notify(mut s,.PopState("/#../escape"),mut cmds)
+    assert s.navigation.history==0 && s.chosen=="second"
+    let _=notify(mut s,.PopState("/"),mut cmds)
+    assert s.chosen.is_empty() && pushes(cmds).len()==1
+}
+
+test "browser history defends unsaved work and ignores an obsolete pop request" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    remember_address(mut s,mut cmds)
+    s.panel="file"
+    s.hash="old"
+    s.draft="save me"
+    address_changed(mut s,"/#two",mut cmds)
+    assert s.modal=="discard-edit" && s.navigation.history==0 && s.navigation.address=="one"
+    click(mut s,"keep-edit","",mut cmds)
+    assert s.chosen=="one" && s.draft=="save me"
+    s.draft=""
+    address_changed(mut s,"/#two",mut cmds)
+    let late=s.navigation.history
+    address_changed(mut s,"/#one",mut cmds)
+    assert late!=0 && s.navigation.history==0 && s.old_reads.contains(late)
+}
+
+test "browser follows work done in another window without replacing the editor or current draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="here"
+    s.active=parse(r#"{"info":{"id":"here"},"revision":50,"usage":{"turn":7}}"#)
+    s.composer="draft"
+    s.draft="edits"
+    s.panel="file"
+    s.sessions=[parse(r#"{"id":"here","updated":49,"turns":7}"#)]
+    check_external_turn(mut s,mut cmds)
+    assert s.last_open==0
+    s.sessions=[parse(r#"{"id":"here","updated":52,"turns":8}"#)]
+    check_external_turn(mut s,mut cmds)
+    let read=s.last_open
+    check_external_turn(mut s,mut cmds)
+    assert read!=0 && read==s.last_open
+    accept(mut s,read,parse(r#"{"info":{"id":"here"},"revision":52,"usage":{"turn":8},"messages":[{"kind":"assistant","text":"other tab"}]}"#),mut cmds)
+    assert s.composer=="draft" && s.draft=="edits" && s.panel=="file" && s.records[0].s("text")=="other tab"
+    check_external_turn(mut s,mut cmds)
+    assert s.last_open==0
+    s.sessions=[parse(r#"{"id":"here","updated":52,"turns":8,"busy":true}"#)]
+    check_external_turn(mut s,mut cmds)
+    assert s.last_open!=0
+}
+
+test "browser retry rejection, recovery, second failure and stop keep user work and only the current error" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.composer="next question"
+    s.files=["example.csv"]
+    let failed=parse(r#"{"info":{"id":"one"},"usage":{"turn":1,"status":"error"},"messages":[{"kind":"user","text":"first"},{"kind":"error","text":"lost","status":"error"}]}"#)
+    accept_session(mut s,failed,mut cmds)
+    click(mut s,"retry","",mut cmds)
+    let request=s.last_submit
+    click(mut s,"retry","",mut cmds)
+    assert request!=0 && s.last_submit==request
+    let _=notify(mut s,.FetchErr(request,"offline"),mut cmds)
+    assert !s.input_flow.resubmitting && !s.sending && s.last_submit==0
+    click(mut s,"retry","",mut cmds)
+    accept(mut s,s.last_submit,parse(r#"{"id":"one","run":"again"}"#),mut cmds)
+    assert s.busy && s.phase=="retrying" && s.records.len()==2 && s.files==["example.csv"]
+    accept_session(mut s,parse(r#"{"info":{"id":"one"},"busy":true,"run":"again","resuming":true}"#),mut cmds)
+    assert s.phase=="retrying"
+    let again=parse(r#"{"info":{"id":"one"},"usage":{"turn":2,"status":"error"},"messages":[{"kind":"error","text":"lost","status":"error"},{"kind":"turn_resume"},{"kind":"error","text":"failed again","status":"error"}]}"#)
+    accept_session(mut s,again,mut cmds)
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let html=v.render_html(.Static)
+    assert !html.contains("lost") && html.contains("failed again") && html.split("soft retry").len()==2
+    accept_session(mut s,parse(r#"{"info":{"id":"one"},"busy":true,"run":"next","stopping":true}"#),mut cmds)
+    assert s.input_flow.stopping && s.composer=="next question"
+}
+
+test "Escape closes overlays before stopping a retry and does not consume the next draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let esc=web.KeyEvent.parse("Escape\tEscape\t0\t0\t0")
+    s.ready=true
+    s.chosen="one"
+    s.busy=true
+    s.composer="next"
+    s.phase="retrying"
+    s.modal="search"
+    assert global_key(mut s,esc,mut cmds) && s.modal.is_empty() && s.input_flow.stop_id==0
+    s.reading.open=true
+    assert global_key(mut s,esc,mut cmds) && !s.reading.open && s.input_flow.stop_id==0
+    s.input_flow.composing=true
+    assert !global_key(mut s,esc,mut cmds) && s.input_flow.stop_id==0
+    s.input_flow.composing=false
+    s.input_flow.stop_guard=2003
+    assert !on(mut s,.Click("stop","composer"),web.Event.text(web.EVENT_CLICK,""),mut cmds)
+    assert s.input_flow.stop_id==0
+    assert global_key(mut s,esc,mut cmds) && s.input_flow.stopping && s.input_flow.stop_id!=0 && s.composer=="next"
+    let first=s.input_flow.stop_id
+    assert global_key(mut s,esc,mut cmds) && s.input_flow.stop_id==first
+}

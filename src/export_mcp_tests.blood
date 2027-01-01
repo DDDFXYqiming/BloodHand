@@ -1,0 +1,45 @@
+namespace bloodhand
+
+test "export HTML integrates messages commands output images and token counts from the same journal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-export-archive")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        mkdir(join(d,".state"))?
+        save(join(d,".state/meta.json"),parse(r#"{"model_calls":2,"tool_calls":1,"input_tokens":10000,"cached_tokens":3000,"output_tokens":1102,"cost_known":false,"transcript_edits":1}"#))?
+        save(join(d,"config.json"),parse(r#"{"model":"sample","reasoning_effort":"high"}"#))?
+        save(join(d,"session.json"),parse(r#"{"cwd":"<here>","created":"2026-10-12T01:02:03Z"}"#))?
+        let ref=store_image(d,std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        journal(d,1,"user",obj([("text",js("what is <here>?")),("images",strings([ref]))]))?
+        export_trace(d,"assistant","Let me check.",1)?
+        export_command(d,"echo from-the-command","",2)?
+        mkdir(join(d,"log/outputs"))?
+        write(join(d,"log/outputs/t1_c1.txt"),"from-the-command\n")?
+        journal(d,1,"tool_result",parse(r#"{"tool":"bash","exit_code":0,"output":"log/outputs/t1_c1.txt","duration_s":0.1,"ts":3}"#))?
+        export_trace(d,"assistant","All **good**.",4)?
+        let page=export_conversation(d,true)
+        assert page.starts_with("<!doctype html>") && page.contains("what is &lt;here&gt;?")
+        assert page.contains("Let me check.") && page.contains("<strong>good</strong>")
+        assert page.contains("echo from-the-command") && !cut(page,"<code>").0.contains("from-the-command\n")
+        assert page.contains("<pre class=\"out\">from-the-command</pre>") && page.contains("data:image/png;base64,$TINY_PNG")
+        assert page.contains("sample · high · &lt;here&gt; · 2026-10-12 01:02")
+        assert page.contains("2 model calls · 1 tool call · 10,000 tokens in (30% cached) · 1,102 out · cost unknown · 1 context edit")
+        assert html_stats(parse(r#"{"auth":"chatgpt","cost_usd":1.1251}"#)).ends_with("0 tokens in · 0 out · ≈$$1.13 at API prices")
+    }
+}
+
+test "MCP a non challenge 401 reports the HTTP status without starting browser sign in" {
+    let response=Reply {status:401,headers:obj([])}
+    assert mcp_prompt(response,false,"","").is_empty()
+    response.headers.put("www-authenticate",js("Basic realm=\"Bearer tools\""))
+    assert mcp_prompt(response,false,"","").is_empty()
+    let err=mcp_unauthorized("docs")
+    assert err.message.contains("HTTP 401") && err.message.contains("bloodhand mcp login docs")
+    response.headers.put("www-authenticate",js("Bearer scope=\"read write\""))
+    assert !mcp_prompt(response,false,"","").is_empty()
+    assert mcp_prompt(response,false,"0","").is_empty() && mcp_prompt(response,true,"","").is_empty()
+    assert mcp_prompt(response,false,"","renewed").is_empty()
+    response.status=403
+    assert mcp_prompt(response,false,"","").is_empty()
+}

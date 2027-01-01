@@ -1,0 +1,72 @@
+namespace bloodhand
+
+priv fn claude_system(model:str) -> bool {
+    let name=base_model(model)
+    if starts(name,["claude-opus-5","claude-opus-4-8","claude-sonnet-5-5","claude-haiku-5-5","claude-fable-5","claude-mythos"]) {return true}
+    for family in ["claude-opus-","claude-sonnet-","claude-haiku-","claude-fable-"] {
+        if !name.starts_with(family) || name.len()==family.len() {continue}
+        let major=name.byte(family.len())
+        if major>='6' && major<='9' {return true}
+        if major<'0' || major>'9' || name.len()<=family.len()+1 {return false}
+        let next=name.byte(family.len()+1)
+        return next>='0' && next<='9'
+    }
+    false
+}
+
+priv fn cacheable_message(item:J) -> bool {
+    if !member(["user","assistant"],item.s("role")) {return false}
+    let parts=item.get("content")
+    if !parts.raw.is_array() || parts.size()==0 {return false}
+    let last=parts.at(parts.size()-1)
+    last.raw.is_object() && !last.has("cache_control") && !member(["thinking","redacted_thinking"],last.s("type")) &&
+        (last.s("type")!="text" || !last.s("text").is_empty())
+}
+
+priv fn claude_points(ends:[u64],messages:[J]) -> Vec<u64> {
+    let points:Vec<u64>=[]
+    if messages.len<2 || ends.len==0 {return points}
+    let left=3u64
+    for item in messages {
+        for part in item.get("content").list() {
+            if part.has("cache_control") {
+                left-=1
+                if left==0 {return points}
+            }
+        }
+    }
+    let previous:Vec<u64>=[]
+    for end in ends {if end>0 && !previous.contains(end) {previous.push(end)}}
+    previous.sort()
+    let remaining=previous.len()
+    while remaining>0 && points.len()<left {
+        remaining-=1
+        let stop=std.num.min<u64>(previous[remaining],messages.len-1)
+        while stop>0 {
+            stop-=1
+            if cacheable_message(messages[stop]) {
+                if !points.contains(stop) {points.push(stop)}
+                break
+            }
+        }
+    }
+    points.sort()
+    points
+}
+
+priv fn request_marks(ends:[u64],body:str) -> (str,Vec<u64>,u64) fails {Problem} {
+    let frame=parse(body)
+    let messages=frame.get("messages").list()
+    let points=claude_points(ends,messages)
+    let count=messages.len()
+    if points.is_empty() {return (body.clone(),points,count)}
+    for index in points {messages[index]=parse(legacy_mark(messages[index].json())?)}
+    frame.put("messages",take_rows(move messages))
+    (frame.json(),points,count)
+}
+
+priv fn remember_request(mut ends:Vec<u64>,count:u64) {
+    if count==0 {return}
+    if ends.len()>=3 {ends=ends.slice(ends.len()-2,ends.len())}
+    ends.push(count)
+}

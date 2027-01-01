@@ -1,0 +1,109 @@
+namespace bloodhand
+
+test "connection route per model settings reset context output image and reasoning when switching back and forth" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route-options")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=parse(r#"{"provider":"openai-chat","api_base":"http://localhost:9000/v1","auth":"none","model":"small","reasoning_effort":"low","max_output_tokens":800,"image_max_bytes":3000000,"model_options":{"small":{"context_window":32000,"max_output_tokens":300,"image_max_bytes":500000,"request_extra":{"temperature":0.2}},"large":{"context_window":200000,"reasoning_effort":"high"}}}"#)
+        let _=named_profile(mut app,"Work",cfg,"",true)?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let path=join(dir,"config.json")
+        let small=read_object(path)?
+        assert small.n("context_window")==32000 && small.n("max_output_tokens")==300 && small.n("image_max_bytes")==500000
+        switch_session(app,dir,parse(r#"{"model":"large"}"#))?
+        let big=read_object(path)?
+        assert big.n("context_window")==200000 && big.n("max_output_tokens")==800 && big.n("image_max_bytes")==3000000
+        assert big.get("request_extra").raw.is_null() && big.s("reasoning_effort")=="high"
+        switch_session(app,dir,parse(r#"{"model":"small"}"#))?
+        let after=read_object(path)?
+        assert after.n("max_output_tokens")==300 && after.s("reasoning_effort")=="low" && after.get("request_extra")==small.get("request_extra")
+    }
+}
+
+test "connection route gateway protocol switches use matching model overrides and preserve send reasoning for new sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route-protocol")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,obj([("send_reasoning",jb(true))]))?
+        let config=parse(r#"{"provider":"openai-responses","model":"claude-private","gateway":{"api_base":"https://gateway.example/v1","api_key_env":"GW_KEY"},"model_options":{"claude-private":{"context_window":48000,"max_output_tokens":500}}}"#)
+        let _=named_profile(mut app,"Gateway",config,"",true)?
+        let cfg=new_config(app,app.cwd,true,J {})?
+        assert cfg.s("provider")==CLAUDE && cfg.n("context_window")==48000 && cfg.n("max_output_tokens")==500
+        assert cfg.flag("send_reasoning",false) && cfg.s("api_key_env")=="GW_KEY"
+    }
+}
+
+test "connection route a model change on an old session cannot overwrite a new default or use a changed endpoint" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route-old")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=model_profile("A","","a").get("config")
+        let a=named_profile(mut app,"A",cfg,"",true)?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        cfg.put("api_base",js("http://localhost:9001/v1"))
+        cfg.put("model",js("new"))
+        let _=change_profile(mut app,obj([("name",js("Updated")),("id",js(a)),("config",cfg.clone())]))?
+        switch_session(app,dir,parse(r#"{"model":"old-only"}"#))?
+        let old=read_object(join(dir,"config.json"))?
+        assert old.s("api_base")=="http://localhost:9000/v1" && old.s("model")=="old-only"
+        load_preferences(mut app)
+        assert app.settings.s("model")=="new"
+        cfg.put("model",js("b"))
+        cfg.put("api_base",js("http://localhost:9002/v1"))
+        let b=named_profile(mut app,"B",cfg,"",true)?
+        switch_session(app,dir,parse(r#"{"model":"a-next"}"#))?
+        load_preferences(mut app)
+        let active=new_config(app,app.cwd,true,J {})?
+        assert active.s("connection_id")==b && active.s("model")=="b"
+        assert app.settings.get("connections").get(a).get("config").s("model")=="new"
+    }
+}
+
+test "connection route changes only connection fields and keeps an explicit compatible reasoning effort" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route-fields")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let path=join(dir,"config.json")
+        switch_session(app,dir,parse(r#"{"reasoning_effort":"low","request_user_input":false,"bash_timeout_s":79}"#))?
+        switch_session(app,dir,parse(r#"{"model":"another-model"}"#))?
+        assert read_object(path)?.s("reasoning_effort")=="low"
+        let id=change_profile(mut app,model_profile("Local","","model"))?
+        switch_session(app,dir,obj([("connection_id",js(id)),("model",js("other"))]))?
+        let cfg=read_object(path)?
+        assert cfg.s("provider")==CHAT && cfg.s("model")=="other" && cfg.s("connection_id")==id
+        assert cfg.n("bash_timeout_s")==79 && !global_flags(app,cfg).flag("request_user_input",true) && cfg.s("reasoning_effort")=="low"
+        assert !cfg.has("request_user_input")
+        assert !cfg.has("accounts") && !cfg.has("gateway") && !cfg.has("service_tier")
+        assert read(join(dir,"log/journal.jsonl")).contains("\"connection_switch\"")
+        let second=named_profile(mut app,"Unconfigured",parse(r#"{"provider":"anthropic","model":"claude-test","api_key_env":"BH_MISSING_89CBEE"}"#),"",false)?
+        let .Err(err)=try switch_session(app,dir,obj([("connection_id",js(second))])) else {fail problem("Missing credential allowed.")}
+        assert request_status(err.code)=="409 Conflict" && read_object(path)?==cfg
+    }
+}
+
+test "connection route gateway and model discovery are scoped to the saved profile independently of the default" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-route-discovery")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"gateway":{"api_base":"https://old.example/v1","api_key_env":"OLD_KEY"},"model":"old"}"#))?
+        load_preferences(mut app)
+        let old=new_config(app,app.cwd,true,J {})?
+        let scope_key=models_scope(old)
+        update_settings(app,parse(r#"{"gateway":{"api_base":"https://new.example/v1","api_key_env":"NEW_KEY"}}"#))?
+        let id=change_profile(mut app,model_profile("Local","","local"))?
+        let selected=connection_picker(app,id,"")?
+        assert selected.s("api_base")=="http://localhost:9000/v1" && selected.s("auth")=="none"
+        assert selected.get("gateway").raw.is_null() && selected.s("connection_id")==id
+        assert scope_key==models_scope(old) && models_scope(selected)!=scope_key
+        assert app.settings.get("gateway").s("api_key_env")=="NEW_KEY"
+        assert !discovery_headers(app,selected)?.has("Authorization")
+        let .Err(missing)=try connection_picker(app,"unknown","") else {fail problem("Unknown profile accepted.")}
+        assert request_status(missing.code)=="404 Not Found"
+    }
+}

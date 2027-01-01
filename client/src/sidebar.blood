@@ -1,0 +1,117 @@
+namespace handui
+
+pub struct Entry {
+    browse: bool = false
+    project: bool = false
+    key: str
+    title: str
+    age:str=""
+    busy: bool = false
+    unread: bool = false
+    drafted: bool = false
+    pinned: bool = false
+    questions: u64 = 0
+}
+
+priv fn session_row(item: std.json.Value) -> Entry {
+    let branch=if item.get_view("worktree") is .Some(work) {string(work,"branch")} else {""}
+    let title=string(item,"title")
+    if title.is_empty() {title="新对话"}
+    Entry {key:string(item,"id"),title:if branch.is_empty() { title } else { "$branch · $title" },
+        age:string(item,"age"),pinned:yes(item,"pinned"),busy:yes(item,"busy"),questions:count(item,"question_count"),
+        unread:yes(item,"unread"),drafted:yes(item,"drafted")}
+}
+
+pub fn is_activity(filter: str) -> bool {
+    filter=="answers" || filter=="running" || filter=="unread" || filter=="failed" || filter=="all"
+}
+
+pub fn activity_name(filter: str) -> str {
+    match filter { "answers"=>"待回答", "running"=>"运行中", "failed"=>"失败", "unread"=>"待查看", _=>"全部" }
+}
+
+pub fn activity_first(data: std.json.Value) -> str {
+    let counts=prop(data,"activity")
+    if count(counts,"answers")>0 {return "answers"}
+    if count(counts,"running")==0 && count(counts,"unread")>0 { "unread" } else { "running" }
+}
+
+pub fn review_targets(data: std.json.Value, filter: str, id: str) -> std.json.Value {
+    let targets=std.json.object()
+    for row in (json_rows(data,"sessions") ?? []) {
+        let key=string(row,"id")
+        if yes(row,"archived") || yes(row,"busy") { continue }
+        if !id.is_empty() { if id!=key { continue } }
+        else if !yes(row,"unread") || filter=="failed" && !yes(row,"failed") { continue }
+        targets.push(key,object([("updated",prop(row,"updated"))]))
+    }
+    targets.finish()
+}
+
+pub fn sidebar(data: std.json.Value, filter: str) -> Vec<Entry> {
+    let sessions=(json_rows(data,"sessions") ?? [])
+    let groups=(json_rows(data,"projects") ?? [])
+    let items: Vec<Entry>=[]
+    let index: Map<str,u64>=Map.new()
+    if filter.is_empty() {
+        for i in 0..sessions.len {
+            if prop(sessions[i],"interactive").is_null() || yes(sessions[i],"interactive") {
+                let _=index.put(string(sessions[i],"id"),i)
+            }
+        }
+        for group in groups {
+            let name=string(group,"name")
+            let suffix=if yes(group,"missing") { " · 不可用" } else { "" }
+            items.push(Entry {project:true,key:string(group,"path"),title:"$name$suffix"})
+            for id in (json_rows(group,"ids") ?? []) {
+                if id.as_str_view() is .Some(key) && index.get_cloned_str(key) is .Some(pos) { items.push(session_row(sessions[pos])) }
+            }
+        }
+    }
+    let loose:Vec<Entry>=[]
+    let flag=if filter=="running" { "busy" } else { filter.clone() }
+    for row in sessions {
+        if (filter.is_empty() || filter=="search" || filter=="archive") && !prop(row,"interactive").is_null() && !yes(row,"interactive") {continue}
+        if filter.is_empty() {
+            if yes(row,"archived") || yes(row,"interactive") && !string(row,"project").is_empty() { continue }
+            if loose.is_empty() && groups.len!=0 { items.push(Entry {project:true,key:"@",title:"其他对话"}) }
+        } else if filter=="archive" && !yes(row,"archived") { continue }
+        else if filter=="answers" {
+            if yes(row,"archived") || count(row,"question_count")==0 {continue}
+        }
+        else if is_activity(filter) && (yes(row,"archived") || filter!="all" && !yes(row,flag)) { continue }
+        loose.push(session_row(row))
+    }
+    for row in move loose {items.push(move row)}
+    items
+}
+
+test "one shot tasks stay visible in activity without leaking into the conversation list or search" {
+    let data=std.json.Value.parse(r#"{"projects":[{"name":"Orbit","path":"p","ids":["cmd","chat"]}],"sessions":[{"id":"cmd","interactive":false,"project":"p","busy":true},{"id":"cmd-loose","interactive":false,"pinned":true},{"id":"chat","interactive":true,"project":"p"},{"id":"old","interactive":false,"archived":true},{"id":"loose","interactive":true}]}"#)?
+    let main=sidebar(data,"")
+    assert main.len()==4 && main[0].project && main[1].key=="chat" && main[2].key=="@" && main[3].key=="loose"
+    assert sidebar(data,"search").len()==2 && sidebar(data,"archive").is_empty()
+    let jobs=sidebar(data,"running")
+    assert jobs.len()==1 && jobs[0].key=="cmd"
+}
+
+test "activity preserves server order as drafts tasks and unread marks change" {
+    let data=std.json.Value.parse(r#"{"sessions":[{"id":"a","pinned":true},{"id":"b","unread":true,"updated":24},{"id":"c","drafted":true},{"id":"d","busy":true},{"id":"e","unread":true,"pinned":true,"failed":true,"updated":28}]}"#) ?? .Null
+    let entries=sidebar(data,"")
+    assert entries[0].key=="a" && entries[1].key=="b" && entries[2].key=="c" && entries[3].key=="d" && entries[4].key=="e"
+    assert entries[2].drafted && entries[3].busy && entries[1].unread
+    let next=std.json.Value.parse(r#"{"sessions":[{"id":"a","drafted":true},{"id":"b"},{"id":"c"},{"id":"d","unread":true},{"id":"e","failed":true}]}"#)?
+    let after=sidebar(next,"")
+    for i in 0..entries.len() {assert after[i].key==entries[i].key}
+    assert !after[2].drafted && !after[3].busy && after[3].unread && after[0].drafted
+    assert sidebar(data,"running").len()==1 && sidebar(data,"unread").len()==2
+    let marks=review_targets(data,"failed","")
+    assert count(prop(marks,"e"),"updated")==28 && prop(marks,"b").is_null()
+}
+
+test "hidden projects remain searchable and archives leave the main sidebar" {
+    let data=std.json.Value.parse(r#"{"projects":[{"name":"lib","path":"p","ids":["two","one"]}],"sessions":[{"id":"one","interactive":true,"project":"p"},{"id":"two","interactive":true,"project":"p","pinned":true},{"id":"three","interactive":true,"project":"q"},{"id":"four","archived":true}]}"#) ?? .Null
+    let main=sidebar(data,"")
+    assert main.len()==3 && main[0].project && main[1].key=="two" && main[2].key=="one"
+    assert sidebar(data,"search").len()==4 && sidebar(data,"archive").len()==1
+}

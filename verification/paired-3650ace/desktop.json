@@ -1,0 +1,35 @@
+{
+  "settings_checked": [
+    "element with text \"关于\" is shown",
+    "element with text \"导入…\" is shown",
+    "element with text \"AGENTS.md\" is shown",
+    "element with text \"添加服务器\" is shown",
+    "element with text \"完全退出\" is shown",
+    "element with text \"导出当前草稿\" is shown"
+  ],
+  "platform": "Windows 11 / WebView2",
+  "entry": "BloodHand.lnk",
+  "isolated": true,
+  "sample": "the same completed DeepSeek question, including an intermediate assistant sentence",
+  "before": [
+    "Text \"现在请你二选一，给出方向。\"",
+    "Button \"Copy\"",
+    "Button \"分支到新会话\"",
+    "Text \"18:57\"",
+    "Text \"east\"",
+    "Text \"east\"",
+    "Button \"Copy\"",
+    "Button \"分支到新会话\"",
+    "Text \"18:57\""
+  ],
+  "after": [
+    "Text \"现在请你二选一，给出方向。\"",
+    "Text \"east\"",
+    "Text \"east\"",
+    "Button \"Copy\"",
+    "Button \"分支到新会话\"",
+    "Text \"18:57\""
+  ],
+  "exit": "Settings > About > Quit",
+  "personal_home_accessed": false
+}

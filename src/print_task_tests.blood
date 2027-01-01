@@ -1,0 +1,170 @@
+namespace bloodhand
+
+priv fn print_command(app:App,args:[str],input:str,code:u64) -> (str,str) needs {Local} fails {Problem} {
+    let cmd=command(env("BLOODHAND_TEST_ENGINE"),args,app.cwd,40)
+    let envs=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets)),("BLOODHAND_NO_UPDATE_CHECK",js("1"))])
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core","ignore_default_excludes":false}"#),envs))
+    let proc=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) catch {e=>fail problem(e.kind.message())}
+    if !input.is_empty() {proc.write_all(input) catch {_=>{proc.abort();fail problem("Cannot write task")}}}
+    proc.close_stdin()
+    let result=proc.close() catch {e=>fail problem(e.kind.message())}
+    if exit_number(result.status)!=code {
+        warn("Expected $code, got ${exit_number(result.status)}. ${head(result.stderr,350)} ${head(result.stdout,350)}")
+        fail problem("Unexpected exit code")
+    }
+    (result.stdout.trim(),result.stderr.trim())
+}
+
+priv fn only_result(out:str) -> J fails {Problem} {
+    let rows=out.lines()
+    if rows.len()!=1 || parse(rows[0]).s("type")!="result" {fail problem("Expected one result")}
+    parse(rows[0])
+}
+
+test "print mode failures before creating a session have exactly one typed result and a separate diagnostic" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-print-mode-0")?
+        defer tmp.close_quiet()
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let app=temporary_app(tmp.path())?
+        for (flags,code) in [
+            ("-p - --json","empty_task"),
+            ("--resume missing -p test --json","session_not_found"),
+            ("--resume missing --fork -p test --json","session_not_found"),
+            ("--provider openai-chat -p test --json","invalid_request")
+        ] {
+            let (out,err)=print_command(app,flags.split(" "),"",2)?
+            let result=only_result(out)?
+            assert result.s("error_code")==code && result.s("status")=="error"
+            assert !err.is_empty() && result.s("summary")==err && !result.has("session")
+        }
+        assert session_ids(join(app.home,"sessions")).is_empty()
+    }
+}
+
+test "print mode missing credentials never echo configuration and no session is left behind" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-print-mode-1")?
+        defer tmp.close_quiet()
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let app=temporary_app(tmp.path())?
+        for provider in [RESPONSES,CLAUDE] {
+            let name="BH_PRIVATE_CONFIGURATION_NAME"
+            let (out,err)=print_command(app,["--provider",provider.clone(),"--api-key-env",name.clone(),"-p","stop","--json"],"",2)?
+            let result=only_result(out)?
+            assert result.s("error_code")=="credentials"
+            assert !out.contains(name) && !err.contains(name)
+            assert err.contains("bloodhand login anthropic")
+            if provider==RESPONSES {assert err.contains("bloodhand login openai")}
+        }
+        assert session_ids(join(app.home,"sessions")).is_empty()
+    }
+}
+
+test "print mode an ambiguous prefix never creates a new session and an explicit lock produces a session and result" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-print-mode-2")?
+        defer tmp.close_quiet()
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let app=temporary_app(tmp.path())?
+        let dir=bounded_cli_session(app)?
+        let _=bounded_cli_session(app)?
+        let source=read(join(dir,"transcript.json"))
+        let (ambiguous,_)=print_command(app,["--resume",head(leaf(dir),5),"-p","ignored","--json"],"",2)?
+        assert only_result(ambiguous)?.s("error_code")=="session_not_unique"
+        assert session_ids(join(app.home,"sessions")).len()==2
+        let lock=session_lock(dir)?
+        defer close_file(move lock)
+        for json in [false,true] {
+            let args:Vec<str>=["--resume",leaf(dir),"-p","must not be sent"]
+            if json {args.push("--json")}
+            let (out,err)=print_command(app,args,"",2)?
+            assert err.contains("already running")
+            if json {
+                let events=out.lines()
+                assert events.len()==2 && parse(events[0]).s("type")=="session"
+                let end=parse(events[1])
+                assert end.s("error_code")=="session_busy" && end.s("type")=="result" && end.s("session")==dir
+            } else {assert out.is_empty()}
+        }
+        assert source==read(join(dir,"transcript.json")) && !file(join(dir,"messages.json"))
+    }
+}
+
+test "print mode fork from a running session copies whole records and returns the new id without inheriting transient state" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-print-mode-3")?
+        defer tmp.close_quiet()
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let app=temporary_app(tmp.path())?
+        let dir=bounded_cli_session(app)?
+        let _=execute(app,dir,J {},"initial",[],Output {},false,false)?
+        let meta=load(join(dir,".state/meta.json"))
+        meta.put("status",js("running"))
+        save(join(dir,".state/meta.json"),meta)?
+        write(join(dir,".state/notes.json"),"[]")?
+        write(join(dir,"log/pending.tmp"),"pending")?
+        let path=join(dir,"log/journal.jsonl")
+        append(path,"{\"kind\":\"assistant\",\"text\":\"unfinished")?
+        let log=required(path)?
+        let before=required(join(dir,"transcript.json"))?
+        let lock=session_lock(dir)?
+        defer close_file(move lock)
+        let (out,err)=print_command(app,["--resume",leaf(dir),"--fork","-p","branch task","--json"],"",0)?
+        let events=out.lines()
+        let start=parse(events[0])
+        let end=parse(events[events.len()-1])
+        let id=start.s("id")
+        let copy=session_dir(app,id)?
+        assert copy!=dir && start.s("type")=="session" && start.flag("resumed",false)
+        assert end.s("type")=="result" && end.s("session")==copy && end.s("status")=="stopped_max_cost"
+        assert err.contains("Forked ${leaf(dir)} into $id.")
+        assert required(path)?==log && required(join(dir,"transcript.json"))?==before && load(join(dir,".state/meta.json"))==meta
+        let branch=required(join(copy,"log/journal.jsonl"))?
+        assert branch.contains("branch task") && !branch.contains("unfinished")
+        for row in branch.lines() {assert parse(row).raw.is_object()}
+        assert !file(join(copy,"log/pending.tmp")) && !file(join(copy,".state/notes.json"))
+        assert !before.contains("branch task") && required(join(copy,"transcript.json"))?.contains("branch task")
+        assert load(join(copy,".state/meta.json")).n("model_calls")==0
+    }
+}
+
+test "print mode stdin with continue falls back to a first session then resumes only the matching directory" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-print-mode-4")?
+        defer tmp.close_quiet()
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let app=temporary_app(tmp.path())?
+        save(join(app.home,"config.json"),parse(r#"{"max_cost_usd":0,"api_base":"http://127.0.0.1:1/v1","auth":"none"}"#))?
+        let (out,notice)=print_command(app,["-c","-p","-","--json"],"   first via stdin   \n",0)?
+        let events=out.lines()
+        let start=parse(events[0])
+        assert start.s("type")=="session" && !start.flag("resumed",true) && start.n("schema")==1
+        assert notice.contains("No earlier session")
+        let dir=session_dir(app,start.s("id"))?
+        assert parse(events[events.len()-1]).s("session")==dir && load(join(dir,"messages.json")).at(0).s("text")=="first via stdin"
+        let other=join(tmp.path(),"other")
+        mkdir(other)?
+        let _=new_session(app,other,true,true,J {})?
+        let (next,_)=print_command(app,["--resume","-p","again","--json"],"",0)?
+        let resumed=parse(next.lines()[0])
+        assert resumed.s("id")==start.s("id") && resumed.flag("resumed",false)
+        assert load(join(dir,"messages.json")).size()==2 && load(join(dir,".state/meta.json")).n("model_calls")==0
+    }
+}
+
+test "print mode invalid settings are rejected without overwriting bytes or accepting arrays" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-print-mode-5")?
+        defer tmp.close_quiet()
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"config.json")
+        for invalid in ["[]","42","null","{\"bad\":"] {
+            write(path,invalid)?
+            let (out,err)=print_command(app,["-p","do not run","--json"],"",2)?
+            assert only_result(out)?.s("status")=="error" && !err.is_empty()
+            assert required(path)?==invalid && session_ids(join(app.home,"sessions")).is_empty()
+        }
+    }
+}

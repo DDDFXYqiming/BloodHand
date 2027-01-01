@@ -1,0 +1,127 @@
+namespace handui
+
+priv fn credential_caption(item:std.json.Value) -> str {
+    let cr=prop(item,"credential")
+    let name=string(cr,"variable")
+    let title=match string(cr,"source") {
+        "saved"=>"已保存在本机"
+        "environment"=>"使用环境变量"
+        "sign-in"=>"已登录"
+        "none"=>"无需密钥"
+        _=>"尚未配置认证"
+    }
+    if name.is_empty() || string(cr,"source")=="none" {title} else {"$title · $name"}
+}
+
+priv fn connection_rows(form:Form,mut result:Vec<Row>) {
+    if form.mode=="icon" {
+        result.push(heading(form.field("name")))
+        result.push(field("glyph","图标文字（1–2 个字符）"))
+        result.push(field("color","背景色（#RRGGBB）"))
+        result.push(buttons([action("swatch","紫色","#7c3aed"),action("swatch","蓝色","#2563eb"),action("swatch","绿色","#047857")]))
+        result.push(buttons([action("auto-icon","恢复自动图标","")]))
+        return
+    }
+    if form.mode=="models" {
+        result.push(heading(form.field("name")))
+        result.push(multiline("models","模型 ID 列表，每行一个"))
+        result.push(buttons([action("discover","从服务读取模型列表",form.target)]))
+        result.push(caption("读取结果会补充到当前列表，保存后才生效。"))
+        return
+    }
+    if form.mode=="templates" {
+        result.push(heading("选择连接模板"))
+        let templates=rows(form.data,"presets")
+        for i in 0..templates.len() {result.push(buttons([action("preset",string(templates[i],"name"),"$i")]))}
+        return
+    }
+    if form.mode=="add" {result.push(buttons([action("templates","选择服务模板","")]))}
+    result.push(field("name","连接名称"))
+    let template=form.field("address")
+    for key in ["resource","region","project"] {
+        if template.contains("{$key}") {result.push(field(key,place_label(key)))}
+    }
+    if form.field("uses_deployment")=="yes" {result.push(field("deployment","部署名称"))}
+    result.push(multiline("config",if template.is_empty() {"连接 JSON"} else {"其他连接设置（JSON）"}))
+    if !form.field("credential").is_empty() {result.push(caption(form.field("credential")))}
+    if form.field("managed")=="yes" {
+        result.push(caption(first(form.field("signin"),"使用服务的登录凭据。")))
+    } else if form.field("remove_key")=="yes" {
+        result.push(caption("保存时将移除本机保存的密钥，使用同一密钥的其他连接也会受影响。"))
+        result.push(buttons([action("retain-key","保留原密钥","")]))
+    } else {
+        result.push(Row {kind:"secret",key:"key",label:"API 密钥（留空保持不变）"})
+        if form.field("saved")=="yes" {result.push(buttons([danger("remove-key","移除已保存的密钥","")]))}
+    }
+    result.push(buttons([action("toggle-default",if form.field("default")=="yes" {"✓ 设为新对话默认连接"} else {"设为新对话默认连接"},"")]))
+}
+
+priv fn set_profile(mut form:Form,item:std.json.Value) {
+    form.edit("name",string(item,"name"))
+    let cfg=prop(item,"config")
+    form.edit("config",std.json.format_pretty(cfg.encode()) ?? cfg.encode())
+    form.edit("credential",credential_caption(item))
+    if yes(prop(item,"credential"),"saved") {form.edit("saved","yes")}
+    if yes(item,"active") {form.edit("default","yes")}
+}
+
+priv fn connection_act(mut form:Form,op:str,key:str,item:std.json.Value) -> Request {
+    if op=="discover" {return Request {op:"connection-models",body:object([("connection_id",prop(item,"id"))])}}
+    if op=="remove-key" || op=="retain-key" {
+        form.edit("key","")
+        form.edit("remove_key",if op=="remove-key" {"yes"} else {""})
+        form.revision+=1
+        return Request {}
+    }
+    if op=="toggle-default" {
+        let setting=if form.field("default")=="yes" {""} else {"yes"}
+        form.edit("default",setting)
+        return Request {}
+    }
+    if op=="templates" {form.mode="templates";form.revision+=1;return Request {}}
+    if op=="preset" {
+        let entry=prop(form.data,"presets").at(std.num.parse_u64(key) ?? std.u64.MAX) ?? .Null
+        if !entry.is_object() {return Request {}}
+        change_mode(mut form,"add","")
+        set_profile(mut form,entry)
+        template_fields(mut form,entry)
+        form.edit("credential","")
+        return Request {}
+    }
+    if op=="edit" {change_mode(mut form,"edit",key);set_profile(mut form,item);return Request {}}
+    if op=="add" {
+        change_mode(mut form,"add","")
+        form.edit("config",r#"{"provider":"openai-responses","api_base":"http://127.0.0.1:3425/v1","auth":"none","model":"group/deepseek-v4.1-flash","reasoning_effort":"high"}"#)
+        return Request {}
+    }
+    if op!="apply" || (form.mode!="add" && form.mode!="edit") {return Request {}}
+    let .Ok(cfg)=try std.json.Value.parse(form.field("config")) else {form.notice="无法解析连接 JSON，请检查格式。";return Request {}}
+    if !cfg.is_object() || form.field("name").trim().is_empty() {form.notice="请填写连接名称和 JSON 配置对象。";return Request {}}
+    let .Some(resolved)=template_config(mut form,cfg) else {return Request {}}
+    let fields=std.json.object()
+    fields.push("operation",text("save"))
+    if form.mode=="edit" {fields.push("id",prop(item,"id"))}
+    fields.push("name",text(form.field("name").trim()))
+    fields.push("config",resolved)
+    fields.push("default",.Bool(form.field("default")=="yes"))
+    if form.field("remove_key")=="yes" {fields.push("remove_key",.Bool(true))}
+    else if form.field("managed")!="yes" && !form.field("key").trim().is_empty() {fields.push("key",text(form.field("key").trim()))}
+    form.edit("key","")
+    Request {op:"connection",body:object([("request",fields.finish())])}
+}
+
+priv fn merge_models(mut form:Form,data:std.json.Value) {
+    let names:Vec<str>=[]
+    for line in form.field("models").lines() {
+        let name=line.trim()
+        if !name.is_empty() && !names.contains(name) {names.push(name)}
+    }
+    let before=names.len()
+    for item in rows(data,"models") {
+        let name=item.as_str() ?? ""
+        if !name.is_empty() && !names.contains(name) {names.push(name)}
+    }
+    form.edit("models",std.text.join(names,"\n"))
+    form.notice="已补充 ${names.len()-before} 个模型，保存后生效。"
+    form.revision+=1
+}

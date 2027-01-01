@@ -1,0 +1,74 @@
+namespace bloodhand_web
+
+test "interface locale follows the current language, rejects late dictionaries, and leaves model ids and drafts untouched" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.composer="设置"
+    s.model="Settings"
+    s.cwd="D:/Work/设置"
+    s.state=parse(r#"{"settings":{"web_language":"ja"}}"#)
+    sync_language(mut s,mut cmds)
+    let ja=s.locale.loading
+    assert ja!=0 && s.locale.language=="ja"
+    sync_language(mut s,mut cmds)
+    assert s.locale.loading==ja
+    s.state=parse(r#"{"settings":{"web_language":"de"}}"#)
+    sync_language(mut s,mut cmds)
+    let de=s.locale.loading
+    assert de>ja && s.old_reads.contains(ja)
+    accept(mut s,de,parse(r#"{"language":"de","translations":{"Settings":"Einstellungen","Appearance":"Darstellung","语言":"Sprache","Theme and spacing":"Design und Abstände","General":"Allgemein"}}"#),mut cmds)
+    accept(mut s,ja,parse(r#"{"language":"ja","translations":{"Settings":"設定"}}"#),mut cmds)
+    click(mut s,"settings-tab","appearance",mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains("Einstellungen") && html.contains("Darstellung") && html.contains("Sprache")
+    assert html.contains("Design und Abstände") && html.contains("Allgemein") && !html.contains("設定")
+    assert s.composer=="设置" && s.model=="Settings" && s.cwd=="D:/Work/设置"
+    sync_language(mut s,mut cmds)
+    assert s.locale.loading==0 && !s.locale.failed
+}
+
+test "interface locale settings persist only valid preferences and expose all sixteen native language names" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    assert language_code("zh-Hant-HK")=="zh-TW" && language_code("zh_HK")=="zh-TW"
+    assert language_code("zh")=="zh-CN" && language_code("pt")=="pt-BR"
+    assert language_code("en-US")=="en" && language_code("ko-KR")=="ko"
+    click(mut s,"settings-tab","appearance",mut cmds)
+    let html=rendered_preferences(s)
+    assert language_choices().len()==16
+    for (code,name) in language_choices() {
+        assert language_code(code)==code && html.contains(name)
+    }
+    assert preference_input(mut s,"settings-language","unknown",mut cmds) && s.locale.saving==0
+    assert preference_input(mut s,"settings-language","fr",mut cmds)
+    let save=s.locale.saving
+    assert save!=0 && s.locale.selected=="fr"
+    assert flow_failed(mut s,save,parse(r#"{"error":"retry"}"#),mut cmds)
+    assert s.locale.selected.is_empty() && locale_code(s)=="zh-CN" && s.error=="retry"
+    assert preference_input(mut s,"settings-language","en",mut cmds)
+    let retry=s.locale.saving
+    accept(mut s,retry,parse(r#"{"ok":true}"#),mut cmds)
+    assert locale_code(s)=="en" && s.locale.loading!=0
+    let page=rendered_preferences(s)
+    assert page.contains("Language") && page.contains("Font size") && page.contains("Monospace")
+    assert preference_input(mut s,"settings-density","compact",mut cmds)
+    assert preference_input(mut s,"settings-face","serif",mut cmds)
+    click(mut s,"dismiss","",mut cmds)
+    assert s.locale.font=="serif" && s.locale.density=="compact"
+}
+
+test "interface locale retry does not apply a dictionary for a different region" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"settings":{"web_language":"zh-TW"}}"#)
+    sync_language(mut s,mut cmds)
+    let first_id=s.locale.loading
+    assert locale_reply(mut s,first_id,parse(r#"{"language":"en","translations":{"Settings":"wrong"}}"#),mut cmds)
+    assert s.locale.failed && page_label(s,"设置","Settings")=="设置"
+    click(mut s,"settings-tab","appearance",mut cmds)
+    click(mut s,"locale-retry","",mut cmds)
+    let again=s.locale.loading
+    assert again>first_id
+    accept(mut s,again,parse(r#"{"language":"zh-TW","translations":{"设置":"設定"}}"#),mut cmds)
+    assert !s.locale.failed && page_label(s,"设置","Settings")=="設定"
+}

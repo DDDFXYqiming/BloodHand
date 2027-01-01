@@ -1,0 +1,139 @@
+namespace bloodhand
+
+test "catalog auto sync checks age for successes and backoff for failures independently" {
+    let cache=obj([])
+    let time=200000.0
+    assert catalog_due(cache,time)
+    cache.put("catalog_synced",jf(time-86400.0))
+    assert !catalog_due(cache,time) && catalog_due(cache,time+1.0)
+    cache.put("catalog_tried",jf(time-3600.0))
+    assert !catalog_due(cache,time) && catalog_due(cache,time+1.0)
+    cache.put("catalog_synced",jf(time-90000.0))
+    assert !catalog_due(cache,time)
+    cache.put("catalog_tried",js("invalid"))
+    assert catalog_due(cache,time)
+}
+
+test "catalog auto sync missing address or lock contention keeps the last copy" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-auto-catalog")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let saved=parse(r#"{"models":{"one":{"context_window":1234}}}"#)
+        let path=join(app.home,"models.json")
+        save(path,saved)?
+        app.settings.put("model_catalog_url",J {})
+        catalog_worker(app)?
+        assert load(path)==saved
+        app.settings.put("model_catalog_url",js("invalid"))
+        catalog_worker(app)?
+        let updated=load(path)
+        assert !catalog_due(updated,now()) && updated.get("models")==saved.get("models")
+        save(path,saved)?
+        let guard=acquire(join(app.home,".catalog.lock"),false)?
+        defer close_file(move guard)
+        assert (try catalog_worker(app)).is_err() && load(path)==saved
+    }
+}
+
+test "catalog auto sync chooses the maker over a reseller and the most common price elsewhere" {
+    let records=parse(r#"{"a":{"models":{"x":{"canonical_model_id":"maker/x","cost":{"input":1,"output":10}},"y":{"cost":{"input":3,"output":6}}}},"maker":{"models":{"x":{"canonical_model_id":"maker/x","cost":{"input":8,"output":40}},"y":{"cost":{"input":3,"output":6}}}},"z":{"models":{"x":{"canonical_model_id":"maker/x","cost":{"input":1,"output":10}},"y":{"cost":{"input":4,"output":7}}}}}"#)
+    let prices=catalog_entries(records).get("models")
+    assert prices.get("x").get("pricing").num("input")==0.000008
+    assert prices.get("y").get("pricing").num("output")==0.000006
+}
+
+test "cli parity local controller restart and update preferences without a release" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-maintenance")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        save(join(app.home,"config.json"),parse(r#"{"theme":"dark"}"#))?
+        let state=desktop_maintenance(app,parse(r#"{"action":"automatic","value":false}"#))?
+        assert !state.flag("automatic",true) && state.s("version")==VERSION
+        assert load(join(app.home,"config.json")).s("theme")=="dark"
+        assert (try desktop_maintenance(app,parse(r#"{"action":"automatic","value":4}"#))).is_err()
+        assert (try desktop_maintenance(app,parse(r#"{"action":"install"}"#))).is_err()
+        let restart=parse(r#"{"action":"restart"}"#)
+        assert desktop_maintenance(app,restart)?.flag("restart",false)
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let lock=session_lock(dir)?
+        defer close_file(move lock)
+        assert (try desktop_maintenance(app,restart)).is_err()
+    }
+}
+
+test "cli parity check keeps the requested effort and cannot turn into a user prompt" {
+    let cfg=options(["check","--effort","high","--model","group/deepseek-v4.1-flash"])?
+    assert cfg.verb=="check" && cfg.prompt.is_empty()
+    let changes=provide {std.sys.Host} { diagnostic_options(sample_app(),cfg)? }
+    assert changes.s("reasoning_effort")=="high" && changes.s("model")=="group/deepseek-v4.1-flash" && changes.n("max_turns")==6
+    let invalid=options(["check","--effort","invalid"])?
+    assert provide {std.sys.Host} { (try diagnostic_options(sample_app(),invalid)).is_err() }
+}
+
+test "cli parity model catalog selects conservative limits and maker pricing without shadowing exact names" {
+    let records=parse(r#"{"a":{"api":"https://test.invalid/v1","models":{"a/m":{"limit":{"context":16000,"output":2048},"modalities":{"input":["text","image"]},"reasoning":true,"reasoning_options":[{"type":"effort","values":["high","low"]}],"cost":{"input":2,"output":4},"canonical_model_id":"a/m"}}},"b":{"api":"https://test.invalid/v2","models":{"a/m":{"limit":{"context":32000,"output":1024},"modalities":{"input":["text"]},"reasoning":false,"reasoning_options":[{"type":"effort","values":["high","max"]}],"cost":{"input":1,"output":2},"canonical_model_id":"a/m"},"m":{"limit":{"context":4096}}}}}"#)
+    let table=catalog_entries(records)
+    let source=table.get("models").get("a/m")
+    assert source.n("context_window")==16000 && source.n("max_output_tokens")==1024
+    assert source.get("input_modalities")==strings(["text"]) && !source.flag("reasoning",true)
+    assert source.get("pricing").num("input")==0.000002 && table.get("models").get("m").n("context_window")==4096
+    assert table.get("efforts").get("test.invalid").s("a/m")=="high"
+}
+
+test "cli parity catalog prices handle long contexts and absent cache prices" {
+    let cost=catalog_cost(parse(r#"{"input":1,"output":4,"tiers":[{"tier":{"type":"context","size":4000},"input":2,"output":6,"cache_read":0.5}]}"#),true)
+    assert cost.n("long_above")==4000 && cost.get("long").num("output")==0.000006
+    assert cost.num("cache_write")==cost.num("input") && cost.num("cached_input")==0.0
+    assert catalog_cost(parse(r#"{"input":"1","output":1}"#),true).raw.is_null()
+}
+
+test "cli parity disabled catalog requires no network and preserves provider cache" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-models")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        app.settings.put("model_catalog_url",J {})
+        let path=join(app.home,"models.json")
+        let cache=parse(r#"{"fetched":"old","models":{"m":{"name":"kept","context_window":8192}},"efforts":{"a":{"m":"high"}}}"#)
+        save(path,cache)?
+        assert sync_catalog(app,"")?==0 && load(path)==cache
+        let raw=parse(r#"{"provider":{"models":{"m":{"name":"Modern","limit":{"output":512}}}}}"#)
+        assert persist_catalog(app,catalog_entries(raw))?==1
+        let result=load(path)
+        assert result.s("fetched")=="old" && result.get("efforts")==cache.get("efforts")
+        let m=result.get("models").get("m")
+        assert m.s("display_name")=="Modern" && m.n("context_window")==8192 && m.n("max_output_tokens")==512
+    }
+}
+
+test "cli parity garbage collection separates expired outputs orphaned traces and restorable sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-gc")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let out=join(dir,"log/outputs/t001_c1.txt")
+        write(out,"old test")?
+        let missing=join(app.home,"snapshots/stale")
+        mkdir(missing)?
+        write(join(missing,"workdir"),join(app.cwd,"missing"))?
+        mkdir(join(app.home,"trash/restore-1790000000"))?
+        mkdir(join(app.home,"trace/restore"))?
+        let orphan=join(app.home,"trace/orphan")
+        mkdir(orphan)?
+        let rotated=join(app.home,"web.log.2")
+        write(rotated,"old")?
+        let live=join(app.home,"web.log")
+        write(live,"current")?
+        let dry=gc_run(app,30.0,true)?
+        assert dry.get("paths").size()==2 && directory(orphan) && file(rotated)
+        let _=gc_run(app,30.0,false)?
+        assert !exists(orphan) && !exists(rotated) && directory(join(app.home,"trace/restore"))
+        assert file(out) && directory(missing)
+        pause(40)
+        let _=gc_run(app,0.0,false)?
+        assert !exists(out) && !exists(missing) && file(live) && file(join(dir,"session.json"))
+    }
+}

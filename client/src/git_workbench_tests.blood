@@ -1,0 +1,79 @@
+namespace handui
+
+test "git branches filter every other branch by substring without case or surrounding space and reset on reopen" {
+    let names:Vec<str>=["feature/000"]
+    for i in 1..205 {
+        let pad=if i<10 {"00"} else if i<100 {"0"} else {""}
+        names.push("feature/$pad$i")
+    }
+    names.push("main")
+    let data=object([("repo",.Bool(true)),("branch",text("feature/000")),("branches",strings(names))])
+    let form=panel("status",data)
+    let _=form.act("tab","branches")
+    let all=branch_matches(data,"")
+    assert all.len()==205 && all[204]=="main" && !all.contains("feature/000")
+    assert branch_matches(data," MAiN ")==["main"]
+    assert branch_matches(data,"URE/20")==["feature/200","feature/201","feature/202","feature/203","feature/204"]
+    form.edit("branch-query","no-such-branch")
+    let none=false
+    for row in form.display() {
+        if row.label=="没有匹配的分支" {none=true}
+        for item in row.items {assert item.name!="switch"}
+    }
+    assert none
+    let _=form.act("tab","files")
+    let _=form.act("tab","branches")
+    assert form.field("branch-query").is_empty()
+}
+
+test "git only current branch keeps localized search and creation and a folder without Git offers no actions" {
+    let form=panel("status",object([("repo",.Bool(true)),("branch",text("main")),("branches",strings(["main"]))]))
+    let _=form.act("tab","branches")
+    let create=false
+    let search=false
+    let empty=false
+    for row in form.display() {
+        if row.label=="搜索分支" && row.key=="branch-query" {search=true}
+        if row.label=="没有其他分支" {empty=true}
+        for item in row.items {
+            if item.name=="branch" {create=true}
+            assert item.name!="switch"
+        }
+    }
+    assert search && create && empty
+    let rows=panel("status",object([("repo",.Bool(false))])).display()
+    assert rows.len()==1 && rows[0].label=="目录未关联 Git 仓库" && rows[0].items.is_empty()
+}
+
+test "git untracked labels and staging preserve the commit message until a successful commit" {
+    let initial=std.json.Value.parse(r#"{"repo":true,"branch":"main","files":[{"path":"doc.txt","index":"?","worktree":"?"}]}"#)?
+    let staged=std.json.Value.parse(r#"{"repo":true,"branch":"main","files":[{"path":"doc.txt","index":"A","worktree":" "}]}"#)?
+    let form=panel("status",initial)
+    let fresh=false
+    let field=false
+    for row in form.display() {
+        if row.key=="message" {field=true}
+        for item in row.items {
+            assert item.name!="commit"
+            if item.label=="未跟踪" {fresh=true}
+        }
+    }
+    assert fresh && field
+    form.edit("message","Say two")
+    let stage=form.act("stage","doc.txt")
+    assert stage.op=="git" && string(stage.body,"message").is_empty()
+    assert form.accept("git",.Null).op=="status"
+    let _=form.accept("status",staged)
+    assert form.field("message")=="Say two"
+    let enabled=false
+    for row in form.display() {
+        for item in row.items {if item.name=="commit" && item.style=="primary" {enabled=true}}
+    }
+    assert enabled && form.act("commit","").op.is_empty()
+    let _=form.act("cancel","")
+    let _=form.act("commit","")
+    let confirm=form.act("apply","")
+    assert confirm.op=="git" && string(confirm.body,"message")=="Say two"
+    assert form.act("apply","").op.is_empty() && form.field("message")=="Say two"
+    assert form.accept("git",.Null).op=="status" && form.field("message").is_empty()
+}

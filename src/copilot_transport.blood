@@ -1,0 +1,160 @@
+namespace bloodhand
+
+priv struct CopilotClient {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv seq: u64 = 0
+    priv session: str = ""
+    priv deadline: u64
+    priv out: Output = Output {}
+    priv turn: CopilotTurn = CopilotTurn {}
+    priv partial:bool=false
+    priv awaiting_code:bool=false
+    priv idle_ms:u64=0
+}
+
+priv fn copilot_runtime() -> str needs { std.sys.Fs, std.sys.Env } {
+    let override = env("BLOODHAND_COPILOT")
+    if !override.is_empty() {
+        if absolute(override) && file(override) { return real(override) }
+        return ""
+    }
+    let filename = if windows() { "copilot.exe" } else { "copilot" }
+    let programs = env("ProgramFiles")
+    for root in [join(user_home(),".local/bin"),"/opt/homebrew/bin","/usr/local/bin",
+        join(programs,"GitHub Copilot CLI"),join(env("LOCALAPPDATA"),"Programs/GitHub Copilot CLI")] {
+        let path = join(root,filename)
+        if absolute(path) && file(path) { return real(path) }
+    }
+    ""
+}
+
+priv fn sdk_environment() -> J {
+    obj([("exclude",strings(["COPILOT_PROVIDER*","GITHUB_COPILOT_API_TOKEN","COPILOT_API_URL"]))])
+}
+
+priv fn copilot_open(app: App) -> std.sys.IoChild needs { Local } fails { Problem } {
+    let cli = copilot_runtime()
+    if cli.is_empty() {
+        fail invalid("copilot_unavailable","GitHub Copilot requires the official runtime. Set BLOODHAND_COPILOT to its absolute executable path.")
+    }
+    let state = safe_folder(app.home,"copilot-sdk")?
+    let cmd = command(cli,["--headless","--no-auto-update","--stdio"],state,0)
+    cmd.env = .Some(child_env(sdk_environment(),obj([("COPILOT_HOME",js(state))])))
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    opts.stderr = .Null
+    std.sys.spawn_io(cmd,opts) catch { _ => fail problem("Could not start the Copilot runtime.") }
+}
+
+priv fn sdk_frame(data: J) -> str {
+    let content = data.json()
+    "Content-Length: ${content.len()}\r\n\r\n$content"
+}
+
+priv fn sdk_parse(mut buffer: std.bytes.Bytes) -> Option<J> fails { Problem } {
+    let end = find_bytes(buffer.view_of(),0,b"\r\n\r\n")
+    if end > HEADER_LIMIT { fail problem("Invalid SDK headers.") }
+    if end == buffer.len() { return .None }
+    let raw = buffer.to_str_range(0,end) ?? ""
+    let fields = http_headers(raw.split("\r\n"))
+    let length = std.num.parse_u64(fields.s("content-length")) ?? 0
+    if length == 0 || length > 67108864 { fail problem("Invalid SDK message length.") }
+    if end + 4 + length > buffer.len() { return .None }
+    let text = buffer.to_str_range(end + 4,end + 4 + length) ?? ""
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(buffer.view_of()[end + 4 + length..buffer.len()])
+    buffer = rest
+    .Some(decode_object(text,"Copilot response")?)
+}
+
+priv fn sdk_check(c:CopilotClient) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    if stopped(c.out) {fail interrupted()}
+    if ticks()>=c.deadline {fail invalid("stream_timeout","The Copilot runtime did not respond in time.")}
+}
+
+priv fn sdk_write(mut c:CopilotClient,mut child:std.sys.IoChild,frame:[u8]) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let offset=0u64
+    while offset<frame.len {
+        sdk_check(c)?
+        let end=std.num.min<u64>(offset+32768,frame.len)
+        let count=child.write_some(frame[offset..end]) catch {
+            std.sys.IoError {kind:.WouldBlock,..}=>0u64
+            _=>fail problem("The Copilot runtime stopped.")
+        }
+        if count==0 {pause(5);continue}
+        offset+=count
+        c.partial=offset<frame.len
+    }
+}
+
+priv fn sdk_await(mut c: CopilotClient, mut child: std.sys.IoChild, id: u64) -> J needs { Local } fails { Problem } {
+    sdk_receive(mut c,mut child,id,true)?
+}
+
+priv fn sdk_receive(mut c:CopilotClient,mut child:std.sys.IoChild,id:u64,wait:bool) -> J needs {Local} fails {Problem} {
+    loop {
+        sdk_check(c)?
+        if sdk_parse(mut c.bytes)? is .Some(item) {
+            let method = item.s("method")
+            if !method.is_empty() {
+                if item.has("id") {
+                    let reply = if method == "ping" { rpc_reply(item.get("id"),obj([])) }
+                        else { rpc_failed(item.get("id"),rpc_error(-32601,"Unsupported client operation.")) }
+                    sdk_write(mut c,mut child,sdk_frame(reply))?
+                } else if method == "session.event" {
+                    let params = item.get("params")
+                    if !c.session.is_empty() && params.s("sessionId") == c.session {
+                        if c.idle_ms>0 && !c.turn.done {c.deadline=ticks()+c.idle_ms}
+                        copilot_event(mut c.turn,params.get("event"),c.out)?
+                        if wait && id == 0 && c.turn.done { return J {} }
+                    }
+                }
+                continue
+            }
+            if id == 0 || item.n("id") != id { continue }
+            if item.has("error") {
+                fail sdk_request_failure(item.get("error"),c.awaiting_code)
+            }
+            return item.get("result")
+        }
+        if !wait {return J {}}
+        let n = child.read_stdout_within(mut c.bytes, 100000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            _ => fail problem("Could not read the Copilot runtime.")
+        }
+        if n == 0 { fail problem("The Copilot runtime stopped before replying.") }
+    }
+}
+
+priv fn sdk_request(mut c: CopilotClient, mut child: std.sys.IoChild, method: str, params: J) -> J needs { Local } fails { Problem } {
+    sdk_check(c)?
+    if !member(["session.abort","session.delete","runtime.shutdown","account.deviceCodeLogin.cancel"],method) && c.bytes.len()>0 {
+        let _=sdk_receive(mut c,mut child,0,false)?
+    }
+    c.seq += 1
+    let id = c.seq
+    c.awaiting_code=method=="account.deviceCodeLogin.advance" && !params.has("allowPlaintext")
+    let body = params.clone()
+    if method.starts_with("session.") && method != "session.create" { body.put("sessionId",js(c.session)) }
+    sdk_write(mut c,mut child,sdk_frame(rpc_message(jn(id),method,body)))?
+    sdk_await(mut c,mut child,id)?
+}
+
+priv fn sdk_connect(mut c: CopilotClient, mut child: std.sys.IoChild) needs { Local } fails { Problem } {
+    let hello = sdk_request(mut c,mut child,"connect",obj([("supportedTaskKinds",strings(["agent","client","shell"]))]))?
+    if hello.n("protocolVersion") != 4 { fail problem("The selected Copilot runtime does not support SDK protocol version 4.") }
+}
+
+priv fn sdk_close(mut c: CopilotClient, move child: std.sys.IoChild) needs { Local } {
+    c.idle_ms=0
+    if c.partial {child.abort();return}
+    c.deadline = ticks() + 1800
+    c.out = Output {}
+    if !c.session.is_empty() {
+        if (try sdk_request(mut c,mut child,"session.abort",obj([]))).is_err() && c.partial {child.abort();return}
+        c.deadline=ticks()+1800
+        if (try sdk_request(mut c,mut child,"session.delete",obj([]))).is_err() && c.partial {child.abort();return}
+    }
+    if c.partial || (try sdk_request(mut c,mut child,"runtime.shutdown",obj([]))).is_err() {child.abort();return}
+    mcp_close(.Some(move child))
+}

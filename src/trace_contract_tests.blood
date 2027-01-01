@@ -1,0 +1,57 @@
+namespace bloodhand
+
+test "trace contract rejected HTTP attempts keep their number and the billed call points at the successful retry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trace-retry")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let t=start_trace(app,leaf(s.dir))?
+        let input=r#"{"input":[{"role":"user","content":"start"}],"tools":[]}"#
+        trace_request(mut t,input,"input",1)?
+        let failure=service_problem(Reply {status:503,body:r#"{"error":{"code":"server_error","message":"overloaded"}}"#},Credential {})
+        trace_response(mut t,.Err(failure),ticks())?
+        trace_request(mut t,input,"input",1)?
+        let raw=parse(r#"{"status":"completed","output":[{"type":"reasoning","id":"r","summary":[]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":400},"output_tokens":12}}"#)
+        let answer=digest(RESPONSES,raw,false)?
+        answer.request_number=t.n
+        trace_response(mut t,.Ok(answer.clone()),ticks())?
+        account(mut s,answer,1.0)?
+        let rows=required(join(t.dir,"requests.jsonl"))?.lines()
+        let rejected=parse(rows[1])
+        let retry=parse(rows[2])
+        let success=parse(rows[3])
+        assert !rejected.flag("ok",true) && rejected.n("status")==503 && rejected.s("error").contains("overloaded")
+        assert rejected.s("code")=="server_error" && retry.n("n")==2 && retry.n("keep")==1 && retry.get("add").size()==0
+        assert success.flag("ok",false) && success.s("status")=="completed"
+        assert success.get("usage")==raw.get("usage") && answer.usage.n("cached_tokens")==400
+        let data=trace_blobs(t.dir)?
+        assert trace_body(retry,data,t.last)?==input
+        assert success.get("output").size()==2 && answer.items.len()==1
+        for i in 0..2 {
+            let .Ok(blob)=try data.get(success.get("output").at(i).text()) else {fail problem("Missing response item.")}
+            assert parse(blob)==raw.get("output").at(i)
+        }
+        let log=parse(read(join(s.dir,"log/journal.jsonl")).trim())
+        assert log.s("kind")=="model_call" && log.n("request")==2 && s.meta.n("model_calls")==1
+    }
+}
+
+test "trace contract incomplete response metadata and long outputs survive reading the stored blobs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trace-incomplete")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let t=start_trace(app,"isolated")?
+        trace_request(mut t,r#"{"input":[]}"#,"input",1)?
+        let text="长测".repeat(6000)
+        let body=obj([("status",js("incomplete")),("incomplete_details",obj([("reason",js("max_output_tokens"))])),
+            ("output",arr([assistant_message(RESPONSES,text)]))])
+        trace_response(mut t,.Ok(digest(RESPONSES,body,true)?),ticks())?
+        let event=parse(required(join(t.dir,"requests.jsonl"))?.lines()[1])
+        assert event.s("status")=="incomplete" && event.get("incomplete_details").s("reason")=="max_output_tokens"
+        let blobs=trace_blobs(t.dir)?
+        let .Ok(v)=try blobs.get(event.get("output").at(0).text()) else {fail problem("Missing long content.")}
+        assert content_text(parse(v).get("content"))==text
+    }
+}

@@ -1,0 +1,165 @@
+namespace bloodhand
+
+priv const SNAPSHOT_PINS:str="refs/bloodhand/"
+
+priv fn anchor_record(mut live:Set<str>,mut names:Vec<str>,id:str) fails {Problem} {
+    require_oid(id)?
+    if !live.contains(id) {let _=live.insert(id.clone());names.push(id.clone())}
+}
+
+priv fn live_snapshots(store:Store,home:str,stamp:f64) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
+    let live:Set<str>=Set.new()
+    let names:Vec<str>=[]
+    for area in ["sessions","trash"] {
+        let root=join(home,area)
+        if !exists(root) {continue}
+        if !directory(root) || folded(real(root))!=folded(root) {fail problem("Linked session folder.")}
+        let members=std.sys.Fs.list(root) catch {_=>fail problem("Cannot list session histories.")}
+        for child in members {
+            if !(child.kind is .Dir) {continue}
+            let dir=join(root,child.name)
+            let index=join(dir,"snapshots.json")
+            let forced=join(dir,".state/undo-backup.json")
+            let saved=join(dir,".state/file-reverts.json")
+            if !exists(index) && !exists(forced) && !exists(saved) {continue}
+            let config=join(dir,"config.json")
+            for path in [config.clone(),index.clone(),forced.clone(),saved.clone()] {
+                if exists(path) && (!file(path) || folded(real(path))!=folded(path)) {fail problem("Unsafe session history.")}
+            }
+            let work=read_object(config)?.s("workdir")
+            if !absolute(work) {fail problem("Session working directory is missing.")}
+            if folded(first(real(work),work))!=folded(store.cwd) {continue}
+            if file(index) {
+                let data=load(index)
+                if !data.raw.is_array() {fail problem("Damaged snapshot history.")}
+                let rows=if area=="trash" {data.list()} else {retained_entries(data.list(),store.max_history,stamp)}
+                for row in rows {
+                    anchor_record(mut live,mut names,row.s("commit"))?
+                    if !row.s("end").is_empty() {anchor_record(mut live,mut names,row.s("end"))?}
+                }
+            }
+            if file(forced) {anchor_record(mut live,mut names,read_object(forced)?.s("before"))?}
+            if file(saved) {
+                let data=load(saved)
+                if !data.raw.is_array() {fail problem("Damaged recovery history.")}
+                for row in data.list() {anchor_record(mut live,mut names,row.s("before"))?}
+            }
+        }
+    }
+    names
+}
+
+priv fn snapshot_temporaries(mut plan:Cleanup,repo:str,cutoff:f64) needs {std.sys.Fs} fails {Problem} {
+    let objects=join(repo,"objects")
+    for item in entries(objects) {
+        if !(item.kind is .Dir) || item.name.len()!=2 || !std.enc.is_lower_hex(item.name) {continue}
+        let folder=join(objects,item.name)
+        if !local_entry(plan,folder) {continue}
+        for file in entries(folder) {
+            if !(file.kind is .File) || !file.name.starts_with("tmp_obj_") || !simple_name(file.name) {continue}
+            let path=join(folder,file.name)
+            if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.modified.ns.to_f64()/1000000000.0<cutoff {gc_remove(mut plan,path)?}
+        }
+    }
+    for item in entries(repo) {
+        if !(item.kind is .Dir) || !item.name.starts_with("stage-") || !simple_name(item.name) {continue}
+        let path=join(repo,item.name)
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.modified.ns.to_f64()/1000000000.0<cutoff {gc_remove(mut plan,path)?}
+    }
+}
+
+priv fn snapshot_updates(store:Store,ids:[str],cutoff:f64) -> str needs {std.sys.Process} fails {Problem} {
+    let live:Set<str>=Set.new()
+    let pinned:Set<str>=Set.new()
+    for id in ids {let _=live.insert(id.clone())}
+    let refs=snapshot_git(store,["for-each-ref","--format=%(refname) %(objectname) %(committerdate:unix)",SNAPSHOT_PINS])?
+    let updates=""
+    for line in refs.lines() {
+        if line.is_empty() {continue}
+        let row=line.split(" ")
+        if row.len()!=3 || !valid_oid(row[1]) {fail problem("Invalid snapshot reference.")}
+        let ref=row[0]
+        let id=row[1]
+        if ref!="$SNAPSHOT_PINS$id" {continue}
+        if live.contains(id) {let _=pinned.insert(id.clone())}
+        else if (std.num.parse_u64(row[2]) ?? std.u64.MAX).to_f64()<cutoff {updates.push("delete $ref\0$id\0")}
+    }
+    for id in ids {
+        if !pinned.contains(id) {updates.push("create $SNAPSHOT_PINS$id\0$id\0")}
+    }
+    let branch=(snapshot_git(store,["symbolic-ref","-q","HEAD"]) ?? "").trim()
+    if branch.starts_with("refs/heads/") {
+        let tip=(snapshot_git(store,["show","-s","--format=%H %ct %ce","HEAD"]) ?? "").trim().split(" ")
+        if tip.len()==3 && valid_oid(tip[0]) && tip[2]=="bloodhand@localhost" && (std.num.parse_u64(tip[1]) ?? std.u64.MAX).to_f64()<cutoff {
+            updates.push("delete $branch\0${tip[0]}\0")
+        }
+    }
+    updates
+}
+
+priv fn maintain_snapshots(mut plan:Cleanup,store:Store,stamp:f64) needs {Local} fails {Problem} {
+    let repo=store.repo.clone()
+    if folded(parent(repo))!=folded(join(plan.home,"snapshots")) || leaf(repo)!="${leaf(store.cwd)}-${head(fingerprint(store.cwd),16)}" {
+        fail problem("Unknown snapshot repository.")
+    }
+    if !local_entry(plan,repo) {fail problem("Unsafe snapshot repository.")}
+    for name in ["HEAD","workdir","objects","refs"] {
+        if !local_entry(plan,join(repo,name)) {fail problem("Unsafe snapshot repository.")}
+    }
+    if folded(read(join(repo,"workdir")).trim())!=folded(store.cwd) {fail problem("Unknown snapshot working directory.")}
+    let lockfile=join(repo,"bloodhand.lock")
+    if plan.dry && !file(lockfile) {return}
+    let lock=acquire(lockfile,false)?
+    defer close_file(move lock)
+    let cutoff=stamp-86400.0
+    let active=live_snapshots(store,plan.home,stamp)?
+    let updates=snapshot_updates(store,active,cutoff)?
+    snapshot_temporaries(mut plan,repo,cutoff)?
+    if plan.dry {return}
+    erase_file(join(repo,"index.lock"))
+    if !updates.is_empty() {
+        let cmd=git_command(store,["update-ref","--stdin","-z"],true)
+        let result=pipe_input(cmd,updates)?
+        if !(result.status is .Code(0)) {fail problem("Cannot update snapshot references atomically.")}
+    }
+    if active.is_empty() {
+        for name in ["index","warm-index"] {
+            let path=join(repo,name)
+            if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .File && st.modified.ns.to_f64()/1000000000.0<cutoff {gc_remove(mut plan,path)?}
+        }
+    }
+    let free=free_snapshot_bytes(store)?
+    if free>store.min_available && free-store.min_available>store.max_turn {
+        let _=snapshot_git(store,["-c","pack.threads=2","-c","pack.windowMemory=64m","gc","--quiet","--prune=1.day.ago"])?
+    }
+}
+
+priv fn request_sweep(app:App) needs {Local} fails {Problem} {
+    let root=join(app.home,"snapshots")
+    if !directory(root) || folded(real(root))!=folded(root) {return}
+    let marker=join(root,".last-maintenance")
+    if (try std.sys.Fs.lstat(marker)) is .Ok(st) && (!(st.kind is .File) || st.modified.ns.to_f64()/1000000000.0>now()-86400.0) {return}
+    let gate=acquire(join(root,".maintenance.lock"),false)?
+    defer close_file(move gate)
+    if (try std.sys.Fs.lstat(marker)) is .Ok(st) && (!(st.kind is .File) || st.modified.ns.to_f64()/1000000000.0>now()-86400.0) {return}
+    let path=std.sys.Process.self_path() catch {_=>fail problem("Snapshot worker unavailable.")}
+    let _=launch_detached(command(path,["snapshot-maintenance"],app.cwd,0),"")?
+    write(marker,"")?
+}
+
+priv fn sweep_snapshots(app:App) needs {Local} {
+    let plan=Cleanup {home:real(app.home),dry:false,cutoff:now()-86400.0}
+    let root=join(plan.home,"snapshots")
+    if !local_entry(plan,root) {return}
+    for item in entries(root) {
+        if !(item.kind is .Dir) || !simple_name(item.name) {continue}
+        let repo=join(root,item.name)
+        let work=join(repo,"workdir")
+        if !local_entry(plan,repo) || !local_entry(plan,work) || !file(work) || !expired(plan,work) {continue}
+        let cwd=read(work).trim()
+        if !absolute(cwd) || !directory(cwd) || !file(join(repo,"HEAD")) || item.name!="${leaf(cwd)}-${head(fingerprint(cwd),16)}" {continue}
+        if (try snapshot_store(app,repo,cwd)) is .Ok(store) && folded(store.repo)==folded(repo) {
+            maintain_snapshots(mut plan,store,now()) ?? ()
+        }
+    }
+}

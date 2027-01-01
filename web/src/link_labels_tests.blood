@@ -1,0 +1,117 @@
+namespace bloodhand_web
+
+test "link labels preserve emphasis and code without rewriting local or remote destinations" {
+    for target in ["https://docs.example/_v1_/guide","_v1_/guide.md"] {
+        let text="[**Bold** *italic* __strong__ _em_ ~~old~~ `**code**`]($target)"
+        let parsed=pieces(text)
+        assert parsed.len()==1 && parsed[0].path==target
+        let v=web.View.new<Msg>()
+        inline_text(State.open("local"),1,mut v,text)
+        let html=v.render_html(.Static)
+        assert html.contains("<strong>Bold</strong> <em>italic</em> <strong>strong</strong> <em>em</em>")
+        assert html.contains("<del>old</del> <code>**code**</code>")
+        if web_link(target) {assert html.contains("href=\"$target\"")} else {assert html.contains("title=\"$target\"")}
+    }
+}
+
+test "link labels fetch only local images and render remote badges as escaped text" {
+    for target in ["https://docs.example/guide","guide.md"] {
+        let s=State.open("local")
+        s.chosen="one"
+        let cmds=web.Cmds.new<u32>()
+        let text="[![Logo](icons/_dark_.png) **Build** ![CI & tests](https://badge.example/ci.svg)]($target)"
+        request_media(mut s,mut cmds,text,8)
+        assert s.media.len()==1 && s.media.contains("one/8/icons/_dark_.png")
+        assert media_result(mut s,s.seq,obj([("url",val("/resource/sealed"))]))
+        let v=web.View.new<Msg>()
+        inline_text(s,8,mut v,text)
+        let html=v.render_html(.Static)
+        assert html.contains("alt=\"Logo\"") && html.contains("src=\"/resource/sealed\"")
+        assert html.contains("<strong>Build</strong> CI &amp; tests") && !html.contains("badge.example")
+        assert html.split("<a ").len()==if web_link(target) {2} else {1}
+        for i in 0..html.len() {assert html.byte(i)>3}
+    }
+}
+
+test "link labels with blank remote image alt keep only the address inside the parent link" {
+    let v=web.View.new<Msg>()
+    inline_text(State.open("local"),2,mut v,"[![](https://badge.example/build.svg)](https://docs.example)")
+    let html=v.render_html(.Static)
+    assert html.split("<a ").len()==2 && html.contains("href=\"https://docs.example\"")
+    assert !html.contains("<img") && html.contains("badge.example/build.svg</a>")
+}
+
+test "link labels reuse loaded media and give only the enclosing document or web link a click action" {
+    let s=State.open("local")
+    s.chosen="active"
+    let cmds=web.Cmds.new<u32>()
+    request_media(mut s,mut cmds,"![Figure](figure.png)",2)
+    let seq=s.seq
+    assert media_result(mut s,seq,obj([("url",val("/resource/figure"))]))
+    let text="[![Figure](figure.png)](https://docs.example) [![Notes](figure.png)](notes.md)"
+    request_media(mut s,mut cmds,text,2)
+    assert s.seq==seq
+    let v=web.View.new<Msg>()
+    inline_text(s,2,mut v,text)
+    let html=v.render_html(.Static)
+    assert html.split("src=\"/resource/figure\"").len()==3
+    assert html.contains("href=\"https://docs.example\"") && !html.contains("md-picture")
+    assert !html.contains("tabindex") && !html.contains("role=\"button\"")
+    assert v.bindings.len()==4 && html.contains("web-copy")
+    let .Click(copy,href)=v.bindings[0].msg else {assert false;return}
+    assert copy=="copy" && href=="https://docs.example"
+    let .Click(action,path)=v.bindings[1].msg else {assert false;return}
+    assert action=="reply-file" && path=="notes.md"
+    let .ContextMenu(menu,target)=v.bindings[2].msg else {assert false;return}
+    assert menu=="link-context" && target=="active/2/notes.md"
+    let .OpenMenuKey(key,source)=v.bindings[3].msg else {assert false;return}
+    assert key==menu && source==target
+    click(mut s,action,path,mut cmds)
+    assert s.panel=="markdown" && s.filename=="notes.md" && s.pic.sources.is_empty()
+}
+
+test "link labels treat code examples as text and preserve identifiers and balanced destinations" {
+    let text="[`![x](ignore.png)` _plain_ my_file_name](notes/a_(rev).md \"read\")"
+    let parts=pieces(text)
+    assert parts.len()==1 && parts[0].path=="notes/a_(rev).md"
+    let s=State.open("local")
+    s.chosen="one"
+    let cmds=web.Cmds.new<u32>()
+    request_media(mut s,mut cmds,text,3)
+    assert s.media.is_empty()
+    let v=web.View.new<Msg>()
+    inline_text(s,3,mut v,text)
+    assert v.render_html(.Static).contains("<code>![x](ignore.png)</code> <em>plain</em> my_file_name")
+}
+
+test "workbench resolves local Markdown pictures and links per document and leaves source code untouched" {
+    let s=State.open("local")
+    s.chosen="current"
+    let cmds=web.Cmds.new<u32>()
+    let raw="![preview](cover.png) [Open](notes.md)\n```\n![ignore](missing.png)\n```"
+    for path in ["east/report.md","west/report.md"] {
+        click(mut s,"reply-file",path,mut cmds)
+        let id=s.last_work
+        accept(mut s,id,obj([("text",val(raw))]),mut cmds)
+        let index=tab_index(s,path)
+        let base=parent_folder(path)
+        assert s.documents.tabs[index].raw==raw && s.pending_media.len()==1
+        let key="current/project/$base/cover.png"
+        assert s.media.contains(key) && !s.media.contains("current/project/$base/missing.png")
+        let media=s.seq
+        assert media_result(mut s,media,obj([("url",val("/resource/$base"))]))
+        let v=web.View.new<Msg>()
+        document_body(s,s.documents.tabs[index],mut v)
+        let html=v.render_html(.Static)
+        assert html.contains("/resource/$base") && html.contains("$base/notes.md")
+    }
+    assert s.media.len()==2 && s.documents.tabs.len()==2
+}
+
+test "release 022 Markdown keeps table rows with no outer pipes but leaves code and formulas outside" {
+    let s=State.open("local")
+    let v=web.View.new<Msg>()
+    markdown(s,1,mut v,"|Item|Total|\n|---|---|\napple | 7\n| pear | 3 |\n`a|b`")
+    let html=v.render_html(.Static)
+    assert html.contains("<td>apple</td>") && html.contains("<td>3</td>") && html.contains("<code>a|b</code>")
+}

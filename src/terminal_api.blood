@@ -1,0 +1,97 @@
+namespace bloodhand
+
+priv fn controller_alive(home: str, id: str) -> bool needs { std.sys.Fs } {
+    if id.len() != 32 || !std.enc.is_lower_hex(id) { return false }
+    let path = join(home,"locks/$id.controller")
+    if !file(path) { return false }
+    match try acquire(path,false) {
+        .Ok(fd) => { close_file(move fd); false }
+        .Err(_) => true
+    }
+}
+
+priv fn terminal_entries(app: App) -> Vec<J> needs { std.sys.Fs } {
+    let root = join(app.home,"terminals")
+    let result: Vec<J> = []
+    for entry in entries(root) {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        let item = load(join(root,entry.name))
+        if item.s("id").len() != 32 || entry.name != "${item.s("id")}.json" || !controller_alive(app.home,item.s("controller")) { continue }
+        result.push(item)
+    }
+    result
+}
+
+priv fn terminal_exists(app: App, cwd: str) -> bool needs { Local } {
+    for term in terminal_entries(app) {
+        if folded(term.s("cwd")) == folded(cwd) && term.get("exit").raw.is_null() { return true }
+    }
+    false
+}
+
+priv fn create_terminal(app: App, dir: str, data: J) -> J needs { Local } fails { Problem } {
+    let root = safe_folder(app.home,"terminals")?
+    let lock = acquire(join(root,"start.lock"),true)?
+    defer close_file(move lock)
+    let count: u64 = 0
+    for item in terminal_entries(app) { if item.s("controller") == app.owner { count += 1 } }
+    if count >= 12 { fail problem("Close a terminal before opening another (maximum 12).") }
+    if !data.get("command").raw.is_null() && (!data.get("command").raw.is_str() || std.text.char_count(data.s("command")) > 4000) {
+        fail problem("A script is one command line of up to 4000 characters.")
+    }
+    let cwd = real(read_object(join(dir,"config.json"))?.s("workdir"))
+    if !directory(cwd) { fail problem("The working folder is missing.") }
+    let id = random_id(16)?
+    let token = random_id(32)?
+    let state = obj([("controller",js(app.owner)),("owner",js(leaf(dir))),("id",js(id)),("token",js(token)),
+        ("cwd",js(cwd)),("started",jf(now())),("name",js(prefix_chars(data.s("name"),60)))])
+    let path = join(root,"$id.json")
+    let core = std.sys.Process.self_path() catch { _ => fail problem("Could not find the BloodHand core.") }
+    let request = state.clone()
+    request.merge(data.pick(["command","rows","cols"]))
+    start_channel(command(core,["terminal-child"],app.cwd,0),request)?
+    let start = ticks()
+    while ticks() - start < 8000 {
+        let addr = load(path)
+        if addr.s("token") == token {
+            if !addr.s("error").is_empty() { erase_file(path); fail problem(addr.s("error")) }
+            let reply = channel_request(addr,"terminal",obj([("action",js("read"))]),3500)?
+            return reply
+        }
+        pause(25)
+    }
+    fail problem("Could not start a terminal in this folder.")
+}
+
+priv fn terminal_api(app: App, body: J) -> J needs { Local } fails { Problem } {
+    if !controller_alive(app.home,app.owner) { fail problem("The terminal requires an active BloodHand controller.") }
+    let id = body.s("id")
+    let action = if body.s("op") == "terminals" { "list" } else { first(body.s("action"),"read") }
+    if action == "start" {
+        let dir = if id.is_empty() {
+            create_workspace_session(app,body)?
+        } else { session_dir(app,id)? }
+        let value = create_terminal(app,dir,body)?
+        if id.is_empty() { value.put("session",ui_session(app,dir)?) }
+        return value
+    }
+    if action == "list" {
+        let rows: Vec<J> = []
+        for item in terminal_entries(app) {
+            if item.s("controller") == app.owner && item.s("owner") == id {
+                rows.push(item.pick(["id","owner","cwd","name","started","exit"]))
+            }
+        }
+        return obj([("items",arr(rows))])
+    }
+    if !member(["input","read","resize","close","interrupt"],action) { fail problem("Unknown terminal operation.") }
+    let term = body.s("terminal_id")
+    if term.len() != 32 || !std.enc.is_lower_hex(term) { fail problem("Invalid terminal ID.") }
+    let addr = load(join(app.home,"terminals/$term.json"))
+    if id.is_empty() || addr.s("owner") != id || addr.s("controller") != app.owner || addr.s("id") != term {
+        fail invalid("terminal_missing","No such terminal in this session.")
+    }
+    let request = body.pick(["text","rows","cols","cursor","scroll"])
+    request.put("action",js(action))
+    channel_request(addr,"terminal",request,5000)?
+}

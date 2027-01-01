@@ -1,0 +1,61 @@
+namespace bloodhand_web
+
+test "work markdown preview keeps its original code and suppresses recursive previews across streaming updates" {
+    let s=State.open("local")
+    let body="## Example\n\n```js\nconst x = 1;\n```\n\n```md\n# Literal\n```"
+    for end in ["","\n````\nmore"] {
+        let v=web.View.new<Msg>()
+        markdown(s,3,mut v,"````MD\n$body$end")
+        let html=v.render_html(.Static)
+        assert html.split("class=\"md-preview\"").len()==2 && html.contains("<h2")
+        assert !html.contains("<h1") && html.split("class=\"code-wrap\"").len()==4
+        let matched=false
+        for binding in v.bindings {
+            if binding.msg is .Click(action,text) && action=="copy" && text==body {matched=true}
+        }
+        assert matched
+    }
+}
+
+test "work markdown media requests stay stable across pending loaded repeated and unavailable images" {
+    let s=State.open("local")
+    s.chosen="chat"
+    let cmds=web.Cmds.new<u32>()
+    let text="![one](figure.png)"
+    request_media(mut s,mut cmds,text,2)
+    let id=s.seq
+    request_media(mut s,mut cmds,"$text\nmore\n$text",2)
+    assert s.seq==id && s.pending_media.len()==1
+    assert media_result(mut s,id,parse(r#"{"url":"/resource/one"}"#))
+    let pair="$text\n$text\n![bad](missing.png)"
+    request_media(mut s,mut cmds,pair,2)
+    let other=s.seq
+    assert other==id+1 && media_result(mut s,other,Value {})
+    request_media(mut s,mut cmds,"$pair\nend",2)
+    assert s.seq==other && s.pending_media.is_empty()
+    let v=web.View.new<Msg>()
+    markdown(s,2,mut v,pair)
+    let html=v.render_html(.Static)
+    assert html.split("src=\"/resource/one\"").len()==3
+    assert html.contains("bad") && !html.contains("src=\"unavailable\"")
+}
+
+test "Markdown mode buttons are idempotent and scoped to a single fence within a turn" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let body="```md\n# First\n```\n\n```md\n# Second\n```"
+    for mode in ["md-rendered","md-source","md-source","md-rendered","md-rendered"] {
+        click(mut s,mode,"5/1",mut cmds)
+        let v=web.View.new<Msg>()
+        markdown(s,5,mut v,body)
+        let html=v.render_html(.Static)
+        let sources=html.split("data-md-view=\"source\" aria-pressed=\"true\"").len()-1
+        assert sources==if mode=="md-source" {1u64} else {0u64}
+        assert html.contains("data-md-view=\"preview\" aria-pressed=\"true\"")
+        assert !s.markdown_sources.contains("5/5")
+    }
+    click(mut s,"toggle-code-wrap","5/1",mut cmds)
+    assert s.wrap_changes.contains("5/1") && !s.wrap_changes.contains("5/5")
+    click(mut s,"toggle-code-wrap","5/1",mut cmds)
+    assert s.wrap_changes.is_empty()
+}

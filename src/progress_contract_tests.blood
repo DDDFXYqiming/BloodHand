@@ -1,0 +1,106 @@
+namespace bloodhand
+
+test "progress contract opt in adds one persisted reminder to existing requests on each wire format" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-progress-wire")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let note=required(join(app.assets,"reminder.md"))?.trim()
+        for provider in [RESPONSES,CHAT,CLAUDE] {
+            for enabled in [false,true] {
+                let s=tool_session(app)?
+                s.cfg.put("progress_updates",jb(enabled))
+                s.cfg.put("provider",js(provider))
+                let reminder=Reminder {since:100}
+                let tools=model_tools(app,provider,true,false)
+                let prompt=model_prompt(app,s.dir,s.cfg,false)?
+                assert prompt.contains("## Progress updates")==enabled
+                for n in 0..7u64 {
+                    progress_note(app,mut s,mut reminder,100+n)?
+                    let body=request_body(s.cfg,prompt,s.items,tools,"",false)
+                    assert body.contains(note)==(enabled && n>=5)
+                    assert body.contains("## Progress updates")==enabled
+                    observe_progress(mut reminder,100+n,"")
+                }
+                let expected=if enabled {1u64} else {0u64}
+                let stored=read(join(s.dir,"transcript.json"))
+                assert stored.split(note).len()==expected+1
+                assert read(join(s.dir,"log/journal.jsonl")).split("progress_reminder").len()==expected+1
+                assert s.meta.n("model_calls")==0 && reminder.sent==expected
+            }
+        }
+    }
+}
+
+test "progress contract reloading is idempotent and disabling returns to the exact stored prompt" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-progress-reload")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let path=join(s.dir,"prompt.md")
+        let stored=read(path)
+        s.cfg.put("progress_updates",jb(false))
+        let plain=model_prompt(app,s.dir,s.cfg,false)?
+        s.cfg.put("progress_updates",jb(true))
+        let active=model_prompt(app,s.dir,s.cfg,false)?
+        assert active==model_prompt(app,s.dir,s.cfg,false)? && active.split("## Progress updates").len()==2
+        assert active=="$plain\n${required(join(app.assets,"progress.md"))?}"
+        s.cfg.put("progress_updates",jb(false))
+        assert model_prompt(app,s.dir,s.cfg,false)?==plain && read(path)==stored && !stored.contains("## Progress updates")
+    }
+}
+
+test "progress contract older interactive and fresh headless sessions keep reminders off without an explicit setting" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-progress-old")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for active in [false,true] {
+            let dir=new_session(app,app.cwd,active,false,J {})?
+            let path=join(dir,"config.json")
+            let config=load(path)
+            if active {
+                assert config.flag("progress_updates",false)
+                save(path,config.omit(["progress_updates"]))?
+            } else {assert !config.has("progress_updates")}
+            let session=open_session(dir,active,Output {})?
+            assert !session.cfg.flag("progress_updates",false)
+            assert !model_prompt(app,dir,session.cfg,false)?.contains("## Progress updates")
+        }
+    }
+}
+
+test "progress contract visible reports and a new turn each restart the silence counter" {
+    let check=Reminder {since:10}
+    for n in 0..4u64 {observe_progress(mut check,20+n,"")}
+    observe_progress(mut check,27,"Found it.")
+    for n in 0..4u64 {observe_progress(mut check,30+n," ")}
+    assert !progress_due(mut check,35) && check.silent==4 && check.sent==0
+    observe_progress(mut check,40,"Done.")
+    assert check.silent==0 && !progress_due(mut check,80000)
+    let next=Reminder {since:80050}
+    assert !progress_due(mut next,140100)
+}
+
+test "progress contract elapsed time includes completed tool work and reminders appear only at the next boundary" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-progress-tool")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let reminder=Reminder {since:1000}
+        observe_progress(mut reminder,1100,"")
+        let args=obj([("command",js("printf work-finished")),("description",js("检查输出"))])
+        run_call(app,mut s,tool_input("bash",args.json()),1)?
+        let text=required(join(app.assets,"reminder.md"))?.trim()
+        let before=arr(s.items).json()
+        assert before.contains("work-finished") && !before.contains(text)
+        progress_note(app,mut s,mut reminder,60999)?
+        assert arr(s.items).json()==before
+        progress_note(app,mut s,mut reminder,61000)?
+        let body=request_body(s.cfg,"",s.items,model_tools(app,RESPONSES,true,false),"",false)
+        assert body.contains("work-finished") && body.contains(text)
+        assert s.meta.n("model_calls")==0 && s.meta.n("bash_calls")==1
+    }
+}

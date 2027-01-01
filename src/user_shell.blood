@@ -1,0 +1,109 @@
+namespace bloodhand
+
+priv fn shell_path(app: App, id: str) -> str needs { std.sys.Fs } {
+    let root=run_folder(app,id)
+    let job=read(join(root,"shell")).trim()
+    if job.len()!=24 || !std.enc.is_lower_hex(job) { return "" }
+    join(root,"shell-$job")
+}
+
+priv fn shell_info(app: App, id: str, request: J) -> J needs { Local } fails { Problem } {
+    let folder=shell_path(app,id)
+    if folder.is_empty() { return obj([("done",jb(true))]) }
+    let job=without(leaf(folder),"shell-")
+    if !request.s("job").is_empty() && job!=request.s("job") { fail invalid("superseded","A newer command started.") }
+    if request.flag("cancel",false) && job_busy(folder) { cancel_job(folder)? }
+    let done=!job_busy(folder)
+    let result=obj([("job",js(job)),("done",jb(done)),("id",js(id))])
+    if done {
+        let file=join(folder,"output.json")
+        let output=load(file)
+        if output.has("text") || output.has("error") { result.merge(output) }
+        else { result.put("error",js("The shell process stopped.")) }
+        if !request.s("job").is_empty() { erase_file(file) }
+    }
+    result
+}
+
+priv fn launch_shell(app: App, data: J) -> J needs { Local } fails { Problem } {
+    let script=data.s("command").trim()
+    if script.is_empty() || script.contains("\0") { fail problem("There is no command.") }
+    let dir=if data.s("id").is_empty() { create_workspace_session(app,data)? } else { session_dir(app,data.s("id"))? }
+    let id=leaf(dir)
+    let root=safe_folder(safe_folder(app.home,"runs")?,id)?
+    let lock=acquire(join(root,"shell.lock"),true)?
+    defer close_file(move lock)
+    let prior=shell_path(app,id)
+    if job_busy(prior) { fail invalid("shell_busy","A shell command is already running. Stop it before starting another.") }
+    if !prior.is_empty() { erase_file(join(prior,"output.json")) }
+    let job=random_id(12)?
+    let folder=safe_folder(root,"shell-$job")?
+    let input=obj([("share",jb(data.flag("share",true))),("command",js(script)),("controller",js(app.owner))])
+    private_write(join(folder,"input.json"),input.json())?
+    errdefer erase_file(join(folder,"input.json"))
+    save(join(folder,"run.json"),obj([("start",jf(now()))]))?
+    let token=load(join(dir,".state/meta.json")).s("suggestion_turn")
+    if !token.is_empty() { let _=suggest(app,dir,obj([("turn",js(token)),("cancel",jb(true))])) ?? J {} }
+    let engine=std.sys.Process.self_path() catch { _ => fail problem("Cannot start a local shell.") }
+    write(join(root,"shell"),job)?
+    let _=launch_detached(command(engine,["shell-worker",id.clone(),job.clone()],app.cwd,0),"")?
+    obj([("id",js(id)),("job",js(job))])
+}
+
+priv fn read_command(mut child: std.sys.IoChild, control: str) -> str needs { Local } fails { Problem } {
+    let buf=std.bytes.Bytes.new()
+    let end=false
+    loop {
+        if file(join(control,"interrupt")) { fail interrupted() }
+        if !end {
+            let count=child.read_stdout_within(mut buf,50000000) catch {
+                std.sys.IoError {kind:.TimedOut,..} => continue
+                e => fail problem(e.kind.message())
+            }
+            end=count==0
+        }
+        if end {
+            if (child.try_wait() ?? .None).is_some() { break }
+            pause(25)
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn execute_shell(app: App, dir: str, folder: str) -> J needs { Local } fails { Problem } {
+    let data=read_object(join(folder,"input.json"))?
+    erase_file(join(folder,"input.json"))
+    let cfg=read_object(join(dir,"config.json"))?
+    let script=data.s("command")
+    if file(join(folder,"interrupt")) { return obj([("text",js("[stopped]")),("code",jn(130)),("shared",jb(false))]) }
+    let child=user_process(dir,cfg,script)?
+    let result=try read_command(mut child,folder)
+    let raw=""
+    let code: u64=130
+    if result is .Err(e) {
+        child.abort()
+        if e.status!=130 { fail e.clone() }
+        raw="[stopped]"
+    } else {
+        code=exit_number(child.close_exit() catch { e => fail problem(e.kind.message()) })
+        raw=(move result)?
+    }
+    let sender=app.clone()
+    sender.owner=data.s("controller")
+    let response=finish_shell(sender,dir,cfg,script,data.flag("share",true),code,raw)?
+    response.put("command",js(script))
+    response
+}
+
+priv fn shell_worker(app: App, id: str, job: str) -> u8 needs { Local } fails { Problem } {
+    let dir=session_dir(app,id)?
+    let folder=shell_path(app,id)
+    if folder.is_empty() || leaf(folder)!="shell-$job" || file(join(folder,"complete")) { fail problem("Invalid shell job.") }
+    let lock=acquire(join(folder,"active.lock"),false)?
+    defer close_file(move lock)
+    if !file(join(folder,"input.json")) { fail problem("Command already started.") }
+    let result=execute_shell(app,dir,folder) catch { e => obj([("error",js(e.message))]) }
+    private_write(join(folder,"output.json"),result.json())?
+    write(join(folder,"complete"),"done")?
+    0
+}

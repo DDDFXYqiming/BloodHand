@@ -1,0 +1,369 @@
+namespace bloodhand
+
+priv fn git_root(cwd: str) -> str needs { std.sys.Fs } {
+    let current = cwd.clone()
+    while !current.is_empty() {
+        if exists(join(current, ".git")) { return current.clone() }
+        let next = parent(current)
+        if next == current { break }
+        current = next
+    }
+    ""
+}
+
+priv fn project_key(cwd: str) -> str needs { std.sys.Fs } {
+    let path = first(real(cwd), normal(cwd))
+    first(git_root(path), path)
+}
+
+priv fn trust(app: App, cwd: str) -> str needs { std.sys.Fs } {
+    trust_at_key(app,project_key(cwd))
+}
+
+priv fn trust_at_key(app:App,root:str) -> str {
+    if root.is_empty() {return ""}
+    let projects = app.settings.get("projects")
+    let value = projects.s(root)
+    if value.is_empty() && windows() {
+        for name in projects.keys() {
+            if folded(name) == folded(root) { value = projects.s(name); break }
+        }
+    }
+    if member(["trusted", "untrusted"], value) { value } else { "" }
+}
+
+priv fn set_trust(app: App, cwd: str, allow: bool) needs { std.sys.Fs } fails { Problem } {
+    let key = project_key(cwd)
+    let lock = acquire(join(app.home, ".settings.lock"), true)?
+    defer close_file(move lock)
+    let path = join(app.home, "config.json")
+    let settings = read_object(path)?
+    let projects = settings.get("projects")
+    projects.put(key, if allow { js("trusted") } else { js("untrusted") })
+    settings.put("projects", move projects)
+    save(path, settings)?
+}
+
+priv fn trust_notice(app:App,cwd:str) -> str needs {std.sys.Fs,std.sys.Env} {
+    if trust(app,cwd)=="trusted" {return ""}
+    if instruction_paths(app,cwd).is_empty() && list_skills(app,cwd,true)==list_skills(app,cwd,false) {return ""}
+    "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, run `bloodhand` here once and trust the folder."
+}
+
+priv fn instruction_paths(app: App, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = ["AGENTS.md"]
+    let fallbacks = app.settings.get("instruction_fallbacks")
+    if !app.config_error.is_empty() {fallbacks=arr([])}
+    if fallbacks.raw.is_array() {
+        for entry in fallbacks.list() {
+            if entry.raw.as_str().is_none() {continue}
+            let name = entry.text()
+            if simple_name(name) && !names.contains(name) { names.push(move name) }
+        }
+    } else { names.push("CLAUDE.md") }
+    let root = project_key(cwd)
+    let dirs: Vec<str> = []
+    let path = first(real(cwd), normal(cwd))
+    while !path.is_empty() {
+        dirs.push(path.clone())
+        if path == root { break }
+        let next = parent(path)
+        if next == path { break }
+        path = next
+    }
+    let paths: Vec<str> = []
+    for i in 0..dirs.len() {
+        let dir = dirs[dirs.len() - i - 1]
+        for name in names {
+            let candidate = join(dir, name)
+            if file(candidate) { paths.push(move candidate); break }
+        }
+    }
+    paths
+}
+
+priv struct Header {
+    priv fields: J
+    priv body: str
+    priv complete: bool
+}
+
+priv fn header(source: str) -> Header {
+    let text = without(source, "﻿").replace("\r\n", "\n")
+    let fields = obj([])
+    let lines = text.split("\n")
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return Header { fields, body: text, complete: true }
+    }
+    let key = ""
+    for i in 1..lines.len() {
+        let row = lines[i]
+        if row.trim_end() == "---" {
+            let body = std.text.join(lines.slice(i + 1, lines.len()), "\n")
+            return Header { fields, body, complete: true }
+        }
+        if !key.is_empty() && (row.starts_with(" ") || row.starts_with("\t")) {
+            let joined = "${fields.s(key)} ${row.trim()}".trim()
+            fields.put(key, js(joined))
+        } else if row.contains(":") && !row.trim().starts_with("#") {
+            let (k, raw) = cut(row, ":")
+            if k.trim().is_empty() {continue}
+            key = k.trim()
+            let value = raw.trim()
+            if member([">", "|", ">-", "|-"], value) { value = "" }
+            if value.len() >= 2 && (value.starts_with("\"") && value.ends_with("\"") ||
+                value.starts_with("'") && value.ends_with("'")) {
+                value = value[1..value.len() - 1].clone()
+            }
+            if !key.is_empty() { fields.put(key, js(value)) }
+        }
+    }
+    Header { fields, body: text, complete: false }
+}
+
+priv fn project_bases(cwd: str, trusted: bool) -> Vec<str> needs { std.sys.Fs } {
+    if !trusted { return [] }
+    let root = project_key(cwd)
+    if folded(root) == folded(cwd) { return [cwd.clone()] }
+    [root, cwd.clone()]
+}
+
+@derive(Copy)
+priv struct SkillScan {
+    priv from:u64=0
+    priv scanned:u64=0
+    priv complete:bool=false
+}
+
+priv fn skill_boundary(mut scan:SkillScan,bytes:[u8],eof:bool) {
+    let end=std.num.min<u64>(65536,bytes.len)
+    while !scan.complete && scan.scanned<end {
+        let at=std.bytes.find_byte(bytes,scan.scanned,end,'\n')
+        scan.scanned=if at==end {at} else {at+1}
+        if at==end && (!eof || end==65536) {return}
+        let row=std.text.from_utf8_lossy(bytes[scan.from..at])
+        scan.complete=if scan.from==0 {without(row,"﻿").trim()!="---"} else {row.trim_end()=="---"}
+        scan.from=scan.scanned
+    }
+    if eof && end<65536 && !scan.complete {scan.from=end}
+}
+
+priv fn skill_header(path:str) -> Option<Header> needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.Read) else {return .None}
+    defer close_file(move fd)
+    let .Ok(stat)=try std.sys.Fs.stat_fd(fd) else {return .None}
+    let limit=std.num.min<u64>(65536,stat.len)
+    let bytes=std.bytes.Bytes.with_capacity(std.num.min<u64>(4096,limit))
+    let scan=SkillScan {}
+    while bytes.len()<limit && !scan.complete {
+        let amount=std.num.min<u64>(4096,limit-bytes.len())
+        let offset=bytes.len()
+        let .Ok(got)=try std.sys.Fs.read_at(fd,offset,amount,mut bytes) else {return .None}
+        skill_boundary(mut scan,bytes.view_of(),got==0 || bytes.len()==limit)
+        if got==0 {break}
+    }
+    .Some(header(std.text.from_utf8_lossy(bytes.view_range(0,scan.from))))
+}
+priv fn skill_roots(app: App,cwd:str,trusted:bool) -> Vec<(str,str)> needs {std.sys.Fs,std.sys.Env} {
+    let roots: Vec<(str, str)> = []
+    let home = user_home()
+    if !home.is_empty() && folded(app.home) == folded(join(home, ".bloodhand")) {
+        roots.push((join(home, ".agents/skills"), "shared"))
+    }
+    roots.push((join(app.home, "skills"), "bloodhand"))
+    for base in project_bases(cwd, trusted) {
+        if folded(base) != folded(home) {
+            roots.push((join(base, ".agents/skills"), "project"))
+            roots.push((join(base, ".bloodhand/skills"), "project"))
+        }
+    }
+    roots
+}
+
+priv fn list_skills(app: App, cwd: str, trusted: bool) -> J needs { std.sys.Fs, std.sys.Env } {
+    let roots=skill_roots(app,cwd,trusted)
+    let result = obj([])
+    for root in roots {
+        let names: Vec<str> = []
+        for entry in entries(root.0) { names.push(entry.name.clone()) }
+        names.sort()
+        for folder in names {
+            let path = join(join(root.0, folder), "SKILL.md")
+            if !file(path) { continue }
+            let .Some(h)=skill_header(path) else {continue}
+            let name = first(h.fields.s("name"), folder)
+            let disabled = std.text.lower(h.fields.s("disable-model-invocation").trim())
+            let auto = h.complete && !member(["true", "yes", "1"], disabled)
+            let desc = prefix_chars(std.text.join(std.text.split_whitespace(h.fields.s("description"))," "), 500)
+            result.put(name, obj([("name", js(name)), ("description", js(desc)), ("model_invocation", jb(auto)),
+                ("source", js(root.1)), ("path", js(path))]))
+        }
+    }
+    result
+}
+
+priv fn skill_listing(app:App,cwd:str,trusted:bool) -> str needs {std.sys.Fs,std.sys.Env} {
+    let found=list_skills(app,cwd,trusted)
+    let rows:Vec<str>=[]
+    for name in found.keys() {
+        let item=found.get(name)
+        rows.push("$name  ${prefix_chars(item.s("description"),100)}\n    ${item.s("path")}")
+    }
+    if rows.is_empty() {
+        rows.push("No skills. A skill is a directory with a SKILL.md that opens with `name:` and `description:`, in:")
+        for root in skill_roots(app,cwd,trusted) {rows.push("  ${root.0}")}
+    }
+    if !trusted {rows.push("This folder is not trusted, so its own skills are left out.")}
+    std.text.join(rows,"\n")
+}
+
+priv fn command_summary(h:Header) -> str {
+    let about=h.fields.s("description")
+    if about.is_empty() {
+        for row in h.body.lines() {
+            if row.trim().is_empty() {continue}
+            about=row.trim()
+            while about.starts_with("#") {about=without(about,"#")}
+            break
+        }
+    }
+    prefix_chars(std.text.join(std.text.split_whitespace(about)," "),200)
+}
+
+priv fn list_commands(app: App, cwd: str, trusted: bool) -> J needs { std.sys.Fs, std.sys.Env } {
+    commands_with_skills(app,cwd,trusted,list_skills(app,cwd,trusted))
+}
+
+priv fn commands_with_skills(app:App,cwd:str,trusted:bool,skills:J) -> J needs {std.sys.Fs} {
+    let result = obj([])
+    let builtins = app.catalog.get("commands")
+    for name in builtins.keys() {
+        let fields = builtins.get(name)
+        result.put(name, obj([("kind", js("builtin")), ("description", fields.at(0)), ("body", fields.at(1))]))
+    }
+    for name in skills.keys() {
+        if !command_name(name) || reserved(std.text.lower(name)) { continue }
+        let entry = skills.get(name)
+        entry.put("kind", js("skill"))
+        entry.put("description",js(first(prefix_chars(entry.s("description"),200),"a skill")))
+        result.put(std.text.lower(name), move entry)
+    }
+    let folders: Vec<str> = [join(app.home, "commands")]
+    for base in project_bases(cwd, trusted) { folders.push(join(base, ".bloodhand/commands")) }
+    for folder in folders {
+        for file_info in entries(folder) {
+            if !(file_info.kind is .File) || !file_info.name.ends_with(".md") { continue }
+            let path = join(folder, file_info.name)
+            let name = std.text.lower(untrail(file_info.name, ".md"))
+            if !command_name(name) || reserved(name) { continue }
+            let h = header(read(path))
+            let desc = command_summary(h)
+            result.put(name, obj([("kind", js("file")), ("body", js(h.body)), ("path", js(path)), ("description", js(desc))]))
+        }
+    }
+    let sorted=obj([])
+    let names=result.keys()
+    names.sort()
+    for name in names {sorted.put(name,result.get(name))}
+    sorted
+}
+
+priv fn reserved(name: str) -> bool {
+    member(["model", "effort", "thinking", "theme", "resume", "context", "skills", "add-dir", "remove-dir",
+        "diff", "undo", "copy", "fork", "branch", "vim", "mouse", "export", "status", "usage", "new", "clear",
+        "rename", "mcp", "login", "logout", "help", "quit", "exit", "retry"], name)
+}
+
+priv fn skill_note(name: str, cmd: J) -> str {
+    "Use the `$name` skill: read ${cmd.s("path")} first and follow it."
+}
+
+priv fn expand_command(commands: J, input: str) -> str {
+    let (prefix, args) = split_command(input)
+    let leading = prefix.starts_with("/")
+    let name = if leading { std.text.lower(without(prefix, "/")) } else { "" }
+    let result = input.clone()
+    if leading {
+        let cmd = commands.get(name)
+        if !command_name(name) || reserved(name) || !cmd.raw.is_object() { return result }
+        if cmd.s("kind") == "skill" { result = "${skill_note(name, cmd)}\n\n$args".trim_end() }
+        else {
+            let body = cmd.s("body")
+            if body.contains(r"$ARGUMENTS") { return body.replace(r"$ARGUMENTS", args).trim() }
+            return "${body.trim_end()}\n\n$args".trim()
+        }
+    }
+    let notes: Vec<str> = []
+    for next in inline_names(input) {
+        if next == name || reserved(next) { continue }
+        let cmd = commands.get(next)
+        if cmd.s("kind") == "skill" { notes.push(skill_note(next, cmd)) }
+    }
+    if notes.is_empty() { result } else { "${result.trim_end()}\n\n${std.text.join(notes, "\n")}" }
+}
+
+priv fn instruction_text(path: str, tag: str) -> str needs { std.sys.Fs } {
+    let source = read(path)
+    let prompt = prefix_chars(source, 40000)
+    if source.len() > prompt.len() { prompt.push("\n…[truncated; full file: $path]") }
+    "<$tag path=\"$path\">\n${prompt.trim()}\n</$tag>"
+}
+
+@target(os: "windows")
+priv shareable extern service WindowsRelease {
+    fn version(@ptr mut data: [u32]) -> i32 = "RtlGetVersion";
+}
+
+priv fn windows_release() -> str needs { WindowsRelease } {
+    if std.os.target() is .Windows {
+        let details: [u32; 71] = [0u32; 71]
+        details[0] = 284
+        let status = WindowsRelease.version(mut details)
+        if status == 0 {
+            if details[1] == 10 && details[3] >= 22000 { return "Windows 11" }
+            return "Windows ${details[1]}"
+        }
+    }
+    "Windows"
+}
+
+priv fn context_block(app: App, cwd: str, trusted: bool) -> str needs { Local } {
+    session_context_block(app, cwd, trusted, live_names(configured_servers(app)))
+}
+
+priv fn session_context_block(app: App, cwd: str, trusted: bool, servers:[str]) -> str needs { Local } {
+    let platform = match std.os.target() {
+        .Windows => first(app.release, "Windows")
+        .Linux => "Linux ${stdout("/usr/bin/uname", ["-r"], cwd)}"
+        .MacOs => "macOS ${stdout("/usr/bin/sw_vers", ["-productVersion"], cwd)}"
+        .Wasm => "Wasm"
+    }
+    let shell = leaf(first(env("SHELL"), "sh"))
+    let os = if windows() { first(env("PROCESSOR_ARCHITECTURE"), "AMD64") } else { stdout("uname", ["-m"], cwd) }
+    let date = head(local_clock(), 10)
+    let content = "<context>\n<environment>\ncwd: $cwd\nos: $platform ($os)\nshell: $shell (commands run in bash -lc)\ndate: $date"
+    let root = git_root(cwd)
+    if !root.is_empty() { content.push("\ngit repository: $root") }
+    content.push("\n</environment>")
+    let mine = join(app.home, "AGENTS.md")
+    if file(mine) { content.push("\n${instruction_text(mine, "user_instructions")}") }
+    if trusted {
+        for path in instruction_paths(app, cwd) { content.push("\n${instruction_text(path, "project_instructions")}") }
+    }
+    let skills = list_skills(app, cwd, trusted)
+    let rows: Vec<str> = []
+    for name in skills.keys() {
+        let entry = skills.get(name)
+        if entry.flag("model_invocation", false) {
+            rows.push("- $name: ${entry.s("description")} (${entry.s("path")})")
+        }
+    }
+    if !rows.is_empty() {
+        content.push("\n<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a file when your task matches its description.\n")
+        content.push(std.text.join(rows, "\n"))
+        content.push("\n</skills>")
+    }
+    if servers.len>0 { content.push("\n${mcp_note(servers)}") }
+    content.push("\n</context>\n\n")
+    content
+}

@@ -1,0 +1,72 @@
+namespace bloodhand_desktop
+
+priv struct Theme {
+    priv paper: ui.Color
+    priv muted: ui.Color
+    priv stroke: ui.Color
+    priv pale: ui.Color
+    priv card: ui.Color
+    priv text: ui.Color
+    priv accent: ui.Color
+    priv red: ui.Color
+    priv title: ui.StyleId
+    priv heading: ui.StyleId
+    priv light: ui.StyleId
+    priv body: ui.StyleId
+    priv strong: ui.StyleId
+    priv mono: ui.StyleId
+    priv quiet: ui.StyleId
+    priv marked: ui.StyleId
+    priv editor: ui.StyleId
+    priv primary: ui.StyleId
+    priv tab: ui.StyleId
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn fill(mut v: ui.View<Msg>, bg: ui.Color, x: f32, y: f32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(x, y), radius, clip_children: true })
+}
+
+priv fn font(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+priv fn theme(mut v: ui.View<Msg>, dark: bool) -> Theme {
+    let paper = rgb(if dark { 0x1b1b1d } else { 0xfffefd })
+    let card = rgb(if dark { 0x252527 } else { 0xf6f5f3 })
+    let stroke = rgb(if dark { 0x424143 } else { 0xe4e1de })
+    let text = rgb(if dark { 0xf7f5f4 } else { 0x242222 })
+    let muted = rgb(if dark { 0xbcb9bb } else { 0x777373 })
+    let accent = rgb(if dark { 0xff9a9a } else { 0xa33442 })
+    let red = rgb(if dark { 0xb03e50 } else { 0x952436 })
+    let pale = rgb(if dark { 0x482f34 } else { 0xf4e7e8 })
+    let quiet_style = ui.Style { bg: .Some(ui.Color.clear()), color: .Some(text), hover_bg: .Some(stroke), pressed_bg: .Some(pale),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 6.0), radius: 7.0 }
+    let primary_style = ui.Style { bg: .Some(red), hover_bg: .Some(rgb(0xbd4556)), pressed_bg: .Some(rgb(0x892d39)), color: .Some(rgb(0xffffff)), ..quiet_style }
+    Theme { paper, card, text, muted, accent, red, pale, stroke,
+        title: font(mut v, 24.0, ui.FACE_SEMIBOLD, text), heading: font(mut v, 16.0, ui.FACE_SEMIBOLD, text),
+        light: font(mut v, 12.0, ui.FACE_MEDIUM, muted), body: font(mut v, 15.0, ui.FACE_REGULAR, text),
+        strong: font(mut v, 13.0, ui.FACE_SEMIBOLD, accent), mono: font(mut v, 13.0, ui.FACE_MONO, text),
+        quiet: v.style(quiet_style), marked: v.style(ui.Style { bg: .Some(pale), color: .Some(accent), ..quiet_style }),
+        primary: v.style(primary_style),
+        editor: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(text), bg: .Some(paper),
+            border: .Some(stroke), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 8.0) }),
+        tab: v.style(ui.Style { bg: .Some(card), ..quiet_style }) }
+}
+
+priv fn act(mut v: ui.View<Msg>, key: str, label: str, value: str, style: ui.StyleId) {
+    v.button_styled(key, label, style, .Click(key.clone(), value.clone()))
+}
+
+priv fn pill(mut v: ui.View<Msg>, action: str, label: str, value: str, style: ui.StyleId) {
+    v.button_styled("$action/$value", label, style, .Click(action.clone(), value.clone()))
+}
+
+priv fn wide(mut v: ui.View<Msg>, action: str, label: str, value: str, style: ui.StyleId) {
+    v.button_box("$action/$value", label, .Fill, .Fixed(34.0), style, .Click(action.clone(), value.clone()))
+}
+
+priv fn field(mut v: ui.View<Msg>, key: str, label: str, value: str, style: ui.StyleId, h: f32) {
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed(h), style }, |move next| Msg.Type(key.clone(), move next))
+}

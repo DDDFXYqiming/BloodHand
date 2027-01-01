@@ -1,0 +1,164 @@
+namespace bloodhand
+
+priv struct Trace {
+    priv sdk:SdkLease=SdkLease {}
+    priv no_stream_options:bool=false
+    priv request_ends:Vec<u64>=[]
+    priv ws_off:bool=false
+    priv dir: str = ""
+    priv n: u64 = 0
+    priv known: Set<str> = Set.new()
+    priv last: Vec<str> = []
+}
+
+priv fn trace_path(app: App, id: str) -> str { join(app.home, "trace/$id") }
+
+priv fn trace_apply(mut last: Vec<str>, record: J) fails { Problem } {
+    let keep = record.n("keep")
+    if keep > last.len() { fail problem("Broken request chain at ${record.n("n")}.") }
+    last.truncate(keep)
+    for item in record.get("add").list() { last.push(item.text()) }
+    if last.len() != record.n("items") { fail problem("Inconsistent request count.") }
+}
+
+priv fn start_trace(app: App, id: str) -> Trace needs { std.sys.Fs } fails { Problem } {
+    if !simple_name(id) { fail problem("Invalid trace session.") }
+    let dir = safe_folder(safe_folder(app.home, "trace")?, id)?
+    let trace = Trace { dir: dir.clone() }
+    for line in read(join(dir, "blobs.jsonl")).lines() {
+        if line.starts_with("{\"h\":\"") && line.len() > 70 && line.ends_with("}") {
+            let _ = trace.known.insert(line[6..70].clone())
+        }
+    }
+    for line in read(join(dir, "requests.jsonl")).lines() {
+        let rec = parse(line)
+        if rec.s("kind") == "request" {
+            trace_apply(mut trace.last, rec)?
+            trace.n = rec.n("n")
+        }
+    }
+    trace
+}
+
+priv fn trace_blob(mut t: Trace, payload: str, mut pending: str) -> str {
+    let hash = fingerprint(payload)
+    if !t.known.contains(hash) {
+        let _ = t.known.insert(hash.clone())
+        pending.push("{\"h\":\"$hash\",\"v\":")
+        pending.push(payload)
+        pending.push("}\n")
+    }
+    hash
+}
+
+priv fn trace_record(t: Trace, record: J, pending: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if !pending.is_empty() { append(join(t.dir, "blobs.jsonl"), pending)? }
+    let log = record.clone()
+    log.put("ts", jf(now()))
+    append(join(t.dir, "requests.jsonl"), "${log.json()}\n")?
+}
+
+priv fn trace_slot(body: str, key: str) -> u64 fails { Problem } {
+    let data: [u8] = body
+    let at: u64 = 1
+    while at < data.len {
+        let name = std.json.get_str(data, mut at) catch { _ => fail problem("Invalid request field.") }
+        if at >= data.len || data[at] != ':' { break }
+        at += 1
+        if name == key && at < data.len { return at }
+        std.json.skip_value(data, mut at) catch { _ => fail problem("Invalid request field value.") }
+        if at == data.len || data[at] != ',' { break }
+        at += 1
+    }
+    fail problem("Request has no $key field.")
+}
+
+priv fn trace_request(mut t: Trace, body: str, key: str, turn: u64) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    trace_wire(mut t,body,key,turn,body,[])?
+}
+
+priv fn trace_wire(mut t:Trace,body:str,key:str,turn:u64,wire:str,points:[u64]) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    if t.dir.is_empty() { return }
+    let data: [u8] = body
+    let at = trace_slot(body, key)?
+    if data[at] != '[' { fail problem("Request has no $key array.") }
+    let start = at
+    at += 1
+    let hashes: Vec<str> = []
+    hashes.reserve(t.last.len())
+    let pending = ""
+    while at < data.len && data[at] != ']' {
+        let pos = at
+        std.json.skip_value(data, mut at) catch { _ => fail problem("Invalid request item.") }
+        hashes.push(trace_blob(mut t, body[pos..at], mut pending))
+        if at == data.len || data[at] != ',' { break }
+        at += 1
+    }
+    if at >= data.len || data[at] != ']' { fail problem("Unclosed request item array.") }
+    let frame = "${body[0..start]}\"<items>\"${body[at + 1..body.len()]}"
+    let id = trace_blob(mut t, frame, mut pending)
+    let keep: u64 = 0
+    while keep < t.last.len() && keep < hashes.len() && hashes[keep] == t.last[keep] { keep += 1 }
+    let record = obj([("n", jn(t.n + 1)), ("kind", js("request")), ("turn", jn(turn)), ("frame", js(id)),
+        ("key", js(key)), ("offset", jn(start)), ("keep", jn(keep)), ("add", strings(hashes[keep..hashes.len()])),
+        ("items", jn(hashes.len())), ("sha", js(fingerprint(wire))), ("bytes", jn(wire.len()))])
+    if points.len>0 {
+        let marked:Vec<J>=[]
+        for index in points {marked.push(jn(index))}
+        record.put("cache_points",take_rows(move marked))
+    }
+    trace_record(t, record, pending)?
+    t.n += 1
+    t.last = hashes
+}
+
+priv fn trace_response(mut t: Trace, result: Result<Answer, Problem>, start: u64) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if t.dir.is_empty() { return }
+    let rec = obj([("n", jn(t.n)), ("kind", js("response")), ("ok", jb(result.is_ok())),
+        ("latency_s", jf((ticks() - start).to_f64() / 1000.0))])
+    let pending = ""
+    if result is .Ok(answer) {
+        for summary in answer.summaries {
+            trace_record(t,obj([("kind",js("summary")),("n",jn(t.n)),("text",js(summary))]),"")?
+        }
+        let hashes: Vec<str> = []
+        if answer.trace_fields.has("output") {
+            for item in answer.trace_fields.get("output").list() {hashes.push(trace_blob(mut t,item.json(),mut pending))}
+        } else {
+            for item in answer.items { hashes.push(trace_blob(mut t, item.json(), mut pending)) }
+        }
+        rec.put("output", strings(hashes))
+        rec.put("usage", answer.usage.clone())
+        rec.put("status",js(if answer.incomplete {"incomplete"} else {"completed"}))
+        if answer.incomplete && answer.details.raw.is_object() {rec.put("incomplete_details",answer.details.clone())}
+        rec.merge(answer.trace_fields.omit(["output"]))
+        rec.put("model", js(answer.model))
+        if !answer.refusal.raw.is_null() {
+            rec.put("refusal", answer.refusal.pick(["type", "category"]))
+            rec.put("discarded_blocks", jn(answer.discarded))
+        }
+    } else if result is .Err(error) {
+        let status=std.num.parse_u64(without(error.code,"http_")) ?? 0
+        let http=error.code.starts_with("http_") && status>=100 && status<600
+        rec.put("status",if http {jn(status)} else {J {}})
+        rec.put("error_type",js(if http {"HTTPStatusError"} else {error.code.clone()}))
+        rec.put("code",if error.remote.is_empty() {J {}} else {js(error.remote)})
+        rec.put("error", js(error.message))
+    }
+    trace_record(t, rec, pending)?
+}
+
+priv fn trace_edit(mut t: Trace, turn: u64, when: str, previous: [J], incoming: [J]) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if t.dir.is_empty() { return }
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let pending = ""
+    for item in previous { before.push(trace_blob(mut t, item.json(), mut pending)) }
+    for item in incoming { after.push(trace_blob(mut t, item.json(), mut pending)) }
+    let removed: Vec<str> = []
+    let added: Vec<str> = []
+    for h in before { if !after.contains(h) { removed.push(h.clone()) } }
+    for h in after { if !before.contains(h) { added.push(h.clone()) } }
+    trace_record(t, obj([("kind", js("edit")), ("turn", jn(turn)), ("when", js(when)),
+        ("removed", strings(removed)), ("added", strings(added)), ("after", strings(after))]), pending)?
+}

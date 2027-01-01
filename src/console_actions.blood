@@ -1,0 +1,454 @@
+namespace bloodhand
+
+priv fn console_help(width:u64) -> str {
+    let lines:Vec<str>=[]
+    let group=""
+    for entry in terminal_commands() {
+        if entry.group!=group {
+            group=entry.group.clone()
+            lines.push(group.clone())
+        }
+        lines.push("  /${entry.name}${" ".repeat(12-entry.name.len())}${entry.about}")
+    }
+    lines.push("快捷键")
+    for row in shortcut_lines(if width>4 {width-4} else {20}) {lines.push("  $row")}
+    std.text.join(lines,"\n")
+}
+
+priv fn console_start(mut c: Console) needs { Local } fails { Problem } {
+    if c.mode.is_empty() && c.setup_due {
+        c.setup_due=false
+        if c.first_task.is_empty() && c.job.is_empty() && !terminal_credentials(c)?.is_empty() {
+            setup_choices(mut c,"",true)
+            return
+        }
+    }
+    if c.first_task.is_empty() || !c.mode.is_empty() { return }
+    let message = std.mem.replace(mut c.first_task, "")
+    run_input(mut c, message, false)?
+}
+
+priv fn console_config(mut c: Console, field: str, value: J) needs { Local } fails { Problem } {
+    let patch = obj([(field.clone(), value.clone())])
+    if !c.job.is_empty() {
+        defer_settings(c.app,c.dir,c.job,patch)?
+        c.info = "将在本轮结束后应用"
+    } else if c.dir.is_empty() {
+        c.overrides.merge(patch)
+        c.config = new_config(c.app, c.app.cwd, true, c.overrides)?
+    } else {
+        switch_session(c.app, c.dir, patch)?
+        c.overrides=remaining_overrides(c.overrides,patch)
+        console_settings(mut c,gui_config(c.app,read_object(join(c.dir,"config.json"))?))?
+    }
+    if c.job.is_empty() {c.sign_in=plan_text(c.app,c.config,"")}
+}
+
+priv fn console_choose(mut c: Console, value: str) needs { Local } fails { Problem } {
+    let mode = c.mode.clone()
+    if mode=="theme" {
+        console_menu(mut c,"")
+        let _=slash_command(mut c,"theme",value)?
+        return
+    }
+    if mode=="copy-code" {
+        console_copy(value)?
+        console_menu(mut c,"")
+        c.info="已复制代码块"
+        return
+    }
+    if mode=="resume-delete" {
+        let id=std.mem.take(mut c.session_choice)
+        if value=="delete" && !id.is_empty() {
+            let _=api(c.app,obj([("op",js("trash")),("id",js(id))]))?
+        }
+        let all=c.all_sessions
+        menu_sessions(mut c,all)
+        return
+    }
+    if mode=="confirm-model" {
+        console_menu(mut c,"")
+        if !value.is_empty() {apply_named_model(mut c,value)?}
+        return
+    }
+    if mode=="signin-default" {select_new_default(mut c,value=="yes")?;return}
+    if mode=="mcp" {console_menu(mut c,"");terminal_mcp(mut c,value)?;return}
+    if terminal_auth_mode(mode) {choose_signin(mut c,mode,value);return}
+    if mode=="model" && !c.picker.tabs.is_empty() {
+        accept_console_model(mut c,value)?
+        console_start(mut c)?
+        return
+    }
+    console_menu(mut c, "")
+    if mode == "trust" {
+        set_trust(c.app, c.app.cwd, value == "yes")?
+        c.app.settings = read_object(join(c.app.home, "config.json"))?
+        if value=="yes" {begin_warm(c.app,c.app.cwd) ?? ()}
+    } else if mode == "answer" { console_answer(mut c, value, false)? }
+    else if mode == "resume" { resume_console(mut c, session_dir(c.app, value)?)? }
+    else if mode == "model" { console_config(mut c, "model", js(value))? }
+    else if mode == "effort" { console_config(mut c, "reasoning_effort", js(value))? }
+    else if mode=="thinking" {thinking_setting(mut c,value)?}
+    else if mode=="rewind" {choose_rewind(mut c,parse(value))?}
+    else if mode=="restore" || mode=="overwrite" {apply_rewind(mut c,parse(value))?}
+    else if member(["undo","undo-overwrite","undo-backup"],mode) {choose_undo(mut c,mode,value)?}
+    console_start(mut c)?
+}
+
+priv fn console_copy(text: str) needs { Local } fails { Problem } {
+    let tools: Vec<str> = if windows() { ["clip.exe"] } else if std.os.target() is .MacOs { ["pbcopy"] } else { ["wl-copy", "xclip", "xsel"] }
+    for name in tools {
+        let program = std.sys.which(name, .BinaryOnly) ?? ""
+        if program.is_empty() { continue }
+        let args: Vec<str> = if name == "xclip" { ["-selection", "clipboard"] } else if name == "xsel" { ["--clipboard", "--input"] } else { [] }
+        let b = std.bytes.Bytes.new()
+        if windows() {
+            b.push_byte(0xff)
+            b.push_byte(0xfe)
+            for ch: u32 in text.chars() {
+                if ch > 65535 {
+                    let v = ch - 65536
+                    let first = 0xd800u32 + (v >> 10)
+                    let second = 0xdc00u32 + (v & 1023)
+                    b.push_byte((first & 255).to_u8()); b.push_byte((first >> 8).to_u8())
+                    b.push_byte((second & 255).to_u8()); b.push_byte((second >> 8).to_u8())
+                } else { b.push_byte((ch & 255).to_u8()); b.push_byte((ch >> 8).to_u8()) }
+            }
+        } else { b.push_str(text) }
+        let child = std.sys.spawn_io(command(program, args, "", 10), std.sys.SpawnOptions.piped()) catch { _ => fail problem("Clipboard unavailable.") }
+        if (try child.write_all(b.view_of())).is_err() { child.abort(); fail problem("Clipboard write failed.") }
+        if (child.close_exit() ?? .Unknown) is .Code(0) { return }
+    }
+    fail problem("No clipboard program available.")
+}
+
+priv fn console_reply(c: Console, arg: str) -> str fails { Problem } {
+    let n = or_num(std.num.parse_u64(arg) ?? 1, 1)
+    let count=n
+    let i = c.log.len()
+    while i > 0 {
+        i -= 1
+        if c.log[i].s("kind") != "assistant" { continue }
+        n -= 1
+        if n == 0 {
+            let content = c.log[i].s("text")
+            if arg != "code" { return content }
+            let parts = content.split("```")
+            if parts.len() >= 3 { return untrail(cut(parts[1], "\n").1, "\n") }
+            fail problem("No code block in the last answer.")
+        }
+    }
+    fail problem("There are ${count-n} replies to copy from.")
+}
+
+priv fn user_process(dir: str, cfg: J, script: str) -> std.sys.IoChild needs { Local } fails { Problem } {
+    if script.trim().is_empty() { fail problem("There is no command.") }
+    let cmd = shell_command(find_bash(), script, Location { cwd: cfg.s("workdir"), dir: dir.clone() }, J {}, true, 0)?
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    std.sys.spawn_io(cmd, options) catch { e => fail problem(e.kind.message()) }
+}
+
+priv fn share_output(app: App, dir: str, context: str) needs { Local } fails { Problem } {
+    let job = current_run(app, leaf(dir))
+    if job_busy(job) {
+        if app.owner.is_empty() || load(join(job,"run.json")).s("controller")!=app.owner {
+            fail invalid("session_busy","Another window is working in this session.")
+        }
+        let queued = try queue_message(job, obj([("text", js(context))]))
+        if queued.is_ok() { return }
+        if queued is .Err(e) && e.code != "turn_finished" { fail e.clone() }
+    }
+    let lock = session_lock(dir)?
+    defer close_file(move lock)
+    let s = open_session(dir, true, Output {})?
+    offline_edit(mut s)?
+    if s.items.is_empty() {s.meta.put("needs_initial_context",jb(true))}
+    s.items.push(user_message(s.cfg.s("provider"), context, []))
+    remember_pending_user(mut s)
+    journal(dir, s.meta.n("turn"), "user", obj([("text", js(context)), ("context_only", jb(true))]))?
+    checkpoint(mut s)?
+}
+
+priv fn finish_shell(app: App, dir: str, cfg: J, script: str, share: bool, code: u64, raw: str) -> J needs { Local } fails { Problem } {
+    let text = truncate_middle(raw, or_num(cfg.n("tool_output_max_chars"), 40000), "")
+    let result=obj([("text", js(text)), ("code", jn(code)), ("shared", jb(false)), ("cwd", cfg.get("workdir"))])
+    if share {
+        share_output(app, dir, "I ran this command myself:\n$ $script\n${text.trim_end()}\n[exit $code]") catch {
+            Problem {code:"session_busy",..}=>{
+                result.put("elsewhere",jb(true))
+                return result
+            }
+            e=>fail e.clone()
+        }
+        result.put("shared",jb(true))
+    }
+    result
+}
+
+priv fn shared_shell(app: App, dir: str, script: str, share: bool) -> J needs { Local } fails { Problem } {
+    let cfg = read_object(join(dir, "config.json"))?
+    let child = user_process(dir, cfg, script)?
+    let output = child.close() catch { e => fail problem(e.kind.message()) }
+    finish_shell(app, dir, cfg, script, share, exit_number(output.status), output.stdout)?
+}
+
+priv fn terminal_mcp(mut c:Console,server:str) needs {Local} fails {Problem} {
+    let known=if c.dir.is_empty() {configured_servers(c.app)} else {session_servers(c.app,c.dir)?}
+    if server.is_empty() {
+        if known.size()==0 {c.info="还没有 MCP 服务。可用 bloodhand mcp add 添加。";return}
+        console_menu(mut c,"mcp")
+        for name in known.keys() {pick_option(mut c,name,name)}
+        return
+    }
+    if !known.has(server) {fail problem("No MCP server is called $server.")}
+    let data=mcp_local(c.app,server,known.get(server),obj([("op",js("tools"))]))?
+    let lines:Vec<str>=[server.clone()]
+    for tool in data.get("tools").list() {lines.push("${tool.s("name")}  ${tool.s("description")}".trim_end())}
+    push_line(mut c,"meta",std.text.join(lines,"\n"))
+}
+
+priv fn slash_command(mut c: Console, name: str, arg: str) -> bool needs { Local } fails { Problem } {
+    if name=="mcp" {terminal_mcp(mut c,arg)?;return true}
+    if name=="login" {let missing=!terminal_credentials(c)?.is_empty();setup_choices(mut c,"",missing);return true}
+    if name=="logout" {signout_choices(mut c)?;return true}
+    if name == "help" { let help=console_help(c.viewport_w);push_line(mut c, "meta", help); return true }
+    if name == "quit" || name == "exit" { c.done = true; return true }
+    if name == "status" || name == "usage" {
+        let summary=if name=="status" {terminal_status(c)?} else {terminal_usage(c.usage)}
+        push_line(mut c, "meta", summary)
+        return true
+    }
+    if name == "model" || name == "effort" {
+        let levels=model_efforts(c.app,c.config)
+        if !arg.is_empty() {
+            if name == "effort" && !levels.contains(arg) { fail problem("Choose an available effort level.") }
+            if name=="model" && arg!=c.config.s("model") {
+                let listed=listed_names(menu_listing(c.app,c.config).get("models"))
+                if confirm_model_name(mut c,arg,listed) {return true}
+            }
+            if name=="model" {apply_named_model(mut c,arg)?}
+            else {console_config(mut c,"reasoning_effort",js(arg))?}
+            return true
+        }
+        console_menu(mut c, name)
+        if name == "model" {
+            offer_models(mut c) catch {e=>{console_menu(mut c,"");fail e.clone()}}
+            return true
+        } else { for level in levels { pick_option(mut c, effort_label(level,levels), level) } }
+        if c.choices.is_empty() { c.mode = ""; c.info = "暂无可选模型" }
+        return true
+    }
+    if name=="thinking" {
+        if arg.is_empty() {
+            console_menu(mut c,"thinking")
+            for choice in ["titles","full","off"] {pick_option(mut c,choice,choice)}
+        } else {thinking_setting(mut c,arg)?}
+        return true
+    }
+    if name == "vim" || name == "mouse" || name == "theme" {
+        if name=="theme" && arg.is_empty() {
+            console_menu(mut c,"theme")
+            for color in ["auto","dark","light"] {
+                pick_option(mut c,color,color)
+                if color==c.app.settings.s("theme") {c.selected=c.values.len()-1}
+            }
+            return true
+        }
+        let current = if name == "vim" { c.vim } else { c.mouse }
+        let enabled = if arg.is_empty() { !current } else { member(["on", "full", "yes"], arg) }
+        let key = name.clone()
+        let value = if name == "theme" { js(first(arg, "auto")) } else { jb(enabled) }
+        if name == "theme" && !member(["auto","dark","light"], value.text()) { fail problem("Choose auto, dark or light.") }
+        if name=="theme" {
+            c.theme_probe=value.text()=="auto"
+            if !c.theme_probe {c.light=value.text()=="light"}
+            else if c.reported {c.light=c.reported_light}
+        }
+        if name == "vim" { c.vim = enabled; c.normal = false }
+        if name == "mouse" { c.mouse = enabled; c.launch = "@redraw" }
+        let patch = obj([(key, value.clone())])
+        update_settings(c.app, patch)?
+        c.app.settings.merge(patch)
+        c.info = "/$name · ${value.json()}"
+        return true
+    }
+    if name == "image" {
+        let file = absolute_input(c.app, arg)
+        if !is_image_path(file) { fail problem("Choose a supported image file.") }
+        c.images.push(file)
+        return true
+    }
+    if name == "add-dir" || name == "remove-dir" {
+        let action=if name=="add-dir" { "add" } else { "remove" }
+        let data=obj([("action",js(action)),("path",js(arg)),("id",js(leaf(c.dir))),("cwd",js(c.app.cwd))])
+        let result=search_dirs(c.app,data)?
+        c.info = "/$name · ${result.get("items").size()}"
+        return true
+    }
+    if name == "skills" {
+        let skills = list_skills(c.app, c.app.cwd, trust(c.app, c.app.cwd) == "trusted")
+        let display: Vec<str> = []
+        for k in skills.keys() { display.push("/$k  ${skills.get(k).s("description")}") }
+        push_line(mut c, "meta", first(std.text.join(display, "\n"), "没有已发现的技能"))
+        return true
+    }
+    if name == "copy" {
+        if arg=="code" {
+            let blocks=answer_blocks(console_reply(c,"")?)
+            if blocks.is_empty() {fail problem("No code block in the last answer.")}
+            if blocks.len()>1 {
+                console_menu(mut c,"copy-code")
+                for code in blocks {pick_option(mut c,cut(code,"\n").0,code)}
+                return true
+            }
+            console_copy(blocks[0])?
+            c.info="已复制代码块"
+            return true
+        }
+        console_copy(console_reply(c, arg)?)?
+        c.info = "已复制"
+        return true
+    }
+    if !reserved(name) && !member(["recover", "rewind"], name) { return false }
+    if !c.job.is_empty() && name != "diff" { fail problem("This waits until the model is done.") }
+    if name == "new" || name == "clear" {
+        let fresh=new_session(c.app,c.app.cwd,true,false,c.defaults)?
+        resume_console(mut c,fresh)?
+        c.images.clear()
+        clear_pastes(mut c)
+        c.info="新会话 ${leaf(fresh)}"
+        return true
+    }
+    if name == "resume" {
+        if arg.is_empty() { menu_sessions(mut c, false) }
+        else { let dir = lookup(c.app, arg, false)?; resume_console(mut c, dir)? }
+        return true
+    }
+    ensure_session(mut c)?
+    if name == "rename" {
+        if arg.is_empty() { fail problem("Choose a title.") }
+        update_session_info(c.dir, obj([("title", js(arg))]))?
+        c.title = arg.clone()
+    } else if name == "fork" || name == "branch" {
+        let dir = fork_session(c.app, c.dir)?
+        resume_console(mut c, dir)?
+        c.info = "已创建对话分支"
+    } else if name == "export" {
+        let path = absolute_input(c.app, first(arg, "${leaf(c.dir)}.html"))
+        let html = path.ends_with(".html") || path.ends_with(".htm")
+        write(path, export_conversation(c.dir, html))?
+        c.info = "已导出 $path"
+    } else if name == "context" { c.launch = join(c.dir, "transcript.json") }
+    else if name == "diff" {
+        let filters = if arg == "all" { obj([("all", jb(true))]) } else { obj([("path", js(arg.replace("\\", "/")))]) }
+        let data = changes(c.app, c.dir, filters)?
+        push_line(mut c,"meta",display_change(data,arg))
+    } else if name == "undo" {
+        menu_undo(mut c,true)?
+    } else if name == "recover" {
+        let change = restore_files(c.app, c.dir, obj([("op", js("recover"))]))?
+        c.info = "已找回 ${change.s("listing")}"
+    } else if name == "rewind" {
+        if arg.is_empty() {menu_rewind(mut c);return true}
+        let (n, what) = cut(arg, " ")
+        let index = std.num.parse_u64(n) ?? 0
+        if index == 0 { fail problem("/rewind N [conversation|code|both]") }
+        let data = rewind_session(c.app, c.dir, obj([("index", jn(index - 1)), ("what", js(first(what, "conversation")))]))?
+        let dir = c.dir.clone()
+        resume_console(mut c, dir)?
+        if data.flag("conversation",false) {
+            clear_pastes(mut c)
+            c.images=image_inputs(data)
+            fill_draft(mut c, data.s("text"))
+        }
+    } else if name == "retry" { console_send(mut c, "", false, true)? }
+    else { return false }
+    true
+}
+
+priv fn is_image_path(path: str) -> bool needs { std.sys.Fs } {
+    if !file(path) { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_IMAGE) ?? std.bytes.Bytes.new()
+    complete_image(bytes.view_of())
+}
+
+priv fn run_input(mut c: Console, text: str, queued: bool) needs { Local } fails { Problem } {
+    let raw = text.trim()
+    c.info = ""
+    c.page = 0
+    if !c.mode.is_empty() {
+        if c.mode=="resume-rename" {
+            if raw.is_empty() {fail problem("Choose a title.")}
+            let id=c.session_choice.clone()
+            update_session_info(session_dir(c.app,id)?,obj([("title",js(raw))]))?
+            if leaf(c.dir)==id {c.title=raw.clone()}
+            return_to_sessions(mut c)
+            return
+        }
+        if c.mode=="signin-services" && !raw.is_empty() && (c.terminal || (std.num.parse_u64(raw) ?? 0)==0) {
+            filter_services(mut c,raw)
+            if c.values.is_empty() {fill_draft(mut c,text);c.info="没有匹配的服务";return}
+        }
+        if c.mode=="recall" {
+            if c.recall_query!=text {recall_rows(mut c,text)}
+            if c.selected<c.values.len() {
+                let choice=c.values[c.selected].clone()
+                finish_recall(mut c,.Some(choice))
+            } else {fill_draft(mut c,text)}
+            return
+        }
+        if c.mode=="model" {
+            if c.picker.listing {return}
+            if raw!=c.picker.query && (c.terminal || (std.num.parse_u64(raw) ?? 0)==0) {model_rows(mut c,raw)}
+        }
+        if c.mode == "answer" && !raw.is_empty() && (std.num.parse_u64(raw) ?? 0) == 0 {
+            console_answer(mut c, raw, false)?
+            return
+        }
+        let index = std.num.parse_u64(raw) ?? 0
+        if index > 0 && index <= c.values.len() && (c.mode!="model" || !c.terminal) { c.selected = index - 1 }
+        if c.selected >= c.values.len() { return }
+        let value = c.values[c.selected].clone()
+        console_choose(mut c, value)?
+        return
+    }
+    if raw.is_empty() && c.images.is_empty() { return }
+    if !raw.is_empty() {
+        let recall=expand_pastes(c,raw,true)
+        remember_input(mut c,recall)
+    }
+    let literal = text.len() != text.trim_start().len()
+    if !literal && raw.starts_with("/") {
+        let (name, arg) = split_command(without(raw, "/"))
+        if reserved(name) || member(["recover","rewind","image"],name) {
+            let echo=if member(["login","logout"],name) {"/$name"} else {raw.clone()}
+            push_line(mut c,"command","› $echo")
+        }
+        if !c.job.is_empty() && reserved(name) && !member(["help", "status", "usage", "thinking", "theme", "skills", "diff", "copy", "quit", "exit", "vim", "mouse"], name) {
+            fail problem("/$name runs once the model is done.")
+        }
+        if slash_command(mut c, name, arg)? { return }
+        if command_chars(name) && !list_commands(c.app, c.app.cwd, trust(c.app, c.app.cwd) == "trusted").has(std.text.lower(name)) {
+            let suggestion=nearest_command(c,name)
+            fail problem("No command /$name.$suggestion /help lists them; a space first sends it to the model.")
+        }
+    }
+    if !literal && raw.starts_with("!") {
+        let share = !raw.starts_with("!!")
+        let script = without(raw, if share { "!" } else { "!!" }).trim()
+        if script.is_empty() { return }
+        ensure_session(mut c)?
+        if c.terminal { c.shell = raw.clone(); return }
+        let result = shared_shell(c.app, c.dir, script, share)?
+        if result.flag("elsewhere",false) {c.info="另一个窗口正在处理这个会话，本次输出未共享"}
+        push_line(mut c, "shell", "${result.s("text").trim_end()}\n[exit ${result.n("code")}]")
+        return
+    }
+    if c.job.is_empty() && !terminal_credentials(c)?.is_empty() {
+        setup_choices(mut c,text,true)
+        return
+    }
+    send_composer(mut c, text, queued)?
+}

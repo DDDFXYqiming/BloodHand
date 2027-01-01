@@ -1,0 +1,119 @@
+namespace bloodhand_web
+
+priv fn profile_fixture() -> Value {
+    parse(r#"{"active":"a","items":[{"id":"a","active":true,"name":"First","config":{"provider":"openai-chat","auth":"none","model":"alpha","reasoning_effort":"xhigh","model_options":{"alpha":{"context_window":8192}}},"models":["alpha","beta"],"credential":{"ready":true,"source":"none"}},{"id":"b","name":"Second","config":{"model":"gamma","provider":"openai-chat","auth":"api_key"},"credential":{"ready":false}}]}"#)
+}
+
+priv fn open_profile_fixture(mut s:State,cid:str,mut cmds:web.Cmds<u32>) {
+    s.state=parse(r#"{"settings":{"active_connection":"a"},"config":{"model":"alpha","reasoning_effort":"xhigh"}}"#)
+    click(mut s,"settings-tab","account",mut cmds)
+    let read=s.prefs.load
+    accept(mut s,read,profile_fixture(),mut cmds)
+    click(mut s,"settings-connection",cid,mut cmds)
+}
+
+test "inline connection preserves all stored options while setting or clearing the model and effort" {
+    let item=profile_fixture().get("items").entries()[0]
+    let changed=profile_request(item,"model","beta")
+    assert changed.s("id")=="a" && changed.s("name")=="First"
+    assert changed.get("config").s("model")=="beta" && !changed.has("key")
+    assert changed.get("config").get("model_options")==item.get("config").get("model_options")
+    assert !profile_request(item,"model","").get("config").has("model")
+    assert !profile_request(item,"reasoning_effort","").get("config").has("reasoning_effort")
+    assert profile_request(item,"reasoning_effort","high").get("config").s("reasoning_effort")=="high"
+    assert profile_request(item,"activate","").s("operation")=="activate"
+}
+
+test "inline model changes wait for the write then reload both the connection and new conversation defaults" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.model="alpha"
+    s.effort="xhigh"
+    open_profile_fixture(mut s,"a",mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains("data-effort=\"xhigh\"") && html.contains("value=\"id:beta\"")
+    assert preference_input(mut s,"settings-profile-model","id:beta",mut cmds)
+    let save=s.connections.change.id
+    assert save>0 && s.connections.change.active && profile_busy(s)
+    assert s.model=="alpha" && s.effort=="xhigh"
+    click(mut s,"profile-effort","high",mut cmds)
+    assert s.connections.change.id==save && s.connections.change.field=="model"
+    accept(mut s,save,parse(r#"{"ok":true,"id":"a"}"#),mut cmds)
+    let reload=s.prefs.profile.reload
+    let overview=s.last_state
+    assert reload>save && overview>save && s.prefs.open_connection=="a"
+    accept(mut s,reload,parse(r#"{"active":"a","items":[{"id":"a","name":"First","config":{"model":"beta","reasoning_effort":"medium","auth":"none"}}]}"#),mut cmds)
+    accept(mut s,overview,parse(r#"{"settings":{"active_connection":"a"},"config":{"model":"beta","reasoning_effort":"medium"}}"#),mut cmds)
+    assert !profile_busy(s) && profile_value(profile_item(s,"a"),"model")=="beta"
+    assert s.model=="beta" && s.effort=="medium"
+    click(mut s,"profile-effort","high",mut cmds)
+    let write=s.connections.change.id
+    assert write>reload && s.connections.change.field=="reasoning_effort"
+    assert flow_failed(mut s,write,parse(r#"{"error":"not saved"}"#),mut cmds)
+    assert s.effort=="medium" && !profile_busy(s) && rendered_preferences(s).contains("not saved")
+}
+
+test "manual model ID and missing key remain editable on failure and are discarded when leaving the row" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    open_profile_fixture(mut s,"b",mut cmds)
+    assert preference_input(mut s,"settings-profile-key","local sample",mut cmds)
+    click(mut s,"profile-key","",mut cmds)
+    let key=s.connections.change.id
+    assert key!=0 && s.connections.change.field=="key"
+    assert flow_failed(mut s,key,parse(r#"{"error":"request failed"}"#),mut cmds)
+    assert !s.prefs.profile.key.is_empty()
+    assert preference_input(mut s,"settings-profile-model","other",mut cmds)
+    assert s.prefs.profile.custom && rendered_preferences(s).contains("profile-model-id")
+    assert preference_input(mut s,"settings-profile-custom","my/gamma",mut cmds)
+    click(mut s,"profile-custom","",mut cmds)
+    let model=s.connections.change.id
+    assert model>key && !s.connections.change.active
+    assert flow_failed(mut s,model,parse(r#"{"error":"rejected"}"#),mut cmds)
+    assert s.prefs.profile.model=="my/gamma" && s.prefs.profile.custom
+    click(mut s,"settings-connection","a",mut cmds)
+    assert s.prefs.profile.key.is_empty() && !s.prefs.profile.custom && s.prefs.profile.model.is_empty()
+}
+
+test "a default connection change that finishes after settings closes refreshes without changing an open session" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="existing"
+    s.model="original"
+    s.effort="low"
+    open_profile_fixture(mut s,"b",mut cmds)
+    click(mut s,"profile-activate","b",mut cmds)
+    let write=s.connections.change.id
+    assert write!=0 && s.connections.change.field=="activate"
+    click(mut s,"dismiss","",mut cmds)
+    accept(mut s,write,parse(r#"{"id":"b","ok":true}"#),mut cmds)
+    assert s.prefs.profile.reload==0 && s.modal.is_empty() && s.last_state>write
+    let overview=s.last_state
+    accept(mut s,overview,parse(r#"{"settings":{"active_connection":"b"},"config":{"model":"gamma","reasoning_effort":"high"}}"#),mut cmds)
+    assert s.model=="original" && s.effort=="low" && s.chosen=="existing"
+}
+
+test "inline chosen model list keeps the configured model fixed and remembers hidden choices" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    open_profile_fixture(mut s,"a",mut cmds)
+    let item=profile_item(s,"a")
+    s.model="from another conversation"
+    assert current_card_model(s,item)=="alpha" && card_rows(s,item)==["alpha","beta"]
+    click(mut s,"choice-toggle","alpha",mut cmds)
+    assert !s.connections.saving.contains("a")
+    click(mut s,"choice-toggle","beta",mut cmds)
+    let first_id=s.connections.saving.get("a") ?? 0
+    assert first_id!=0 && effective_choices(s,item)==["alpha"]
+    accept(mut s,first_id,parse(r#"{"ok":true,"id":"a"}"#),mut cmds)
+    assert card_rows(s,item)==["alpha","beta"]
+    click(mut s,"choice-toggle","beta",mut cmds)
+    let second=s.connections.saving.get("a") ?? 0
+    accept(mut s,second,parse(r#"{"ok":true,"id":"a"}"#),mut cmds)
+    click(mut s,"choices","all",mut cmds)
+    let all=s.connections.saving.get("a") ?? 0
+    accept(mut s,all,parse(r#"{"ok":true,"id":"a"}"#),mut cmds)
+    assert effective_choices(s,item).is_empty()
+    click(mut s,"choices","choose",mut cmds)
+    assert effective_choices(s,item)==["alpha","beta"]
+}

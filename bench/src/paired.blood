@@ -1,0 +1,135 @@
+namespace trials
+
+priv const GROUP: str = "group/deepseek-v4.1-flash"
+priv const ROUTE: str = r#"{"provider":"openai-responses","api_base":"http://127.0.0.1:3425/v1","model":"group/deepseek-v4.1-flash","reasoning_effort":"high","auth":"none","request_max_retries":2,"stream_max_retries":2,"unbounded_connection_retries":false,"stream_idle_timeout_ms":60000,"update_check":false,"auto_update":false,"model_catalog_url":null,"shell_environment_policy":{"inherit":"core","ignore_default_excludes":false}}"#
+
+@derive(std.Json)
+priv struct Sample {
+    priv task: str
+    priv trial: u64
+    priv harness: str
+    priv first: bool
+    priv status: str
+    priv version: str
+    priv group: str
+    priv effort: str
+    priv request_hash: str
+    priv input_hash: str
+    priv output_hash: str
+    priv official_checks: bool
+    priv extra_checks: bool
+    priv model_calls: u64
+    priv tool_calls: u64
+    priv failed_tools: u64
+    priv input_tokens: u64
+    priv cached_tokens: u64
+    priv output_tokens: u64
+    priv wall_ms: u64
+    priv model_ms: u64
+    priv commands: Vec<str>
+}
+
+priv fn process(reference: bool, home: str, dir: str, args: [str]) -> std.sys.Command needs { Host } fails { Fault } {
+    let exe = env(if reference { "BH_REFERENCE" } else { "BH_CANDIDATE" })
+    launch_binary(exe,reference,home,dir,args)?
+}
+
+priv fn launch_binary(exe:str,reference:bool,home:str,dir:str,args:[str]) -> std.sys.Command needs { Host } fails { Fault } {
+    if !std.path.is_abs_in(std.path.host_flavor(), exe) || !(std.sys.Fs.exists(exe) ?? false) { fail bad("Missing harness executable $exe") }
+    let cmd = program(exe, [], dir, 900)
+    let settings = shell_env()
+    let isolated = join(home, "local")
+    make(isolated)?
+    for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR"] { settings.push("$key=$isolated") }
+    let kind = if reference { "FREEHAND" } else { "BLOODHAND" }
+    settings.push("${kind}_HOME=$home")
+    settings.push("${kind}_BASH=${env("BLOODHAND_BASH")}")
+    settings.push("${kind}_NO_UPDATE_CHECK=1")
+    if reference {
+        let sep = if std.os.target() is .Windows { ";" } else { ":" }
+        settings.push("PYTHONPATH=${env("FH_SOURCE")}$sep${env("FH_LIB")}")
+        settings.push("PYTHONUTF8=1")
+        settings.push("PYTHONDONTWRITEBYTECODE=1")
+        for a in ["-B", "-s", "-m", "freehand"] { std.sys.arg(mut cmd, a) }
+    } else { settings.push("BLOODHAND_ASSETS=${env("BLOODHAND_ASSETS")}") }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(settings)
+    cmd
+}
+
+priv fn sample(edition:Edition,home:str,dir:str,case:Case,trial:u64,first:bool) -> Sample needs { Host } fails { Fault } {
+    let harness=edition_name(edition)
+    let profile = join(home, "profile")
+    make(profile)?
+    write(join(profile, "config.json"), ROUTE)?
+    let cmd=edition_command(edition,profile,dir,["--model", GROUP, "--effort", "high", "--json", "-p", case.prompt.clone()])?
+    print_line("${case.name} / $trial / $harness started")
+    let start = std.sys.Clock.now()
+    let result = std.sys.Process.run_status(cmd) catch { e => fail bad("$harness: ${e.kind}") }
+    let elapsed = (std.sys.Clock.now() - start) / 1000000
+    let commands: Vec<str> = []
+    let session = ""
+    let version = ""
+    let failed: u64 = 0
+    let status = "failed"
+    let model: u64 = 0
+    let tools: u64 = 0
+    let usage = std.json.Value.Null
+    let events = ""
+    for row in result.stdout.lines() {
+        let event = parse(row)
+        let kind = field(event, "type")
+        if kind == "reasoning" { continue }
+        events.push("$row\n")
+        if kind == "session" { session = field(event, "id"); version = field(event, "version") }
+        if kind == "model_call" { model += 1 }
+        if kind == "tool_start" {
+            tools += 1
+            if event.get_view("args") is .Some(args) { commands.push(field(args, "command")) }
+        }
+        if kind == "tool_end" && !field(event, "result").contains("[exit 0,") { failed += 1 }
+        if kind == "result" { status = field(event, "status"); usage = event.get("usage") ?? .Null }
+    }
+    write(join(home, "events.jsonl"), events)?
+    write(join(home, "stderr.log"), result.stderr)?
+    if !(result.status is .Code(0)) { status = "error" }
+    let meta = parse(read(join(profile, "sessions/$session/.state/meta.json")))
+    let latency = (meta.get("model_latency_s") ?? .Null).as_f64() ?? 0.0
+    let (official, extra, hash) = verify(case, dir) catch { e => { print_line(e.text); (false, false, "") } }
+    let item = Sample { task: case.name.clone(), trial, harness, first, status, version, group: GROUP, effort: "high",
+        request_hash: digest(case.prompt), input_hash: case.before.clone(), output_hash: hash, official_checks: official,
+        extra_checks: extra, model_calls: model, tool_calls: tools, failed_tools: failed, input_tokens: num(usage, "input_tokens"),
+        cached_tokens: num(usage, "cached_tokens"), output_tokens: num(usage, "output_tokens"), wall_ms: elapsed,
+        model_ms: (latency * 1000.0).to_u64(), commands }
+    write(join(home, "sample.json"), std.json.encode(item))?
+    print_line("${case.name} / $trial / ${item.harness} ${item.status} checks=$official/$extra model=$model tools=$tools wall=${elapsed}ms")
+    item
+}
+
+priv fn paired(src: str, root: str, cases: [str], repeats: u64) -> u8 needs { Host } fails { Fault } {
+    let failures: u64 = 0
+    let rows = ""
+    for trial in 0..repeats {
+        for i in 0..cases.len {
+            let task = cases[i]
+            let before_hash = ""
+            let prompt_hash = ""
+            for j in 0..2u64 {
+                let ref = (trial + i + j) % 2 == 0
+                let kind = if ref { "reference" } else { "candidate" }
+                let path = join(root, "${trial + 1}/$task/$kind")
+                let dir = join(path, "work")
+                if std.sys.Fs.exists(path) ?? false { fail bad("Output directory already exists.") }
+                make(path)?
+                let case = prepare(task,src,Sandbox {home:path.clone(),work:dir.clone()})?
+                if j == 0 { before_hash = case.before.clone(); prompt_hash = digest(case.prompt) }
+                if case.before != before_hash || digest(case.prompt) != prompt_hash { fail bad("Input or prompt differs between harnesses.") }
+                let record=sample(if ref {.Reference} else {.Candidate},path,dir,case,trial+1,j==0)?
+                rows.push("${std.json.encode(record)}\n")
+                write(join(root, "trials.jsonl"), rows)?
+                if record.status != "done" || !record.official_checks { failures += 1 }
+            }
+        }
+    }
+    if failures > 0 { 1 } else { 0 }
+}

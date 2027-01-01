@@ -1,0 +1,79 @@
+namespace bloodhand
+
+priv fn context_summary(item:J) -> J {
+    let role=item.s("role")
+    let typ=item.s("type")
+    let types:Set<str>=Set.new()
+    let words:Vec<str>=[]
+    let content=item.get("content")
+    if content.raw.is_str() {words.push(content.text())}
+    let images=0u64
+    for block in content.list() {
+        let name=block.s("type")
+        if member(["input_image","image","image_url"],name) {images+=1}
+        let _=types.insert(name)
+        let text=first(block.s("text"),first(block.s("content"),block.get("input").s("command")))
+        if !text.is_empty() {words.push(text)}
+    }
+    let kind=if typ=="reasoning" || (types.contains("thinking") || types.contains("redacted_thinking")) && !types.contains("text") && !types.contains("tool_use") {"reasoning"}
+        else if typ=="function_call" || role=="assistant" && (item.get("tool_calls").size()>0 || types.contains("tool_use")) {"call"}
+        else if typ=="function_call_output" || role=="tool" || types.contains("tool_result") {"result"}
+        else if role=="user" || role=="assistant" {role.clone()} else {"note"}
+    words.push(item.s("output"))
+    for part in item.get("summary").list() {words.push(part.s("text"))}
+    if typ=="function_call" {
+        let args=item.s("arguments")
+        words.push(first(parse(args).s("command"),args))
+    }
+    for call in item.get("tool_calls").list() {words.push(call.get("function").s("arguments"))}
+    let preview=prefix_chars(std.text.join(std.text.split_whitespace(std.text.join(words," "))," "),160)
+    if kind=="user" && preview.starts_with("[harness]") {kind="note"}
+    let encoded=item.json()
+    let quoted=false
+    let escaped=false
+    let length=characters(encoded)
+    for i in 0..encoded.len() {
+        let c=encoded.byte(i)
+        if escaped {escaped=false;continue}
+        if quoted && c=='\\' {escaped=true;continue}
+        if c=='"' {quoted= !quoted}
+        if !quoted && (c==',' || c==':') {length+=1}
+    }
+    obj([("kind",js(kind)),("preview",js(preview)),("chars",jn(length)),("images",jn(images))])
+}
+
+priv fn context_overview(items:[J],tokens:u64,window:u64,path:str) -> J {
+    let rows:Vec<J>=[]
+    let total=0u64
+    for item in items {
+        let row=context_summary(item)
+        total+=row.n("chars")
+        rows.push(move row)
+    }
+    for row in mut rows {
+        let share=if tokens>0 && total>0 {tokens.to_f64()*row.n("chars").to_f64()/total.to_f64()} else {row.n("chars").to_f64()/4.0}
+        let base=share.to_u64()
+        let part=share-base.to_f64()
+        let rounded=if part>0.5 || part==0.5 && base%2==1 {base+1} else {base}
+        row.put("tokens",jn(rounded))
+    }
+    obj([("path",js(path)),("tokens",jn(tokens)),("window",jn(window)),("items",take_rows(move rows))])
+}
+
+test "context overview matches native message formats partitions reported usage and sends no original transcript" {
+    let user=parse(r#"{"role":"user","content":"Hi"}"#)
+    let other=parse(r#"{"role":"user","content":"Ok"}"#)
+    let data=context_overview([user,other],25,32000,"/local/transcript.json")
+    assert data.n("tokens")==25 && data.n("window")==32000 && data.get("items").size()==2
+    let row=data.get("items").at(0)
+    assert row.n("tokens")==12 && row.n("chars")==33 && row.s("preview")=="Hi"
+    assert !data.has("text") && !row.has("content")
+    let command=context_summary(parse(r#"{"type":"function_call","arguments":"{\"command\":\"echo    hello\"}"}"#))
+    assert command.s("kind")=="call" && command.s("preview")=="echo hello"
+    let answer=context_summary(parse(r#"{"role":"user","content":[{"type":"tool_result","content":"done"}]}"#))
+    assert answer.s("kind")=="result" && answer.s("preview")=="done"
+    let private_block=context_summary(parse(r#"{"role":"assistant","content":[{"type":"redacted_thinking","data":"secret"}]}"#))
+    assert private_block.s("kind")=="reasoning" && private_block.s("preview").is_empty()
+    let note=context_summary(message("user",js("[harness] ${"文".repeat(256)}")))
+    assert note.s("kind")=="note" && characters(note.s("preview"))==160
+}

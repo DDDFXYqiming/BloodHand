@@ -1,0 +1,55 @@
+namespace bloodhand
+
+test "discovery session terminal model worker rejects private provider details and returns the composer after a 401" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-menu-unauthorized")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let _=discovery_fixture(mut app,std.sys.Net.local_port(listener)?,CHAT)?
+        let cfg=new_config(app,app.cwd,true,J {})?
+        let base=command_files(app.home)?
+        defer clear_command_files(base)
+        private_write("$base.in",cfg.json())?
+        let cmd=command(exe,["models-worker",leaf(base)],app.cwd,15)
+        let vars=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+        cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),vars))
+        let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+        let body=parse(r#"{"error":{"message":"service-private-marker"}}"#)
+        let incoming=answer_discovery(mut child,J {},listener,"/v1/models","401 service-private-marker",body) catch {e=>{child.abort();fail e.clone()}}
+        defer std.sys.Net.close_quiet(move incoming)
+        let result=child.close()?
+        assert result.status is .Code(0) && !result.stderr.contains("service-private-marker")
+        let c=Console {app,terminal:true,mode:"model",config:cfg,overrides:J {}}
+        c.picker.listing=true
+        c.picker.tabs.push(ModelTab {id:"current",name:"current",probe:base.clone(),started:ticks(),models:[]})
+        assert poll_listing(mut c)
+        assert c.mode.is_empty() && c.info.contains("Authentication failed (HTTP 401)") && !c.info.contains("service-private-marker")
+        assert !file("$base.in") && !file("$base.out")
+    }
+}
+
+test "discovery session delayed grant rotation uses a separate budget and stale concurrent readers reuse the new token" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-discovery-refresh")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let data=local_grant(app)?
+        let prior=active_account(data)
+        prior.put("expires_at",jf(now()-1.0))
+        assert TOKEN_REFRESH_MS==60000 && MODEL_LIST_MS==5000
+        let reply=Reply {status:200,body:r#"{"access_token":"after","refresh_token":"rotated","expires_in":3600}"#}
+        assert apply_plan_refresh(app,data,reply)?=="after"
+        let rotated=auth_store(app)?
+        let cfg=new_config(app,app.cwd,true,J {})?
+        cfg.put("auth",js("chatgpt"))
+        for force in [false,true] {
+            assert plan_token(app,prior,force)?=="after"
+            assert discovery_headers(app,cfg)?.s("Authorization")=="Bearer after"
+        }
+        assert auth_store(app)?==rotated && active_account(rotated).s("refresh_token")=="rotated"
+    }
+}

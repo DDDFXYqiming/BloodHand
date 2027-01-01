@@ -1,0 +1,124 @@
+namespace bloodhand
+
+priv fn boundary_job(app:App,dir:str) -> str needs {Local} fails {Problem} {
+    let root=run_folder(app,leaf(dir))
+    let control=join(root,"test-run")
+    mkdir(control)?
+    write(join(root,"current"),"test-run")?
+    save(join(control,"run.json"),obj([("start",jf(now()))]))?
+    control
+}
+
+test "deferred input has its own turn and steering does not consume queued neighbors" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-next-turn")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let out=Output {control:job.clone(),path:join(job,"events.jsonl")}
+        let s=open_session(dir,true,out)?
+        submit(app,mut s,"first",[])?
+        let a=queue_message(job,parse(r#"{"text":"two","queued":true}"#))?
+        let b=queue_message(job,parse(r#"{"text":"two","queued":true}"#))?
+        let _=queue_message(job,parse(r#"{"text":"during"}"#))?
+        assert deliver_inbox(mut s)?
+        assert !deliver_inbox(mut s)? && s.items.len()==2 && inbox(job).len()==2
+        let first=next_task(app,dir,out,true)?
+        assert first.s("id")==a.s("id") && inbox(job).len()==1
+        submit(app,mut s,first.s("text"),[])?
+        assert load(join(dir,"messages.json")).size()==2
+        let second=next_task(app,dir,out,true)?
+        assert second.s("id")==b.s("id") && inbox(job).is_empty()
+        submit(app,mut s,second.s("text"),[])?
+        let messages=load(join(dir,"messages.json"))
+        assert messages.size()==3 && messages.at(1).n("items")==2 && messages.at(2).n("items")==3
+        assert next_task(app,dir,out,true)?.raw.is_null() && file(join(job,"finishing"))
+        assert (try queue_message(job,parse(r#"{"text":"late"}"#))).is_err()
+    }
+}
+
+test "an immediate followup at completion precedes the deferred queue without collapsing it" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-priority")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let out=Output {control:job.clone()}
+        save(inbox_file(job),parse(r#"[{"text":"deferred","queued":true},{"text":"one"},{"text":"two"}]"#))?
+        for text in ["one","two","deferred"] {assert next_task(app,dir,out,true)?.s("text")==text}
+        assert inbox(job).is_empty()
+    }
+}
+
+test "running sessions apply progress preferences at the boundary without rewriting the prompt" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-boundary")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let original=read(join(dir,"prompt.md"))
+        let cfg=join(dir,"config.json")
+        let before=read(cfg)
+        let settings=read(join(app.home,"config.json"))
+        let req=parse(r#"{"op":"update","patch":{"progress_updates":false,"next_question":true}}"#)
+        req.put("id",js(leaf(dir)))
+        let result=api(app,req)?
+        assert result.get("pending").size()==0 && result.get("config").flag("progress_updates",false) && read(cfg)==before
+        assert read(join(app.home,"config.json"))!=settings && global_flags(app,J {}).flag("next_question",false)
+        let more=parse(r#"{"op":"update","patch":{"next_question":false}}"#)
+        more.put("id",js(leaf(dir)))
+        let _=api(app,more)?
+        let out=Output {control:job.clone()}
+        assert next_task(app,dir,out,true)?.raw.is_null()
+        let saved=load(join(app.home,"config.json"))
+        assert !saved.flag("progress_updates",true) && !saved.flag("next_question",true) && read(cfg)==before
+        assert read(join(dir,"prompt.md"))==original && !file(join(job,"pending.json"))
+    }
+}
+
+test "invalid progress preferences and session overrides leave both settings intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-invalid-pref")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let cfg=join(dir,"config.json")
+        let before=read(cfg)
+        let settings=read(join(app.home,"config.json"))
+        for value in [jn(1),jn(0),js("true"),js("false"),obj([]),arr([])] {
+            for op in ["update","preferences"] {
+                let req=obj([("op",js(op)),("id",js(leaf(dir))),("patch",obj([("progress_updates",value.clone())]))])
+                assert (try api(app,req)).is_err()
+            }
+        }
+        assert read(cfg)==before && read(join(app.home,"config.json"))==settings
+        let _=api(app,parse(r#"{"op":"preferences","patch":{"progress_updates":null}}"#))?
+        load_preferences(mut app)
+        assert new_config(app,app.cwd,true,J {})?.flag("progress_updates",false)
+        assert !new_config(app,app.cwd,false,J {})?.flag("progress_updates",false)
+    }
+}
+
+test "cancelled work returns queued messages to their owner without making a second call" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-cancel-return")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let out=Output {control:job.clone(),path:join(job,"events.jsonl")}
+        let _=queue_message(job,parse(r#"{"text":"one","queued":true}"#))?
+        let _=queue_message(job,parse(r#"{"text":"two"}"#))?
+        cancel_job(job)?
+        assert (try queue_message(job,parse(r#"{"text":"three"}"#))).is_err()
+        assert next_task(app,dir,out,true)?.raw.is_null() && inbox(job).is_empty()
+        let batch=event_batch(job,0)
+        let events=batch.get("events")
+        assert events.size()==2 && events.at(0).s("type")=="stopping" && events.at(1).s("type")=="returned"
+        let messages=events.at(1).get("messages")
+        assert messages.at(0).s("text")=="one" && messages.at(1).s("text")=="two"
+    }
+}

@@ -1,0 +1,130 @@
+namespace bloodhand
+
+priv fn signin_step(listener:std.os.Fd,route:str,status:str,value:J,extra:str) -> Request needs {Local} fails {Problem} {
+    let fd=editor_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req=read_request(fd)?
+    if req.path!=route || req.headers.has("authorization") {fail problem("Unexpected OAuth route or header.")}
+    raw_response(fd,status,"application/json",value.json(),extra)?
+    req
+}
+
+priv fn signin_redirect(mut proc:std.sys.IoChild,base:str,registered:str) -> str needs {Local} fails {Problem} {
+    let buf=std.bytes.Bytes.new()
+    let start=ticks()
+    while ticks()-start<4000 {
+        let n=proc.read_stderr_within(mut buf,150000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            e=>fail problem(e.kind.message())
+        }
+        if n==0 || buf.len()>8192 {break}
+        let output=std.text.from_utf8_lossy(buf.view_of())
+        for row in output.lines() {
+            if !row.starts_with("$base/authorize?") || !output.ends_with("\n") {continue}
+            let params=parse_form(cut(row.trim(),"?").1)
+            let callback=params.s("redirect_uri")
+            if !callback.starts_with("http://127.0.0.1:") || !callback.ends_with("/callback") || callback!=registered ||
+                params.s("client_id")!="trial" || params.s("resource")!="$base/mcp" || params.s("code_challenge_method")!="S256" ||
+                params.s("scope")!="files read" || params.s("state").is_empty() {fail problem("Unexpected OAuth request.")}
+            let reply=loopback_http("GET","$callback?code=trial-code&state=${percent(params.s("state"))}",obj([]),"",Output {},2500)?
+            if reply.status!=200 {fail problem("OAuth callback failed.")}
+            return params.s("code_challenge")
+        }
+    }
+    fail problem("Did not see the local sign-in link.")
+}
+
+priv fn signin_dialog(mut proc:std.sys.IoChild,listener:std.os.Fd,base:str) needs {Local} fails {Problem} {
+    let probe=signin_step(listener,"/mcp","401 Unauthorized",obj([]),
+        "WWW-Authenticate: Bearer scope=\"files read\", resource_metadata=\"$base/metadata\"\r\n")?
+    assert probe.verb=="POST" && parse(probe.body).s("method")=="initialize"
+    let resource=signin_step(listener,"/metadata","200 OK",obj([("authorization_servers",strings(["$base/auth"]))]),"")?
+    assert resource.verb=="GET"
+    let metadata=obj([("issuer",js("$base/auth")),("authorization_endpoint",js("$base/authorize")),
+        ("token_endpoint",js("$base/token")),("registration_endpoint",js("$base/register")),("code_challenge_methods_supported",strings(["S256"]))])
+    let server=signin_step(listener,"/.well-known/oauth-authorization-server/auth","200 OK",metadata,"")?
+    assert server.verb=="GET"
+    let registration=signin_step(listener,"/register","201 Created",parse(r#"{"client_id":"trial"}"#),"")?
+    let form=parse(registration.body)
+    assert form.s("token_endpoint_auth_method")=="none" && form.get("redirect_uris").size()==1
+    let address=form.get("redirect_uris").at(0).text()
+    let challenge=signin_redirect(mut proc,base,address)?
+    let grant=signin_step(listener,"/token","200 OK",parse(r#"{"access_token":"local-first","refresh_token":"local-refresh","expires_in":500}"#),"")?
+    let posted=parse_form(grant.body)
+    assert posted.s("grant_type")=="authorization_code" && posted.s("resource")=="$base/mcp" && posted.s("redirect_uri")==address
+    assert posted.s("code")=="trial-code" && !posted.s("code_verifier").is_empty() && pkce(posted.s("code_verifier"))==challenge
+}
+
+priv fn signed_tools(listener:std.os.Fd,token:str,renew:bool) needs {Local} fails {Problem} {
+    if renew {
+        let renewal=signin_step(listener,"/token","200 OK",parse(r#"{"access_token":"local-next","expires_in":3600}"#),"")?
+        let form=parse_form(renewal.body)
+        if form.s("grant_type")!="refresh_token" || form.s("refresh_token")!="local-refresh" || form.s("client_id")!="trial" {
+            fail problem("Wrong renewal request.")
+        }
+    }
+    for method in ["initialize","notifications/initialized","tools/list"] {editor_http_step(listener,"oauth-test",token,method)?}
+}
+
+test "MCP OAuth manual login supports registration callback code exchange reuse renewal and logout without a browser" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-local-grant")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:6})?
+        defer std.sys.Net.close_quiet(move listener)
+        let base="http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let server=obj([("url",js("$base/mcp"))])
+        save(join(app.home,"config.json"),obj([("mcp_servers",obj([("docs",server)])),("model_catalog_url",J {})]))?
+        let proc=mcp_subprocess(app,["mcp","login","docs","--timeout","9","--no-browser"])?
+        signin_dialog(mut proc,listener,base) catch {e=>{proc.abort();line(e.message);fail e.clone()}}
+        assert mcp_result(move proc,0)?.contains("Signed in to docs")
+        assert !read(join(app.home,"config.json")).contains("local-first")
+        assert mcp_result(mcp_subprocess(app,["mcp","list"])?,0)?.contains("(signed in)")
+        let stored=read_object(mcp_tokens(app))?
+        let value=stored.get("docs")
+        assert value.s("access_token")=="local-first" && value.s("refresh_token")=="local-refresh"
+        for renew in [false,true] {
+            if renew {
+                value.put("expires_at",jn(1))
+                stored.put("docs",value.clone())
+                save(mcp_tokens(app),stored)?
+            }
+            let listing=mcp_subprocess(app,["mcp","tools","docs","--json"])?
+            signed_tools(listener,if renew {"local-next"} else {"local-first"},renew) catch {e=>{listing.abort();fail e.clone()}}
+            assert parse(mcp_result(move listing,0)?).at(0).s("name")=="echo"
+        }
+        let renewed=load(mcp_tokens(app)).get("docs")
+        assert renewed.s("access_token")=="local-next" && renewed.s("refresh_token")=="local-refresh"
+        assert mcp_result(mcp_subprocess(app,["mcp","logout","docs"])?,0)?.contains("Signed out")
+        assert !load(mcp_tokens(app)).has("docs")
+    }
+}
+
+test "MCP OAuth redirects stop at the first probe or metadata response" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-grant-redirect")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let base="http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let server=obj([("url",js("$base/mcp"))])
+        save(join(app.home,"config.json"),obj([("mcp_servers",obj([("docs",server)]))]))?
+        let poll=watch(listener,false)?
+        defer {std.sys.Poll.close(mut poll) ?? ()}
+        for metadata in [false,true] {
+            let proc=mcp_subprocess(app,["mcp","login","docs","--timeout","4","--no-browser"])?
+            if metadata {
+                let _=signin_step(listener,"/mcp","401 Unauthorized",obj([]),"WWW-Authenticate: Bearer resource_metadata=\"$base/meta\"\r\n") catch {e=>{proc.abort();fail e.clone()}}
+            }
+            let req=signin_step(listener,if metadata {"/meta"} else {"/mcp"},"302 Found",obj([]),"Location: $base/other\r\n") catch {e=>{proc.abort();fail e.clone()}}
+            let rv=proc.close()?
+            assert req.verb==if metadata {"GET"} else {"POST"}
+            assert !(rv.status is .Code(0)) && rv.stderr.contains("Unexpected redirect")
+            assert !ready(mut poll,30)? && !file(mcp_tokens(app))
+        }
+    }
+}

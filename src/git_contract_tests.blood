@@ -1,0 +1,53 @@
+namespace bloodhand
+
+test "git contract summary retains all 205 local feature branches with the current branch first" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-branches")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=git_fixture(app)?
+        write(join(app.cwd,"readme.txt"),"base")?
+        let _=repo_commit(repo,"initial",true)?
+        let head=repo_read(repo,["rev-parse","HEAD"])?.trim()
+        let expected:Vec<str>=[]
+        let commands=""
+        for i in 0..205 {
+            let digits=if i<10 {"00$i"} else if i<100 {"0$i"} else {"$i"}
+            let branch="feature/$digits"
+            commands.push("create refs/heads/$branch $head\n")
+            expected.push(branch)
+        }
+        expected.push("main")
+        let update=pipe_input(repo_cmd(repo,["update-ref","--stdin"],false,25),commands)?
+        assert update.status is .Code(0)
+        let _=repo_write(repo,["switch",expected[0].clone()])?
+        let result=git_overview(app,repo,false,false)?
+        assert result.s("branch")=="feature/000" && result.get("branches")==strings(expected)
+    }
+}
+
+test "git contract comparison links preserve both raw branch names in a single query free path" {
+    for name in ["fix/#123","feature/100%done","feature/a&b","feature/中文"] {
+        let base="release/#stable"
+        let dest="https://github.com/example/project"
+        let link=compare_url(obj([("web",js(dest)),("branch",js(name)),("default",js(base))]))?
+        let (path,query)=cut(link,"?")
+        assert query=="expand=1" && !link.contains("#") && !path.contains("&") && decoded(path)=="$dest/compare/$base...$name"
+    }
+}
+
+test "git contract a leading dash branch is rejected before any attempt to contact a remote" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-branch-guard")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=git_fixture(app)?
+        write(join(app.cwd,"example"),"base")?
+        let _=repo_commit(repo,"base",true)?
+        let _=repo_write(repo,["update-ref","refs/heads/-invalid","HEAD"])?
+        let _=repo_write(repo,["symbolic-ref","HEAD","refs/heads/-invalid"])?
+        let .Err(err)=try repo_push(repo,J {}) else {fail problem("Invalid branch accepted")}
+        assert err.message.contains("Invalid branch name")
+        assert repo_read(repo,["branch","--show-current"])?.trim()=="-invalid"
+    }
+}

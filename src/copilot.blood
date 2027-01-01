@@ -1,0 +1,157 @@
+namespace bloodhand
+
+priv struct CopilotTurn {
+    priv active: bool = false
+    priv done: bool = false
+    priv complete: bool = false
+    priv streamed: bool = false
+    priv messages: Vec<J> = []
+    priv usage: J = J {}
+    priv finish: str = ""
+    priv refusal: bool = false
+    priv limit: u64 = 0
+    priv context: u64 = 0
+}
+
+priv struct CopilotLimit {
+    priv model:str=""
+    priv applied:u64=0
+    priv ceiling:u64=0
+}
+
+priv fn apply_sdk_limit(mut s:Session) {
+    if s.cfg.s("provider")!=COPILOT {return}
+    let sample=s.meta.get("copilot_window")
+    let model=s.cfg.s("model")
+    if sample.n("limit")==0 || sample.s("model")!=model {return}
+    let configured=s.cfg.n("context_window")
+    if s.sdk_limit.model!=model || s.sdk_limit.applied!=configured {
+        s.sdk_limit=CopilotLimit {model,ceiling:configured}
+    }
+    sdk_window(mut s.cfg,sample,s.sdk_limit.ceiling)
+    s.sdk_limit.applied=s.cfg.n("context_window")
+}
+
+priv fn sdk_window(mut cfg: J, sample: J, ceiling: u64) {
+    let limit = sample.n("limit")
+    if limit > 0 && sample.s("model") == cfg.s("model") {
+        cfg.put("context_window",jn(if ceiling > 0 { std.num.min<u64>(ceiling,limit) } else { limit }))
+    }
+}
+
+priv fn sdk_overflow(tokens: u64, limit: u64) -> Problem {
+    let detail = if tokens > limit && limit > 0 { " ($tokens > $limit tokens)" } else if limit > 0 { " (limit $limit tokens)" } else { "" }
+    invalid("http_413","Copilot prompt token limit exceeded$detail.")
+}
+
+priv fn sdk_attribution(mut turn:CopilotTurn,attr:J) fails {Problem} {
+    let limit=attr.n("promptTokenLimit")
+    if limit==0 {return}
+    turn.limit=limit
+    turn.context=attr.n("totalTokens")
+    if turn.context>limit {fail sdk_overflow(turn.context,limit)}
+}
+
+priv fn copilot_event(mut turn: CopilotTurn, event: J, out: Output) needs { Local } fails { Problem } {
+    let kind = event.s("type")
+    let data = event.get("data")
+    if !event.s("agentId").is_empty() || !data.s("agentId").is_empty() { return }
+    if kind == "session.managed_settings_resolved" { sdk_policy(data)? }
+    if kind == "session.usage_info" {
+        let n = data.n("tokenLimit")
+        if n > 0 && (turn.limit == 0 || turn.limit > n) { turn.limit = n }
+    }
+    if kind == "session.compaction_start" && data.s("execution") != "background" {
+        fail sdk_overflow(data.n("currentTokens"),or_num(data.n("tokenLimit"),turn.limit))
+    }
+    if kind == "assistant.turn_start" { turn.active = true }
+    if kind == "session.error" {
+        if data.s("errorType") == "max_tool_turns" && turn.complete { return }
+        fail invalid("http_${or_num(data.n("statusCode"),400)}","Copilot could not complete the request. Check the selected model, subscription, organization policies and network.")
+    }
+    if !turn.active { return }
+    if kind == "assistant.message_delta" {
+        delta(out,"text",data.s("deltaContent"))
+        turn.streamed = true
+    } else if kind == "assistant.reasoning_delta" { delta(out,"reasoning",data.s("deltaContent")) }
+    else if kind == "assistant.message" { turn.messages.push(data.clone()) }
+    else if kind == "assistant.usage" {
+        let detail = obj([("cached_tokens",data.get("cacheReadTokens")),("cache_write_tokens",data.get("cacheWriteTokens"))])
+        turn.usage = obj([("input_tokens",data.get("inputTokens")),("output_tokens",data.get("outputTokens")),("input_tokens_details",detail)])
+        turn.finish = data.s("finishReason")
+        turn.refusal = data.flag("contentFilterTriggered",false) || turn.finish == "content_filter"
+    } else if kind == "session.idle" { turn.done = true }
+    if turn.usage.raw.is_object() && !turn.messages.is_empty() {
+        let last = turn.messages[turn.messages.len()-1]
+        if last.n("chunkIndex") + 1 >= or_num(last.n("chunkCount"),1) { turn.complete = true; turn.done = true }
+    }
+}
+
+priv fn sdk_result(turn: CopilotTurn, model: str) -> Answer fails { Problem } {
+    if turn.refusal {
+        return Answer {model:model.clone(),reason:"refusal",refusal:obj([("type",js("content_filter"))]),
+            usage:normalize_usage(turn.usage,COPILOT),window:turn.limit,context:turn.context}
+    }
+    let msg = message("assistant",js(""))
+    let content = ""
+    let calls: Vec<J> = []
+    let ids: Vec<str> = []
+    if turn.messages.is_empty() { fail interrupted_stream() }
+    for item in turn.messages {
+        content.push(item.s("content"))
+        for call in item.get("toolRequests").list() {
+            let id = call.s("toolCallId")
+            if id.is_empty() || call.s("name").is_empty() { fail interrupted_stream() }
+            if ids.contains(id) { continue }
+            ids.push(id.clone())
+            let args = if call.get("arguments").raw.is_object() { call.get("arguments").json() } else { "{}" }
+            let tool = obj([("name",call.get("name")),("arguments",js(args))])
+            calls.push(obj([("type",js("function")),("id",js(id)),("function",tool)]))
+        }
+    }
+    msg.put("content",js(content))
+    if !calls.is_empty() { msg.put("tool_calls",arr(calls)) }
+    let finish = if turn.finish == "max_tokens" { "length" } else { turn.finish.clone() }
+    let choice = obj([("message",msg),("finish_reason",js(finish))])
+    let data = obj([("model",js(model)),("choices",arr([choice]))])
+    let answer = digest(CHAT,data,false)?
+    answer.usage = normalize_usage(turn.usage,COPILOT)
+    answer.streamed = turn.streamed
+    answer.window = turn.limit
+    answer.context = turn.context
+    answer
+}
+
+priv fn copilot_call(app: App, cfg: J, body: J, out: Output) -> Answer needs { Local } fails { Problem } {
+    let lease=SdkLease {}
+    sdk_exchange(app,cfg,body,out,mut lease)?
+}
+
+priv fn sdk_exchange_turn(mut c:CopilotClient,mut child:std.sys.IoChild,body:J,out:Output,move events:J) -> Answer needs {Local} fails {Problem} {
+    if !copilot_account(mut c,mut child)?.flag("isAuthenticated",false) { fail invalid("http_401","Run `bloodhand login copilot`.") }
+    let effort = false
+    if !body.s("effort").is_empty() {
+        for model in sdk_models(mut c,mut child)? {
+            if model.s("id") == body.s("model") && model.get("capabilities").get("supports").flag("reasoningEffort",false) { effort = true }
+        }
+    }
+    let created = sdk_request(mut c,mut child,"session.create",sdk_settings(body,effort))?
+    c.session = created.s("sessionId")
+    if c.session.is_empty() { fail problem("Copilot did not return a session.") }
+    sdk_policy(sdk_request(mut c,mut child,"session.managedSettings.get",obj([]))?)?
+    let _ = sdk_request(mut c,mut child,"session.history.importConversation",obj([("events",events)]))?
+    let deadline = c.deadline
+    c.deadline = std.num.min<u64>(deadline,ticks() + 1000)
+    let status = try sdk_request(mut c,mut child,"session.metadata.getContextAttribution",obj([]))
+    c.deadline = deadline
+    if status is .Ok(info) {
+        sdk_attribution(mut c.turn,info.get("contextAttribution"))?
+    } else if status is .Err(error) && !member(["copilot","stream_timeout"],error.code) { fail error.clone() }
+    let _ = sdk_request(mut c,mut child,"session.sendMessages",obj([("messages",arr([])),("maxToolTurns",jn(1))]))?
+    if !c.turn.done { let _ = sdk_await(mut c,mut child,0)? }
+    sdk_policy(sdk_request(mut c,mut child,"session.managedSettings.get",obj([]))?)?
+    if c.bytes.len()>0 {let _=sdk_receive(mut c,mut child,0,false)?}
+    let answer = sdk_result(c.turn,body.s("model"))?
+    if !answer.streamed { delta(out,"text",answer.text) }
+    answer
+}

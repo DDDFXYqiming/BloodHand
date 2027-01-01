@@ -1,0 +1,42 @@
+{
+  "project": "BloodHand",
+  "version": "0.1.0",
+  "reference": {
+    "repository": "https://github.com/microsoft/FreeHand",
+    "branch": "main",
+    "version": "0.2.2",
+    "checked": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+    "ported": null,
+    "verified": null
+  },
+  "toolchain": {
+    "repository": "https://github.com/anomalyco/blood",
+    "version": "0.0.26",
+    "commit": "5e39bf1df33b6f948a10ad29dc8060682bf0233d",
+    "std": "0.0.26",
+    "archives": {
+      "windows-x86_64.zip": "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb",
+      "linux-x86_64.tar.gz": "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6",
+      "linux-arm64.tar.gz": "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870",
+      "macos-arm64.tar.gz": "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+    }
+  },
+  "desktop": {
+    "path": "pkg/ui/desktop",
+    "namespace": "bloodhand_desktop.native_host",
+    "sha256": {
+      "desktop/vendor/ui-desktop/win/desktop_win.c": "9e8e7483b8b1a80b9cfdb22939aef94c7cfb46cb36d7014981e37cb36fc1e663",
+      "desktop/vendor/ui-desktop/mac/desktop_mac.m": "8670622bac02e00959c3c63b3acf68bccf4d5b5fe278b260d915453205e0dba3",
+      "desktop/vendor/ui-desktop/desktop_abi.h": "9dd8446290bb3ee66e68b9ec6a52c5f93aee412bcc7c2333e04ca26f38c2c8be",
+      "desktop/vendor/ui-desktop/desktop_stub.c": "83b257899e83562f8b99c52e0f288e0e8742691438d112ba3ad84a21e242b51e",
+      "desktop/src/vendor/desktop.blood": "071edc768755123967f7620184ad62047fe5087e5f0ab14a2a89140dc5f24b0c",
+      "desktop/src/vendor/system.blood": "3dc92deb092563eba1158a3c1e02fbdb0916af5d5896f332e0865a9c9414003d"
+    }
+  },
+  "web": {
+    "repository": "https://github.com/anomalyco/blood-web",
+    "commit": "0cad9e775519704e4b986a0b8c9a15ffa6078bd4",
+    "bridge": "assets/vendor/blood-dom.min.js",
+    "sha256": "ee7a888f44edfa51099a4505876afb41029f27dbbcd28f45e6d875e64fe4b393"
+  }
+}

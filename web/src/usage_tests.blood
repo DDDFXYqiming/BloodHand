@@ -1,0 +1,22 @@
+namespace bloodhand_web
+
+test "usage shows current service totals and descending model shares separately from plan estimates" {
+    let s=State.open("local")
+    s.panel="stats"
+    s.connection="active"
+    s.work=parse(r#"{"services":{"other":{"id":"other","totals":{"cost_usd":5}},"active":{"id":"active","totals":{"model_calls":12,"cost_usd":161},"models":{"small":{"cost_usd":9},"large":{"cost_usd":140},"medium":{"cost_usd":12}}},"active/plan":{"id":"active","plan":true,"totals":{"cost_usd":2,"unpriced":1}}}}"#)
+    let v=web.View.new<Msg>()
+    stats(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("USD 161.00") && !html.contains("USD 5.00") && !html.contains("USD 2.00")
+    let large=html.find("87% · USD 140.00")?
+    let medium=html.find("7% · USD 12.00")?
+    let small=html.find("6% · USD 9.00")?
+    assert large<medium && medium<small
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"stats-service","active/plan",mut cmds)
+    let next=web.View.new<Msg>()
+    stats(s,mut next)
+    let plan=next.render_html(.Static)
+    assert plan.contains("USD 2.00") && plan.contains("折算") && plan.contains("缺少计价信息") && !plan.contains("USD 161.00")
+}

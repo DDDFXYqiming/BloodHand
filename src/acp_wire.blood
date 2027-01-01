@@ -1,0 +1,59 @@
+namespace bloodhand
+
+priv service EditorWire {
+    fn transmit(frame:str) from {} fails {Problem};
+}
+
+priv layer EditorQueue(lines:std.sync.Channel<str>): EditorWire {
+    fn transmit(frame:str) fails {Problem} {
+        if lines.send(frame.clone()) is .Err(_) {fail invalid("disconnected","Client disconnected.")}
+    }
+}
+
+priv fn acknowledged(mut writer:std.sys.IoChild, data:[u8], until:u64) -> bool needs {std.sys.Clock} {
+    let pos=0u64
+    let ack=std.bytes.Bytes.new()
+    while pos<data.len {
+        let end=std.num.min<u64>(pos+4096,data.len)
+        if (try writer.write_all(data[pos..end])).is_err() {return false}
+        while pos<end {
+            let current=ticks()
+            if current>=until {return false}
+            let .Ok(count)=try writer.read_stderr_within(mut ack,(until-current)*1000000) else {return false}
+            if count==0 {return false}
+            let .Ok(lines)=try rpc_frames(mut ack,24) else {return false}
+            for line in lines {
+                let size=std.num.parse_u64(line) ?? 0
+                if size==0 || size>end-pos {return false}
+                pos+=size
+            }
+        }
+    }
+    true
+}
+
+priv fn editor_writer(lines:std.sync.Channel<str>) needs {std.sys.Process,std.sys.Clock} fails {Problem} {
+    defer lines.close()
+    let core=std.sys.Process.self_path() catch {_=>fail problem("Cannot locate the installed agent.")}
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdout=.Inherit
+    let writer=std.sys.spawn_io(command(core,["stdio-relay","ack"],"",0),opts) catch {e=>fail problem(e.kind.message())}
+    defer writer.abort()
+    loop {
+        let .Ok(frame)=try lines.recv() else {break}
+        if !acknowledged(mut writer,frame,ticks()+5000) {break}
+    }
+}
+
+priv fn acp_run(app:App,overrides:J) needs {Local} fails {Problem} {
+    let lines=std.sync.Channel.new<str>(128)
+    defer lines.release()
+    let (incoming,outgoing)=scope {
+        let writer=fork {try editor_writer(lines)}
+        let status=provide {EditorQueue(lines)} {try acp_serve(app,overrides,lines)}
+        lines.close()
+        (status,writer.join_ok())
+    }
+    (move outgoing)?
+    if move incoming is .Err(e) && e.code!="disconnected" {fail e}
+}

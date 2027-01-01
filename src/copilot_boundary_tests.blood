@@ -1,0 +1,104 @@
+namespace bloodhand
+
+test "Copilot only valid imported measurements can raise overflow and equal capacity is valid" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for raw in ["null","0","-1","true",r#""200000""#] {
+            let turn=CopilotTurn {}
+            let sample=obj([("tokenLimit",parse(raw))])
+            copilot_event(mut turn,obj([("type",js("session.usage_info")),("data",sample)]),Output {})?
+            assert turn.limit==0
+            turn.limit=180000
+            sdk_attribution(mut turn,obj([("promptTokenLimit",parse(raw)),("totalTokens",jn(250000))]))?
+            assert turn.limit==180000 && turn.context==0
+            sdk_attribution(mut turn,obj([("promptTokenLimit",jn(200000)),("totalTokens",parse(raw))]))?
+            assert turn.limit==200000 && turn.context==0
+        }
+        let turn=CopilotTurn {}
+        for value in [199999u64,200000u64] {
+            sdk_attribution(mut turn,obj([("promptTokenLimit",jn(200000)),("totalTokens",jn(value))]))?
+            assert turn.context==value && turn.limit==200000
+        }
+        let .Err(overflow)=try sdk_attribution(mut turn,obj([("promptTokenLimit",jn(200000)),("totalTokens",jn(200001))])) else {assert false;return}
+        assert overflow.code=="http_413" && overflow.message.contains("200001 > 200000")
+    }
+}
+
+test "Copilot ignores child or background compaction but blocks foreground work before and after idle" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let turn=CopilotTurn {}
+        for raw in [r#"{"type":"session.usage_info","data":{"tokenLimit":200000}}"#,
+            r#"{"type":"session.compaction_start","data":{"execution":"background"}}"#,
+            r#"{"type":"session.compaction_start","agentId":"another"}"#,
+            r#"{"type":"session.compaction_start","data":{"agentId":"other"}}"#,
+            r#"{"type":"session.usage_info","data":{"agentId":"child","tokenLimit":5}}"#,
+            r#"{"type":"session.usage_info","data":{"tokenLimit":0}}"#] {
+            copilot_event(mut turn,parse(raw),Output {})?
+        }
+        assert turn.limit==200000 && !turn.done
+        for phase in ["before","assistant.turn_start","session.idle"] {
+            copilot_event(mut turn,obj([("type",js(phase))]),Output {})?
+            let .Err(e)=try copilot_event(mut turn,parse(r#"{"type":"session.compaction_start","data":{"currentTokens":250000}}"#),Output {}) else {assert false;return}
+            assert e.code=="http_413" && e.message.contains("250000 > 200000")
+        }
+    }
+}
+
+test "Copilot refuses output before inspecting tool requests and never returns arbitrary service details" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let turn=CopilotTurn {active:true}
+        for raw in [r#"{"type":"assistant.usage","data":{"contentFilterTriggered":true,"inputTokens":25}}"#,
+            r#"{"type":"assistant.message","data":{"content":"discard me","toolRequests":[{"name":"bash"}]}}"#] {
+            copilot_event(mut turn,parse(raw),Output {})?
+        }
+        let answer=sdk_result(turn,"auto")?
+        assert answer.calls.is_empty() && answer.text.is_empty() && answer.items.is_empty()
+        assert answer.reason=="refusal" && answer.usage.n("input_tokens")==25
+        let .Err(err)=try copilot_event(mut turn,parse(r#"{"type":"session.error","data":{"statusCode":503,"message":"sensitive detail","stack":"private path"}}"#),Output {}) else {assert false;return}
+        assert err.code=="http_503" && !err.message.contains("sensitive") && !err.message.contains("private")
+    }
+}
+
+priv fn sdk_sink(path:str) -> std.sys.IoChild needs {Local} fails {Problem} {
+    let git=std.sys.which("git",.BinaryOnly) ?? ""
+    let cmd=command(git,["hash-object","--stdin"],path,5)
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) catch {_=>fail problem("Cannot start local pipe.")}
+}
+
+test "Copilot queued rejection prevents the next send and the first applicable event determines the error" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-sdk-events")?
+        defer tmp.close_quiet()
+        let child=sdk_sink(tmp.path())?
+        defer child.abort()
+        let policy="session.managed_settings_resolved"
+        let overflow="session.compaction_start"
+        for kinds in [[policy.clone(),overflow.clone()],[overflow.clone(),policy.clone()],[overflow.clone(),"session.error"]] {
+            let c=CopilotClient {deadline:ticks()+1200,session:"one"}
+            for kind in kinds {
+                let event=obj([("type",js(kind)),("data",obj([("failClosed",jb(true))]))])
+                let params=obj([("sessionId",js("one")),("event",event)])
+                c.bytes.push_bytes(sdk_frame(obj([("method",js("session.event")),("params",params)])))
+            }
+            let .Err(err)=try sdk_request(mut c,mut child,"session.sendMessages",obj([])) else {assert false;return}
+            assert err.code==(if kinds[0]==policy {"http_403"} else {"http_413"})
+            assert c.seq==0 && !c.partial
+        }
+    }
+}
+
+test "Copilot a cancelled or expired request never writes a large history to an idle pipe" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-sdk-stop")?
+        defer tmp.close_quiet()
+        let child=sdk_sink(tmp.path())?
+        defer child.abort()
+        let c=CopilotClient {deadline:ticks()+10000,out:Output {control:tmp.path()}}
+        write(join(tmp.path(),"interrupt"),"1")?
+        let .Err(stopped)=try sdk_write(mut c,mut child,"history".repeat(200000)) else {assert false;return}
+        assert stopped.code=="interrupted" && !c.partial
+        erase_file(join(tmp.path(),"interrupt"))
+        c.deadline=ticks()
+        let .Err(timeout)=try sdk_request(mut c,mut child,"session.sendMessages",obj([])) else {assert false;return}
+        assert timeout.code=="stream_timeout" && c.seq==0
+    }
+}

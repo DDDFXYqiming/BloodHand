@@ -1,0 +1,40 @@
+namespace bloodhand_desktop
+
+priv fn saved_drafts(mut s: Model, stored: Data) {
+    s.client = stored.s("client")
+    let shortcuts=decode(stored.get("data").s("bloodhand.keybindings"))
+    if shortcuts.raw.is_object() && checked_bindings(shortcuts) { s.bindings=move shortcuts }
+    let data = decode(stored.get("data").s("bloodhand.drafts"))
+    if data.raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            let token=Data {raw:values.get(i).clone()}.s("returned_run")
+            if !token.is_empty() {let _=s.returned.insert(token)}
+            if !s.drafts.contains(name) { let _ = s.drafts.put(name.clone(),Data { raw:values.get(i).clone() }) }
+        }
+    }
+    if s.draft.is_empty() && s.images.is_empty() && s.files.is_empty() { restore_draft(mut s) }
+}
+
+priv fn persist_draft(mut s: Model, cleared: str) {
+    if s.client.is_empty() { return }
+    let name = draft_name(s)
+    let value = if s.draft.is_empty() && s.images.is_empty() && s.files.is_empty() { Data {} }
+        else { object([("text",text(s.draft)),("images",strings(s.images)),("files",strings(s.files))]) }
+    let changes = if cleared.is_empty() || name == cleared { object([(name,value)]) }
+        else { object([(name,value),(cleared.clone(),Data {})]) }
+    let patch = object([("bloodhand.drafts",changes)])
+    s.draft_seq += 1
+    let data = object([("patch",patch),("client",text(s.client)),("seq",num(s.draft_seq))])
+    let len = s.requests.len()
+    if len > 0 && cleared.is_empty() && s.requests[len-1].name == "ui_state" && s.requests[len-1].generation == s.generation &&
+        decode(s.requests[len-1].body).get("patch").get("bloodhand.drafts").raw.len() == 1 {
+        s.requests[len-1] = encode_request("ui_state",s.chosen,data,s.generation)
+    } else { request(mut s,"ui_state",data) }
+}
+
+priv fn discard_navigation(mut s: Model) {
+    let remaining: Vec<Request> = []
+    for item in s.requests { if item.name == "ui_state" { remaining.push(item.clone()) } }
+    s.requests = remaining
+}

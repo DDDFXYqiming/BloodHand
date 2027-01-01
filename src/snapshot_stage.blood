@@ -1,0 +1,82 @@
+namespace bloodhand
+
+priv fn free_snapshot_bytes(store:Store) -> u64 needs {Local} fails {Problem} {
+    let .Some(bytes)=available_space(store.repo).raw.as_u64() else {fail problem("Cannot check snapshot disk space.")}
+    bytes
+}
+priv fn private_subtree(store:Store) -> str {
+    let home=store.profile
+    if !inside(store.cwd,home) || folded(home)==folded(store.cwd) {return ""}
+    let prefix=store.cwd.replace("\\","/")
+    let path=home.replace("\\","/")
+    if path.len()<=prefix.len() || path.byte(prefix.len())!='/' {return ""}
+    path[prefix.len()+1..].clone()
+}
+
+priv fn transient_download(name:str) -> bool {
+    let lower=std.text.lower(name)
+    lower.ends_with(".download") || lower.ends_with(".crdownload") || lower.ends_with(".part")
+}
+
+priv fn upgrade_excludes(store:Store,private:str) needs {Local} fails {Problem} {
+    let file=join(store.repo,"info/exclude")
+    let previous=read(file).replace("\r\n","\n")
+    let next=previous.clone()
+    if previous.contains(SNAPSHOT_EXCLUDE) {
+        let (prefix,tail)=cut(previous,SNAPSHOT_EXCLUDE)
+        let plain=for line in tail.lines() {if !line.is_empty() && !line.starts_with("/") {break false}} else {true}
+        if plain {next="$prefix$SNAPSHOT_EXCLUDE"}
+    } else {
+        if !next.is_empty() && !next.ends_with("\n") {next.push("\n")}
+        next.push(SNAPSHOT_EXCLUDE)
+    }
+    if !private.is_empty() && !next.contains(exclude_path("$private/")) {next.push(exclude_path("$private/"))}
+    if previous!=next {write(file,next)?}
+}
+
+priv fn seed_snapshot(store:Store) needs {Local} fails {Problem} {
+    if !file(join(store.repo,"objects/info/alternates")) || file(join(store.repo,"index")) {return}
+    let cmd=git_command(store,["rev-parse","--verify","-q","HEAD:./"],false)
+    if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code(0) {
+        let tree=out.stdout.trim()
+        require_oid(tree)?
+        let _=snapshot_git(store,["read-tree",tree])?
+    }
+}
+
+priv fn snapshot_blocked(store:Store,path:str) -> bool needs {std.sys.Fs} {
+    if !snapshot_relative(path) || transient_download(path) {return true}
+    let name=join(store.cwd,path)
+    if !private_subtree(store).is_empty() && inside(store.profile,name) {return true}
+    if (try std.sys.Fs.lstat(name)) is .Ok(st) && st.kind is .File && st.len>store.max_file {return true}
+    false
+}
+
+priv fn stage_regular(store:Store,stage:str,path:str,size:u64,remaining:u64,mode:u32) -> bool needs {Local} fails {Problem} {
+    if transient_download(path) || size>store.max_file {return false}
+    if size>remaining {fail invalid("snapshot_limit","Changes exceed the file snapshot budget. No partial checkpoint was saved.")}
+    let source=join(store.cwd,path)
+    if !inside(store.cwd,source) || folded(real(source))!=folded(source) {fail invalid("blocked","Cannot snapshot $path through a link.")}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(source,size+1) catch { _=> {
+        if (try std.sys.Fs.lstat(source)) is .Ok(changed) && changed.len!=size {return false}
+        fail problem("Cannot read $path for the file checkpoint.")
+    }}
+    if bytes.len()!=size {return false}
+    let target=join(stage,path)
+    if !inside(stage,target) {fail invalid("blocked","Invalid staging path.")}
+    mkdir(parent(target))?
+    let copy=std.sys.AtomicFile.create(target,if (mode&64)!=0 {448} else {384}) catch {_=>fail problem("Cannot prepare snapshot content.")}
+    if (try copy.write_all(bytes.view_of())).is_err() {copy.abort();fail problem("Cannot stage $path.")}
+    copy.commit() catch {_=>fail problem("Cannot save $path to the temporary snapshot.")}
+    true
+}
+
+priv fn stage_input(store:Store,folder:str,args:[str],input:str) needs {Local} fails {Problem} {
+    let cmd=git_command(store,[],false)
+    cmd.cwd=folder.clone()
+    std.sys.arg(mut cmd,"--git-dir=${store.repo}")
+    std.sys.arg(mut cmd,"--work-tree=$folder")
+    for arg in args {std.sys.arg(mut cmd,arg)}
+    let output=pipe_input(cmd,input)?
+    if !(output.status is .Code(0)) {fail problem("Cannot stage a file checkpoint: ${head(output.stderr,500)}")}
+}

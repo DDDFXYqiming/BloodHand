@@ -1,0 +1,93 @@
+namespace bloodhand
+
+test "connection discovery on custom API key and no auth routes never uses a stored sign in" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-discovery-header")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let data=parse(r#"{"active":"test","accounts":{"test":{"plan_usage":true,"refresh_token":"not-used","access_token":"private-account","expires_at":9999999999}},"api_keys":{"BH_DISCOVERY_VAR":"named-value"}}"#)
+        store_auth(app,data)?
+        let other="https://work.example/v1"
+        for (mode,url,key) in [("auto",other.clone(),"Bearer named-value"),("api_key",OPENAI_URL,"Bearer named-value"),("none",other,"")] {
+            let cfg=obj([("provider",js(RESPONSES)),("auth",js(mode)),("api_base",js(url)),("api_key_env",js("BH_DISCOVERY_VAR"))])
+            assert (try verify_endpoint(cfg)).is_err()
+            let headers=discovery_headers(app,cfg)?
+            assert headers.s("Authorization")==key && !headers.json().contains("private-account")
+        }
+        assert auth_store(app)?==data
+    }
+}
+
+test "connection discovery from the real control process uses the selected endpoint instead of the active gateway" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-discovery-endpoint")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port=std.sys.Net.local_port(listener)?
+        update_settings(app,parse(r#"{"model_catalog_url":null,"gateway":{"api_base":"https://gateway.example/v1","api_key_env":"GW_KEY"}}"#))?
+        let cfg=model_profile("Local","","local").get("config").omit(["model"])
+        cfg.put("api_base",js("http://127.0.0.1:$port/v1"))
+        let id=named_profile(mut app,"Local",cfg,"",false)?
+        let selected=connection_picker(app,id,"")?
+        assert selected.get("gateway").raw.is_null() && selected.s("api_base")==cfg.s("api_base")
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if !exe.is_empty() {
+            let cmd=command(exe,["control"],app.cwd,10)
+            let vars=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+            cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),vars))
+            let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+            defer child.abort()
+            for success in [true,false] {
+                let query=obj([("op",js("connection-models")),("id",js(id))])
+                child.write_all("${query.json()}\n")?
+                let incoming=editor_accept(listener)?
+                defer std.sys.Net.close_quiet(move incoming)
+                let req=read_request(incoming)?
+                assert req.path=="/v1/models" && req.verb=="GET" && !req.headers.has("authorization")
+                if success {
+                    json_response(incoming,"200 OK",parse(r#"{"data":[{"id":"local"},{"id":"other"},{"id":"local"}]}"#))?
+                } else {
+                    json_response(incoming,"404 Not Found",parse(r#"{"error":"private-service-marker"}"#))?
+                }
+                let buffer=std.bytes.Bytes.new()
+                loop {
+                    let count=child.read_stdout_within(mut buffer,3000000000)?
+                    assert count>0
+                    if buffer.view_of()[buffer.len()-1]=='\n' {break}
+                }
+                let response=parse(buffer.into_str_lossy())
+                if success {
+                    assert response.get("models")==strings(["local","other"]) && response.s("current")==selected.s("model")
+                } else {
+                    assert response.s("code")=="discovery_unsupported" && response.s("error").contains("manually")
+                    assert !response.json().contains("private-service-marker")
+                }
+            }
+        }
+        assert read_object(join(app.home,"config.json"))?.get("gateway").s("api_key_env")=="GW_KEY"
+        assert !file(join(app.home,"models.json"))
+    }
+}
+
+test "connection deletion requires explicit confirmation on a nondefault profile and preserves the session and key" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-connection-delete")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=parse(r#"{"provider":"openai-chat","api_base":"https://work.example/v1","model":"project","api_key_env":"BH_TEST_SHARED_KEY"}"#)
+        let id=named_profile(mut app,"Shared",cfg,"shared-value",true)?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let before=read(join(dir,"config.json"))
+        let req=obj([("operation",js("delete")),("id",js(id)),("confirm",jb(true))])
+        let .Err(is_active)=try change_profile(mut app,req) else {fail problem("Removed active profile.")}
+        assert request_status(is_active.code)=="409 Conflict"
+        select_profile(mut app,"current")?
+        let .Err(unconfirmed)=try change_profile(mut app,req.omit(["confirm"])) else {fail problem("Missing confirmation.")}
+        assert request_status(unconfirmed.code)=="400 Bad Request"
+        let _=change_profile(mut app,req)?
+        assert !app.settings.get("connections").has(id) && read(join(dir,"config.json"))==before
+        assert auth_store(app)?.get("api_keys").s("BH_TEST_SHARED_KEY")=="shared-value"
+    }
+}

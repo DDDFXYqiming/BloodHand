@@ -1,0 +1,123 @@
+namespace bloodhand
+
+priv struct CompletionMenu {
+    priv start:u64=0
+    priv end:u64=0
+    priv index:u64=0
+    priv title:str=""
+    priv items:Vec<str>=[]
+}
+
+priv fn completion_visible(c:Console) -> bool {
+    c.terminal && c.mode.is_empty() && !c.normal && c.completion.end==c.pos && !c.completion.items.is_empty()
+}
+
+priv fn completion_start(text:str,position:u64) -> u64 {
+    let start=position
+    while start>0 {
+        let prev=std.text.char_start_before(text,start)
+        if std.text.is_whitespace(std.text.decode_char(text,prev).c) {break}
+        start=prev
+    }
+    start
+}
+
+priv fn slash_choices(before:str,start:u64,commands:J) -> Vec<str> {
+    if start>=before.len() || before.byte(start)!='/' || before.starts_with("!") {return []}
+    let mid=start>0
+    let word=std.text.lower(before[start+1..])
+    let (used,visible)=inline_prose(before[0..start])
+    if mid && !visible {return []}
+    let names=commands.keys()
+    names.sort()
+    if !mid {
+        let ordered:Vec<str>=[]
+        for entry in terminal_commands() {
+            if commands.has(entry.name) {ordered.push(entry.name.clone())}
+        }
+        for name in names {
+            if !ordered.contains(name) && (commands.get(name).s("kind")!="builtin" || word==name) {ordered.push(name.clone())}
+        }
+        names=move ordered
+    }
+    let starts:Vec<str>=[]
+    let inner:Vec<str>=[]
+    for name in names {
+        if mid && (commands.get(name).s("kind")!="skill" || used.contains(name)) {continue}
+        if name.starts_with(word) {starts.push("/$name")}
+        else if !word.is_empty() && name.contains(word) {inner.push("/$name")}
+    }
+    starts.append_cloned(inner)
+    starts
+}
+
+priv fn composer_commands(c:Console) -> J needs {std.sys.Fs,std.sys.Env} {
+    let commands=list_commands(c.app,c.app.cwd,trust(c.app,c.app.cwd)=="trusted")
+    for key in ["resume","quit","exit","status","diff","context","help","model","effort","export","new","image","undo","rewind",
+        "theme","fork","rename","skills","thinking","copy","usage","mouse","vim","add-dir","remove-dir","recover","retry","clear","login","logout","mcp"] {
+        if !commands.has(key) {commands.put(key,obj([("kind",js("builtin"))]))}
+    }
+    commands
+}
+
+priv fn update_completion(mut c:Console) needs {Local} {
+    c.completion=CompletionMenu {}
+    if !c.mode.is_empty() || c.normal || c.pos==0 || c.pos>c.draft.len() {return}
+    let start=completion_start(c.draft,c.pos)
+    if start==c.pos {return}
+    let ch=c.draft.byte(start)
+    if ch!='/' && ch!='@' {return}
+    let before=c.draft[0..c.pos].clone()
+    let menu=CompletionMenu {start,end:c.pos}
+    if ch=='/' {
+        let commands=composer_commands(c)
+        menu.items=slash_choices(before,start,commands)
+        menu.title=if start==0 {"命令"} else {"技能"}
+    } else {
+        menu.title="项目文件"
+        let req=obj([("id",js(leaf(c.dir))),("cwd",js(c.app.cwd)),("q",js(before[start+1..].clone()))])
+        let paths=cached_file_choices(c.app,req,mut c.files,ticks()) ?? []
+        for path in paths {menu.items.push("@$path")}
+    }
+    c.completion=move menu
+}
+
+priv fn completion_key(mut c:Console,code:u32,mods:u8) -> bool needs {Local} fails {Problem} {
+    if !completion_visible(c) {return false}
+    let count=c.completion.items.len()
+    if mods==terminal.MOD_CTRL && (code==112 || code==110) {
+        c.completion.index=(c.completion.index+if code==110 {1} else {count-1})%count
+        return true
+    }
+    if mods!=0 {return false}
+    if code==terminal.KEY_PAGE_UP || code==terminal.KEY_PAGE_DOWN {
+        if code==terminal.KEY_PAGE_UP {c.completion.index=if c.completion.index>=8 {c.completion.index-8} else {0}}
+        else {c.completion.index=std.num.min<u64>(count-1,c.completion.index+8)}
+        return true
+    }
+    if code==terminal.KEY_UP || code==terminal.KEY_DOWN {
+        c.completion.index=(c.completion.index+if code==terminal.KEY_DOWN {1} else {count-1})%count
+        return true
+    }
+    if code==terminal.KEY_ESCAPE {
+        c.completion=CompletionMenu {}
+        return true
+    }
+    if code!=terminal.KEY_TAB && code!=terminal.KEY_ENTER {return false}
+    let option=c.completion.items[c.completion.index].clone()
+    let start=c.completion.start
+    let file=option.starts_with("@")
+    let folder=file && option.ends_with("/")
+    let enter=code==terminal.KEY_ENTER
+    let submit=enter && !file && start==0 && option!="/rename"
+    let follow=c.draft[c.pos..].clone()
+    let space=!folder && !submit && (file || enter) && (follow.is_empty() || !std.text.is_whitespace(std.text.decode_char(follow,0).c))
+    save_input(mut c)
+    let suffix=if space {" "} else {""}
+    c.draft="${c.draft[0..start]}$option$suffix$follow"
+    c.pos=start+option.len()+suffix.len()
+    c.completion=CompletionMenu {}
+    if folder {update_completion(mut c)}
+    if submit {console_key(mut c,code,mods)?}
+    true
+}

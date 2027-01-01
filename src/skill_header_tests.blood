@@ -1,0 +1,75 @@
+namespace bloodhand
+
+priv fn skill_with_metadata(app:App,name:str,front:str) needs {std.sys.Fs} fails {Problem} {
+    let folder=join(app.home,"skills/$name")
+    mkdir(folder)?
+    write(join(folder,"SKILL.md"),"---\n$front\n---\n# body\n")?
+}
+
+test "skill metadata manual skills remain in the slash menu but never enter the model context" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-manual")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        skill_with_metadata(app,"manual-skill","description: only run by hand\ndisable-model-invocation: true")?
+        skill_with_metadata(app,"normal-skill","description: >\n  for   the\n  model")?
+        let block=context_block(app,app.cwd,false)
+        let menu=list_commands(app,app.cwd,false)
+        assert menu.has("manual-skill") && menu.has("normal-skill")
+        assert expand_command(menu,"/manual-skill now").contains("SKILL.md")
+        assert block.contains("- normal-skill: for the model (")
+        assert !block.contains("manual-skill") && !block.contains("only run by hand")
+    }
+}
+
+test "skill metadata flags accept case whitespace quoted yes and numeric one" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-flags")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let values=["yes","TRUE","1","'  Yes  '","\" True \""]
+        for i in 0..values.len() {
+            skill_with_metadata(app,"explicit-$i","description: private-$i\ndisable-model-invocation: ${values[i]}")?
+        }
+        skill_with_metadata(app,"automatic","disable-model-invocation: false")?
+        let block=context_block(app,app.cwd,false)
+        assert block.contains("- automatic: ") && !block.contains("explicit-") && !block.contains("private-")
+        assert list_skills(app,app.cwd,false).size()==values.len()+1
+    }
+}
+
+test "skill metadata beyond the scan budget stays manual without leaking its description" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-late")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        skill_with_metadata(app,"manual-long","description: Only by hand\n#${"x".repeat(65536)}\ndisable-model-invocation: true")?
+        skill_with_metadata(app,"ordinary","description: For the model")?
+        assert list_commands(app,app.cwd,false).has("manual-long")
+        let block=context_block(app,app.cwd,false)
+        assert !block.contains("manual-long") && !block.contains("Only by hand")
+        assert block.contains("ordinary")
+    }
+}
+
+test "skill metadata discards a split name and accepts a complete last line ending at byte 65536" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-end")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"skills/stable/SKILL.md")
+        mkdir(parent(path))?
+        let prefix="﻿---\r\ndescription: 工作\t \t文件\r\n#"
+        let field="\nname: cut"
+        let pad="x".repeat(65536-prefix.len()-field.len())
+        write(path,"$prefix$pad$field-off\n---\nbody")?
+        let skill=list_skills(app,app.cwd,false)
+        assert skill.keys()==["stable"] && !skill.get("stable").flag("model_invocation",true)
+        assert skill.get("stable").s("description")=="工作 文件"
+        let end="\n---\n"
+        write(path,"$prefix${"x".repeat(65536-prefix.len()-end.len())}$end${"y".repeat(131072)}")?
+        assert list_skills(app,app.cwd,false).get("stable").flag("model_invocation",false)
+        write(path,"$prefix${"x".repeat(65537-prefix.len()-end.len())}$end")?
+        assert !list_skills(app,app.cwd,false).get("stable").flag("model_invocation",true)
+    }
+}

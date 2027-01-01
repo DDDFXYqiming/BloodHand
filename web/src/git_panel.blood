@@ -1,0 +1,238 @@
+namespace bloodhand_web
+
+priv struct GitReview {
+    priv selected:Set<str>=Set.new()
+    priv file:str=""
+    priv staged:bool=false
+    priv request:u32=0
+    priv preview:Value=Value {}
+}
+
+priv fn git_text(value:std.json.Value,key:str) -> str {
+    if value.get_view(key) is .Some(part) {return part.as_str() ?? ""}
+    ""
+}
+
+priv fn commit_key(form:handui.Form,session:str) -> str {
+    first(git_text(form.data,"root"),session)
+}
+
+priv fn reset_git_review(mut s:State) {
+    if s.git_review.request!=0 {let _=s.old_reads.insert(s.git_review.request)}
+    s.git_review=GitReview {}
+}
+
+priv fn request_git_patch(mut s:State,row:Value,staged:bool,mut cmds:web.Cmds<u32>) {
+    if s.panel!="status" || s.chosen.is_empty() || row.s("path").is_empty() {return}
+    if s.git_review.request!=0 {
+        let _=s.old_reads.insert(s.git_review.request)
+        cmds.fetch_abort(s.git_review.request)
+    }
+    s.git_review.file=row.s("path")
+    s.git_review.staged=staged
+    s.git_review.preview=Value {}
+    let data=obj([("path",row.get("path")),("staged",bit(staged)),("untracked",bit(row.s("index")=="?"))])
+    s.git_review.request=send(mut s,mut cmds,"git-diff",data)
+}
+
+priv fn git_view_loaded(mut s:State,page:Value,mut cmds:web.Cmds<u32>) {
+    reset_git_review(mut s)
+    let .Some(files)=handui.json_rows(page.raw,"files") else {return}
+    if !page.yes("repo") {return}
+    for row in files {
+        if git_text(row,"path").ends_with("/") {continue}
+        let staged=git_text(row,"worktree")==" " && git_text(row,"index")!="?"
+        request_git_patch(mut s,Value {raw:row.clone()},staged,mut cmds)
+        break
+    }
+}
+
+priv fn git_patch_result(mut s:State,id:u32,data:Value) -> bool {
+    if id==0 || id!=s.git_review.request {return false}
+    s.git_review.request=0
+    if s.panel=="status" {s.git_review.preview=data.clone()}
+    true
+}
+
+priv fn selected_paths(s:State) -> Vec<str> {
+    let paths:Vec<str>=[]
+    let .Some(files)=handui.json_rows(s.form.data,"files") else {return paths}
+    for row in files {
+        let path=git_text(row,"path")
+        if s.git_review.selected.contains(path) {paths.push(path)}
+    }
+    paths
+}
+
+priv fn git_panel_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if s.panel!="status" || s.form.screen!="status" || !name.starts_with("git-view-") {return false}
+    if s.form.waiting || s.form_id!=0 || !s.form.mode.is_empty() || s.form.tab!="files" {return true}
+    if name=="git-view-check" {
+        if !s.git_review.selected.remove(arg) {let _=s.git_review.selected.insert(arg.clone())}
+        return true
+    }
+    if name=="git-view-selected" {
+        let paths=selected_paths(s)
+        if paths.is_empty() {return true}
+        if arg=="discard" {form_clicked(mut s,"form-discard",std.text.join(paths,"\n"),mut cmds);return true}
+        if arg=="stage" || arg=="unstage" {form_clicked(mut s,"form-$arg","",mut cmds)}
+        return true
+    }
+    if name=="git-view-diff" || name=="git-view-staged" {
+        let .Some(files)=handui.json_rows(s.form.data,"files") else {return true}
+        for item in files {
+            if git_text(item,"path")==arg {
+                let row=Value {raw:item.clone()}
+                if arg.ends_with("/") {
+                    let path=child_path(git_text(s.form.data,"root"),arg)
+                    s.area=""
+                    open_file_list(mut s,path,mut cmds)
+                } else {request_git_patch(mut s,row,name=="git-view-staged",mut cmds)}
+                break
+            }
+        }
+        return true
+    }
+    let path=s.git_review.file.clone()
+    if path.is_empty() || path!=arg {return true}
+    let absolute=child_path(git_text(s.form.data,"root"),path)
+    if name=="git-view-preview" {click(mut s,"open-file",absolute,mut cmds)}
+    if name=="git-view-editor" {click(mut s,"editor-picker",absolute,mut cmds)}
+    if name=="git-view-feedback" {
+        s.file_info=FileInfo {source:"git",feedback:true,path:path.clone(),session:s.chosen.clone(),data:obj([("path",val(path))])}
+        s.input=""
+        s.modal="document-actions"
+        cmds.focus_sel("#file-feedback")
+    }
+    true
+}
+
+priv fn git_summary_line(s:State,mut v:web.View<Msg>) {
+    let branch=first(git_text(s.form.data,"branch"),page_label(s,"分离的 HEAD","Detached HEAD"))
+    let upstream=git_text(s.form.data,"upstream")
+    let ahead=(s.form.data.get("ahead") ?? .Null).as_u64() ?? 0
+    let behind=(s.form.data.get("behind") ?? .Null).as_u64() ?? 0
+    let status=if ahead>0 || behind>0 {"↑$ahead ↓$behind"} else if upstream.is_empty() {page_label(s,"未设置上游","No upstream")} else {page_label(s,"已是最新","Up to date")}
+    v.div {v=>
+        v.class("git-heading")
+        v.attr("title","${git_text(s.form.data,"root")}\n$upstream")
+        icon(mut v,"branch")
+        v.strong {v=>v.class("ellipsis");v.attr("title",branch);v.text(branch)}
+        small_text(mut v,"muted",status)
+        small_text(mut v,"space","")
+        v.button {v=>
+            v.id("git-options")
+            v.type_attr("button")
+            v.class("iconbtn")
+            let label=page_label(s,"Git 操作","Git actions")
+            v.attr("aria-label",label)
+            v.attr("title",label)
+            menu_trigger(mut v,s.menu=="git-options")
+            v.on_click(.Click("menu","git-options"))
+            icon(mut v,"dots")
+        }
+    }
+}
+
+priv fn git_entries(s:State) -> Vec<MenuEntry> {
+    let entries:Vec<MenuEntry>=[]
+    for (op,label) in [("fetch",page_label(s,"获取","Fetch")),("pull",page_label(s,"拉取","Pull")),("push",page_label(s,"推送","Push"))] {
+        entries.push(menu_entry(label,binding("form-$op",""),"branch"))
+    }
+    entries.push(menu_entry(page_label(s,"用编辑器打开","Open in editor"),binding("workspace-editor",""),"code"))
+    entries.push(MenuEntry {section:true,..menu_entry(page_label(s,"储藏（包括未跟踪文件）","Stash (including untracked)"),binding("form-stash",""),"archive")})
+    entries.push(menu_entry(page_label(s,"恢复最近一次储藏","Pop stash"),binding("form-stash-pop",""),"history"))
+    entries.push(menu_entry(page_label(s,"提交全部…","Commit all…"),binding("form-commit-all",""),"check"))
+    entries
+}
+
+priv fn git_file_row(s:State,row:Value,mut v:web.View<Msg>) {
+    let path=row.s("path")
+    let index=row.s("index")
+    let old=row.s("from")
+    let code="$index${row.s("worktree")}".trim()
+    let label=if code.starts_with("?") {"U"} else {first(code,"M")}
+    let title=if old.is_empty() {path.clone()} else {"$old → $path"}
+    let base=basename(path)
+    v.div {v=>
+        v.key("git-$path")
+        v.class(if s.git_review.file==path {"git-row current"} else {"git-row"})
+        v.input {v=>
+            v.type_attr("checkbox")
+            v.attr("aria-label",page_label(s,"选择 $path","Select $path"))
+            v.prop_bool("checked",s.git_review.selected.contains(path))
+            v.on_change(.Click("git-view-check",path.clone()))
+        }
+        v.button {v=>
+            v.type_attr("button")
+            v.class("git-filename")
+            v.attr("title",title)
+            v.on_click(.Click("git-view-diff",path.clone()))
+            small_text(mut v,"git-code code-$label",label)
+            if !old.is_empty() {small_text(mut v,"git-dir ellipsis","$old → ")}
+            if !base.is_empty() && path.ends_with(base) && path.len()>base.len() {
+                small_text(mut v,"git-dir ellipsis",path[0..path.len()-base.len()].clone())
+            }
+            small_text(mut v,"ellipsis",if path.ends_with("/") {path.clone()} else {first(base,path)})
+        }
+        if row.yes("unchecked") {small_text(mut v,"muted",page_label(s,"未核实","not checked"))}
+        if !index.trim().is_empty() && index!="?" {
+            button(mut v,"git-small",binding("git-view-staged",path),"",page_label(s,"已暂存","Staged"))
+        }
+    }
+}
+
+priv fn git_file_list(s:State,mut v:web.View<Msg>) {
+    let .Some(files)=handui.json_rows(s.form.data,"files") else {return}
+    if files.len==0 {
+        v.div {v=>v.class("panel-empty");empty_panel_text(mut v,"check",page_label(s,"没有可提交的内容","Nothing to commit"),page_label(s,"工作区干净","Working tree clean"))}
+        return
+    }
+    v.div {v=>
+        v.class("git-files")
+        for item in files {git_file_row(s,Value {raw:item.clone()},mut v)}
+    }
+    if s.git_review.selected.len()>0 {
+        v.div {v=>
+            v.class("tools git-batch")
+            button(mut v,"soft",binding("git-view-selected","stage"),"",page_label(s,"暂存所选","Stage selected"))
+            button(mut v,"soft",binding("git-view-selected","unstage"),"",page_label(s,"取消暂存","Unstage"))
+            button(mut v,"soft warn",binding("git-view-selected","discard"),"",page_label(s,"丢弃未暂存的改动…","Discard unstaged…"))
+        }
+    }
+    let path=s.git_review.file.clone()
+    if !path.is_empty() {
+        v.div {v=>
+            v.class("git-review")
+            v.div {v=>
+                v.class("tools")
+                small_text(mut v,"muted",if s.git_review.staged {page_label(s,"已暂存","Staged")} else {page_label(s,"工作目录","Working tree")})
+                small_text(mut v,"space","")
+                button(mut v,"git-small",binding("git-view-preview",path),"",page_label(s,"预览","Preview"))
+                button(mut v,"git-small",binding("git-view-feedback",path),"",page_label(s,"反馈","Feedback"))
+                button(mut v,"git-small",binding("git-view-editor",path),"",page_label(s,"编辑器","Editor"))
+            }
+            let patch=s.git_review.preview.s("patch")
+            if s.git_review.request!=0 {small_text(mut v,"muted",page_label(s,"加载中…","Loading…"))}
+            else if patch.is_empty() {small_text(mut v,"muted",first(s.git_review.preview.s("error"),page_label(s,"没有文本差异。","No textual difference.")))}
+            else {patch_preview(mut v,patch)}
+            if s.git_review.preview.yes("cut") {small_text(mut v,"muted",page_label(s,"差异已截断","Diff truncated"))}
+        }
+    }
+    v.div {v=>
+        v.class("git-commit")
+        v.input {v=>
+            v.type_attr("text")
+            let label=page_label(s,"提交说明","Commit message")
+            v.attr("aria-label",label)
+            v.attr("placeholder",label)
+            v.value_prop(s.form.field("message"))
+            v.on_input(.Input("form-message"))
+        }
+        let staged=for item in files {
+            let idx=git_text(item,"index")
+            if !idx.trim().is_empty() && idx!="?" {break true}
+        } else {false}
+        button(mut v,if staged {"empty-action ink"} else {"empty-action"},binding("form-commit",""),"",page_label(s,"提交暂存改动","Commit staged"))
+    }
+}

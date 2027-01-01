@@ -1,0 +1,109 @@
+namespace bloodhand
+
+priv fn can_snapshot_link(dest:str,path:str) -> bool needs {std.sys.Fs,std.sys.Stdio} fails {Problem} {
+    if (try std.sys.Fs.symlink(dest,path)).is_ok() {return true}
+    if windows() {line("Windows symbolic link creation is unavailable.");return false}
+    fail problem("Cannot create test link.")
+}
+
+test "link boundary undo deletes only added links including a link to an external repository" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-new-links")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let outside=join(tmp.path(),"outside")
+        mkdir(join(outside,".git"))?
+        write(join(outside,"data"),"private")?
+        let start=snapshot_begin(store,"add links","")?
+        let top=join(store.cwd,"link")
+        let sub=join(store.cwd,"folder")
+        if !can_snapshot_link(outside,top)? {return}
+        mkdir(sub)?
+        std.sys.Fs.symlink(outside,join(sub,"link"))?
+        let _=snapshot_finish(store,start,true)?
+        let plan=undo_files(store,obj([("preview",jb(true))]))?
+        assert plan.get("files").size()==2
+        let _=undo_files(store,obj([("hash",plan.get("hash"))]))?
+        assert (try std.sys.Fs.lstat(top)).is_err() && !exists(sub)
+        assert directory(join(outside,".git")) && read(join(outside,"data"))=="private"
+    }
+}
+
+test "link boundary a retargeted leaf can be restored to a file or a link without changing either target" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for symbolic in [false,true] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-relink")?
+            defer tmp.close_quiet()
+            let store=example_store(tmp.path())?
+            let outside=join(tmp.path(),"external")
+            let leaf=join(store.cwd,"current")
+            write(outside,"first")?
+            if symbolic {
+                if !can_snapshot_link("missing.txt",leaf)? {return}
+            } else {write(leaf,"original\n")?}
+            let start=snapshot_begin(store,"replace","")?
+            std.sys.Fs.remove(leaf)?
+            if !can_snapshot_link(outside,leaf)? {return}
+            let _=snapshot_finish(store,start,true)?
+            write(outside,"unrelated edit")?
+            let _=undo_files(store,J {})?
+            assert read(outside)=="unrelated edit"
+            if symbolic {assert std.sys.Fs.read_link(leaf)?=="missing.txt"}
+            else {assert std.sys.Fs.lstat(leaf)?.kind is .File && read(leaf)=="original\n"}
+        }
+    }
+}
+
+test "link boundary directory replacement refuses forced restore and garbage collection never descends into it" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-parent-link")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let folder=join(store.cwd,"sub")
+        let outside=join(tmp.path(),"outside")
+        mkdir(folder)?
+        mkdir(outside)?
+        write(join(outside,"f"),"outside")?
+        write(join(folder,"f"),"before")?
+        let start=snapshot_begin(store,"edit","")?
+        write(join(folder,"f"),"after")?
+        let _=snapshot_finish(store,start,true)?
+        std.sys.Fs.rename(folder,join(store.cwd,"moved"))?
+        if !can_snapshot_link(outside,folder)? {return}
+        let entries=snapshot_entries(store)?
+        assert (try undo_files(store,obj([("force",jb(true))]))).is_err()
+        assert snapshot_entries(store)?==entries
+        let plan=Cleanup {home:store.cwd.clone(),cutoff:now(),dry:false}
+        gc_remove(mut plan,folder)?
+        gc_remove(mut plan,join(folder,"f"))?
+        assert plan.skipped.len()==2 && plan.paths.is_empty()
+        assert (try remove_tree(store.cwd,folder)).is_err()
+        assert read(join(outside,"f"))=="outside"
+    }
+}
+
+test "link boundary Git staging and discard use the selected entry without discarding edits to its new target" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-git-link")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=git_fixture(app)?
+        let _=repo_write(repo,["config","--local","core.symlinks","true"])?
+        let current=join(app.cwd,"current")
+        let second=join(app.cwd,"second")
+        write(join(app.cwd,"first"),"1")?
+        write(second,"2")?
+        if !can_snapshot_link("first",current)? {return}
+        let _=repo_write(repo,["add","--","first","second","current"])?
+        let _=repo_commit(repo,"base",false)?
+        std.sys.Fs.remove(current)?
+        std.sys.Fs.symlink("second",current)?
+        write(second,"independent edit")?
+        let args=obj([("paths",strings(["current"])),("confirm",jb(true))])
+        let _=git_fixture_request(app,"stage",args)?
+        assert repo_try(repo,["diff","--cached","--name-only"]).trim()=="current"
+        let _=git_fixture_request(app,"unstage",args)?
+        let _=git_fixture_request(app,"discard",args)?
+        assert read(second)=="independent edit" && std.sys.Fs.read_link(current)?=="first"
+    }
+}

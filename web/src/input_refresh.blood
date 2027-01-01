@@ -1,0 +1,135 @@
+namespace bloodhand_web
+
+test "input search refresh preserves the pressed result and settings retry never changes the draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.composer="keep"
+    click(mut s,"modal","search",mut cmds)
+    let original=s.last_state
+    accept(mut s,original,parse(r#"{"sessions":[{"id":"first"},{"id":"next"}]}"#),mut cmds)
+    s.input_flow.search_press="first"
+    refresh(mut s,mut cmds)
+    let update=s.last_state
+    accept(mut s,update,parse(r#"{"sessions":[{"id":"replacement"}]}"#),mut cmds)
+    assert s.sessions[0].s("id")=="first"
+    assert global_key(mut s,web.KeyEvent.parse("ArrowDown\tArrowDown\t0\t0\t0"),mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert s.navigation.target=="next"
+    cancel_history(mut s,mut cmds)
+    request_panel(mut s,mut cmds,"connections","")
+    let id=s.last_work
+    let _=notify(mut s,.FetchErr(id,"failure"),mut cmds)
+    assert s.last_work==0 && !s.work.s("error").is_empty()
+    click(mut s,"reload-panel","",mut cmds)
+    assert s.last_work>id && s.panel=="connections" && s.composer=="keep"
+}
+
+priv fn live_count(s:State) -> u64 {
+    let n=s.state.get("activity").n("running")
+    if s.chosen.is_empty() {return n}
+    for row in s.sessions {
+        if row.s("id")!=s.chosen || row.yes("archived") {continue}
+        if row.yes("busy")==s.busy {return n}
+        if s.busy {return n+1}
+        if n>0 {return n-1}
+        return 0
+    }
+    if s.busy {n+1} else {n}
+}
+
+priv fn overview_started(mut s:State,data:Value,action:str) -> bool {
+    let request=obj([("body",data.clone()),("session",val(s.chosen)),("filter",val(s.filter))])
+    if action.is_empty() && request==s.input_flow.overview {
+        s.input_flow.again=true
+        return false
+    }
+    s.input_flow.overview=request
+    s.input_flow.again=false
+    true
+}
+
+priv fn overview_finished(mut s:State,mut cmds:web.Cmds<u32>) {
+    s.input_flow.overview=Value {}
+    if s.input_flow.again {s.input_flow.again=false;refresh(mut s,mut cmds)}
+}
+
+priv fn recheck_stopped(mut s:State,index:str,mut cmds:web.Cmds<u32>) {
+    if s.input_flow.recheck!=0 || s.chosen.is_empty() || s.navigation.history!=0 {return}
+    let n=s.first_turn
+    for row in s.records {
+        if !handui.user_boundary(row.raw) {continue}
+        if "$n"==index {
+            s.input_flow.before=row.s("text")
+            s.input_flow.rewind_index=index.clone()
+            s.input_flow.recheck=send(mut s,mut cmds,"open",obj([("history",val("recent"))]))
+            return
+        }
+        n+=1
+    }
+}
+
+priv fn checked_stop(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.input_flow.recheck {return false}
+    s.input_flow.recheck=0
+    if s.navigation.history!=0 || data.get("info").s("id")!=s.chosen {return true}
+    if data.yes("busy") {s.error="任务仍在停止，请稍后再试。";return true}
+    let index=std.mem.take(mut s.input_flow.rewind_index)
+    let original=std.mem.take(mut s.input_flow.before)
+    accept_session(mut s,data,mut cmds)
+    let n=s.first_turn
+    for row in s.records {
+        if !handui.user_boundary(row.raw) {continue}
+        if index=="$n" && row.s("text")==original {
+            click(mut s,"rewind",index,mut cmds)
+            return true
+        }
+        n+=1
+    }
+    s.error="消息已更新，请重新选择要回退的位置。"
+    true
+}
+
+test "input overview burst coalesces state reads while drafts and live work remain independent" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="active"
+    s.busy=true
+    s.ready=true
+    s.client="tab"
+    let overview=parse(r#"{"activity":{"running":1},"sessions":[{"id":"active","busy":false},{"id":"other","busy":true}]}"#)
+    refresh(mut s,mut cmds)
+    let id=s.last_state
+    for i in 0..12 {
+        let event=obj([("type",val("title")),("title",val("title $i"))])
+        let values=std.buf.new<std.json.Value>()
+        values.push(event.raw.clone())
+        process_events(mut s,obj([("events",Value {raw:.List(values)})]),mut cmds)
+    }
+    assert id==s.last_state && s.input_flow.again
+    s.composer="typed"
+    draft_changed(mut s,mut cmds,true)
+    assert !s.saving_draft.is_empty()
+    accept(mut s,id,overview,mut cmds)
+    let newer=s.last_state
+    assert newer>id && live_count(s)==2
+    accept(mut s,newer,overview,mut cmds)
+    assert s.last_state==newer && s.input_flow.overview.raw.is_null()
+    s.busy=false
+    assert live_count(s)==1 && s.composer=="typed"
+}
+
+test "input rewind checks actual session after stop and reopens only a matching message" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.busy=true
+    s.input_flow.stopping=true
+    s.records=[parse(r#"{"kind":"user","text":"earlier"}"#)]
+    click(mut s,"rewind","0",mut cmds)
+    let id=s.input_flow.recheck
+    assert id!=0 && s.last_apply==0
+    let current=parse(r#"{"info":{"id":"one"},"busy":false,"messages":[{"kind":"user","text":"earlier"}]}"#)
+    accept(mut s,id,current,mut cmds)
+    assert !s.busy && !s.input_flow.stopping && s.modal=="rewind" && s.review_text=="earlier"
+    assert s.last_apply==0 && s.error.is_empty()
+}

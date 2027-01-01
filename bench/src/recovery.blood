@@ -1,0 +1,49 @@
+namespace trials
+
+priv const RECOVER: str = "sqlite-db-truncate"
+priv const SQLITE_TASK: str = "465c135cd80be49023ea3ecf8f1d840c679b3a960efe425d510894e417b9d802"
+priv const SQLITE_DATA: str = "a7f00ee232fe621629dc014eb2619ac793131843ede1fd892f3b8b7e17332a5b"
+priv const SQLITE_CHECKS: str = "8f5bc11018687d8c5894ebf1b4ec6fad004828e5ce442d3cc04d925ef53ef881"
+
+priv fn file_digest(path: str) -> str needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn recovery_targets(src: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let raw = data(join(src, "tests/test_outputs.py"), SQLITE_CHECKS)?
+    let entries = before(after(raw, "soln = ["), ",\n]")
+    let json = "[$entries]"
+    if parse(json).len() != 8 { fail bad("Unexpected reference data.") }
+    json
+}
+
+priv fn count_records(expected: str, actual: str) -> u64 {
+    let .List(rows) = parse(actual) else { return 0 }
+    let .List(answer) = parse(expected) else { return 0 }
+    let hits: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        let row = rows.get(i)
+        let .Some(word) = row.get_view("word") else { return 0 }
+        let .Some(n) = row.get_view("value") else { return 0 }
+        if word.is_array() || word.is_object() || n.is_array() || n.is_object() { return 0 }
+        let name = word.as_str() ?? ""
+        let .Some(value) = n.as_f64() else { continue }
+        for j in 0..answer.len() {
+            let expected_row = answer.get(j)
+            if field(expected_row, "word") == name && seconds(expected_row, "value") == value {
+                let _ = hits.insert(name.clone())
+            }
+        }
+    }
+    hits.len()
+}
+
+test "SQLite recovery credits unique numeric matches only" {
+    let correct = r#"[{"word":"alpha","value":12.0},{"word":"beta","value":0.5}]"#
+    let output = r#"[{"word":"alpha","value":12},{"word":"alpha","value":12.0},{"word":"beta","value":"0.5"}]"#
+    assert count_records(correct, output) == 1
+    assert count_records(correct, correct) == 2
+    assert count_records(correct, "[]") == 0
+    assert count_records(correct, r#"[{"word":"alpha","value":12},{}]"#) == 0
+}

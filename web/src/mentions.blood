@@ -1,0 +1,56 @@
+namespace bloodhand_web
+
+priv fn hide_candidates(mut s: State) {
+    if s.mention_id!=0 { let _=s.old_reads.insert(s.mention_id) }
+    s.mention_id=0
+    s.mention_token=""
+    s.selection=0
+    s.candidates.clear()
+}
+
+priv fn find_candidates(mut s: State,mut cmds: web.Cmds<u32>) {
+    hide_candidates(mut s)
+    let token=handui.mention(s.composer)
+    if token.is_empty() || s.standalone && s.chosen.is_empty() { return }
+    s.mention_token=token.clone()
+    let body=obj([("cwd",val(s.cwd)),("q",val(token[1..].clone()))])
+    s.mention_id=send(mut s,mut cmds,"mentions",body)
+}
+
+priv fn choose_candidate(mut s: State, path: str, mut cmds: web.Cmds<u32>) {
+    if !s.candidates.contains(path) { return }
+    s.composer=handui.complete(s.composer,s.mention_token,path)
+    hide_candidates(mut s)
+    draft_changed(mut s,mut cmds,true)
+    cmds.focus_sel("#composer")
+}
+
+priv fn candidate_key(mut s: State, key: str, mut cmds: web.Cmds<u32>) -> bool {
+    if s.mention_token.is_empty() || handui.mention(s.composer)!=s.mention_token { return false }
+    let n=s.candidates.len()
+    if key=="Escape" { hide_candidates(mut s); return true }
+    if n==0 { return s.mention_id!=0 && (key=="Enter" || key=="Tab") }
+    if key=="ArrowUp" { s.selection=(s.selection+n-1)%n; return true }
+    if key=="ArrowDown" { s.selection=(s.selection+1)%n; return true }
+    if key!="Enter" && key!="Tab" { return false }
+    let path=s.candidates[s.selection].clone()
+    choose_candidate(mut s,path,mut cmds)
+    true
+}
+
+test "file completion consumes Enter while loading and stale requests cannot overwrite drafts" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.standalone=false
+    s.composer="@ab"
+    find_candidates(mut s,mut cmds)
+    let id=s.mention_id
+    assert id!=0 && candidate_key(mut s,"Enter",mut cmds)
+    s.composer="@abc"
+    find_candidates(mut s,mut cmds)
+    assert s.old_reads.contains(id)
+    s.candidates=["abc.md","sub/abc.csv"]
+    assert candidate_key(mut s,"ArrowDown",mut cmds)
+    assert candidate_key(mut s,"Tab",mut cmds)
+    assert s.composer=="sub/abc.csv " && !s.sending
+}

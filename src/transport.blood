@@ -1,0 +1,266 @@
+namespace bloodhand
+
+priv struct Reply {
+    priv status: u64 = 0
+    priv headers: J = J {}
+    priv body: str = ""
+}
+
+priv fn percent(text: str) -> str {
+    let result = ""
+    std.enc.push_percent(mut result, text, .Component)
+    result
+}
+
+priv fn decoded(text: str) -> str {
+    let result = ""
+    std.enc.push_percent_decode_form_lossy(mut result, text)
+    result
+}
+
+priv fn parse_form(text: str) -> J {
+    let fields = obj([])
+    for pair in text.split("&") {
+        let (key, value) = cut(pair, "=")
+        if !key.is_empty() { fields.put(decoded(key), js(decoded(value))) }
+    }
+    fields
+}
+
+priv fn form(fields: J) -> str {
+    let parts: Vec<str> = []
+    for key in fields.keys() { parts.push("${percent(key)}=${percent(fields.s(key))}") }
+    std.text.join(parts, "&")
+}
+
+priv fn safe_header(value: str) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn http_headers(lines: [str]) -> J {
+    let fields = obj([])
+    for row in lines {
+        let (name, value) = cut(row, ":")
+        if !name.is_empty() && row.contains(":") {
+            let key=std.text.lower(name.trim())
+            let text=if key=="www-authenticate" && fields.has(key) {"${fields.s(key)}, ${value.trim()}"} else {value.trim()}
+            fields.put(key,js(text))
+        }
+    }
+    fields
+}
+
+priv fn http_reply(text: str) -> Reply {
+    let offset: u64 = 0
+    while offset < text.len() && text[offset..text.len()].starts_with("HTTP/") {
+        let end = text.find_from("\r\n\r\n", offset) ?? text.len()
+        if end >= text.len() { break }
+        let lines = text[offset..end].clone().split("\r\n")
+        let fields = lines[0].split(" ")
+        if fields.len() < 2 { break }
+        let status = std.num.parse_u64(fields[1]) ?? 0
+        offset = end + 4
+        if status >= 100 && status < 200 { continue }
+        return Reply { status, headers: http_headers(lines), body: text[offset..text.len()].clone() }
+    }
+    Reply { body: text.clone() }
+}
+
+priv fn curl_quote(text: str) -> str {
+    let s = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    s = s.replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
+    "\"$s\""
+}
+
+priv fn curl_program() -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if windows() {
+        let path = join(env("SYSTEMROOT"), "System32/curl.exe")
+        if absolute(path) && file(path) { return path }
+    }
+    let binary = std.sys.which("curl", .BinaryOnly) ?? ""
+    if binary.is_empty() { fail problem("The system curl HTTP transport is unavailable.") }
+    binary
+}
+
+priv fn client_headers(headers:J) -> J {
+    for key in headers.keys() {
+        if std.text.lower(key)=="user-agent" {return headers.clone()}
+    }
+    let result=headers.clone()
+    result.put("User-Agent",js("bloodhand/$VERSION"))
+    result
+}
+
+priv fn wire_config(method: str, url: str, headers: J, body: str, from_file: bool) -> str fails { Problem } {
+    let target = cut(url, "?").0
+    if !valid_base(target) || !safe_header(url) || !member(["GET", "POST", "DELETE", "PUT", "PATCH"], method) {
+        fail invalid("invalid_endpoint", "Invalid HTTP request")
+    }
+    let config = "url = ${curl_quote(url)}\nrequest = $method\n"
+    let fields=client_headers(headers)
+    for key in fields.keys() {
+        let value = fields.s(key)
+        if !safe_header(key) || key.is_empty() || key.contains(":") || !safe_header(value) {
+            fail invalid("invalid_header", "Invalid HTTP header")
+        }
+        config.push("header = ${curl_quote("$key: $value")}\n")
+    }
+    if !body.is_empty() {
+        if body.starts_with("@") && !from_file { fail problem("Unsupported raw HTTP payload") }
+        config.push("data-binary = ${curl_quote(body)}\n")
+    }
+    config
+}
+
+priv fn delta(out: Output, kind: str, value: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !value.is_empty() { emit(out, kind, obj([("delta", js(value))])) }
+}
+
+priv fn stream_data(out: Output, value: J) needs { std.sys.Fs, std.sys.Stdio } {
+    let kind = value.s("type")
+    if kind == "response.output_text.delta" { delta(out, "text", value.s("delta")) }
+    if kind == "response.reasoning_summary_text.delta" { delta(out, "reasoning", value.s("delta")) }
+    if kind == "content_block_delta" {
+        let change = value.get("delta")
+        delta(out, "text", change.s("text"))
+        delta(out, "reasoning", change.s("thinking"))
+    }
+    if value.has("choices") {
+        let d = value.get("choices").at(0).get("delta")
+        delta(out, "text", d.s("content"))
+        delta(out, "reasoning", first(d.s("reasoning_content"), d.s("reasoning")))
+    }
+}
+
+priv fn stream_limit(idle: u64, elapsed: u64) -> bool {
+    idle>0 && elapsed/4>=idle
+}
+
+@derive(Copy)
+priv struct StreamWatch {
+    priv idle:u64
+    priv last:u64
+    priv progress:u64
+    priv streaming:bool
+}
+
+priv fn stream_watch(idle:u64,stamp:u64,streaming:bool) -> StreamWatch {
+    StreamWatch {idle,last:stamp,progress:stamp,streaming}
+}
+
+priv fn watch_timeout(w:StreamWatch,stamp:u64) fails {Problem} {
+    if w.streaming && stream_limit(w.idle,stamp-w.progress) {fail invalid("stream_timeout","Only keep-alives and no reply data.")}
+    if w.idle>0 && stamp-w.last>=w.idle {fail invalid("stream_timeout","Timed out waiting for response data")}
+}
+
+priv fn stream_received(mut w:StreamWatch,stamp:u64,progress:bool) {
+    w.last=stamp
+    if progress {w.progress=stamp}
+}
+
+priv fn stream_lines(out: Output, bytes: [u8], mut offset: u64, mut scanned: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let advanced=false
+    while scanned < bytes.len {
+        let b = bytes[scanned]
+        scanned += 1
+        if b != '\n' { continue }
+        if scanned - offset > 5 && bytes[offset] == 'd' {
+            let row = std.text.from_utf8_lossy(bytes[offset..scanned])
+            if row.starts_with("data:") {
+                let data=parse(without(row,"data:").trim())
+                if !member(["ping","keepalive"],data.s("type")) { advanced=true }
+                if out.mode!="silent" || !out.path.is_empty() { stream_data(out,data) }
+            }
+        }
+        offset = scanned
+    }
+    advanced
+}
+
+priv fn transfer_failure(rc:u64,headers:u64,detail:str) -> Problem {
+    let error=if rc==60 || rc==77 || rc==58 {"tls_verify"} else if rc==28 {"stream_timeout"}
+        else if rc==18 || headers>=200 {"stream_interrupted"} else if rc==6 || rc==7 {"connect"} else {"network"}
+    invalid(error,"HTTP transport failed ($rc): ${head(detail.trim(),350)}")
+}
+
+priv fn receive_http(mut child: std.sys.IoChild, config: str, out: Output, idle: u64)
+    -> str needs { Local } fails { Problem } {
+    child.write_all(config) catch { _ => fail invalid("network", "Could not send the request") }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    let consumed: u64 = 0
+    let checked: u64 = 0
+    let clock=stream_watch(idle,ticks(),out.watch_stream)
+    loop {
+        if stopped(out) { fail interrupted() }
+        watch_timeout(clock,ticks())?
+        let got = child.read_stdout_within(mut bytes, 120000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            e => fail transfer_failure(0,http_reply(bytes.into_str_lossy()).status,e.kind.message())
+        }
+        let arrival=ticks()
+        watch_timeout(clock,arrival)?
+        if got == 0 { break }
+        if bytes.len() > 268435456 { fail invalid("too_large", "HTTP response exceeds 256 MiB") }
+        if out.mcp_id > 0 && mcp_response_ready(bytes.view_of(), out.mcp_id, mut consumed) { break }
+        let progress=out.mcp_id==0 && (out.watch_stream || out.mode!="silent" || !out.path.is_empty()) &&
+            stream_lines(out,bytes.view_of(),mut consumed,mut checked)
+        stream_received(mut clock,arrival,progress)
+    }
+    bytes.into_str_lossy()
+}
+
+priv fn http(app: App, method: str, url: str, headers: J, body: str, out: Output, timeout_ms: u64)
+    -> Reply needs { Local } fails { Problem } {
+    if starts(url, ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]) {
+        return loopback_http(method, url, headers, body, out, or_num(timeout_ms, 300000))?
+    }
+    let program = curl_program()?
+    let tmp = if body.len() > 4000000 { join(app.home, ".payload-${random_id(16)?}") } else { "" }
+    let from_file = !tmp.is_empty()
+    if from_file { private_write(tmp, body)? }
+    defer remove_payload(tmp)
+    let data = if from_file { "@$tmp" } else { body.clone() }
+    let config = wire_config(method, url, headers, data, from_file)?
+    let cmd = command(program, ["--disable", "--silent", "--show-error", "--no-buffer", "--globoff",
+        "--include", "--suppress-connect-headers", "--proto", "=http,https", "--max-redirs", "0",
+        "--connect-timeout", "20", "--compressed", "--config", "-"], app.home, 0)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail problem(e.kind.message()) }
+    let wire = try receive_http(mut child, config, out, or_num(timeout_ms, 300000))
+    if wire is .Err(err) { child.abort(); fail err.clone() }
+    if out.mcp_id > 0 && wire is .Ok(data) {
+        let reply = http_reply(data)
+        if reply.status == 200 && std.text.lower(reply.headers.s("content-type")).contains("text/event-stream") {
+            child.abort()
+            return reply
+        }
+    }
+    let end = child.close() catch { e => fail invalid("network", e.kind.message()) }
+    if !(end.status is .Code(0)) {
+        let rc = exit_number(end.status)
+        fail transfer_failure(rc,http_reply(wire?).status,end.stderr)
+    }
+    let reply = http_reply(wire?)
+    if reply.status == 0 { fail invalid("network", "Malformed HTTP response") }
+    reply
+}
+
+priv fn remove_payload(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { erase_file(path) }
+}
+
+priv fn fetch_json(app: App, method: str, url: str, headers: J, body: str) -> J needs { Local } fails { Problem } {
+    fetch_json_with_timeout(app,method,url,headers,body,30000)?
+}
+
+priv fn fetch_json_with_timeout(app:App,method:str,url:str,headers:J,body:str,timeout:u64) -> J needs {Local} fails {Problem} {
+    let reply = http(app, method, url, headers, body, Output {}, timeout)?
+    if reply.status < 200 || reply.status >= 300 {
+        let reason = parse(reply.body).get("error")
+        fail invalid("http_${reply.status}", "HTTP ${reply.status}: ${first(reason.s("code"), head(reason.text(), 80))}")
+    }
+    decode_object(reply.body, "Server response")?
+}

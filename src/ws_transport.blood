@@ -1,0 +1,140 @@
+namespace bloodhand
+
+priv fn fallback_http(mut trace:Trace,out:Output,error:Problem) needs {Local} {
+    trace.ws_off=true
+    emit(out,"transport_fallback",obj([("reason",js(error.message)),("detail",js(prefix_chars(first(error.detail,error.message),2000))),
+        ("message",js("Falling back from WebSockets to HTTPS transport."))]))
+}
+
+priv fn exhausted_socket(trace:Trace,cfg:J,out:Output,state:RetryState,error:Problem) -> bool {
+    if trace.ws_off || !steerable(cfg,out.steerable) || error.status==130 {return false}
+    let limit=retry_limit(cfg,"stream_max_retries",5)
+    if state.streams<limit {return false}
+    let reset=RetryState {requests:state.requests,pending_edit:state.pending_edit}
+    let probe=cfg.omit(["retry_budget_s"])
+    probe.put("stream_max_retries",jn(1))
+    let .Some(plan)=next_retry(mut reset,probe,error,1.0) else {return false}
+    plan.layer=="stream"
+}
+
+priv fn exchange_transport(app:App,cfg:J,sid:str,cred:Credential,body:str,out:Output,items:[J],mut trace:Trace)
+    -> Answer needs {Local} fails {Problem} {
+    if cfg.s("provider")==COPILOT && trace.sdk.enabled {
+        return sdk_exchange(app,cfg,parse(body),out,mut trace.sdk)?
+    }
+    if !trace.ws_off && steerable(cfg,out.steerable) {
+        match try socket_response(cfg,sid,cred,body,out) {
+            .Ok(reply)=>return reply
+            .Err(err)=>{
+                if err.code!="ws_unavailable" { fail err.clone() }
+                if stopped(out) { fail interrupted() }
+                fallback_http(mut trace,out,err)
+            }
+        }
+    }
+    exchange_model(app,cfg,sid,cred,body,out,items)?
+}
+
+priv fn ws_open_failure(e:http.WsConnError,cred:Credential) -> Problem {
+    if e is .Protocol(.BadUpgrade {status,..}) {
+        if status==401 || status==429 || status>=500 {
+            return Problem {code:"http_$status",auth_kind:cred.kind.clone(),status:1,message:"WebSocket HTTP $status"}
+        }
+        return invalid("ws_unavailable","WebSocket mode refused (HTTP $status).")
+    }
+    invalid("ws_unavailable","WebSocket connection failed.")
+}
+
+priv fn ws_request(body:str) -> str fails {Problem} {
+    let request=decode_object(body,"Model request")?.omit(["stream","background"])
+    request.put("type",js("response.create"))
+    request.json()
+}
+
+priv fn socket_received(mut clock:StreamWatch,stamp:u64,event:http.WsEvent) fails {Problem} {
+    watch_timeout(clock,stamp)?
+    stream_received(mut clock,stamp,event is .Message(.Text(_)))
+}
+
+priv layer CancelDial(out:Output):std.sys.Poll needs {std.sys.Poll,std.sys.Clock,std.sys.Fs} {
+    fn wait(mut p:std.sys.Poller,mut events:Vec<std.sys.PollEvent>,timeout_ns:Option<u64>) -> u64 fails {std.sys.IoError} {
+        if stopped(out) {fail std.sys.io(.Denied,"Interrupted")}
+        let slice=std.num.min<u64>(timeout_ns ?? 100000000,100000000)
+        let ready=std.sys.Poll.wait(mut p,mut events,.Some(slice))?
+        if stopped(out) {fail std.sys.io(.Denied,"Interrupted")}
+        ready
+    }
+    ..
+}
+
+priv fn socket_response(cfg:J,sid:str,cred:Credential,body:str,out:Output) -> Answer needs {Local} fails {Problem} {
+    if stopped(out) {fail interrupted()}
+    let url=request_url(cfg)
+    let endpoint="ws${url[4..]}"
+    let local=starts(url,["http://127.0.0.1:","http://localhost:","http://[::1]:"])
+    let headers=model_headers(cfg,cred.token,sid)
+    let fields:Vec<(str,str)>=[]
+    for key in headers.keys() { fields.push((key.clone(),headers.s(key))) }
+    let limits=http.WsClientConfig {max_message_bytes:67108864,max_frame_bytes:67108864}
+    let options=http.WsDialConfig {allow_insecure:local,allow_private_ips:local,client:limits}
+    let target=http.ws_parse_url(endpoint) catch {_=>fail dial_failure()}
+    if secure_route(target) {
+        let connected=provide {std.sys.TlsRoots.Live,std.sys.Dns.Live,http.DnsLookup,CancelDial(out.clone())} {
+            try dial_secure_proxy(target,fields,options,out,cred)
+        }
+        let tunnel=match move connected {
+            .Ok(ready)=>move ready
+            .Err(e)=>{if stopped(out) {fail interrupted()};fail e.clone()}
+        }
+        return receive_steering_events(.Proxy(move tunnel),cfg,body,out)?
+    }
+    let opened=provide { std.sys.TlsRoots.Live,std.sys.Dns.Live,http.DnsLookup,CancelDial(out.clone()) } {
+        try dial_websocket(endpoint,fields,options,out,cred)
+    }
+    let conn=match move opened {
+        .Ok(channel)=>move channel
+        .Err(e)=>{
+            if stopped(out) {fail interrupted()}
+            fail e.clone()
+        }
+    }
+    receive_steering_events(.Direct(move conn),cfg,body,out)?
+}
+
+priv fn receive_steering_events(move conn:ResponseChannel,cfg:J,body:str,out:Output) -> Answer needs {Local} fails {Problem} {
+    defer abort_channel(move conn)
+    if stopped(out) { fail interrupted() }
+    let request=ws_request(body)?
+    channel_submit_text(mut conn,request,std.sys.Clock.now()+30000000000)?
+    let state=Steering {}
+    let idle=or_num(cfg.n("stream_idle_timeout_ms"),300000)
+    let check=ticks()
+    let clock=stream_watch(idle,check,true)
+    loop {
+        if stopped(out) { fail interrupted() }
+        let stamp=ticks()
+        watch_timeout(clock,stamp)?
+        if !state.current.is_empty() && stamp>=check {
+            check=stamp+100
+            for item in claim_steering(state,out.control)? {
+                let message=steering_payload(state,item)
+                channel_submit_text(mut conn,message.json(),std.sys.Clock.now()+5000000000)?
+                let _=state.sent.insert(item.s("id"))
+                state.pending.push(item.clone())
+            }
+        }
+        let event=channel_receive_event(mut conn,std.sys.Clock.now()+100000000) catch {
+            http.WsConnError.Transport(.Timeout {})=>continue
+            _=>fail interrupted_stream()
+        }
+        let .Some(ev)=event else { fail interrupted_stream() }
+        if ev is .Closed(_) { fail interrupted_stream() }
+        socket_received(mut clock,ticks(),ev)?
+        let .Message(.Text(raw))=ev else { continue }
+        let record=parse(raw)
+        if !record.raw.is_object() { continue }
+        stream_data(out,record)
+        if steering_event(mut state,record)? { break }
+    }
+    steering_answer(state,cfg.s("reasoning_effort")=="persistent" || cfg.flag("keep_reasoning_items",true))?
+}

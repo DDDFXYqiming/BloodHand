@@ -1,0 +1,207 @@
+namespace bloodhand
+
+priv struct CapturedLoop {
+    priv edit_files:bool=false
+    priv requests: Vec<J>=[]
+    priv responses: Vec<J>=[]
+    priv summaries: Vec<Vec<str>>=[]
+    priv commands: Vec<Vec<J>>=[]
+    priv dir: str
+}
+
+priv fn captured_loop(profile: str, id: str) -> CapturedLoop needs { Local } fails { Problem } {
+    let dir=join(profile,"trace/$id")
+    let tape=CapturedLoop {dir:join(profile,"sessions/$id")}
+    let blobs=trace_blobs(dir)?
+    let keys:Vec<str>=[]
+    for line in required(join(dir,"requests.jsonl"))?.lines() {
+        let event=parse(line)
+        let n=event.n("n")
+        if event.s("kind")=="request" {
+            if n!=tape.requests.len()+1 || n!=tape.responses.len()+1 { fail problem("Unpaired request $n") }
+            trace_apply(mut keys,event)?
+            let request=parse(trace_body(event,blobs,keys)?)
+            if request.s("model")!="group/deepseek-v4.1-flash" || request.get("reasoning").s("effort")!="high" {
+                fail problem("Unexpected deployment in request $n")
+            }
+            tape.requests.push(move request)
+            tape.commands.push([])
+            tape.summaries.push([])
+        } else if event.s("kind")=="response" {
+            if !event.flag("ok",false) || event.s("status")!="completed" || n!=tape.requests.len() || n!=tape.responses.len()+1 {
+                fail problem("Expected a completed FreeHand response for $n")
+            }
+            let items:Vec<J>=[]
+            for hash in event.get("output").list() {
+                let .Ok(raw)=try blobs.get(hash.text()) else { fail problem("Missing response item.") }
+                items.push(decode_object(raw,"Response item")?)
+            }
+            let reply=event.pick(["usage","status","incomplete_details","refusal"])
+            reply.put("output",arr(items))
+            tape.responses.push(move reply)
+        } else if event.s("kind")=="summary" && n>0 && n==tape.requests.len() {
+            tape.summaries[n-1].push(prefix_chars(event.s("text"),20000))
+        } else { fail problem("Unexpected event in plain agent loop.") }
+    }
+    let args=J {}
+    for line in required(join(tape.dir,"log/journal.jsonl"))?.lines() {
+        let row=parse(line)
+        if row.s("kind")=="tool_call" { args=parse(row.s("args")) }
+        if row.s("kind")!="tool_result" { continue }
+        let turn=row.n("turn")
+        if turn==0 || turn>tape.commands.len() || row.s("tool")!="bash" || row.flag("killed",false) || args.s("command").is_empty() {
+            fail problem("Expected a recorded Bash result.")
+        }
+        row.put("args",move args)
+        args=J {}
+        tape.commands[turn-1].push(move row)
+    }
+    if tape.requests.is_empty() || tape.responses.len()!=tape.requests.len() { fail problem("Incomplete trace.") }
+    tape
+}
+
+priv fn same_item(expected: J, actual: J, path: str) fails { Problem } {
+    if expected==actual { return }
+    if expected.raw.is_object() && actual.raw.is_object() {
+        for key in expected.keys() {
+            if !actual.has(key) { fail problem("Missing field $path.$key") }
+            same_item(expected.get(key),actual.get(key),"$path.$key")?
+        }
+        if expected.size()!=actual.size() { fail problem("Additional fields at $path") }
+        return
+    }
+    if expected.raw.is_array() && actual.raw.is_array() {
+        if expected.size()!=actual.size() { fail problem("Different lengths at $path (${expected.size()} vs ${actual.size()})") }
+        for i in 0..expected.size() { same_item(expected.at(i),actual.at(i),"$path[$i]")? }
+        return
+    }
+    if path.ends_with(".content[0].text") && expected.text().starts_with("[harness] turn ") && expected.text().ends_with(" min elapsed") && actual.text().ends_with(" min elapsed") {
+        let a=expected.text().split(" | ")
+        let b=actual.text().split(" | ")
+        if a.len()==b.len() && a.len()>=4 && a.slice(0,a.len()-1)==b.slice(0,b.len()-1) { return }
+    }
+    fail problem("Content differs at $path (${expected.json().len()} vs ${actual.json().len()} bytes)")
+}
+
+priv layer RecordedLoop(move tape: CapturedLoop): TurnSource needs { std.sys.Fs } {
+    fn response(_app: App, mut s: Session, prompt: str, tools: J) -> Answer fails { Problem } {
+        let turn=s.out.turn
+        if turn==0 || turn>tape.requests.len() { fail problem("Unexpected model call $turn") }
+        let expected=tape.requests[turn-1]
+        let target=join(tape.dir,"transcript.json")
+        let instructions=prompt.replace(join(s.dir,"transcript.json"),target)
+        let body=request_body(s.cfg,instructions,s.items,tools,s.meta.s("session_id"),false)
+        same_item(expected,parse(body),"request[$turn]")?
+        let answer=digest(RESPONSES,tape.responses[turn-1],s.cfg.flag("keep_reasoning_items",true))?
+        answer.summaries=tape.summaries[turn-1].clone()
+        answer
+    }
+
+    fn command_result(_app: App, mut s: Session, args: J, index: u64) -> Execution fails { Problem } {
+        let turn=s.out.turn
+        if turn==0 || turn>tape.commands.len() || index==0 || index>tape.commands[turn-1].len() {
+            fail problem("Unexpected command on turn $turn")
+        }
+        let event=tape.commands[turn-1][index-1]
+        same_item(event.get("args"),args,"command[$turn][$index]")?
+        if tape.edit_files && turn==1 && index==1 {
+            let path=join(s.dir,"config.json")
+            let replacement=read_object(path)?
+            replacement.merge(parse(r#"{"model":"replacement-model","reasoning_effort":"low","max_turns":1,"api_base":"http://127.0.0.1:1"}"#))
+            save(path,replacement)?
+            write(join(s.dir,"prompt.md"),"REPLACEMENT PROMPT")?
+        }
+        let label="$turn"
+        while label.len()<3 { label="0$label" }
+        let path=join(tape.dir,"log/outputs/t${label}_c$index.txt")
+        if leaf(event.s("output"))!=leaf(path) || !file(path) { fail problem("Missing recorded command output $turn/$index.") }
+        format_execution(s.cfg,path,args.s("command"),event.n("exit_code"),event.num("duration_s"),false,0)?
+    }
+}
+
+priv fn summarized_events(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let events:Vec<str>=[]
+    for line in required(join(dir,"log/journal.jsonl"))?.lines() {
+        let row=parse(line)
+        if row.s("kind")=="reasoning" { events.push(row.s("text")) }
+    }
+    events
+}
+
+priv fn compare_capture(app: App, profile: str) -> J needs { Local } fails { Problem } {
+    let ids=session_ids(join(profile,"sessions"))
+    if ids.len()!=1 { fail problem("Expected one session.") }
+    let tape=captured_loop(profile,ids[0])?
+    let original=tape.dir.clone()
+    let expected=read_object(join(original,".state/meta.json"))?
+    let config=read_object(join(original,"config.json"))?
+    if config.s("provider")!=RESPONSES || config.get("compaction").flag("enabled",false) || config.flag("progress_updates",false) {
+        fail problem("Only plain Responses runs without compaction or reminder injection are supported.")
+    }
+    let dir=new_session(app,app.cwd,false,false,J {})?
+    let s=open_session(dir,false,Output {})?
+    s.cfg=config.pick(["model","provider","reasoning_effort","context_window","status_line","tool_output_max_chars","keep_reasoning_items","pricing_per_token"])
+    if !s.cfg.get("pricing_per_token").raw.is_object() { s.cfg.put("pricing_per_token",app.catalog.get("pricing").get(base_model(s.cfg.s("model")))) }
+    s.meta.put("session_id",tape.requests[0].get("prompt_cache_key"))
+    s.items=tape.requests[0].get("input").list()
+    checkpoint(mut s)?
+    let steps=tape.requests.len()
+    if steps<2 { fail problem("A multi-step trace is required.") }
+    let expected_inputs=tape.requests[1].get("input").list()
+    let altered=expected_inputs.clone()
+    let changed=false
+    for item in mut altered {
+        if item.s("type")!="function_call_output" { continue }
+        item.put("call_id",js("wrong-id"))
+        changed=true
+        break
+    }
+    if !changed || (try same_item(arr(expected_inputs),arr(altered),"negative")).is_ok() { fail problem("Mismatched tool call ID went undetected.") }
+    tape.edit_files=true
+    let result=provide { RecordedLoop(move tape) } { answer_loop(app,mut s)? }
+    if read(join(dir,"prompt.md"))!="REPLACEMENT PROMPT" || load(join(dir,"config.json")).s("model")!="replacement-model" {
+        fail problem("Replay did not exercise the session file edits.")
+    }
+    if s.cfg.s("model")!=config.s("model") || s.cfg.s("reasoning_effort")!="high" || s.meta.n("config_reloads")!=0 || s.meta.n("prompt_reloads")!=0 {
+        fail problem("A command changed the active model or prompt.")
+    }
+    if s.meta.n("turn")!=steps || expected.s("status")!="done" { fail problem("Different stopping turn.") }
+    if result!=expected.s("finish_summary") { fail problem("Different final reply.") }
+    let stored=read_object(join(dir,"transcript.json"))?.get("items")
+    same_item(stored,arr(s.items),"checkpoint")?
+    same_item(read_object(join(original,"transcript.json"))?.get("items"),stored,"transcript")?
+    let summaries=summarized_events(original)?
+    if summaries!=summarized_events(dir)? { fail problem("Different public summaries in journal.") }
+    for key in ["model_calls","tool_calls","input_tokens","output_tokens","cached_tokens","reasoning_tokens","cache_write_tokens"] {
+        if expected.n(key)!=s.meta.n(key) { fail problem("Different $key") }
+    }
+    obj([("requests",jn(steps)),("followups",jn(steps-1)),("bash",s.meta.get("tool_calls")),("same_stop",jb(true)),("same_reply",jb(true)),
+        ("same_transcript",jb(true)),("same_token_totals",jb(true)),("summary_events",jn(summaries.len())),("rejected_wrong_call_id",jb(true)),
+        ("ignored_mid_turn_config_and_prompt_edits",jb(true))])
+}
+
+test "ordered request comparison and optional recorded FreeHand calls through the production agent loop" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let root=env("BLOODHAND_LOOP_TRIAL")
+        let report=env("BLOODHAND_LOOP_REPORT")
+        assert root.is_empty()==report.is_empty()
+        assert (try same_item(strings(["a","b"]),strings(["b","a"]),"sequence")).is_err()
+        assert (try same_item(obj([("a",jn(1)),("b",jn(2))]),obj([("b",jn(2)),("a",jn(1))]),"map")).is_ok()
+        if !root.is_empty() {
+            let temp=std.r#test.TempDir.with_prefix("bh-loop")?
+            defer temp.close_quiet()
+            let app=temporary_app(temp.path())?
+            let results=obj([])
+            for task in ["fix-git","log-summary-date-ranges","constraints-scheduling","sqlite-db-truncate"] {
+                let result=compare_capture(app,join(root,"$task/reference/profile")) catch { e => {
+                    std.sys.Stdio.eprintln("$task ${e.message}")
+                    fail problem("$task ${e.message}")
+                } }
+                results.put(task,move result)
+            }
+            let document=obj([("source",js("FreeHand 0.2.1")),("input",js("recorded Responses replies and Bash logs, DeepSeek-V4.1 Flash High")),
+                ("scope",js("completed single-user headless tasks with prompt and config replaced during first Bash result in the isolated replay, no transcript edits or compaction, transport retries excluded")),("tasks",results)])
+            write(report,document.pretty())?
+        }
+    }
+}

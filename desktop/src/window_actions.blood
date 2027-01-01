@@ -1,0 +1,76 @@
+namespace bloodhand_desktop
+
+priv fn native_file(path:str,editable:bool,mut left:u64) -> Data needs {ThumbnailWin,WebCall,std.sys.Fs,std.Unsafe} fails {Failure} {
+    let name=filename(path)
+    let image=image_path(path)
+    if editable || !image && !handui.text_name(name) {
+        let thumb=if editable {""} else {document_thumbnail(path)}
+        return object([("name",text(name)),("path",text(path)),("bytes",num(0)),("thumbnail",text(thumb))])
+    }
+    let max=std.num.min<u64>(left,if image {20000000} else {200000})
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,max) catch {_=>fail failed("$name 无法读取或超过附件大小限制")}
+    left-=data.len()
+    if image {
+        let temp=Model {}
+        protect(data.view_of(),mut temp,name)?
+        return object([("name",text(name)),("image",text(temp.images[0])),("bytes",num(data.len()))])
+    }
+    let size=data.len()
+    object([("name",text(name)),("text",text(data.into_str_lossy())),("bytes",num(size))])
+}
+
+priv fn native_batch(paths:[str],editable:bool) -> Data needs {ThumbnailWin,WebCall,std.sys.Fs,std.Unsafe} {
+    if paths.len>64 {return object([("error",text("每次最多选择 64 个文件"))])}
+    let items=std.buf.new<std.json.Value>()
+    let left=24000000u64
+    for path in paths {
+        let item=native_file(path,editable,mut left) catch {e=>object([("name",text(filename(path))),("error",text(e.reason))])}
+        items.push(item.raw)
+    }
+    object([("items",Data {raw:.List(items)})])
+}
+
+priv fn native_pick(action:str,suggested:str) -> Data needs {ThumbnailWin,WebCall,Native,std.Unsafe} fails {Failure} {
+    if action=="save" {
+        let opts=bloodhand_desktop.native_host.SaveFileOptions {title:.Some("另存为"),default_name:if suggested.is_empty() {.None} else {.Some(suggested.clone())}}
+        let dest=bloodhand_desktop.native_host.save_file(opts) catch {_=>fail failed("无法打开系统保存对话框")}
+        return object([("path",text(dest ?? ""))])
+    }
+    if action=="paste" {
+        let files=bloodhand_desktop.native_host.clipboard_read_files() ?? []
+        if !files.is_empty() {return native_batch(files,false)}
+        let png=bloodhand_desktop.native_host.clipboard_read_png() ?? .None
+        let .Some(bytes)=move png else {return object([])}
+        let temp=Model {}
+        protect(bytes,mut temp,"剪贴板.png")?
+        let item=object([("name",text("剪贴板.png")),("image",text(temp.images[0])),("bytes",num(bytes.len()))])
+        let items=std.buf.new<std.json.Value>()
+        items.push(item.raw)
+        return object([("items",Data {raw:.List(items)})])
+    }
+    let project=action=="project"
+    let opts=bloodhand_desktop.native_host.OpenFileOptions {title:.Some(if project {"选择项目文件夹"} else if action=="paths" {"插入可编辑路径"} else {"添加文件"}),
+        can_choose_files:!project,can_choose_directories:project,allows_multiple:!project}
+    let selected=bloodhand_desktop.native_host.open_files(opts) catch {_=>fail failed("无法打开系统文件选择器")}
+    let .Some(files)=move selected else {return object([])}
+    if files.is_empty() {return object([])}
+    if project {return object([("path",text(files[0]))])}
+    native_batch(files,action=="paths")
+}
+
+priv fn window_action(mut s:Model,action:str,suggested:str) -> Data needs {ThumbnailWin,WebCall,Native,std.Unsafe} fails {Failure} {
+    match action {
+        "files" | "paths" | "save" | "project" | "paste"=>return native_pick(action,suggested)?
+        "quit"=>begin_quit(mut s)
+        "check-update"=>maintenance_action(mut s,"check")
+        "auto-on" | "auto-off"=>if s.updates.yes("automatic")!=(action=="auto-on") {maintenance_action(mut s,"automatic")}
+        "restart"=>{s.restart_target=suggested.clone();maintenance_action(mut s,"restart")}
+        "install-update"=>{s.menu="confirm-update";maintenance_action(mut s,"install")}
+        "ready"=>()
+        _=>fail failed("未知的桌面操作")
+    }
+    let target=if action=="ready" {std.mem.replace(mut s.notice_target,"")} else {""}
+    object([("stale",flag(s.service_stale)),("idle",flag(s.state.yes("service_idle"))),
+        ("ok",flag(true)),("target",text(target)),("error",text(s.error)),("info",text(s.info)),("updates",s.updates.clone()),
+        ("pending",flag(s.maintenance_pending || !(s.quitting is .Open)))])
+}

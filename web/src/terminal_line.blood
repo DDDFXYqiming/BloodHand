@@ -1,0 +1,54 @@
+namespace bloodhand_web
+
+priv fn terminal_keys(key:web.KeyEvent,application:bool) -> str {
+    let bytes=key_bytes(key)
+    if application && key.mods==0 {
+        match key.key {
+            "ArrowUp"=>return "\x1bOA"
+            "ArrowDown"=>return "\x1bOB"
+            "ArrowRight"=>return "\x1bOC"
+            "ArrowLeft"=>return "\x1bOD"
+            "Home"=>return "\x1bOH"
+            "End"=>return "\x1bOF"
+            _=>{}
+        }
+    }
+    bytes
+}
+
+priv fn terminal_chunk(mut v:web.View<Msg>,text:str,css:str) {
+    if text.is_empty() {return}
+    if css.is_empty() {v.text(text)}
+    else {v.span {v=>v.attr("style",css);v.text(text)}}
+}
+
+priv fn terminal_line(mut v:web.View<Msg>,row:str,index:u64,point:u64,spans:[Value],mut paint:u64) {
+    let cursor=if point<=row.len() {row.floor_char_boundary(point)} else {point}
+    let at=0u64
+    while paint<spans.len && spans[paint].n("row")<index {paint+=1}
+    loop {
+        let end=row.len()
+        let css=""
+        if paint<spans.len && spans[paint].n("row")==index {
+            let start=row.floor_char_boundary(std.num.min<u64>(spans[paint].n("from"),row.len()))
+            if start>at {end=start}
+            else {
+                end=row.floor_char_boundary(std.num.min<u64>(spans[paint].n("to"),row.len()))
+                css=spans[paint].s("css")
+                paint+=1
+                if end<at {continue}
+            }
+        }
+        if cursor>=at && cursor<end {
+            terminal_chunk(mut v,row[at..cursor].clone(),css)
+            v.span {v=>v.class("caret");v.text(" ")}
+            terminal_chunk(mut v,row[cursor..end].clone(),css)
+        } else {terminal_chunk(mut v,row[at..end].clone(),css)}
+        at=end
+        if at>=row.len() {break}
+    }
+    if cursor>=row.len() && cursor<=row.len()+500 {
+        if cursor>row.len() {v.text(" ".repeat(cursor-row.len()))}
+        v.span {v=>v.class("caret");v.text(" ")}
+    }
+}

@@ -1,0 +1,359 @@
+namespace bloodhand_web
+
+priv struct FolderPlace {
+    priv path:str
+    priv area:str
+    priv recent:bool
+    priv changed:bool
+}
+
+priv fn remember_folder(mut s:State) {
+    if s.chosen.is_empty() || s.documents.folder.is_empty() {return}
+    let place=FolderPlace {path:s.documents.folder.clone(),area:s.documents.area.clone(),
+        recent:s.documents.recent,changed:s.documents.changed}
+    let _=s.folders.put(s.chosen.clone(),place)
+}
+
+priv fn recall_folder(mut s:State) {
+    if s.chosen.is_empty() || !s.documents.folder.is_empty() {return}
+    let .Ok(place)=try s.folders.get(s.chosen) else {return}
+    s.documents.folder=place.path.clone()
+    s.documents.area=place.area.clone()
+    s.documents.recent=place.recent
+    s.documents.changed=place.changed
+}
+
+priv fn workspace_can_start(s:State) -> bool {
+    s.chosen.is_empty() && s.documents.creating==0 && s.last_open==0 && s.navigation.folder==0 && s.navigation.history==0 &&
+        s.term.creating==0 && s.trust_id==0 && s.modal.is_empty() && !s.sending && !s.recovering && s.input_flow.activated.is_empty()
+}
+
+priv fn workspace_start(mut s:State,mut cmds:web.Cmds<u32>) {
+    if !workspace_can_start(s) {return}
+    let overrides=if s.connection.is_empty() {obj([("model",val(s.model)),("reasoning_effort",val(s.effort))])}
+        else {obj([("model",val(s.model)),("connection_id",val(s.connection)),("reasoning_effort",val(s.effort))])}
+    let body=obj([("cwd",val(s.cwd)),("standalone",bit(s.standalone)),("overrides",overrides),
+        ("expected_scope",val(s.state.s("models_scope"))),("expected_default",val(first(s.state.get("settings").s("active_connection"),"current")))])
+    s.error=""
+    s.documents.creating=send(mut s,mut cmds,"new",body)
+}
+
+priv fn workspace_created(mut s:State,data:Value,mut cmds:web.Cmds<u32>) {
+    s.documents.creating=0
+    if !s.chosen.is_empty() || s.pending_op!="new" || s.pending_body.s("cwd")!=s.cwd {return}
+    if data.s("code")=="needs_trust" {ask_trust(mut s);return}
+    s.pending_op=""
+    s.pending_body=Value {}
+    if data.get("info").s("id").is_empty() {
+        s.error=first(data.s("error"),page_label(s,"无法新建会话。","Could not start a conversation."))
+        return
+    }
+    let reopen=s.panel=="files"
+    let git=s.panel=="status"
+    let development=s.panel=="dev-preview"
+    save_draft(mut s)
+    let prior=s.unsent.get(draft_key(s)) ?? Value {}
+    consume_route(mut s,mut cmds)
+    accept_session(mut s,data,mut cmds)
+    if !prior.raw.is_null() {
+        let _=s.unsent.put(draft_key(s),prior)
+        read_draft(mut s)
+        let _=s.sync_drafts.changed.put(draft_key(s),15)
+        draft_changed(mut s,mut cmds,true)
+    }
+    refresh(mut s,mut cmds)
+    if reopen {open_file_list(mut s,"",mut cmds)}
+    if git {request_panel(mut s,mut cmds,"status","")}
+    if development {click(mut s,"dev-preview","",mut cmds)}
+}
+
+priv fn empty_workspace(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("panel-empty")
+        empty_panel_text(mut v,"folder",page_label(s,"还没有会话","No conversation yet"),
+            page_label(s,"会话的文件、Git 与预览会显示在这里。新建会话不会调用模型。","A conversation's files, Git and preview show here. Starting one does not call a model."))
+        v.button {v=>
+            v.type_attr("button")
+            v.class("empty-action ink")
+            v.disabled(!workspace_can_start(s))
+            v.on_click(.Click("workspace-start",""))
+            v.text(if s.documents.creating!=0 {page_label(s,"正在新建…","Starting…")} else {page_label(s,"新建会话","Start a conversation")})
+        }
+    }
+}
+
+priv fn open_file_list(mut s:State,path:str,mut cmds:web.Cmds<u32>) {
+    s.modal=""
+    if s.chosen.is_empty() {
+        s.panel="files"
+        s.menu=""
+        s.area=""
+        s.work=Value {}
+        return
+    }
+    request_panel(mut s,mut cmds,"files",path)
+    if s.documents.changed && s.area.is_empty() {
+        s.documents.change_error=""
+        s.documents.changing=send(mut s,mut cmds,"changes",Value {})
+    }
+}
+
+priv fn workspace_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if block_file_save(mut s,name,arg) {return true}
+    if name=="workspace-start" {workspace_start(mut s,mut cmds);return true}
+    if name=="panel" && arg=="status" && s.chosen.is_empty() {
+        s.modal=""
+        s.menu=""
+        s.panel="status"
+        s.area=""
+        s.work=Value {}
+        return true
+    }
+    if name=="toggle-workbench" && !s.panel.is_empty() {
+        click(mut s,"close","",mut cmds)
+        return true
+    }
+    if name=="panel" && arg=="files" {
+        if s.panel!="files" {s.documents.filter=""}
+        recall_folder(mut s)
+        s.area=s.documents.area.clone()
+        let folder=s.documents.folder.clone()
+        open_file_list(mut s,folder,mut cmds)
+        return true
+    }
+    if name=="files" || name=="reload-panel" && s.panel=="files" {
+        let path=if name=="files" {arg.clone()} else {s.filename.clone()}
+        if s.panel=="file" && !s.work.s("path").is_empty() {
+            path=parent_folder(s.work.s("path"))
+            if s.area.is_empty() && !s.cwd.is_empty() && !folder_inside(path,s.cwd) {path=""}
+        }
+        open_file_list(mut s,path,mut cmds)
+        return true
+    }
+    if name=="file-order" || name=="file-scope" {
+        if s.panel!="files" || s.chosen.is_empty() {return true}
+        if name=="file-order" {s.documents.recent=arg=="recent";remember_folder(mut s)}
+        else {choose_folder_scope(mut s,arg,mut cmds)}
+        return true
+    }
+    if name=="folder-root" {
+        s.documents.filter=""
+        choose_folder_scope(mut s,"work",mut cmds)
+        return true
+    }
+    false
+}
+
+priv fn choose_folder_scope(mut s:State,scope:str,mut cmds:web.Cmds<u32>) {
+    if scope!="work" && scope!="changed" && scope!="session" {return}
+    s.documents.changed=scope=="changed"
+    s.area=if scope=="session" {"session"} else {""}
+    open_file_list(mut s,"",mut cmds)
+}
+
+priv fn folder_changes(mut s:State,data:Value) {
+    s.documents.changing=0
+    s.documents.paths=Set.new()
+    if !data.has("files") {
+        s.documents.change_error=first(data.s("error"),page_label(s,"无法读取改动文件。","Could not read changed files."))
+        return
+    }
+    for row in data.get("files").entries() {
+        let _=s.documents.paths.insert(row.s("path").replace("\\","/"))
+    }
+}
+
+priv fn folder_trim(path:str) -> str {
+    let end=path.len()
+    while end>1 && (path.byte(end-1)=='/' || path.byte(end-1)=='\\') {
+        if end==3 && path.byte(1)==':' {break}
+        end-=1
+    }
+    path[0..end].clone()
+}
+
+priv fn folder_inside(path:str,root:str) -> bool {
+    if root.is_empty() {return false}
+    let dir=folder_trim(path).replace("\\","/")
+    let base=folder_trim(root).replace("\\","/")
+    if base.len()>=3 && base.byte(1)==':' {
+        dir=std.text.lower(dir)
+        base=std.text.lower(base)
+    }
+    if dir.contains("/../") || dir.ends_with("/..") {return false}
+    dir==base || dir.starts_with(if base.ends_with("/") {base.clone()} else {"$base/"})
+}
+
+priv fn folder_root(s:State) -> str {
+    folder_trim(first(s.work.s("root"),if s.area.is_empty() {s.cwd.clone()} else {""}))
+}
+
+priv fn folder_parent(s:State) -> str {
+    let root=folder_root(s)
+    let path=folder_trim(s.work.s("path"))
+    if !folder_inside(path,root) || folder_inside(root,path) {return ""}
+    let parent=parent_folder(path)
+    if folder_inside(parent,root) {parent} else {""}
+}
+
+priv fn folder_crumbs(s:State,mut v:web.View<Msg>) {
+    let path=folder_trim(s.work.s("path"))
+    let root=folder_root(s)
+    let label=if s.area=="session" {page_label(s,"会话数据","Conversation data")} else {basename(root)}
+    v.div {v=>
+        v.class("folder-steps")
+        v.attr("aria-label",page_label(s,"目录导航","Folder navigation"))
+        v.attr("title",path)
+        if folder_inside(path,root) && folder_inside(root,path) {small_text(mut v,"muted",label)}
+        else if folder_inside(path,root) && path.len()>=root.len() {
+            button(mut v,"soft",binding("files",root),"",label)
+            let from=root.len()
+            for i in root.len()..path.len()+1 {
+                if i<path.len() && path.byte(i)!='/' && path.byte(i)!='\\' {continue}
+                if i>from {
+                    small_text(mut v,"crumb-separator","/")
+                    if i==path.len() {small_text(mut v,"muted",path[from..i].clone())}
+                    else {button(mut v,"soft",binding("files",path[0..i].clone()),"",path[from..i].clone())}
+                }
+                from=i+1
+            }
+        } else {small_text(mut v,"muted",basename(path))}
+    }
+}
+
+priv fn folder_entries(s:State) -> Vec<MenuEntry> {
+    let entries:Vec<MenuEntry>=[]
+    let current=if s.area=="session" {"session"} else if s.documents.changed {"changed"} else {"work"}
+    for (scope,label) in [("work",page_label(s,"全部文件","All files")),("changed",page_label(s,"改动文件","Changed files")),("session",page_label(s,"会话数据","Conversation data"))] {
+        let group=if scope=="work" {page_label(s,"显示","Show")} else {""}
+        entries.push(MenuEntry {group,choice:true,checked:current==scope,..menu_entry(label,binding("file-scope",scope),"")})
+    }
+    for (order,label) in [("name",page_label(s,"名称","Name")),("recent",page_label(s,"最近修改","Recently modified"))] {
+        let group=if order=="name" {page_label(s,"排序方式","Sort by")} else {""}
+        entries.push(MenuEntry {group,section:order=="name",choice:true,checked:(order=="recent")==s.documents.recent,..menu_entry(label,binding("file-order",order),"")})
+    }
+    if s.area.is_empty() {
+        let path=s.work.s("path")
+        entries.push(MenuEntry {section:true,..menu_entry(page_label(s,"打开工作目录","Open working folder"),binding("open-folder",""),"folder")})
+        entries.push(menu_entry(page_label(s,"用编辑器打开","Open in editor"),binding("editor-picker",path),"code"))
+        entries.push(menu_entry(page_label(s,"复制目录…","Copy folder…"),binding("save-as",path),"copy"))
+        if s.standalone {
+            entries.push(menu_entry(page_label(s,"复制为项目…","Copy to project…"),binding("promote","."),"copy"))
+            entries.push(menu_entry(page_label(s,"移为项目…","Move to project…"),binding("move-project","."),"folder-open"))
+        }
+    }
+    entries
+}
+
+priv fn panel_menu(s:State,mut v:web.View<Msg>) {
+    let entries=menu_entries(s)
+    v.div {v=>
+        v.class("popup folder-actions")
+        popup_attrs(s,mut v,if s.menu=="git-options" {page_label(s,"Git 操作","Git actions")} else {page_label(s,"文件夹操作","Folder actions")})
+        v.on_keydown(.MenuKey(entries.len(),entries.len()))
+        menu_items(entries,mut v)
+    }
+}
+
+priv fn folder_tools(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("files-bar")
+        let up=folder_parent(s)
+        if !up.is_empty() {action(mut v,binding("files",up),"back",page_label(s,"上级目录","Parent folder"))}
+        folder_crumbs(s,mut v)
+        v.button {v=>
+            v.id("folder-options")
+            v.class("iconbtn")
+            v.type_attr("button")
+            menu_trigger(mut v,s.menu=="folder-options")
+            v.attr("aria-label",page_label(s,"文件夹操作","Folder actions"))
+            v.attr("title",page_label(s,"视图选项和操作","View options and actions"))
+            v.on_click(.Click("menu","folder-options"))
+            v.on_keydown(.OpenMenuKey("menu","folder-options"))
+            icon(mut v,"dots")
+        }
+    }
+    v.input {v=>
+        v.id("file-filter")
+        v.type_attr("search")
+        let hint=page_label(s,"筛选当前文件夹","Filter this folder")
+        v.attr("aria-label",hint)
+        v.attr("placeholder",hint)
+        v.attr("autocomplete","off")
+        v.attr("spellcheck","false")
+        v.value_prop(s.documents.filter)
+        v.on_input(.Input("file-filter"))
+    }
+}
+
+priv fn folder_rows(s:State) -> Vec<Value> {
+    let rows=s.work.get("items").entries()
+    if !s.work.has("items") {
+        for group in ["directories","files"] {
+            for name in s.work.get(group).texts() {
+                rows.push(obj([("name",val(name)),("path",val(child_path(s.work.s("path"),name))),("directory",bit(group=="directories"))]))
+            }
+        }
+    }
+    let query=std.text.lower(s.documents.filter)
+    let root=first(s.work.s("root"),s.cwd).replace("\\","/")
+    let prefix=if root.ends_with("/") {root.clone()} else {"$root/"}
+    let folders:Vec<Value>=[]
+    let files:Vec<Value>=[]
+    for row in rows {
+        if !query.is_empty() && !std.text.lower(row.s("name")).contains(query) {continue}
+        if row.yes("directory") {folders.push(row.clone());continue}
+        if s.documents.changed {
+            let path=row.s("path").replace("\\","/")
+            if !path.starts_with(prefix) || !s.documents.paths.contains(path[prefix.len()..].clone()) {continue}
+        }
+        files.push(row.clone())
+    }
+    if s.documents.recent {
+        folders.sort_by_key(|item:Value| -((item.get("modified").raw.as_f64() ?? 0.0)*1000.0).to_i64())
+        files.sort_by_key(|item:Value| -((item.get("modified").raw.as_f64() ?? 0.0)*1000.0).to_i64())
+    }
+    for row in files {folders.push(row.clone())}
+    folders
+}
+
+priv fn file_bytes(n:u64) -> str {
+    if n<1000 {return "$n B"}
+    let (step,suffix,precision)=if n<1000000 {(100u64,"KB",1u64)} else if n<1000000000 {(100000u64,"MB",1u64)} else {(10000000u64,"GB",2u64)}
+    let rounded=n/step+if n%step>=step/2 {1u64} else {0u64}
+    let base=if precision==2 {100u64} else {10u64}
+    let fraction=if precision==2 && rounded%base<10 {"0${rounded%base}"} else {"${rounded%base}"}
+    "${rounded/base}.$fraction $suffix"
+}
+
+priv fn file_list(s:State,mut v:web.View<Msg>) {
+    folder_tools(s,mut v)
+    if s.documents.changing!=0 {small_text(mut v,"muted",page_label(s,"加载中…","Loading…"));return}
+    if !s.documents.change_error.is_empty() && s.documents.changed {small_text(mut v,"warning",s.documents.change_error);return}
+    let rows=folder_rows(s)
+    if rows.is_empty() {
+        let title=if s.documents.filter.is_empty() {page_label(s,"此文件夹为空。","This folder is empty.")} else {page_label(s,"没有匹配的文件。","Nothing here matches.")}
+        small_text(mut v,"muted",title)
+    }
+    for row in rows {
+        let name=row.s("name")
+        let target=row.s("path")
+        let folder=row.yes("directory")
+        v.div {v=>
+            let active=s.menu=="file" && s.file_info.row && s.file_info.path==target
+            v.class(if active {"row work-entry selected"} else {"row work-entry"})
+            v.button {v=>
+                v.type_attr("button")
+                v.class("choice")
+                v.attr("title",target)
+                v.on_click(.Click(if folder {"files"} else {"open-file"},target.clone()))
+                file_context_trigger(mut v,if folder {"folder-context"} else {"file-row-context"},target)
+                icon(mut v,if folder {"folder"} else {file_icon(target)})
+                v.span {v=>v.class("ellipsis");v.text(name)}
+            }
+            if !folder && row.has("bytes") {small_text(mut v,"muted",file_bytes(row.n("bytes")))}
+            item_controls(s,mut v,target,if folder {"folder-more"} else {"file-row-more"})
+        }
+    }
+    if s.work.yes("cut") {small_text(mut v,"muted",page_label(s,"仅显示前 2000 项。","Showing the first 2,000 items."))}
+}

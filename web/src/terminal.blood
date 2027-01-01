@@ -1,0 +1,182 @@
+namespace bloodhand_web
+
+priv struct TerminalPanel {
+    priv failed:bool=false
+    priv open: bool = false
+    priv rows:u64=0
+    priv cols:u64=0
+    priv close_target:str=""
+    priv active: str = ""
+    priv buffer: str = ""
+    priv tabs: Vec<Value> = []
+    priv data: Value = Value {}
+    priv listing: u32 = 0
+    priv creating: u32 = 0
+    priv reading: u32 = 0
+    priv writing: u32 = 0
+    priv closing: u32 = 0
+    priv revision: u64 = 0
+}
+
+priv fn terminal_list(mut s: State, mut cmds: web.Cmds<u32>) {
+    if s.term.listing!=0 || s.term.creating!=0 {return}
+    s.term.failed=false
+    s.term.listing = send(mut s,mut cmds,"terminals",Value {})
+}
+
+priv fn terminal_new(mut s: State, mut cmds: web.Cmds<u32>, command: str, label: str) {
+    if s.navigation.folder!=0 || s.navigation.history!=0 || s.term.listing!=0 {return}
+    if s.term.creating!=0 || s.trust_id!=0 || s.modal=="trust-choice" || s.chosen.is_empty() && s.sending {return}
+    s.term.open = true
+    s.term.failed=false
+    let overrides = obj([("model",val(s.model)),("connection_id",val(s.connection)),("reasoning_effort",val(s.effort))])
+    let req = obj([("action",val("start")),("cwd",val(s.cwd)),("standalone",bit(s.standalone)),("overrides",overrides),
+        ("expected_scope",val(s.state.s("models_scope"))),("expected_default",val(first(s.state.get("settings").s("active_connection"),"current"))),
+        ("name",val(label)),("command",val(command)),("rows",num(12)),("cols",num(96))])
+    s.term.creating = send(mut s,mut cmds,"terminal",req)
+}
+
+priv fn terminal_read(mut s: State, mut cmds: web.Cmds<u32>) {
+    if !s.term.open || s.term.closing!=0 || s.term.reading != 0 || s.term.active.is_empty() || !s.term.data.get("exit").raw.is_null() { return }
+    let req = obj([("action",val("read")),("terminal_id",val(s.term.active)),("cursor",num(s.term.data.n("cursor")))])
+    s.term.reading = send(mut s,mut cmds,"terminal",req)
+}
+
+priv fn terminal_select(mut s: State, mut cmds: web.Cmds<u32>, id: str) {
+    if s.term.reading!=0 {let _=s.old_reads.insert(s.term.reading)}
+    if s.term.writing!=0 {let _=s.old_reads.insert(s.term.writing)}
+    s.term.active = id.clone()
+    s.term.data = Value {}
+    s.term.buffer = ""
+    s.term.reading = 0
+    s.term.writing = 0
+    terminal_read(mut s,mut cmds)
+    if s.term.open {
+        s.term.rows=0
+        s.term.cols=0
+        measure_terminal(s,mut cmds)
+        cmds.focus_sel("#tty-in")
+    }
+}
+
+priv fn terminal_write(mut s: State, mut cmds: web.Cmds<u32>, value: str) {
+    if s.term.closing!=0 || s.term.active.is_empty() || !s.term.data.get("exit").raw.is_null() { return }
+    s.term.buffer.push(value)
+    if s.term.writing != 0 || s.term.buffer.is_empty() { return }
+    let at = s.term.buffer.floor_char_boundary(std.num.min<u64>(65536,s.term.buffer.len()))
+    let part = s.term.buffer[0..at].clone()
+    s.term.buffer = s.term.buffer[at..s.term.buffer.len()].clone()
+    let req = obj([("action",val("input")),("terminal_id",val(s.term.active)),("text",val(part))])
+    s.term.writing = send(mut s,mut cmds,"terminal",req)
+}
+
+priv fn terminal_action(mut s: State, name: str, arg: str, mut cmds: web.Cmds<u32>) {
+    let id = s.term.active.clone()
+    if s.term.closing!=0 { return }
+    if name == "tty-toggle" || name=="tty-retry" {
+        s.term.open = name=="tty-retry" || !s.term.open
+        if s.term.open {
+            if !s.chosen.is_empty() { terminal_list(mut s,mut cmds) }
+            else { terminal_new(mut s,mut cmds,"","") }
+        } else { cmds.focus_sel("#composer") }
+    } else if name == "tty-new" { terminal_new(mut s,mut cmds,"","") }
+    else if name == "tty-switch" { terminal_select(mut s,mut cmds,arg) }
+    else if name == "tty-focus" { cmds.focus_sel("#tty-in") }
+    else if name=="tty-clear" {
+        terminal_write(mut s,mut cmds,"\u{000c}")
+        cmds.focus_sel("#tty-in")
+    } else if name == "tty-stop" || name == "tty-close" {
+        if name=="tty-close" && !arg.is_empty() {
+            let listed=for tab in s.term.tabs {if tab.s("id")==arg {break true}} else {false}
+            if !listed {return}
+            id=arg.clone()
+        }
+        if id.is_empty() {return}
+        let req = obj([("action",val(if name == "tty-stop" { "interrupt" } else { "close" })),("terminal_id",val(id))])
+        let seq = send(mut s,mut cmds,"terminal",req)
+        if name == "tty-close" {
+            if s.term.reading!=0 { let _=s.old_reads.insert(s.term.reading) }
+            s.term.closing = seq
+            s.term.close_target=id.clone()
+            s.term.reading = 0
+        }
+        else { cmds.focus_sel("#tty-in") }
+    }
+}
+
+priv fn terminal_error(mut s: State, id: u32) {
+    if id!=0 && (id==s.term.listing || id==s.term.creating || id==s.term.reading) {s.term.failed=true}
+    if id == s.term.listing { s.term.listing = 0 }
+    if id == s.term.creating { s.term.creating = 0 }
+    if id == s.term.reading { s.term.reading = 0 }
+    if id == s.term.writing { s.term.writing = 0; s.term.buffer = "" }
+    if id == s.term.closing {s.term.closing=0;s.term.close_target="";s.term.failed=true}
+}
+
+priv fn terminal_received(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) -> bool {
+    if id == s.term.listing {
+        s.term.listing = 0
+        s.term.tabs = data.get("items").entries()
+        if !s.term.open {return true}
+        if s.term.tabs.is_empty() {
+            if s.term.open { terminal_new(mut s,mut cmds,"","") }
+        } else {
+            let selected = s.term.tabs[0].s("id")
+            for term in s.term.tabs { if term.s("id") == s.term.active { selected = s.term.active.clone() } }
+            terminal_select(mut s,mut cmds,selected)
+        }
+    } else if id == s.term.creating {
+        let visible=s.term.open
+        s.term.creating = 0
+        if data.has("session") {
+            consume_route(mut s,mut cmds)
+            save_draft(mut s)
+            let current=s.unsent.get(draft_key(s)) ?? Value {}
+            accept_session(mut s,data.get("session"),mut cmds)
+            if !current.raw.is_null() {
+                let _=s.unsent.put(draft_key(s),current)
+                read_draft(mut s)
+                let _=s.sync_drafts.changed.put(draft_key(s),15)
+                draft_changed(mut s,mut cmds,true)
+            }
+            refresh(mut s,mut cmds)
+        }
+        s.term.open = visible
+        s.term.active = data.s("id")
+        if visible {terminal_list(mut s,mut cmds)}
+    } else if id == s.term.reading {
+        s.term.reading = 0
+        if data.s("id") == s.term.active && data.has("output") {
+            s.term.data = data.clone()
+            cmds.scroll_to_sel("#tty-end",false)
+        }
+        if s.term.open && data.get("exit").raw.is_null() { cmds.timeout(6,130) }
+    } else if id == s.term.writing {
+        s.term.writing = 0
+        terminal_write(mut s,mut cmds,"")
+    } else if id == s.term.closing {
+        s.term.closing = 0
+        if s.term.active==s.term.close_target {s.term.active=""}
+        s.term.close_target=""
+        if s.term.tabs.len() < 2 { s.term = TerminalPanel {}; cmds.focus_sel("#composer") }
+        else { terminal_list(mut s,mut cmds) }
+    } else { return false }
+    true
+}
+
+priv fn measure_terminal(s:State,mut cmds:web.Cmds<u32>) {
+    if s.term.open && !s.term.active.is_empty() && s.term.closing==0 {
+        cmds.measure(50,".tty-screen")
+    }
+}
+
+priv fn resize_terminal(mut s:State,bounds:web.Rect,mut cmds:web.Cmds<u32>) {
+    if !s.term.open || s.term.active.is_empty() || s.term.closing!=0 || bounds.width<=20.0 || bounds.height<=12.0 {return}
+    let rows=std.num.max<u64>(4,((bounds.height-12.0)/17.55).to_u64())
+    let cols=std.num.max<u64>(20,((bounds.width-20.0)/7.15).to_u64())
+    if s.term.rows==rows && s.term.cols==cols {return}
+    s.term.rows=rows
+    s.term.cols=cols
+    let req=obj([("action",val("resize")),("terminal_id",val(s.term.active)),("rows",num(rows)),("cols",num(cols))])
+    let _=send(mut s,mut cmds,"terminal",req)
+}

@@ -1,0 +1,94 @@
+namespace bloodhand
+
+test "upload text MIME types without filename extensions preserve contents and order" {
+    let types=["text/plain","application/json","application/ld+json","application/xml","application/xhtml+xml","application/yaml","application/x-yaml","application/toml","application/javascript","application/typescript","application/x-sh","application/sql"]
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..types.len() {
+        let mime=types[i]
+        bytes.push_bytes("--batch\r\nContent-Disposition: form-data; name=\"files\"; filename=\"file-$i\"\r\nContent-Type: $mime\r\n\r\ncontents-$i\r\n")
+    }
+    bytes.push_bytes("--batch--\r\n")
+    let items=multipart_upload("multipart/form-data; boundary=batch",bytes)?.get("items")
+    assert items.size()==types.len()
+    for i in 0..items.size() {
+        let row=items.at(i)
+        assert row.s("text")=="contents-$i" && row.s("name")=="file-$i" && !row.has("path")
+    }
+}
+
+priv fn upload_part(head:str,data:[u8]) -> J fails {Problem} {
+    upload_content(upload_name(head)?,data)?
+}
+
+test "upload a failed document keeps neighboring text available and reports the local path requirement" {
+    let data=std.bytes.Bytes.new()
+    data.push_bytes("--f\r\nContent-Disposition: form-data; name=\"files\"; filename=\"notes.txt\"\r\n\r\nNotes\r\n--f\r\nContent-Disposition: form-data; name=\"files\"; filename=\"paper.DOCX\"\r\n\r\nPK\0\r\n--f--\r\n")
+    let items=multipart_upload("multipart/form-data; boundary=f",data)?.get("items")
+    assert items.size()==2 && items.at(0).s("text")=="Notes"
+    assert items.at(1).s("name")=="paper.DOCX" && items.at(1).s("problem").contains("路径")
+    assert !items.at(1).has("text") && !items.at(1).has("image")
+}
+
+priv fn upload_fixture() -> std.bytes.Bytes fails {Problem} {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_bytes("--bridge\r\nContent-Disposition: form-data; name=\"files\"; filename=\"上海.csv\"\r\nContent-Type: text/csv\r\n\r\na,b\r\n1,测试\r\n--bridgeX\r\n--bridge\r\nContent-Disposition: form-data; name=\"files\"; filename=\"icon.png\"\r\nContent-Type: image/png\r\n\r\n")
+    let png=std.enc.base64_decode_vec(TINY_PNG,.Standard) catch {_=>fail problem("invalid PNG fixture")}
+    bytes.push_bytes(png.view_of())
+    bytes.push_bytes("\r\n--bridge--\r\n")
+    bytes
+}
+
+test "upload a browser form preserves UTF8 binary bytes and boundary-like text in order" {
+    let bytes=upload_fixture()?
+    let items=multipart_upload("multipart/form-data; boundary=\"bridge\"",bytes)?.get("items")
+    assert items.size()==2 && items.at(0).s("name")=="上海.csv"
+    assert items.at(0).s("text")=="a,b\r\n1,测试\r\n--bridgeX"
+    assert items.at(1).s("image")=="data:image/png;base64,$TINY_PNG"
+}
+
+test "upload one-time tickets require the intended local origin and tolerate late polling" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let web=WebService {host:"127.0.0.1:42",token:"opaque",ticket:"",port:42,last:0}
+        let key=web_upload(mut web,parse(r#"{"op":"upload-begin"}"#))?.s("key")
+        let poll=obj([("op",js("upload-read")),("key",js(key))])
+        assert web_upload(mut web,poll)?.flag("waiting",false)
+        let request=Request {verb:"POST",path:"/upload/$key",query:J {},body:"",binary:upload_fixture()?,
+            headers:obj([("content-type",js("multipart/form-data; boundary=bridge"))])}
+        assert !receive_upload(mut web,request)
+        request.headers.put("origin",js("http://127.0.0.1:43"))
+        assert !receive_upload(mut web,request)
+        request.headers.put("origin",js("http://127.0.0.1:42"))
+        assert receive_upload(mut web,request) && !receive_upload(mut web,request)
+        assert web_upload(mut web,poll)?.get("items").size()==2
+        assert web_upload(mut web,poll)?.has("problem")
+    }
+}
+
+test "upload incomplete forms unsafe names unsupported binaries and text above the limit fail atomically" {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_bytes("--file\r\nContent-Disposition: form-data; name=\"files\"; filename=\"one\"\r\n\r\ntext")
+    assert (try multipart_upload("multipart/form-data; boundary=file",bytes)).is_err()
+    assert (try multipart_upload("text/plain",bytes)).is_err()
+    for name in ["../relative","a/b","C:\\file","..","", "a\nname"] {
+        assert (try upload_part("Content-Disposition: form-data; name=\"files\"; filename=\"$name\"",b"ok")).is_err()
+    }
+    let header="Content-Disposition: form-data; name=\"files\"; filename=\"data\""
+    assert (try upload_part(header,b"\xff\xfe")).is_err()
+    assert (try upload_part(header,b"a\0b")).is_err()
+    assert (try upload_part(header,"a".repeat(200001))).is_err()
+}
+
+test "skill import reads one Markdown file up to one MB without increasing the chat file limit" {
+    let content="multipart/form-data; boundary=doc"
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str("--doc\r\nContent-Disposition: form-data; name=\"files\"; filename=\"SKILL.md\"\r\n\r\n")
+    let chunk="1234567890"
+    for _ in 0..100000 {bytes.push_str(chunk)}
+    let too_long=bytes.clone()
+    bytes.push_str("\r\n--doc--\r\n")
+    too_long.push_str("x\r\n--doc--\r\n")
+    assert upload_parts(content,bytes,true)?.get("items").at(0).s("text").len()==1000000
+    assert multipart_upload(content,bytes)?.get("items").at(0).has("problem")
+    assert (try upload_parts(content,too_long,true)).is_err()
+    assert (try upload_parts("multipart/form-data; boundary=bridge",upload_fixture()?,true)).is_err()
+}

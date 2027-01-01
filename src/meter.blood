@@ -1,0 +1,217 @@
+namespace bloodhand
+
+priv const METER_TOTAL:u64=215
+
+priv struct ContextMeter {
+    priv before:f64=0.0
+    priv after:f64=0.0
+    priv previous:u64=0
+    priv estimate:u64=0
+    priv estimated:bool=false
+    priv active:bool=false
+    priv started:u64=0
+    priv note:str=""
+    priv model:bool=true
+    priv visible:u64=0
+}
+
+priv fn meter_width(width:u64,kind:str) -> u64 {
+    if width<72 {return 0}
+    if kind=="wide" {return if width<90 {16} else if width<100 {24} else if width<140 {40} else {48}}
+    if width<90 {12} else if width<100 {16} else if width<140 {24} else {32}
+}
+
+priv fn context_level(c:Console) -> f64 {
+    let window=c.config.n("context_window")
+    let actual=c.usage.n("last_context_tokens")
+    let used=if c.meter.estimated && actual==c.meter.previous {c.meter.estimate} else {actual}
+    if window==0 {return 0.0}
+    std.f64.min(1.0,used.to_f64()/window.to_f64())
+}
+
+priv fn compact_tokens(n:u64) -> str {
+    if n>=1000000 {return "${decimal(n.to_f64()/1000000.0,1)}M"}
+    if n>=1000 {return "${decimal(n.to_f64()/1000.0,1)}K"}
+    "$n"
+}
+
+priv fn usage_share(used:u64,total:u64) -> str {
+    if total==0 {return ""}
+    let percent=used.to_f64()/total.to_f64()*100.0
+    let whole=percent.floor().to_u64()
+    let fraction=percent-whole.to_f64()
+    let n=if fraction>0.5 || fraction==0.5 && whole%2==1 {whole+1} else {whole}
+    "$n%"
+}
+
+priv fn console_usage(c:Console) -> str {
+    terminal_usage_line(c.config,c.usage)
+}
+
+priv fn terminal_usage_line(config:J,meta:J) -> str {
+    let used=meta.n("last_context_tokens")
+    let window=config.n("context_window")
+    let count=compact_tokens(used)
+    if window>0 {count.push("/${compact_tokens(window)} (${usage_share(used,window)})")}
+    let input=meta.n("input_tokens")
+    let cached=if input>0 {" (${usage_share(meta.n("cached_tokens"),input)} cached)"} else {""}
+    let output=compact_tokens(meta.n("output_tokens"))
+    let cost=""
+    if meta.get("cost_usd").raw.is_number() {
+        let amount="$$${decimal(meta.num("cost_usd"),2)}"
+        cost=if meta.s("auth")=="chatgpt" {" · ≈$amount at API prices"} else {" · $amount"}
+    }
+    "context $count · session in ${compact_tokens(input)}$cached out $output$cost"
+}
+
+priv fn edit_note(data:J) -> str {
+    let before=data.n("tokens_before")
+    let after=data.n("tokens_after_est")
+    let note=if before>0 && !data.get("tokens_after_est").raw.is_null() {
+        let diff=(after.to_f64()-before.to_f64())*100.0/before.to_f64()
+        let sign=if diff>=0.0 {"+"} else {""}
+        "${compact_tokens(before)} → ≈${compact_tokens(after)} tokens ($sign${decimal(diff,0)}%)"
+    } else {"${or_num(data.n("before"),data.n("items_before"))} → ${or_num(data.n("after"),data.n("items_after"))} items"}
+    let n=data.n("images_after").to_i64()-data.n("images_before").to_i64()
+    if n!=0 {
+        let sign=if n>0 {"+"} else {""}
+        let plural=if n==1 || n== -1 {""} else {"s"}
+        note.push(" · $sign$n image$plural")
+    }
+    note
+}
+
+priv fn edit_line(data:J) -> str {
+    let viewed=data.get("viewed")
+    if viewed.size()>0 {
+        let sizes:Vec<str>=[]
+        for pic in viewed.list() {
+            sizes.push(if pic.n("w")>0 {"${pic.n("w")}×${pic.n("h")}"} else {"${pic.n("kb")} KB"})
+        }
+        let n=viewed.size()
+        let plural=if n==1 {""} else {"s"}
+        let old=data.n("tokens_before")
+        let next=data.n("tokens_after_est")
+        let extra=if old>0 && next>old {" · ≈+${compact_tokens(next-old)} tokens"} else {""}
+        return "◉ Viewed $n image$plural · ${std.text.join(sizes,", ")}$extra"
+    }
+    let who=if data.s("when")=="between turns" {"You edited the context"} else {"The model edited its own context"}
+    "↺ $who · ${edit_note(data)}"
+}
+
+priv fn observe_meter(mut c:Console,data:J) {
+    let before=context_level(c)
+    let window=c.config.n("context_window")
+    if window!=0 && before>0.0 && !data.get("tokens_after_est").raw.is_null() {
+        c.meter.estimated=true
+        c.meter.previous=c.usage.n("last_context_tokens")
+        c.meter.estimate=data.n("tokens_after_est")
+        let level=context_level(c)
+        let delta=level-before
+        if !c.meter.active && data.get("viewed").size()==0 && (delta>0.005 || delta< -0.005) {
+            c.meter.before=before*100.0
+            c.meter.after=level*100.0
+            c.meter.note=edit_note(data)
+            c.meter.model=data.s("when")!="between turns"
+            c.meter.started=0
+            c.meter.active=true
+            c.meter.visible=c.log.len()
+        }
+    }
+    push_line(mut c,"transcript_edit",edit_line(data))
+}
+
+priv fn meter_tick(mut c:Console,now:u64) -> bool {
+    if !c.meter.active {return false}
+    if c.meter.started==0 {c.meter.started=now}
+    if (now-c.meter.started)*30>=METER_TOTAL*1000 {c.meter.active=false}
+    true
+}
+
+priv fn meter_edge(a:f64,b:f64,frame:f64) -> f64 {
+    if frame<16.0 {return a}
+    let pull=std.f64.min(2.5,(100.0-a)/2.0)
+    if frame<30.0 {
+        let u=1.0-(frame-16.0)/14.0
+        return a+pull*(1.0-u*u*u)
+    }
+    if frame<44.0 {
+        let u=(frame-30.0)/14.0
+        return a+pull+(b-a-pull)*u*u*u*u
+    }
+    let t=frame-44.0
+    std.f64.max(0.0,b+2.6*std.f64.exp(-t/5.0)*std.f64.sin(t*0.8))
+}
+
+priv fn meter_ink(index:u64,n:u64,light:bool) -> terminal.Style {
+    let stops:Vec<u64>=if light {[0xd49400,0xe86a0c,0xec3b3b,0xec3a7c,0xc232be,0x6b3ff2,0x2f6bf0,0x0fa3d6]}
+        else {[0xffc42e,0xff8a2a,0xff4a4a,0xff4d8d,0xd43dd0,0x7a4dff,0x3a78ff,0x22c3f3]}
+    let edge=if n>1 {n-1} else {1u64}
+    let distance=std.num.min<u64>(index,edge)*7
+    let at=std.num.min<u64>(6,distance/edge)
+    let t=distance-at*edge
+    let left=stops[at]
+    let right=stops[at+1]
+    let rgb:Vec<u8>=[]
+    for place in [65536u64,256u64,1u64] {
+        let channel=((left/place)%256*(edge-t)+(right/place)%256*t+edge/2)/edge
+        rgb.push(channel.to_u8())
+    }
+    terminal.style_full(terminal.rgb(rgb[0],rgb[1],rgb[2]),.Default,terminal.ATTR_NONE)
+}
+
+priv fn meter_bar(mut screen:terminal.Screen,x:u64,y:u64,n:u64,pct:f64,light:bool,block:bool) {
+    if n==0 {return}
+    let value=std.f64.max(0.0,std.f64.min(100.0,pct))
+    let count=std.num.max<u64>(if value>0.0 {1} else {0},(value/100.0*n.to_f64()).round().to_u64())
+    let partials=[" ","▏","▎","▍","▌","▋","▊","▉","█"]
+    let eighths=(value/100.0*n.to_f64()*8.0).round().to_u64()
+    let muted=style_for("meta",light)
+    for i in 0..n {
+        let span=if i*8>=eighths {0u64} else {std.num.min<u64>(8,eighths-i*8)}
+        let filled=if block {span!=0} else {i<count}
+        let glyph=if block {partials[span].clone()} else {"━"}
+        let _=terminal.put_str(mut screen.grid,x+i,y,glyph,style_for(if filled {"accent"} else {"rule"},light))
+    }
+    let num=decimal(value,0)
+    let _=terminal.put_str(mut screen.grid,x+n,y,"${" ".repeat(4-num.len())}$num%",muted)
+}
+
+priv fn draw_meter(mut screen:terminal.Screen,c:Console,stamp:u64,footer:u64,bar:u64) {
+    let width=screen.cols.to_u64()
+    let kind=c.app.settings.s("context_bar")
+    let n=meter_width(width,kind)
+    if !c.mode.is_empty() || n==0 || c.config.n("context_window")==0 {return}
+    let origin=width-n-6
+    if !c.meter.active || bar<6 {
+        if c.usage.n("last_context_tokens")!=0 {meter_bar(mut screen,origin,footer,n,context_level(c)*100.0,c.light,kind=="block")}
+        return
+    }
+    let m=c.meter
+    let frame=if stamp>m.started {(stamp-m.started).to_f64()*0.03} else {0.0}
+    let travel=std.f64.min(1.0,std.f64.max(0.0,std.f64.min(frame,215.0-frame)/10.0))
+    let t=travel*travel*(3.0-2.0*travel)
+    let x=10+((origin-10).to_f64()*(1.0-t)).round().to_u64()
+    let edge=meter_edge(m.before,m.after,frame-70.0)
+    let y=bar-2
+    let active=frame<114.0
+    let words=if active {
+        if m.model {"The model is editing its own context"} else {"You are editing the context"}
+    } else {
+        let who=if m.model {"The model edited its own context"} else {"You edited the context"}
+        "$who · ${m.note}"
+    }
+    let icon=if active {["◇","◈","◆","◈"][(frame.to_u64()/9)%4]} else {"↺"}
+    let _=terminal.put_str(mut screen.grid,1,y-1,icon,meter_ink(1,n,c.light))
+    let pos=0u64
+    let col=3u64
+    while pos<words.len() && col<width-2 {
+        let end=std.text.next_grapheme_bytes(words,pos)
+        col=terminal.put_str_range(mut screen.grid,col,y-1,width-col-1,words,pos,end,
+            if active {meter_ink((col+frame.to_u64()/2)%n,n,c.light)} else {style_for("meta",c.light)})
+        pos=end
+    }
+    if x==10 {let _=terminal.put_str(mut screen.grid,2,y,"context",style_for("meta",c.light))}
+    meter_bar(mut screen,x,y,n,edge,c.light,kind=="block")
+    if frame>=114.0 && frame<132.0 {let _=terminal.put_str(mut screen.grid,x+frame.to_u64()%n,y+1,"˙ · .",meter_ink(1,n,c.light))}
+}

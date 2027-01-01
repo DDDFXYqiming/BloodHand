@@ -1,0 +1,7 @@
+.local/
+.blood/
+.build/
+.cache/
+dist/
+node_modules/
+*.log

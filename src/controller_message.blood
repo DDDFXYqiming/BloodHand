@@ -1,0 +1,74 @@
+namespace bloodhand
+
+priv fn check_new_route(app:App,body:J) -> J needs {std.sys.Fs} fails {Problem} {
+    let expected=body.s("expected_default")
+    let scope=body.s("expected_scope")
+    if !body.s("id").is_empty() || !member(["send","new","shell-start","terminal"],body.s("op")) {return body.clone()}
+    if body.has("picker") {
+        let picker=body.get("picker")
+        let id=picker.s("connection")
+        if id.is_empty() || picker.s("models_scope").is_empty() {fail problem("Invalid connection selection.")}
+        let changes=body.get("overrides").omit(["provider","connection_id","model"])
+        changes.put("connection_id",js(id))
+        if !picker.get("model").raw.is_null() {
+            let model=picker.s("model").trim()
+            if model.is_empty() || model.len()>512 || model.contains("\n") || model.contains("\r") || model.contains("\0") {fail problem("Choose a model.")}
+            changes.put("model",js(model))
+        }
+        let selected=new_config(app,app.cwd,true,changes)?
+        if models_scope(selected)!=picker.s("models_scope") {fail invalid("conflict","The connection changed. Check the model picker and try again.")}
+        let locked=body.clone()
+        locked.put("overrides",changes)
+        return locked
+    }
+    let same=expected.is_empty() || expected==first(app.settings.s("active_connection"),"current")
+    if same && (scope.is_empty() || scope==models_scope(new_config(app,app.cwd,true,J {})?)) {return body.clone()}
+    let current=body.clone()
+    current.put("overrides",body.get("overrides").omit(["connection_id","model","provider"]))
+    current
+}
+
+priv fn queue_page_message(app:App,dir:str,job:str,body:J) -> J needs {Local} fails {Problem} {
+    let text=body.s("text")
+    if !text.starts_with("/") || !command_lookup(text) {return queue_message(job,body)?}
+    let cfg=read_object(join(dir,"config.json"))?
+    let cwd=cfg.s("workdir")
+    let trusted=cfg.flag("project_instructions",false) && trust(app,cwd)=="trusted"
+    let expanded=expand_command(list_commands(app,cwd,trusted),text)
+    let input=body.clone()
+    input.put("text",js(expanded))
+    queue_message(job,input)?
+}
+
+priv fn controller_message(body:J) -> J fails {Problem} {
+    if body.has("mode") && !member(["steer","queue"],body.s("mode")) {fail invalid("invalid_mode","Message mode must be steer or queue.")}
+    let text=body.s("text").trim()
+    if text.is_empty() && body.get("images").size()==0 && body.get("pictures").size()==0 {fail invalid("empty_task","The message is empty.")}
+    let normalized=body.omit(["mode"])
+    normalized.put("text",js(first(text,"(see the image)")))
+    if body.has("mode") {normalized.put("queued",jb(body.s("mode")=="queue"))}
+    normalized
+}
+
+priv fn controller_credentials(cfg:J,store:J) -> str needs {std.sys.Fs,std.sys.Env} {
+    if offline_credentials(cfg,store) {return ""}
+    if cfg.s("provider")==COPILOT {return "GitHub Copilot requires the official runtime. Set BLOODHAND_COPILOT to its absolute executable path."}
+    if cfg.s("auth")=="google" {return google_problem()}
+    let variable=key_name(cfg)
+    if cfg.s("provider")==CLAUDE {
+        let hint=if variable=="ANTHROPIC_API_KEY" {"ANTHROPIC_API_KEY"} else {"the configured key variable"}
+        return "No Anthropic API key. Save one with `bloodhand login anthropic`, or set $hint.\n(Claude subscriptions cannot be used; Claude models need an API key.)"
+    }
+    if cfg.s("auth")=="chatgpt" {return "Not signed in with ChatGPT. Run `bloodhand login`."}
+    let hint=if variable=="OPENAI_API_KEY" {"OPENAI_API_KEY"} else {"the configured key variable"}
+    "Not signed in. One of these sets BloodHand up:\n  bloodhand login             sign in with ChatGPT (uses your Plus or Pro plan)\n  bloodhand login openai      save an OpenAI API key (or set $hint)\n  bloodhand login anthropic   save an Anthropic API key and use Claude models"
+}
+
+priv fn controller_ready(app:App,dir:str) needs {Local} fails {Problem} {
+    if (try session_lock_probe(dir)).is_err() {
+        fail invalid("session_busy","The model is working on this session in another BloodHand window or terminal. Your message stays in the input: send it once that turn is done.")
+    }
+    let cfg=read_object(join(dir,"config.json"))?
+    let hint=controller_credentials(cfg,auth_store(app)?)
+    if !hint.is_empty() {fail invalid("credentials",hint)}
+}

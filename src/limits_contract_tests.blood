@@ -1,0 +1,82 @@
+namespace bloodhand
+
+test "account limits quota windows distinguish expired accounts missing tools and temporary failures" {
+    let expired=quota_reply(parse(r#"{"error":{"code":-32603,"message":"failed to fetch limits: 401 Unauthorized"}}"#))
+    let row=quota_item(expired,true)
+    assert row.s("state")=="signed_out" && row.s("login")=="codex login" && !row.has("windows")
+    assert !row.has("can_install") && !row.has("install")
+    assert quota_reply(parse(r#"{"error":{"message":"timeout"}}"#)).s("state")=="error"
+    for ready in [true,false] {
+        let missing=quota_item(parse(r#"{"state":"missing"}"#),ready)
+        assert missing.s("install")=="npm install -g @openai/codex" && missing.s("manage")=="https://chatgpt.com/settings/usage"
+        assert missing.get("can_install")==jb(ready) && missing.s("login")=="codex login"
+    }
+}
+
+test "account limits cached results use the current account only and skip services without a reader" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-limits")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        set_key(app,"ANTHROPIC_API_KEY","isolated")?
+        assert service_limits(app,J {})?.get("items").size()==0
+        let grant=local_grant(app)?
+        let raw=quota_reply(parse(r#"{"result":{"rateLimitsByLimitId":{"codex":{"planType":"plus","primary":{"usedPercent":4,"windowDurationMins":300,"resetsAt":1796487151},"secondary":{"usedPercent":41.5,"windowDurationMins":10080,"resetsAt":1797074431}}}}}"#))
+        let owner=fingerprint(active_account(grant).s("refresh_token"))
+        save(join(app.home,"limits.json"),obj([("owner",js(owner)),("time",jf(now())),("data",raw)]))?
+        let page=service_limits(app,J {})?
+        let row=page.get("items").at(0)
+        assert row.s("id")=="chatgpt" && row.s("service")=="ChatGPT plan" && row.s("source")=="Codex CLI"
+        let windows=row.get("windows")
+        assert row.s("plan")=="plus" && windows.size()==2
+        assert windows.at(0).n("minutes")==300 && windows.at(0).num("used_percent")==4.0 && windows.at(0).n("resets_at")==1796487151
+        assert windows.at(1).n("minutes")==10080 && windows.at(1).num("used_percent")==41.5
+        assert service_limits(app,J {})?==page
+        forget_grant(app,grant)?
+        assert service_limits(app,J {})?.get("items").size()==0
+    }
+}
+
+test "account limits installer rejects unknown services and absent confirmation before preparing fixed npm arguments" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-confirm")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for raw in [r#"{"service":"chatgpt"}"#,r#"{"service":"chatgpt","confirm":1}"#,r#"{"service":"other","confirm":true}"#] {
+            assert (try install_account_tool(app,parse(raw))).is_err()
+        }
+        let program=join(app.cwd,if windows() {"npm.exe"} else {"npm"})
+        let request=account_command(program,app.home,true)?
+        assert request.program==program && request.args==["install","-g","@openai/codex"] && request.timeout_ns==300000000000
+        assert account_command(program,app.home,false)?.args==["app-server"]
+        assert !file(program)
+    }
+}
+
+test "account limits usage labels resolve plan API Copilot or the exact host and port of the session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-service")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for provider in [CLAUDE,CHAT,RESPONSES] {
+            let cfg=obj([("provider",js(provider)),("api_base",js("http://127.0.0.1:4000/v1"))])
+            assert service_display(app,cfg,"chatgpt",J {})=="127.0.0.1:4000"
+        }
+        for (provider,title) in [(CLAUDE,"Anthropic API"),(COPILOT,"GitHub Copilot"),(RESPONSES,"OpenAI API"),(CHAT,"No service set")] {
+            assert service_display(app,obj([("provider",js(provider))]),"",J {})==title
+        }
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        save(join(dir,"messages.json"),arr([obj([("text",js("A task")),("time",jf(now()))])]))?
+        let config=join(dir,"config.json")
+        save(config,parse(r#"{"provider":"openai-responses","api_base":"https://api.openai.com/v1/","auth":"auto"}"#))?
+        for auth in ["api_key","chatgpt"] {
+            let meta=join(dir,".state/meta.json")
+            let data=load(meta)
+            data.put("auth",js(auth))
+            save(meta,data)?
+            let row=task_activity(app).get("items").at(0)
+            assert row.s("id")==leaf(dir) && row.flag("plan",false)==(auth=="chatgpt")
+            assert row.s("service")==if auth=="chatgpt" {"ChatGPT plan"} else {"OpenAI API"}
+        }
+    }
+}

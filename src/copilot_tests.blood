@@ -1,0 +1,72 @@
+namespace bloodhand
+
+test "Copilot SDK framing is byte counted, incremental and consumes one response at a time" {
+    let buf = std.bytes.Bytes.new()
+    let first = sdk_frame(rpc_reply(jn(1),js("图像")))
+    buf.push_bytes(first[0..first.len()-1])
+    assert (sdk_parse(mut buf) ?? .None).is_none()
+    buf.push_bytes(first[first.len()-1..first.len()])
+    buf.push_bytes(sdk_frame(rpc_reply(jn(2),js("done"))))
+    assert ((sdk_parse(mut buf) ?? .None) ?? J {}).s("result") == "图像"
+    assert ((sdk_parse(mut buf) ?? .None) ?? J {}).n("id") == 2 && buf.len() == 0
+    buf.push_bytes("Content-Length: 999999999\r\n\r\n")
+    assert (try sdk_parse(mut buf)).is_err()
+}
+
+test "Copilot uses editable Chat messages with imported tool lifecycles and the unchanged prompt" {
+    let cfg = parse(r#"{"provider":"copilot","model":"auto","reasoning_effort":"high"}"#)
+    let tool = parse(r#"{"call_id":"c","name":"bash","arguments":"{}"}"#)
+    let items = [user_message(COPILOT,"hello",[]),tool_item(COPILOT,tool),tool_result(COPILOT,"c","world"),note(COPILOT,"next")]
+    let payload = parse(request_body(cfg,"exact",items,arr([tool]),"abc",false))
+    assert payload.s("effort") == "high" && !payload.has("input")
+    let history = sdk_history(payload.get("items")) ?? J {}
+    assert history.size() == 5
+    assert history.at(0).get("data").s("content") == "hello"
+    assert history.at(1).get("data").s("messageId") == "bloodhand-1"
+    assert history.at(2).s("type") == "tool.execution_start"
+    assert history.at(3).get("data").get("result").s("content") == "world"
+    assert history.at(4).s("type") == "user.message"
+    let params = sdk_settings(payload,false)
+    assert !params.has("inference") && params.get("execution").n("maxToolTurns") == 1
+    assert params.get("systemMessage").s("content") == "exact"
+    assert !params.get("tools").get("definitions").at(0).flag("hasHandler",true)
+    assert !params.get("hooks").flag("enableHostHooks",true)
+    assert sdk_settings(payload,true).get("inference").s("reasoningEffort") == "high"
+    assert (try sdk_history(parse(r#"[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://host/x"}}]}]"#))).is_err()
+}
+
+test "Copilot untrusted settings block dispatch and the measured window can grow" {
+    let allow = parse(r#"{"failClosed":false,"managedKeys":[]}"#)
+    assert (try sdk_policy(allow)).is_ok()
+    for raw in ["{}",r#"{"failClosed":true}"#,r#"{"failClosed":false,"managedKeys":["x"]}"#,r#"{"failClosed":false,"policyHelperFailure":true}"#] {
+        assert (try sdk_policy(parse(raw))).is_err()
+    }
+    let cfg = obj([("model",js("test"))])
+    sdk_window(mut cfg,parse(r#"{"model":"test","limit":4096}"#),16000)
+    assert cfg.n("context_window") == 4096
+    sdk_window(mut cfg,parse(r#"{"model":"test","limit":32000}"#),16000)
+    assert cfg.n("context_window") == 16000
+    sdk_window(mut cfg,parse(r#"{"model":"other","limit":256}"#),16000)
+    assert cfg.n("context_window") == 16000
+}
+
+test "Copilot event decoder ignores subagents and waits for the final chunk and usage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let turn = CopilotTurn {}
+        for raw in [r#"{"type":"assistant.turn_start"}"#,r#"{"type":"assistant.message","agentId":"child","data":{"content":"ignored"}}"#,
+            r#"{"type":"assistant.message","data":{"chunkIndex":0,"chunkCount":2,"content":"a","toolRequests":[{"name":"bash","toolCallId":"t","arguments":{}}]}}"#,
+            r#"{"type":"assistant.usage","data":{"inputTokens":70,"outputTokens":12,"cacheReadTokens":5}}"#] {
+            copilot_event(mut turn,parse(raw),Output {})?
+        }
+        assert !turn.done
+        copilot_event(mut turn,parse(r#"{"type":"assistant.message","data":{"chunkIndex":1,"chunkCount":2,"content":"b","toolRequests":[{"name":"bash","toolCallId":"t"}]}}"#),Output {})?
+        assert turn.done && turn.complete
+        copilot_event(mut turn,parse(r#"{"type":"session.error","data":{"errorType":"max_tool_turns"}}"#),Output {})?
+        let answer = sdk_result(turn,"auto")?
+        assert answer.calls.len() == 1 && answer.text == "ab" && answer.usage.n("cached_tokens") == 5
+        assert (try copilot_event(mut turn,parse(r#"{"type":"session.compaction_start","data":{"tokenLimit":8}}"#),Output {})).is_err()
+        turn.refusal = true
+        let declined = sdk_result(turn,"auto")?
+        assert declined.items.is_empty() && declined.calls.is_empty() && declined.refusal.s("type") == "content_filter"
+    }
+}

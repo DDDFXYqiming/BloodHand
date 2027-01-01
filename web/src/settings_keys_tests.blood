@@ -1,0 +1,64 @@
+namespace bloodhand_web
+
+test "settings shortcuts distinguish physical keys and modifiers without stealing editing or browser commands" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="session"
+    assert !global_key(mut s,web.KeyEvent.parse("f\tKeyF\t2\t0\t0"),mut cmds)
+    assert !global_key(mut s,web.KeyEvent.parse("B\tKeyB\t3\t0\t0"),mut cmds)
+    assert !global_key(mut s,web.KeyEvent.parse("r\tKeyR\t2\t0\t0"),mut cmds)
+    assert s.chosen=="session" && !s.collapsed
+    assert global_key(mut s,web.KeyEvent.parse("1\tDigit1\t4\t0\t0"),mut cmds)
+    assert s.panel=="files"
+    assert global_key(mut s,web.KeyEvent.parse("2\tDigit2\t4\t0\t0"),mut cmds)
+    assert s.panel=="status"
+    assert global_key(mut s,web.KeyEvent.parse("b\tKeyB\t6\t0\t0"),mut cmds)
+    assert s.panel.is_empty() && !s.collapsed
+    assert global_key(mut s,web.KeyEvent.parse("5\tDigit5\t4\t0\t0"),mut cmds)
+    assert s.modal=="settings" && s.prefs.tab=="about"
+    assert !global_key(mut s,web.KeyEvent.parse("1\tDigit1\t4\t0\t0"),mut cmds)
+    click(mut s,"dismiss","",mut cmds)
+    s.window_bridge.enabled=true
+    assert global_key(mut s,web.KeyEvent.parse("n\tKeyN\t2\t0\t0"),mut cmds)
+    assert s.chosen.is_empty()
+}
+
+test "settings shortcuts update the navigation hint and restrict terminal commands to panel shortcuts" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","shortcuts",mut cmds)
+    click(mut s,"prefs-key","search",mut cmds)
+    let next=web.KeyEvent.parse("S\tKeyS\t5\t0\t0")
+    assert global_key(mut s,next,mut cmds)
+    assert s.prefs.keys.s("search")=="alt+shift+s"
+    let v=web.View.new<Msg>()
+    nav_action(s,mut v,binding("modal","search"),"search","搜索",false)
+    assert v.render_html(.Static).contains("Alt+Shift+S")
+    click(mut s,"prefs-key","terminal",mut cmds)
+    let change=web.KeyEvent.parse("u\tKeyU\t2\t0\t0")
+    assert global_key(mut s,change,mut cmds)
+    click(mut s,"dismiss","",mut cmds)
+    s.term.open=true
+    assert !terminal_preference_key(mut s,next,mut cmds)
+    assert !terminal_preference_key(mut s,web.KeyEvent.parse("j\tKeyJ\t2\t0\t0"),mut cmds)
+    assert tty_key(mut s,change,mut cmds)
+    assert !s.term.open && s.modal.is_empty()
+    assert global_key(mut s,next,mut cmds)
+    assert s.modal=="search"
+}
+
+test "browser find uses the loaded page, desktop and incomplete history use conversation search" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="session"
+    assert !global_key(mut s,web.KeyEvent.parse("f\tKeyF\t2\t0\t0"),mut cmds)
+    assert !s.reading.open
+    s.older="next"
+    assert global_key(mut s,web.KeyEvent.parse("f\tKeyF\t2\t0\t0"),mut cmds) && s.reading.open
+    s.older=""
+    assert global_key(mut s,web.KeyEvent.parse("f\tKeyF\t2\t0\t0"),mut cmds)
+    click(mut s,"log-close","",mut cmds)
+    s.window_bridge.enabled=true
+    assert global_key(mut s,web.KeyEvent.parse("f\tKeyF\t2\t0\t0"),mut cmds) && s.reading.open
+    assert preference_keys().len()==10
+}

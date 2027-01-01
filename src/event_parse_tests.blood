@@ -1,0 +1,66 @@
+namespace bloodhand
+
+priv fn reference_frames(body: str) -> Vec<J> fails { Problem } {
+    let frames: Vec<J> = []
+    let kind = ""
+    let buffer = ""
+    let lines = body.lines()
+    for i in 0..=lines.len() {
+        let row = if i == lines.len() { "" } else { untrail(lines[i], "\r") }
+        if row.is_empty() {
+            if buffer.is_empty() { kind = ""; continue }
+            if buffer.trim() == "[DONE]" { break }
+            let value = parse(buffer)
+            if value.raw.is_object() {
+                if value.s("type").is_empty() && !kind.is_empty() { value.put("type", js(kind)) }
+                if value.s("type") == "error" || value.get("error").raw.is_object() { fail stream_error(value) }
+                if value.s("type") == "response.failed" { fail stream_error(value.get("response")) }
+                let terminal=member(["response.completed","response.incomplete"],value.s("type"))
+                frames.push(move value)
+                if terminal {break}
+            }
+            buffer = ""
+            kind = ""
+        } else if row.starts_with("event:") {
+            kind = without(row, "event:").trim()
+        } else if row.starts_with("data:") {
+            if !buffer.is_empty() { buffer.push("\n") }
+            buffer.push(without(without(row, "data:"), " "))
+        }
+    }
+    frames
+}
+
+priv fn parse_benchmark_batch() -> str {
+    let line="data: {\"type\":\"response.output_text.delta\",\"delta\":\"多字节内容\"}\r\n\r\n"
+    let batch=line.repeat(1000)
+    batch.push("event: response.completed\ndata: {\"response\":{}}\n\n")
+    batch
+}
+
+pub fn bench_events_prior(mut b:std.perf.Bencher) -> u64 {
+    let payload=parse_benchmark_batch()
+    let count=0u64
+    while b.step() {count=count.wrapping_add((reference_frames(payload) ?? []).len())}
+    count
+}
+
+pub fn bench_events_current(mut b:std.perf.Bencher) -> u64 {
+    let payload=parse_benchmark_batch()
+    let count=0u64
+    while b.step() {count=count.wrapping_add((sse_frames(payload) ?? []).len())}
+    count
+}
+
+test "SSE frame scanner matches the previous parser across every prefix of mixed event boundaries" {
+    let payload=": noop\r\nevent: foo\ndata: {\r\ndata:   \"x\":1}\r\n\r\nevent: ok\ndata:{\"type\":\"done\"}\n\ndata: [DONE]\n\ndata: {\"type\":\"error\"}\n"
+    for n in 0..=payload.len() {assert sse_frames(payload[..n])?==reference_frames(payload[..n])?}
+    let batch=parse_benchmark_batch()
+    let result=sse_frames(batch)?
+    assert result.len()==1001 && result==reference_frames(batch)?
+    for sample in ["data: x\n\r\nevent: a\r\r\ndata: {}","data: {\"a\":\"汉字\"}","data: {}\n\ndata: {}\n", "data: {}\n\r\r\ndata: {}\n","event: response.incomplete\ndata:{}\n\ndata: {\"type\":\"error\"}"] {
+        assert sse_frames(sample)?==reference_frames(sample)?
+    }
+    assert (try sse_frames("event: response.failed\ndata: {}")).is_err()
+    assert (try sse_frames("data: {\"error\":{}}\n\n")).is_err()
+}

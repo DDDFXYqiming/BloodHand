@@ -1,0 +1,56 @@
+namespace trials
+
+@derive(Show)
+priv struct Fault { priv text: str }
+priv fn bad(s: str) -> Fault { Fault { text: s.clone() } }
+
+priv bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+
+priv fn env(key: str) -> str needs { std.sys.Env } { std.sys.Env.var(key) ?? "" }
+priv fn join(a: str, b: str) -> str {
+    let path = std.path.join_in(std.path.host_flavor(), a, b)
+    if std.os.target() is .Windows { path.replace("/", "\\") } else { path }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn write(path: str, data: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.write_atomic(path, data) catch { _ => fail bad("Cannot write $path") }
+}
+
+priv fn make(path: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.make_dir_all(path) catch { _ => fail bad("Cannot create $path") }
+}
+
+priv fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+priv fn number(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
+
+priv fn data(path: str, hash: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let text = read(path)
+    if digest(text) != hash { fail bad("Missing or modified benchmark source: $path") }
+    text
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s
+") ?? () }
+
+priv fn after(s: str, sep: str) -> str {
+    let i = s.find(sep) ?? s.len()
+    if i == s.len() { return "" }
+    s[i + sep.len()..s.len()].clone()
+}
+
+priv fn before(s: str, sep: str) -> str {
+    let i = s.find(sep) ?? s.len()
+    s[0..i].clone()
+}
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+priv fn num(v: std.json.Value, name: str) -> u64 {
+    if v.get_view(name) is .Some(x) { return x.as_u64() ?? 0 }
+    0
+}
+priv fn parse(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }

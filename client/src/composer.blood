@@ -1,0 +1,53 @@
+namespace handui
+
+pub struct Intent {
+    name: str = ""
+    arg: str = ""
+    share: bool = false
+}
+
+pub fn builtins() -> Vec<str> {
+    ["new","model","effort","diff","undo","rewind","context","rename","export","copy","pin","archive","mcp","skills","add-dir","remove-dir","login","settings","help"]
+}
+
+pub fn intent(input: str, commands: std.json.Value) -> Intent {
+    let raw=input.trim()
+    if raw.starts_with("!") {
+        let share=!raw.starts_with("!!")
+        let start:u64=if share {1}else{2}
+        let script=raw[start..].trim()
+        if script.is_empty() { return Intent {name:"error",arg:"在 ! 后写命令，或用 !! 仅在本机查看输出。"} }
+        return Intent {name:"shell",arg:script,share}
+    }
+    if !input.starts_with("/") { return Intent {} }
+    let i: u64=1
+    while i<raw.len() && raw.byte(i)>32 { i+=1 }
+    let name=raw[1..i].clone()
+    if name.is_empty() || name.contains("/") { return Intent {} }
+    if builtins().contains(name) { return Intent {name,arg:raw[i..].trim()} }
+    for j in 0..commands.len() {
+        if (try commands.at(j)) is .Ok(cmd) && string(cmd,"name")==std.text.lower(name) { return Intent {} }
+    }
+    Intent { name:"error",arg:"没有 /$name 命令。输入 /help 查看命令，或在开头加空格原样发送给模型。" }
+}
+
+pub fn needs_session(name: str) -> bool {
+    match name {
+        "diff" | "undo" | "rewind" | "context" | "rename" | "export" | "pin" | "archive" | "copy" => true
+        _ => false
+    }
+}
+
+pub fn shortcut_help() -> str {
+    "/${std.text.join(builtins(),"    /")}\n\n@ 文件补全    ! 执行并共享输出    !! 仅在本地执行\nCtrl + Enter 排队    Ctrl + J 终端"
+}
+
+test "GUI commands leave paths, registered commands and escaped text to the model" {
+    let commands=std.json.Value.parse(r#"[{"name":"report"}]"#) ?? .Null
+    for value in ["正常消息"," /unknown","/","/usr/local","/Report 参数"] { assert intent(value,commands).name.is_empty() }
+    assert intent("/unknown",commands).name=="error"
+    assert intent("/add-dir  C:/input",commands).arg=="C:/input"
+    assert intent(" !echo test",commands).share
+    let cmd=intent("!! printf ok",commands)
+    assert cmd.name=="shell" && !cmd.share && cmd.arg=="printf ok"
+}

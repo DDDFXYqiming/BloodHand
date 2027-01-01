@@ -1,0 +1,193 @@
+scheme	light
+wait	900
+check	1	#more:disabled	#session-actions:disabled
+box	home.composer	#composer	.compose
+box	home.input	#input	#composer
+box	home.side	#side	.rail
+box	home.title	#title	.head-context h1
+box	home.new	#new	.rail nav .navitem:first-child
+box	home.search	#quick	#quick-search
+box	home.activity	#inbox
+box	home.model	#model	#model-chip
+box	home.send	#send	.send
+snap	home
+click	model	#model	#model-chip
+check	1	#model-option-1
+wait	250
+box	model.popup	.pop.models	#picker-popup
+snap	models
+click	model-filter	.pop.models input[type=search]	#model-picker
+input	deepseek
+check	1	[role=option][aria-selected=true]
+key	Escape	27,0
+check	0	.pop.models	#picker-popup
+pass	E17 Model picker, cancel without sending
+click	panel	.panel-toggle	#workbench-toggle
+check	4	.drawer-tabs button[data-panel]
+box	empty.panel	#drawer	#workbench
+box	empty.tabs	.drawer-tabs
+box	empty.start	.panel-empty button	.panel-empty .empty-action
+snap	empty
+click	close	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E01 E02 Home and drawer
+click	activity	#inbox
+check	1	.act-tabs [data-filter=running]
+wait	450
+click	all	.act-tabs [data-filter=all]
+check	1	.act-card
+box	activity.card	.act-card
+snap	activity
+click	open	.act-title
+check	2	.say.final .foot	.reply-actions
+check	2	.foot time[datetime]	.reply-actions time[datetime]
+check	2	.foot .act:first-child	.reply-actions button:first-child
+check	2	.foot .act:nth-child(2)	.reply-actions .branch-reply
+check	2	.you .acts	.turn-actions
+check	2	.timeline-mark
+same	first-copy	.say.final:not(.say.final~.say.final) .foot button:first-child	.answer:not(.answer~.answer) .reply-actions button:first-child
+same	preview	[data-md-view=preview]
+same	source	[data-md-view=source]
+click	wrap	.code:not(:has([data-md-view])) [data-wrap]	.codebox:not(.markdown-code) [data-wrap]
+check	2	[data-wrap][aria-pressed=true]
+click	unwrap	.code:not(:has([data-md-view])) [data-wrap]	.codebox:not(.markdown-code) [data-wrap]
+check	1	[data-wrap][aria-pressed=true]
+check	1	[data-md-view=preview][aria-pressed=true]
+click	reselect-preview	[data-md-view=preview]
+check	1	[data-md-view=preview][aria-pressed=true]
+click	source	[data-md-view=source]
+click	reselect-source	[data-md-view=source]
+check	1	[data-md-view=source][aria-pressed=true]
+click	preview	[data-md-view=preview]
+check	1	[data-md-view=preview][aria-pressed=true]
+click	focus	#input	#composer
+key	f	70,2
+check	0	#findbar:not([hidden])
+key	F2	113,0
+check	1	#title[contenteditable=true]	#chat-title
+key	Escape	27,0
+check	0	#title[contenteditable=true]	#chat-title
+pass	E04 E05 E09 Open conversation, time, timeline, rename cancel, browser find and Markdown modes
+click	focus	#input	#composer
+input	待发消息
+value	待发消息	#input	#composer
+wait	440
+reload	browser
+value	待发消息	#input	#composer
+check	2	.foot time[datetime]	.reply-actions time[datetime]
+wait	400
+box	chat.thread	#composer	.compose
+box	chat.model	#model	#model-chip
+box	chat.title	#title	.conversation-title
+pass	E03 E07 Reload a Chinese draft and history
+snap	messages
+click	top-menu	#more	#session-actions
+check	6	.pop [role=menuitem]	.top-actions [role=menuitem]
+snap	session-menu
+key	Escape	27,0
+check	0	.pop [role=menuitem]	.top-actions [role=menuitem]
+key	k	75,2
+click	quick	.palette-search
+input	Orbit
+value	Orbit	.palette-search
+wait	350
+snap	quick
+key	Escape	27,0
+check	0	#dialog[open] .palette-search	.palette-search
+pass	E05 E06 Session menu, keyboard and quick switcher
+picker	attach
+check	1	#thumbs .file button	.compose .file-card
+value	待发消息	#input	#composer
+snap	attached
+click	remove	#thumbs .file button	.compose .file-card
+check	0	#thumbs .file button	.compose .file-card
+value	待发消息	#input	#composer
+pass	E11 Attach, remove, preserve draft
+click	settings	#settings	.rail footer .navitem
+check	11	#dialog nav button[data-tab]	.settings-window nav button[data-tab]
+box	settings.window	#dialog	.settings-window
+snap	settings
+click	appearance	nav button[data-tab=appearance]
+check	1	.pane[data-tab=appearance]	.settings-body[data-tab=appearance]
+snap	appearance
+pass	E18 Settings navigation
+check	3	.pane .seg .glyph	.theme-choice
+click	compact	.pane .seg:not(:has(.glyph)) button:last-child	.density-options button:last-child
+click	comfortable	.pane .seg:not(:has(.glyph)) button:first-child	.density-options button:first-child
+click	dark	.pane .seg .glyph:last-child	.theme-choice:has(.theme-dark)
+wait	600
+check	1	.pane .seg .glyph.on:last-child	.shell.dark .theme-choice[aria-pressed=true]:last-child
+snap	appearance-dark
+click	light	.pane .seg .glyph:nth-child(2)	.theme-choice:has(.theme-light)
+wait	600
+click	shortcuts	nav button[data-tab=shortcuts]
+check	10	.keys-button	.pref-key
+same	shortcut-count	.pane .card:first-of-type .keys-button	.settings-body .card:first-of-type .pref-key
+snap	shortcuts
+click	capture	.pane .card:first-of-type .keys-button	.settings-body .card:first-of-type .pref-key
+key	Escape	27,0
+click	account	nav button[data-tab=account]
+check	1	.pane[data-tab=account]	.settings-body[data-tab=account]
+snap	prefs-account
+click	context	nav button[data-tab=context]
+check	1	.pane[data-tab=context]	.settings-body[data-tab=context]
+snap	prefs-context
+click	skills	nav button[data-tab=skills]
+check	1	.pane[data-tab=skills]	.settings-body[data-tab=skills]
+snap	prefs-skills
+click	mcp	nav button[data-tab=mcp]
+check	1	.pane[data-tab=mcp]	.settings-body[data-tab=mcp]
+snap	prefs-mcp
+click	usage	nav button[data-tab=usage]
+check	1	.pane[data-tab=usage]	.settings-body[data-tab=usage]
+snap	prefs-usage
+click	workspaces	nav button[data-tab=workspaces]
+check	1	.pane[data-tab=workspaces]	.settings-body[data-tab=workspaces]
+snap	prefs-workspaces
+click	trash	nav button[data-tab=trash]
+check	1	.pane[data-tab=trash]	.settings-body[data-tab=trash]
+snap	prefs-trash
+click	about	nav button[data-tab=about]
+check	1	.pane[data-tab=about]	.settings-body[data-tab=about]
+snap	prefs-about
+click	export	.pane .card:has(.what):has(button+button):last-child button:last-child	.settings-body .export-draft
+draft	待发消息
+click	close	.settings-close
+value	待发消息	#input	#composer
+pass	E17 E18 E19 Eleven settings pages, theme, density, recording cancel and return
+key	1	49,1
+click	filter	.wb-filter	#file-filter
+input	notes.md
+click	open-file	.file-row>button:first-child	.work-entry>.choice
+check	1	.preview-markdown h1
+snap	file
+click	source	.preview-mode
+check	1	.preview-source
+click	render	.preview-mode
+check	1	.preview-markdown
+pass	E13 E14 Workbench filter and Markdown file view
+key	2	50,1
+click	message	.git-message input	.git-commit input
+input	Review this change
+snap	git
+click	preview	[data-panel=preview]	[data-panel=dev-preview]
+box	preview.address	.preview-address	#dev-address
+snap	preview
+click	git	[data-panel=git]	[data-panel=status]
+value	Review this change	.git-message input	.git-commit input
+click	close	#drawer-close	#workbench>header .iconbtn:last-child
+pass	E15 Git commit draft retained across preview
+key	j	74,2
+check	1	#termdock:not([hidden])	.tty
+box	terminal.screen	.terminal-screen	.tty-screen
+check	1	.term-tab	.tty-tab
+drag-up	70	.term-grip	.resize-terminal
+box	terminal.resized	.terminal-screen	.tty-screen
+click	new-terminal	.term-bar>.icon:first-of-type	.tty>header>.iconbtn:first-of-type
+check	2	.term-tab	.tty-tab
+click	close-first	.term-tab:first-child .icon	.tty-tab:first-child .iconbtn
+check	1	.term-tab	.tty-tab
+click	clear	.term-bar .quiet+.quiet	.tty-clear
+key	j	74,2
+check	0	#termdock:not([hidden])	.tty
+value	待发消息	#input	#composer
+pass	E16 Toggle project terminal and keep draft

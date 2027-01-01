@@ -1,0 +1,59 @@
+namespace handui
+
+priv fn connection_panel() -> Form {
+    panel("connections",std.json.Value.parse(r#"{"items":[{"name":"Work","id":"work","active":false,"config":{"model":"same","provider":"openai-chat","api_base":"https://work.example/v1","api_key_env":"WORK"},"credential":{"source":"environment","variable":"WORK","saved":true},"models":["first"]}],"presets":[{"name":"Ollama","config":{"provider":"openai-chat","api_base":"http://localhost:11434/v1","auth":"none"}}]}"#) ?? .Null)
+}
+
+test "connection panel editing retains the original id and never populates or displays stored keys" {
+    let form=connection_panel()
+    assert form.act("edit","0").op.is_empty()
+    assert form.field("name")=="Work" && form.field("config").contains("work.example") && form.field("key").is_empty()
+    assert form.field("credential").contains("环境变量") && form.field("credential").contains("WORK")
+    form.edit("key","session-input-only")
+    for row in form.display() {assert !row.label.contains("session-input-only")}
+    let _=form.act("toggle-default","")
+    let req=form.act("apply","")
+    let body=prop(req.body,"request")
+    assert string(body,"id")=="work" && string(body,"key")=="session-input-only" && yes(body,"default")
+    assert string(prop(body,"config"),"model")=="same" && form.field("key").is_empty()
+    assert form.accept("connection",.Null).op=="connections"
+}
+
+test "connection panel key removal is staged separately and cancellation discards key edits" {
+    let form=connection_panel()
+    let _=form.act("edit","0")
+    form.edit("key","discard")
+    let _=form.act("remove-key","")
+    assert form.field("key").is_empty()
+    let _=form.act("retain-key","")
+    form.edit("key","discard")
+    let _=form.act("cancel","")
+    assert form.mode.is_empty() && form.field("key").is_empty()
+    let _=form.act("edit","0")
+    let _=form.act("remove-key","")
+    let body=prop(form.act("apply","").body,"request")
+    assert yes(body,"remove_key") && !body.get_view("key").is_some() && string(body,"id")=="work"
+}
+
+test "connection discovery adds missing models to an existing draft without saving or losing its profile id" {
+    let form=connection_panel()
+    let _=form.act("models","0")
+    form.edit("models","first\nsecond\n")
+    let fetch=form.act("discover","0")
+    assert fetch.op=="connection-models" && string(fetch.body,"connection_id")=="work"
+    let _=form.accept(fetch.op,object([("models",strings(["first","third","second","last"]))]))
+    assert form.field("models")=="first\nsecond\nthird\nlast" && form.mode=="models" && !form.waiting
+    let req=prop(form.act("apply","").body,"request")
+    assert string(req,"id")=="work" && string(req,"operation")=="models" && prop(req,"models").len()==4
+}
+
+test "connection presets load only the selected service and stay editable before saving" {
+    let form=connection_panel()
+    let _=form.act("add","")
+    let _=form.act("templates","")
+    let _=form.act("preset","0")
+    assert form.mode=="add" && form.field("name")=="Ollama" && form.field("config").contains("11434")
+    let req=prop(form.act("apply","").body,"request")
+    assert !req.get_view("id").is_some() && !req.get_view("key").is_some()
+    assert string(prop(req,"config"),"auth")=="none"
+}

@@ -1,0 +1,118 @@
+namespace bloodhand
+
+test "entry parity shared shell output precedes the first project context and later turns never duplicate it" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-entry-parity-0")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        share_output(app,s.dir,"I ran this command myself:\n$ echo hello")?
+        let first=open_session(s.dir,true,Output {})?
+        begin_turn_input(app,mut first,"start",[],.None)?
+        let items=arr(first.items).json()
+        assert items.contains("echo hello") && items.split("<environment>").len()==2
+        let resumed=open_session(s.dir,true,Output {})?
+        begin_turn_input(app,mut resumed,"continue",[],.None)?
+        assert arr(resumed.items).json().split("<environment>").len()==2 && !resumed.meta.has("needs_initial_context")
+    }
+}
+
+test "entry parity redirected text removes only the leading byte order mark and normalizes Windows line endings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-entry-parity-1")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let text="\u{feff}任务\r\n下一行\r保留\u{feff}\n"
+        assert redirected_text(text)=="任务\n下一行\n保留\u{feff}\n"
+        assert redirected_text("a\nb\n")=="a\nb\n"
+        assert remote_callback(1455,true,false).contains("ssh -L 1455:127.0.0.1:1455")
+        assert remote_callback(8123,true,true).contains("ssh -L 8123:127.0.0.1:8123")
+        assert remote_callback(9000,false,true).contains("container") && remote_callback(1455,false,false).is_empty()
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let dir=bounded_cli_session(app)?
+        let _=print_command(app,["--resume",leaf(dir),"-p","-","--json"],text,0)?
+        assert load(join(dir,"messages.json")).at(0).s("text")=="任务\n下一行\n保留\u{feff}"
+    }
+}
+
+test "entry parity personal commands expand at submission and untrusted project messages stay literal until trusted" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-entry-parity-2")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let mine=join(app.home,"commands")
+        let theirs=join(app.cwd,".bloodhand/commands")
+        mkdir(mine)?
+        mkdir(theirs)?
+        write(join(mine,"fix-issue.md"),"Fix issue $$ARGUMENTS, with a test.")?
+        write(join(theirs,"theirs.md"),"The project's own way.")?
+        for trusted in [false,true] {
+            choose_trust(mut app,app.cwd,trusted)?
+            let dir=bounded_cli_session(app)?
+            let s=open_session(dir,false,Output {})?
+            begin_turn_input(app,mut s,"/fix-issue 42",[],.None)?
+            assert content_text(s.items[0].get("content")).ends_with("Fix issue 42, with a test.\n")
+            let next=bounded_cli_session(app)?
+            let t=open_session(next,false,Output {})?
+            begin_turn_input(app,mut t,"/theirs now",[],.None)?
+            let sent=content_text(t.items[0].get("content"))
+            assert sent.ends_with(if trusted {"The project's own way.\n\nnow\n"} else {"/theirs now\n"})
+        }
+    }
+}
+
+test "entry parity a saved named key signs only the selected connection and never appears in public output" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-entry-parity-3")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let name="BH_LOCAL_ENTRY_TOKEN"
+        let marker="entry-test-private-marker"
+        let (out,err)=print_command(app,["login","--key-env",name.clone()],"$marker\r\n",0)?
+        assert out.contains("\"api_key_env\": \"$name\"") && !out.contains(marker) && !err.contains(marker)
+        let cfg=obj([("provider",js(RESPONSES)),("api_base",js("https://local.invalid/v1")),("auth",js("api_key")),("api_key_env",js(name))])
+        let cred=credentials(app,cfg,false)?
+        assert model_headers(cfg,cred.token,"").s("Authorization")=="Bearer $marker"
+        assert !public_status(app)?.json().contains(marker)
+        let (status,_)=print_command(app,["status"],"",0)?
+        assert !status.contains(marker)
+        let _=print_command(app,["logout","--key-env",name.clone()],"",0)?
+        assert !auth_store(app)?.get("api_keys").has(name)
+    }
+}
+
+test "entry parity a provider switch preserves settings and adding another credential cannot silently switch the default" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-entry-parity-4")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let settings=join(app.home,"config.json")
+        save(settings,parse(r#"{"model":"gpt-6-astra","theme":"dark","progress_updates":false}"#))?
+        let _=print_command(app,["login","anthropic"],"local-test-key-one\n",0)?
+        let cfg=read_object(settings)?
+        assert cfg.s("provider")==CLAUDE && cfg.s("theme")=="dark" && !cfg.flag("progress_updates",true)
+        assert cfg.get("connections").get("current").get("config").s("model")=="gpt-6-astra"
+        let _=print_command(app,["login","openai"],"local-test-key-two\n",0)?
+        assert read_object(settings)?.s("provider")==CLAUDE
+        let _=print_command(app,["login","openai","--default"],"local-test-key-two\n",0)?
+        assert read_object(settings)?.s("provider")==RESPONSES
+    }
+}
+
+test "entry parity literal Bash quotes and large UTF8 here documents reach the process without retaining a command file" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-entry-parity-5")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let body="line \\\\ \"x\" 中文\n".repeat(4000)
+        let script="cat > copy.txt <<'EOF'\n${body}EOF\nprintf '%s\\n' 'C:\\dir\\a path\\b' > exact.txt\nprintf '%s' \"$${__BLOODHAND_SCRIPT-unset}\" > marker.txt"
+        let call=tool_input("bash",obj([("command",js(script))]).json())
+        provide {Connected} {run_call(app,mut s,call,1)?}
+        assert read(join(app.cwd,"copy.txt"))==body && read(join(app.cwd,"exact.txt"))=="C:\\dir\\a path\\b\n"
+        assert read(join(app.cwd,"marker.txt"))=="unset"
+        for entry in entries(join(s.dir,".state")) {assert !entry.name.starts_with("command-")}
+    }
+}

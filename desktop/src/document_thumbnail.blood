@@ -1,0 +1,88 @@
+namespace bloodhand_desktop
+
+@target(os:"windows")
+priv shareable extern service ThumbnailWin {
+    fn drive(@ptr path:[u16]) -> u32 = "GetDriveTypeW";
+    fn item(@ptr path:[u16],context:u64,@ptr iid:[u64],mut result:u64) -> i32 = "SHCreateItemFromParsingName";
+    fn bitmap_info(bitmap:u64,count:i32,@ptr mut info:[u32]) -> i32 = "GetObjectW";
+    fn destroy(bitmap:u64) -> i32 = "DeleteObject";
+    fn screen(window:u64) -> u64 = "GetDC";
+    fn release(window:u64,dc:u64) -> i32 = "ReleaseDC";
+    fn pixels(dc:u64,bitmap:u64,first:u32,count:u32,@ptr mut data:[u8],@ptr mut spec:[u32],mode:u32) -> i32 = "GetDIBits";
+}
+
+priv fn thumbnail_candidate(path:str) -> bool {
+    if path.len()<5 || path.byte(1)!=':' || !(path.byte(2)=='\\' || path.byte(2)=='/') {return false}
+    let letter=path.byte(0)
+    if !(letter>='A' && letter<='Z' || letter>='a' && letter<='z') {return false}
+    if path.contains("\0") || path[2..].contains(":") {return false}
+    let lower=std.text.lower(path)
+    for ext in [".pdf",".xls",".xlsx",".ods",".doc",".docx",".odt",".ppt",".pptx",".odp",".pages",".numbers",".key"] {
+        if lower.ends_with(ext) {return true}
+    }
+    false
+}
+
+priv fn thumbnail_url(width:u32,height:u32,bytes:[u8]) -> str {
+    if width==0 || width>320 || height==0 || height>180 || bytes.len!=width.to_u64()*height.to_u64()*4 {return ""}
+    let out=std.bytes.Bytes.new()
+    out.push_bytes(b"BM")
+    out.push_u32_le(54+bytes.len.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(54)
+    out.push_u32_le(40)
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    for i in 0..6u64 {out.push_u32_le(0)}
+    out.push_bytes(bytes)
+    "data:image/bmp;base64,${std.enc.base64_str(out.view_of(),.Standard)}"
+}
+
+priv fn shell_thumbnail(path:str) -> str needs {ThumbnailWin,WebCall,std.Unsafe,std.sys.Fs} {
+    let root=path[0..3].clone().replace("/","\\")
+    if ThumbnailWin.drive(std.sys.utf8_to_utf16_nul(root))!=3 {return ""}
+    let .Ok(stat)=try std.sys.Fs.lstat(path) else {return ""}
+    if !(stat.kind is .File) || stat.len>64000000 {return ""}
+    let iid:[u64;2]=[0x442fba16bcc18b79,0x3b460cc3598ac480]
+    let factory=0u64
+    if ThumbnailWin.item(std.sys.utf8_to_utf16_nul(path),0,iid,mut factory)<0 || factory==0 {return ""}
+    defer wv_drop(factory)
+    let bitmap=0u64
+    if WebCall.thumbnail(wv_method(factory,3),factory,320u64|(180u64<<32),0x18,mut bitmap)<0 || bitmap==0 {return ""}
+    defer {let _=ThumbnailWin.destroy(bitmap)}
+    let info:[u32;8]=[0;8]
+    if ThumbnailWin.bitmap_info(bitmap,32,mut info)!=32 {return ""}
+    let width=info[1]
+    let height=info[2]
+    if width==0 || width>320 || height==0 || height>180 {return ""}
+    let dc=ThumbnailWin.screen(0)
+    if dc==0 {return ""}
+    defer {let _=ThumbnailWin.release(0,dc)}
+    let spec:[u32;11]=[0;11]
+    spec[0]=40
+    spec[1]=width
+    spec[2]=height
+    spec[3]=0x200001
+    let pixels:Vec<u8>=[]
+    let size=width.to_u64()*height.to_u64()*4
+    pixels.reserve(size)
+    for i in 0..size {pixels.push(0)}
+    if ThumbnailWin.pixels(dc,bitmap,0,height,mut pixels,mut spec,0)!=height.to_i32() {return ""}
+    thumbnail_url(width,height,pixels)
+}
+
+priv fn document_thumbnail(path:str) -> str needs {ThumbnailWin,WebCall,std.sys.Fs,std.Unsafe} {
+    if !(std.os.target() is .Windows) || !thumbnail_candidate(path) {return ""}
+    shell_thumbnail(path)
+}
+
+test "document thumbnails accept local documents only and validate DIB bounds" {
+    assert thumbnail_candidate("E:\\Reports\\工资.XLSX") && thumbnail_candidate("D:/book.pdf")
+    for bad in ["test.doc","//remote/site/a.pdf","\\\\remote\\a.pdf","D:\\a.pdf.exe","C:\\test\0.doc","file:///C:/a.key","C:\\a:b.doc","D:notes.doc"] {
+        assert !thumbnail_candidate(bad)
+    }
+    assert thumbnail_url(321,1,b"").is_empty() && thumbnail_url(1,1,b"x").is_empty()
+    assert thumbnail_url(1,1,b"\x01\x02\x03\xff").starts_with("data:image/bmp;base64,Qk06")
+}

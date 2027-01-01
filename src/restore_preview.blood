@@ -1,0 +1,60 @@
+namespace bloodhand
+
+priv fn busy_restore(store:Store) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    let home=parent(parent(store.dir))
+    let app=App {home:home.clone(),cwd:store.cwd.clone(),assets:"",settings:J {},catalog:J {}}
+    for id in session_ids(join(home,"sessions")) {
+        if id==leaf(store.dir) {continue}
+        let other=join(home,"sessions/$id")
+        let folder=load(join(other,"config.json")).s("workdir")
+        if !same_directory(store.cwd,folder) {continue}
+        if job_busy(current_run(app,id)) || job_busy(shell_path(app,id)) || (try session_lock_probe(other)).is_err() {return true}
+    }
+    false
+}
+
+priv fn check_restore_busy(store:Store) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    if busy_restore(store) {fail invalid("conflict","Another conversation is working in this folder. Wait for it to finish before restoring files.")}
+}
+
+priv fn restore_count(added:u64,deleted:u64,binary:bool) -> J {
+    obj([("added",jn(added)),("deleted",jn(deleted)),("binary",jb(binary))])
+}
+
+priv fn count_restore(store:Store,step:FileStep) -> J needs {Local} fails {Problem} {
+    if step.previous.mode.is_empty() || step.result.mode.is_empty() {
+        let removed=step.result.mode.is_empty()
+        let bytes=revision_data(store,if removed {step.previous.clone()} else {step.result.clone()})?
+        let count=0u64
+        for i in 0..bytes.len() {
+            if i<8000 && bytes[i]==0 {return restore_count(0,0,true)}
+            if bytes[i]=='\n' {count+=1}
+        }
+        if !bytes.is_empty() && bytes[bytes.len()-1]!='\n' {count+=1}
+        return if removed {restore_count(0,count,false)} else {restore_count(count,0,false)}
+    }
+    let old=step.previous.hash
+    let target=step.result.hash.clone()
+    if target.is_empty() {
+        let scratch=safe_folder(store.repo,"stage-${random_id(10)?}")?
+        defer {remove_tree(store.repo,scratch) ?? ()}
+        let file=join(scratch,"merged")
+        std.sys.Fs.write_atomic(file,step.result.content.view_of()) catch {_=>fail problem("Cannot prepare the restore preview.")}
+        target=snapshot_git(store,["hash-object","-w","--no-filters","--",file])?.trim()
+    }
+    require_oid(old)?
+    require_oid(target)?
+    for mode in ["--ignore-cr-at-eol","--no-color"] {
+        let stats=snapshot_git(store,["diff",mode.clone(),"--numstat","--no-ext-diff","--no-textconv",old.clone(),target.clone()])?
+        let fields=stats.split("\t")
+        if fields.len()>=3 {return restore_count(std.num.parse_u64(fields[0]) ?? 0,std.num.parse_u64(fields[1]) ?? 0,fields[0]=="-")}
+    }
+    restore_count(0,0,false)
+}
+
+priv fn preview_stats(store:Store,plan:FilePlan,mut data:J) needs {Local} fails {Problem} {
+    let files=data.get("files").list()
+    for i in 0..plan.actions.len() {files[i].merge(count_restore(store,plan.actions[i])?)}
+    files.sort_by_key(|row:J| -> str {row.s("path")})
+    data.put("files",take_rows(move files))
+}

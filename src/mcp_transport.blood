@@ -1,0 +1,243 @@
+namespace bloodhand
+
+priv const MCP_VERSION: str = "2025-06-18"
+
+priv struct McpRequest {
+    priv path:str=""
+    priv token:str=""
+    priv epoch:u64=0
+}
+
+priv fn binding_changed(active:McpRequest) -> bool needs {std.sys.Fs} {
+    if active.path.is_empty() {return false}
+    let owner=load(active.path)
+    owner.s("token")!=active.token || owner.n("epoch")!=active.epoch
+}
+
+priv struct Mcp {
+    priv name: str
+    priv spec: J
+    priv host: J = J {}
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pending: Vec<J> = []
+    priv errors: str = ""
+    priv seq: u64 = 0
+    priv timeout: u64 = 120000
+    priv session: str = ""
+    priv version: str = ""
+    priv closed: bool = false
+    priv closure: str = ""
+    priv marker: str = ""
+    priv nonce: str = ""
+    priv active:McpRequest=McpRequest {}
+}
+
+priv fn expand_variable(value: str) -> str needs { std.sys.Env } {
+    let remaining = value.clone()
+    let out = ""
+    while (try remaining.find(r#"${"#)) is .Ok(start) {
+        out.push(remaining[0..start].clone())
+        let tail = remaining[start+2..remaining.len()].clone()
+        let pos = tail.find("}") ?? tail.len()
+        let key = tail[0..pos].clone()
+        if pos < tail.len() && valid_env(key) {
+            out.push(env(key))
+            remaining = tail[pos+1..tail.len()].clone()
+        } else {
+            out.push(r#"${"#)
+            remaining = tail
+        }
+    }
+    "$out$remaining"
+}
+
+priv fn expanded(spec: J, field: str) -> J needs { std.sys.Env } {
+    let source = spec.get(field)
+    if spec.flag("_literal",false) { return source }
+    let result = obj([])
+    for key in source.keys() { result.put(key, js(expand_variable(source.s(key)))) }
+    result
+}
+
+priv fn mcp_transport(app: App, client: Mcp) -> Option<std.sys.IoChild> needs { Local } fails { Problem } {
+    let spec = client.spec
+    if !spec.s("url").is_empty() {
+        if !mcp_url(spec.s("url")) { fail problem("Invalid MCP endpoint.") }
+        return .None
+    }
+    let program = spec.s("command")
+    let folder=spec.s("cwd")
+    let cwd=if folder.is_empty() {app.cwd.clone()} else if absolute(folder) {folder.clone()} else {normal(join(app.cwd,folder))}
+    let path = if absolute(program) { program.clone() } else if program.contains("/") || program.contains("\\") {
+        join(cwd, program)
+    } else { std.sys.which(program, .BinaryOnly) ?? "" }
+    if path.is_empty() || !file(path) { fail problem("could not start `$program` (MCP server command not found)") }
+    let args: Vec<str> = []
+    for arg in spec.get("args").list() { args.push(arg.text()) }
+    let cmd = command(path, args, cwd, 0)
+    cmd.env = .Some(child_env(J {}, expanded(spec, "env")))
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail problem("Could not start the MCP server (${e.kind.message()}).") }
+    .Some(move child)
+}
+
+priv fn mcp_close(move io: Option<std.sys.IoChild>) needs { Local } {
+    if move io is .Some(process) {
+        process.close_stdin()
+        let start = ticks()
+        while ticks() - start < 3000 {
+            if (process.try_wait() ?? .None).is_some() { let _ = process.close_exit() ?? .Unknown; return }
+            pause(10)
+        }
+        process.abort()
+    }
+}
+
+priv fn mcp_expired(client: Mcp) -> bool needs { std.sys.Fs } {
+    if !client.active.path.is_empty() {return binding_changed(client.active)}
+    !client.marker.is_empty() && load(client.marker).s("token") != client.nonce
+}
+
+priv fn mcp_drain(mut client:Mcp,mut child:std.sys.IoChild) {
+    let err=std.bytes.Bytes.new()
+    let _=child.read_stderr_within(mut err,0) ?? 0
+    if err.len()>0 {client.errors=tail("${client.errors}${err.into_str_lossy()}",2000)}
+}
+
+priv fn mcp_said(client:Mcp) -> str {
+    if client.errors.trim().is_empty() || client.spec.flag("_literal",false) {""} else {"; it said:\n${client.errors.trim()}"}
+}
+
+priv fn mcp_eof(mut client:Mcp,mut child:std.sys.IoChild) -> Problem needs {Local} {
+    client.closed=true
+    let until=ticks()+std.num.min<u64>(client.timeout,100)
+    loop {
+        mcp_drain(mut client,mut child)
+        if (child.try_wait() ?? .None) is .Some(status) {
+            mcp_drain(mut client,mut child)
+            client.closure="the server stopped (exit status ${exit_number(status)})${mcp_said(client)}"
+            break
+        }
+        if ticks()>=until {
+            client.closure="the server closed its output before replying${mcp_said(client)}"
+            break
+        }
+        pause(5)
+    }
+    invalid("mcp",client.closure)
+}
+
+priv fn mcp_stdio_read(mut client: Mcp, mut child: std.sys.IoChild) needs { Local } fails { Problem } {
+    if client.closed {fail invalid("mcp",first(client.closure,"the server stopped"))}
+    let start = ticks()
+    while client.pending.is_empty() {
+        if mcp_expired(client) { client.closed = true; fail interrupted() }
+        mcp_drain(mut client,mut child)
+        if ticks() - start >= client.timeout {
+            let seconds=decimal(client.timeout.to_f64()/1000.0,3)
+            while seconds.ends_with("0") {seconds=untrail(seconds,"0")}
+            fail invalid("timeout","no answer from the server in ${untrail(seconds,".")} seconds${mcp_said(client)}")
+        }
+        let got = child.read_stdout_within(mut client.buffer, 50000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            _ => fail mcp_eof(mut client,mut child)
+        }
+        if got == 0 { fail mcp_eof(mut client,mut child) }
+        for raw in rpc_frames(mut client.buffer, 16777216)? {
+            let frame = parse(raw)
+            if frame.raw.is_object() { client.pending.push(move frame) }
+            else if !raw.trim().is_empty() { client.errors = tail("${client.errors}\n$raw", 2000) }
+        }
+    }
+}
+
+priv fn mcp_push(mut frames: Vec<J>, item: J) {
+    if item.raw.is_object() { frames.push(item.clone()) }
+    else if item.raw.is_array() {
+        for part in item.list() { if part.raw.is_object() { frames.push(part.clone()) } }
+    }
+}
+
+priv fn mcp_http_frames(body: str, sse: bool) -> Vec<J> {
+    let frames: Vec<J> = []
+    if !sse { mcp_push(mut frames, parse(body)); return frames }
+    let data = ""
+    for row in body.lines() {
+        let line = untrail(row, "\r")
+        if line.starts_with("data:") { data.push("${without(line, "data:").trim_start()}\n") }
+        else if line.is_empty() && !data.is_empty() {
+            mcp_push(mut frames, parse(data))
+            data = ""
+        }
+    }
+    if !data.is_empty() { mcp_push(mut frames, parse(data)) }
+    frames
+}
+
+priv fn mcp_response_ready(data: [u8], wanted: u64, mut offset: u64) -> bool {
+    if wanted == 0 { return false }
+    while offset < data.len {
+        let line = find_bytes(data, offset, b"\n\n")
+        let windows = find_bytes(data, offset, b"\r\n\r\n")
+        let at = std.num.min<u64>(line, windows)
+        if at == data.len { break }
+        let event = std.text.from_utf8_lossy(data[offset..at])
+        offset = at + if at == line { 2 } else { 4 }
+        for frame in mcp_http_frames(event, true) {
+            if frame.n("id") == wanted && !frame.has("method") && (frame.has("result") || frame.has("error")) { return true }
+        }
+    }
+    false
+}
+
+priv fn mcp_http_send(app: App, mut client: Mcp, frame: J) needs { Local } fails { Problem } {
+    let headers = obj([("Content-Type",js("application/json")),("Accept",js("application/json, text/event-stream"))])
+    let values = expanded(client.spec,"headers")
+    let explicit = false
+    for name in values.keys() {
+        if !header_name(name) { fail problem("Invalid MCP header name.") }
+        if std.text.lower(name) == "authorization" { explicit = true }
+        headers.put(name, values.get(name))
+    }
+    if !client.version.is_empty() { headers.put("MCP-Protocol-Version", js(client.version)) }
+    if !client.session.is_empty() { headers.put("Mcp-Session-Id", js(client.session)) }
+    let out = Output { mcp_id: if frame.has("method") { frame.n("id") } else { 0 },binding:client.active.clone() }
+    let reply = mcp_authenticated(app, client, headers, frame.json(), explicit || client.spec.flag("_literal",false), out)?
+    if reply.status==301 || reply.status==302 || reply.status==303 || reply.status==307 || reply.status==308 {
+        let where=if client.spec.flag("_literal",false) {"another address"} else {first(safe_terminal_text(reply.headers.s("location")),"another address")}
+        fail invalid("mcp","the server redirected (HTTP ${reply.status}) to $where; redirects are not followed, because the configured headers are for this address only. Check the complete endpoint with the service provider before changing the server's url")
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        let detail = if client.spec.flag("_literal", false) { "" } else { head(reply.body.trim(), 500) }
+        fail invalid("http_${reply.status}", "The server answered HTTP ${reply.status}. $detail")
+    }
+    client.session = first(reply.headers.s("mcp-session-id"), client.session)
+    let sse = std.text.lower(reply.headers.s("content-type")).contains("text/event-stream")
+    for item in mcp_http_frames(reply.body, sse) { client.pending.push(item.clone()) }
+}
+
+priv fn restore_mcp_transport(mut io: Option<std.sys.IoChild>, move proc: std.sys.IoChild) needs { std.sys.Process } {
+    let previous = std.mem.replace(mut io, .Some(move proc))
+    if move previous is .Some(child) { child.abort() }
+}
+
+priv fn mcp_send(app: App, mut client: Mcp, mut io: Option<std.sys.IoChild>, frame: J) needs { Local } fails { Problem } {
+    if client.closed {fail invalid("mcp","the server stopped${mcp_said(client)}")}
+    if move io.take() is .Some(child) {
+        defer restore_mcp_transport(mut io, move child)
+        child.write_all("${frame.json()}\n") catch { _ => fail mcp_eof(mut client,mut child) }
+    } else { mcp_http_send(app, mut client, frame)? }
+}
+
+priv fn mcp_take(mut client: Mcp, mut io: Option<std.sys.IoChild>) -> J needs { Local } fails { Problem } {
+    if client.pending.is_empty() {
+        if move io.take() is .Some(child) {
+            defer restore_mcp_transport(mut io, move child)
+            mcp_stdio_read(mut client, mut child)?
+        } else { fail problem("The server's answer did not hold the reply that was asked for.") }
+    }
+    let value = client.pending[0].clone()
+    client.pending = client.pending.slice(1,client.pending.len())
+    value
+}

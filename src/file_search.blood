@@ -1,0 +1,201 @@
+namespace bloodhand
+
+priv fn remaining_roots(dirs:[str],path:str,target:str) -> Vec<str> {
+    let key=folded(path)
+    let exact=for d in dirs {if folded(d)==key {break true}} else {false}
+    let remove=if exact {key} else {folded(target)}
+    let kept:Vec<str>=[]
+    for d in dirs {if folded(d)!=remove {kept.push(d.clone())}}
+    kept
+}
+
+priv fn search_dirs(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let project=script_project(app,body)?
+    let cwd=if body.s("id").is_empty() { project.clone() } else { load(join(session_dir(app,body.s("id"))?,"session.json")).s("cwd") }
+    let lock=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let config=join(app.home,"config.json")
+    let settings=read_object(config)?
+    let saved=settings.get("additional_directories")
+    let dirs: Vec<str>=[]
+    if !project.is_empty() {
+        for item in saved.get(project).list() {
+            let path=item.text()
+            if absolute(path) && !dirs.contains(path) { dirs.push(path) }
+        }
+    }
+    let action=body.s("action")
+    if !action.is_empty() {
+        if project.is_empty() || !member(["add","remove"],action) { fail problem("Choose a project first.") }
+        let name=body.s("path").trim()
+        for quote in ["'","\""] {
+            if name.len()>=2 && name.starts_with(quote) && name.ends_with(quote) { name=name[1..name.len()-1].clone(); break }
+        }
+        if name.is_empty() || name.contains("\0") || name.replace("\\","/").starts_with("//") { fail problem("Choose a local directory.") }
+        let path=normal(if absolute(name) { name.clone() } else if name.starts_with("~/") || name.starts_with("~\\") { join(user_home(),name[2..].clone()) } else { join(cwd,name) })
+        let target=real(path)
+        if action=="add" {
+            if !directory(target) { fail problem("Choose an existing directory.") }
+            if folded(target)==folded(real(project)) { fail problem("That is already the project folder.") }
+            let found=false
+            for d in dirs { if folded(d)==folded(target) { found=true } }
+            if !found { dirs.push(target.clone()) }
+        } else {
+            dirs=remaining_roots(dirs,path,target)
+        }
+        if dirs.is_empty() { saved=saved.omit([project.clone()]) } else { saved.put(project,strings(dirs)) }
+        settings.put("additional_directories",move saved)
+        save(config,settings)?
+    }
+    obj([("project",js(project)),("cwd",js(cwd)),("items",strings(dirs))])
+}
+
+priv fn generated_name(name: str) -> bool {
+    for part in ["__pycache__",".pytest_cache",".mypy_cache",".ruff_cache","node_modules"] {
+        if "/$name".contains("/$part/") { return true }
+    }
+    name.ends_with(".pyc") || name.ends_with(".pyo") || name.ends_with(".DS_Store")
+}
+
+priv fn scan_names(root: str, tui: bool) -> Vec<str> needs { Local } {
+    let names: Vec<str>=[]
+    let git=std.sys.which("git",.BinaryOnly) ?? ""
+    if !git.is_empty() {
+        let repo=Repo { root:root.clone(),program:git }
+        let cmd=repo_cmd(repo,["ls-files","-z","--cached","--others","--exclude-standard"],true,if tui {5}else{10})
+        if (try repo_output(cmd,false)) is .Ok(out) {
+            for name in out.split("\0") {
+                if name.is_empty() || tui && generated_name(name) { continue }
+                names.push(name.clone())
+                if names.len()>=20000 { break }
+            }
+            return names
+        }
+    }
+    let stack: Vec<str>=[""]
+    while !stack.is_empty() && names.len()<20000 {
+        let prefix=stack[stack.len()-1].clone()
+        stack.truncate(stack.len()-1)
+        for entry in entries(join(root,prefix)) {
+            let name=entry.name.clone()
+            let key="$prefix$name"
+            if entry.kind is .Dir {
+                if name.starts_with(".") || member(["node_modules","__pycache__"],name) || tui && member(["venv","dist","build","target"],name) { continue }
+                stack.push("$key/")
+            } else if entry.kind is .File && (!tui || !generated_name(key)) {
+                names.push(key)
+                if names.len()>=20000 { break }
+            }
+        }
+    }
+    names
+}
+
+priv fn name_rank(name: str, q: str, tui: bool) -> u64 {
+    let path=std.text.lower(untrail(name,"/"))
+    let base=leaf(path)
+    if tui && path.starts_with(q) { return 0 }
+    if base.starts_with(q) { return 1 }
+    if base.contains(q) { return 2 }
+    if path.contains(q) { return 3 }
+    if tui {
+        let offset: u64=0
+        for ch:u32 in path.chars() {
+            if offset>=q.len() {break}
+            let asked=std.text.decode_char(q,offset)
+            if std.text.Char(ch)==asked.c {offset+=asked.len}
+        }
+        if offset==q.len() { return 4 }
+    }
+    5
+}
+
+priv struct FileChoice {
+    priv path:str
+    priv name:str
+}
+
+priv struct FileIndex {
+    priv roots:Vec<str>=[]
+    priv entries:Vec<FileChoice>=[]
+    priv loaded:u64=0
+}
+
+priv fn search_roots(app:App,body:J) -> Vec<str> needs {Local} fails {Problem} {
+    let info=search_dirs(app,body.omit(["action"]))?
+    let cwd=info.s("cwd")
+    if cwd.is_empty() || !directory(cwd) { return [] }
+    let roots: Vec<str>=[cwd.clone()]
+    for item in info.get("items").list() {
+        let dir=item.text()
+        if !roots.contains(dir) && directory(dir) && folded(real(dir))==folded(dir) { roots.push(dir) }
+    }
+    roots
+}
+
+priv fn index_names(roots:[str],tui:bool) -> Vec<FileChoice> needs {Local} {
+    if roots.len==0 {return []}
+    let cwd=roots[0]
+    let seen: Set<str>=Set.new()
+    let options:Vec<FileChoice>=[]
+    for root in roots {
+        let base=untrail(root.replace("\\","/"),"/")
+        let names=scan_names(root,tui)
+        if tui {
+            let count=names.len()
+            let parents: Set<str>=Set.new()
+            for i in 0..count {
+                let path=names[i].clone()
+                while (try path.rfind("/")) is .Ok(at) {
+                    path=path[0..at].clone()
+                    if parents.contains(path) { break }
+                    let _=parents.insert(path.clone())
+                    names.push("$path/")
+                }
+            }
+            if root!=cwd { names.push("") }
+        }
+        for name in names {
+            let full="$base/$name"
+            let id=if windows() { std.text.lower(full) } else { full.clone() }
+            if seen.contains(id) { continue }
+            let _=seen.insert(id)
+            let shown=if root==cwd { name.clone() } else { full.clone() }
+            let search=if root==cwd { shown.clone() } else { "${leaf(root)}/$name" }
+            options.push(FileChoice {path:shown,name:search})
+        }
+    }
+    options
+}
+
+priv fn ranked_names(options:[FileChoice],query:str,tui:bool) -> Vec<str> {
+    let q=std.text.lower(query)
+    let full=absolute(q)
+    let keys:Vec<str>=[]
+    for item in options {
+        let search=if full {item.path} else {item.name}
+        let rank=name_rank(search,q,tui)
+        if rank>4 {continue}
+        let index=if tui {0} else {keys.len()}
+        keys.push("$rank${100000000+characters(search)}${100000000+index}${item.path}")
+    }
+    keys.sort()
+    let hits: Vec<str>=[]
+    for i in 0..std.num.min<u64>(30,keys.len()) { hits.push(keys[i][19..].clone()) }
+    hits
+}
+
+priv fn search_names(app: App, body: J, tui: bool) -> Vec<str> needs { Local } fails { Problem } {
+    let roots=search_roots(app,body)?
+    ranked_names(index_names(roots,tui),body.s("q"),tui)
+}
+
+priv fn cached_file_choices(app:App,body:J,mut index:FileIndex,now_ms:u64) -> Vec<str> needs {Local} fails {Problem} {
+    let roots=search_roots(app,body)?
+    if roots!=index.roots || now_ms<index.loaded || now_ms-index.loaded>15000 {
+        index.entries=index_names(roots,true)
+        index.roots=roots
+        index.loaded=now_ms
+    }
+    ranked_names(index.entries,body.s("q"),true)
+}

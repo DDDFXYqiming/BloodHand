@@ -1,0 +1,77 @@
+namespace bloodhand
+
+test "web resource the link grants a single asset and only the authenticated session may renew a live URL" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-resource-live")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let other=new_session(app,app.cwd,true,true,J {})?
+        let web_id=leaf(dir)
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        write(join(app.cwd,"sample.txt"),"asset content")?
+        let request=obj([("op",js("download")),("id",js(web_id)),("path",js("sample.txt"))])
+        let grant=web_resource(mut web,app,request)?
+        let url=grant.s("url")
+        let key=without(url,"/resource/")
+        let start=web.media.get(key)?.n("expires")
+        assert grant.n("expires_in")==1800 && !url.contains(web.token)
+        let get=local_headers("GET",web.host,without(url,"/"),obj([]),0)?
+        let fetched=web_packet(listener,mut web,mut app,get,"")?
+        assert fetched.body=="asset content" && fetched.status==200
+        let held=obj([("id",js(web_id)),("op",js("renew-resources")),("held",strings([url.clone()]))])
+        let bad=web_post_headers(web,key)
+        let unauth=local_headers("POST",web.host,"api",bad,held.json().len())?
+        assert web_packet(listener,mut web,mut app,unauth,held.json())?.status==403
+        let wrong=held.clone()
+        wrong.put("id",js(leaf(other)))
+        let result=renew_resources(mut web,wrong,start+1)?
+        assert result.get("replaced").size()==0 && web.media.get(key)?.n("expires")==start
+        let old=start
+        for pass in 0..3 {
+            let now=old-RESOURCE_LIFETIME*4/10
+            let fresh=renew_resources(mut web,held,now)?
+            assert fresh.get("replaced").size()==0 && web.issued.len()==1
+            let deadline=web.media.get(key)?.n("expires")
+            assert deadline==now+RESOURCE_LIFETIME && deadline>old
+            old=deadline
+            assert web_packet(listener,mut web,mut app,get,"")?.status==200
+        }
+        write(join(app.cwd,"sample.txt"),"changed")?
+        assert web_packet(listener,mut web,mut app,get,"")?.status==409
+    }
+}
+
+test "web resource expired grants stay rejected after a fresh authenticated request replaces them" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-resource-expired")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        std.sys.Fs.write_atomic(join(app.cwd,"art.png"),std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        let params=obj([("op",js("image")),("id",js(leaf(dir))),("path",js("art.png"))])
+        let grant=web_resource(mut web,app,params)?
+        let url=grant.s("url")
+        let old=without(url,"/resource/")
+        let get=local_headers("GET",web.host,without(url,"/"),obj([]),0)?
+        let expired=web.media.get(old)?
+        expired.put("expires",jn(ticks()))
+        let _=web.media.put(old.clone(),expired)
+        assert web_packet(listener,mut web,mut app,get,"")?.status==403
+        let request=obj([("op",js("renew-resources")),("id",js(leaf(dir))),("held",strings([url.clone(),url.clone()]))])
+        let renew=local_headers("POST",web.host,"api",web_post_headers(web,web.token),request.json().len())?
+        let reply=web_packet(listener,mut web,mut app,renew,request.json())?
+        let next=parse(reply.body).get("replaced").s(url)
+        assert reply.status==200 && next!=url && next.starts_with("/resource/") && !web.media.contains(old)
+        assert web.issued.len()==1 && web.issued[0]==without(next,"/resource/")
+        assert web_packet(listener,mut web,mut app,get,"")?.status==403
+        let refreshed=local_headers("GET",web.host,without(next,"/"),obj([]),0)?
+        let asset=web_packet(listener,mut web,mut app,refreshed,"")?
+        assert asset.status==200 && asset.headers.s("content-type")=="image/png"
+    }
+}

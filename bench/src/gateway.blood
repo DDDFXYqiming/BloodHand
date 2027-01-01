@@ -1,0 +1,112 @@
+namespace trials
+
+priv fn columns(row: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quoted = false
+    let start: u64 = 0
+    for i in 0..row.len() {
+        if row.byte(i) == '"' { quoted = !quoted }
+        if row.byte(i) == ',' && !quoted {
+            let field = row[start..i].clone()
+            if field.starts_with("\"") && field.ends_with("\"") && field.len() >= 2 {
+                field = field[1..field.len() - 1].clone().replace("\"\"", "\"")
+            }
+            out.push(field)
+            start = i + 1
+            if out.len() == 20 { return out }
+        }
+    }
+    if start < row.len() { out.push(row[start..row.len()].clone()) }
+    out
+}
+
+@derive(std.Json)
+priv struct GatewaySample {
+    priv harness: str
+    priv target: str
+    priv provider: str
+    priv model: str
+    priv served: str
+    priv effort: str
+    priv status: u64
+    priv latency_ms: u64
+    priv first_token_ms: u64
+}
+
+@derive(std.Json)
+priv struct GatewayReport {
+    priv matched_sessions: u64
+    priv samples: Vec<GatewaySample>
+    priv median_first_token_freehand: f64
+    priv median_first_token_bloodhand: f64
+}
+
+priv fn magpie_audit(root: str, dest: str) needs { Host } fails { Fault } {
+    let expected: Map<str, str> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    let wanted: u64 = 0
+    for line in read(join(root, "trials.jsonl")).lines() {
+        let record = parse(line)
+        let trial = num(record, "trial")
+        let name = field(record, "task")
+        let harness = field(record, "harness")
+        let kind = if harness == "FreeHand" { "reference" } else { "candidate" }
+        let profile = join(root, "$trial/$name/$kind/profile")
+        let session = only_session(profile)?
+        let meta = parse(read(join(profile, "sessions/$session/.state/meta.json")))
+        let id = field(meta, "session_id").replace("-", "")
+        if id.len() != 32 || !std.enc.is_lower_hex(id) { fail bad("Unexpected session identifier.") }
+        let _ = expected.put(id.clone(), harness)
+        let _ = counts.put(id, num(record, "model_calls"))
+        wanted += num(record, "model_calls")
+    }
+    if expected.len() == 0 { fail bad("Trial not found.") }
+    let path = env("MAGPIE_CLI")
+    if path.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), path) { fail bad("Set MAGPIE_CLI to the console executable.") }
+    let interval=env("BH_USAGE_WINDOW")
+    let window=if interval.is_empty() {"24h"} else {interval}
+    let cmd = program(path, ["usage", "--csv", "--last", window], root, 120)
+    let result = std.sys.Process.run_status(cmd) catch { e => fail bad("Magpie usage unavailable: ${e.kind}") }
+    if !(result.status is .Code(0)) || !result.stdout.starts_with("time,agent,requested_model,provider,") { fail bad("Unsupported usage format.") }
+    let matched: Set<str> = Set.new()
+    let samples: Vec<GatewaySample> = []
+    let ref: Vec<i64> = []
+    let bh: Vec<i64> = []
+    for line in result.stdout.lines() {
+        if !line.contains(GROUP) { continue }
+        let fields = columns(line)
+        if fields.len() < 20 { continue }
+        let id = fields[19].replace("-", "")
+        let harness = expected.get(id) ?? ""
+        if harness.is_empty() { continue }
+        let call = GatewaySample { harness: harness.clone(), target: fields[2].clone(), provider: fields[3].clone(), model: fields[5].clone(),
+            served: fields[6].clone(), effort: fields[8].clone(), status: std.num.parse_u64(fields[17]) ?? 0,
+            latency_ms: std.num.parse_u64(fields[15]) ?? 0, first_token_ms: std.num.parse_u64(fields[16]) ?? 0 }
+        if call.target != GROUP || call.effort != "high" || std.text.lower(fields[1]) != std.text.lower(harness) {
+            fail bad("Requested model, agent or reasoning effort mismatch.")
+        }
+        let _ = matched.insert(id.clone())
+        if call.status == 200 {
+            let have = counts.get(id) ?? 0
+            if have == 0 { fail bad("Unexpected successful request.") }
+            let _ = counts.put(id, have - 1)
+            if harness == "FreeHand" { ref.push(call.first_token_ms.to_i64()) } else { bh.push(call.first_token_ms.to_i64()) }
+        }
+        samples.push(call)
+    }
+    if matched.len() != expected.len() || ref.len() + bh.len() != wanted {
+        fail bad("Matched ${matched.len()} of ${expected.len()} sessions, ${ref.len()+bh.len()} of $wanted model calls.")
+    }
+    let report = GatewayReport { matched_sessions: matched.len(), samples,
+        median_first_token_freehand: median(ref), median_first_token_bloodhand: median(bh) }
+    let data = std.json.encode(report)
+    write(dest, "${std.json.format_pretty(data) ?? data}\n")?
+    print_line("Verified ${report.matched_sessions} sessions, ${report.samples.len()} requests. Median time to first token: FreeHand ${report.median_first_token_freehand} ms, BloodHand ${report.median_first_token_bloodhand} ms.")
+}
+
+test "gateway usage parser stops at the session column and respects commas and escaped quotes" {
+    let fields = columns(r#"2026,bloodhand,group,provider,host,model,served,false,high,1,2,3,4,5,0.01,512,330,200,"a ""short"", entry",session,omitted"#)
+    assert fields.len() == 20
+    assert fields[18] == "a \"short\", entry"
+    assert fields[19] == "session"
+}

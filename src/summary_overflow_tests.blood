@@ -1,0 +1,87 @@
+namespace bloodhand
+
+priv fn overflow_source() -> Vec<J> needs {std.sys.Fs,std.sys.Env} fails {Problem} {
+    let archive=env("BLOODHAND_OVERFLOW_ARCHIVE")
+    if archive.is_empty() {return []}
+    let original=read_object(archive)?.get("items").list()
+    if original.len()<3 || original[0].s("role")!="user" || original[original.len()-1].s("role")!="user" ||
+        !content_text(original[0].get("content")).contains("Remember the handover code ROSE-314") ||
+        content_text(original[original.len()-1].get("content")).trim()!="What was the handover code? Reply with just the code." {
+        fail problem("Expected the isolated continuation trial archive.")
+    }
+    original
+}
+
+priv fn overflow_recovery(app:App,enabled:bool,source:[J]) needs {Local} fails {Problem} {
+    let cfg=parse(r#"{"api_base":"http://127.0.0.1:3425/v1","provider":"openai-responses","auth":"none","model":"group/deepseek-v4.1-flash","reasoning_effort":"high","mid_turn_steering":"off","compaction":{"threshold_tokens":500000,"keep_recent_tokens":0}}"#)
+    let options=cfg.get("compaction")
+    options.put("enabled",jb(enabled))
+    cfg.put("compaction",options)
+    let dir=new_session(app,app.cwd,true,false,cfg)?
+    let out=Output {session:leaf(dir),path:join(dir,"events.jsonl"),turn:2,deadline:ticks()+165000}
+    let s=open_session(dir,true,out)?
+    s.trace=start_trace(app,leaf(dir))?
+    let prompt=model_prompt(app,dir,s.cfg,permitted_questions(s))?
+    let tools=model_tools(app,RESPONSES,true,permitted_questions(s))
+    if source.len==0 {
+        s.items=[user_message(RESPONSES,"earlier task",[]),assistant_message(RESPONSES,"context ".repeat(2000)),
+            user_message(RESPONSES,"Follow up",[])]
+    } else {for item in source {s.items.push(item.clone())}}
+    checkpoint(mut s)?
+    let previous=arr(s.items)
+    let message=if enabled {invalid("http_400","maximum context length exceeded")} else {invalid("http_413","context_length_exceeded")}
+    assert overflow_error(message)
+    assert compaction_plan(s,prompt,tools,false)?.is_none()
+    let .Some(plan)=compaction_plan(s,prompt,tools,true)? else {fail problem("No overflow split available.")}
+    assert plan.reason=="overflow" && plan.fallback==!enabled
+    if source.len==0 {return}
+    assert s.cfg.s("api_base")=="http://127.0.0.1:3425/v1" && s.cfg.s("auth")=="none"
+    assert s.cfg.s("model")=="group/deepseek-v4.1-flash" && s.cfg.s("reasoning_effort")=="high"
+    recover_failure(app,mut s,prompt,tools,message)?
+    let archive=join(dir,"log/outputs/${s.meta.s("summary_archive")}")
+    assert s.meta.n("model_calls")==1 && load(archive).get("items")==previous
+    assert content_text(s.items[0].get("content")).starts_with(SUMMARY_START)
+    let reply=provide {Connected} {answer_loop(app,mut s)?}
+    assert reply.contains("ROSE-314") && !s.meta.has("summary_archive")
+    let summaries=0u64
+    let completed=0u64
+    for raw in read(join(dir,"log/journal.jsonl")).lines() {
+        let event=parse(raw)
+        if event.s("kind")=="model_call" {
+            completed+=1
+            if event.s("purpose")=="compaction" {summaries+=1}
+        }
+    }
+    assert summaries==1 && completed>=2 && completed==s.meta.n("model_calls")
+    let blobs=trace_blobs(s.trace.dir)?
+    let last:Vec<str>=[]
+    for line in read(join(s.trace.dir,"requests.jsonl")).lines() {
+        let rec=parse(line)
+        if rec.s("kind")!="request" {continue}
+        trace_apply(mut last,rec)?
+        let request=parse(trace_body(rec,blobs,last)?)
+        assert request.s("model")=="group/deepseek-v4.1-flash" && request.get("reasoning").s("effort")=="high"
+        if rec.n("n")==1 {
+            assert request.get("tools").size()==0 && request.s("instructions")==app.catalog.get("summary").s("system")
+        } else {
+            assert request.get("tools").size()==tools.size() && request.s("instructions")==prompt
+        }
+    }
+    line("Overflow recovery enabled=$enabled summaries=$summaries billed=$completed answer=ROSE-314 effort=high")
+}
+
+test "summary overflow enabled selects one summary even below the threshold and resumes the original task" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-overflow")?
+        defer tmp.close_quiet()
+        overflow_recovery(temporary_app(tmp.path())?,true,overflow_source()?)?
+    }
+}
+
+test "summary overflow disabled selects emergency fallback once and resumes with the original tools" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-emergency")?
+        defer tmp.close_quiet()
+        overflow_recovery(temporary_app(tmp.path())?,false,overflow_source()?)?
+    }
+}

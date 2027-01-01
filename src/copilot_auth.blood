@@ -1,0 +1,82 @@
+namespace bloodhand
+
+priv fn copilot_account(mut c: CopilotClient, mut child: std.sys.IoChild) -> J needs { Local } fails { Problem } {
+    let data = sdk_request(mut c,mut child,"auth.getStatus",obj([]))?
+    data.pick(["isAuthenticated","login","authType"])
+}
+
+priv fn copilot_signin(app:App,mut c: CopilotClient, mut child: std.sys.IoChild, args: [str],allowed:bool,channel:J) needs { Local } fails { Problem } {
+    if !allowed {fail problem(sdk_storage_notice(app))}
+    let flow = sdk_request(mut c,mut child,"account.deviceCodeLogin.begin",obj([("host",js("https://github.com"))]))?
+    let id = flow.s("flowId")
+    if id.is_empty() { fail problem("The Copilot runtime did not return a device sign-in.") }
+    let step = flow.get("step")
+    let body = obj([("flowId",js(id))])
+    errdefer {
+        if !c.partial {
+            c.out=Output {}
+            c.deadline=ticks()+1800
+            let _ = try sdk_request(mut c,mut child,"account.deviceCodeLogin.cancel",obj([("flowId",js(id))]))
+        }
+    }
+    let asked = false
+    loop {
+        let action=sdk_step(app,step,allowed,asked)?
+        if action.flag("done",false) {return}
+        if action.flag("allowPlaintext",false) {
+            asked = true
+            body.put("allowPlaintext",jb(true))
+        } else if action.has("url") {
+            let url=action.s("url")
+            if channel.has("flow") {send_signin(app,channel,action.pick(["url","code"]))?}
+            else {warn("Open $url and enter ${action.s("code")}.")}
+            if !member(args,"--no-browser") { open_link(url) ?? () }
+        }
+        step = sdk_request(mut c,mut child,"account.deviceCodeLogin.advance",body)?
+        body = body.omit(["allowPlaintext"])
+    }
+}
+
+priv fn copilot_login(app: App, args: [str], logout: bool) -> u8 needs { Local } fails { Problem } {
+    if !logout {sdk_permit(app,args)?}
+    let c = CopilotClient { deadline: ticks() + 600000 }
+    let child = copilot_open(app)?
+    defer sdk_close(mut c,move child)
+    sdk_connect(mut c,mut child)?
+    if logout { let _ = sdk_request(mut c,mut child,"account.logoutCurrent",obj([]))? }
+    else { copilot_signin(app,mut c,mut child,args,true,J {})? }
+    let status = copilot_account(mut c,mut child)?
+    remember_copilot(app,status)?
+    if logout {
+        line("Removed the active Copilot-managed sign-in.")
+        if status.flag("isAuthenticated",false) { line("Another GitHub credential is still active.") }
+        return 0
+    }
+    if !status.flag("isAuthenticated",false) { fail problem("Sign-in did not complete.") }
+    if member(args,"--default") { default_connection(app,COPILOT,obj([]),"GitHub Copilot")? }
+    line("Signed in with GitHub Copilot as ${first(status.s("login"),"your GitHub account")}.")
+    line("Requests use your Copilot subscription and are subject to its usage limits and billing.")
+    if !member(args,"--default") {line("Use `bloodhand --provider copilot` or sign in with --default for new sessions.")}
+    0
+}
+
+priv fn sdk_models(mut c: CopilotClient, mut child: std.sys.IoChild) -> Vec<J> needs { Local } fails { Problem } {
+    let result = sdk_request(mut c,mut child,"models.list",obj([]))?
+    if result.raw.is_array() { result.list() } else { result.get("models").list() }
+}
+
+priv fn copilot_models(app: App) -> Vec<J> needs { Local } fails { Problem } {
+    let c = CopilotClient { deadline: ticks() + 30000 }
+    let child = copilot_open(app)?
+    defer sdk_close(mut c,move child)
+    sdk_connect(mut c,mut child)?
+    if !copilot_account(mut c,mut child)?.flag("isAuthenticated",false) { fail problem("Run `bloodhand login copilot`.") }
+    let rows: Vec<J> = []
+    for model in sdk_models(mut c,mut child)? {
+        let item = obj([("id",model.get("id")),("display_name",model.get("name"))])
+        let context = model.get("capabilities").get("limits").n("maxContextWindowTokens")
+        if context > 0 { item.put("context_window",jn(context)) }
+        rows.push(item)
+    }
+    rows
+}

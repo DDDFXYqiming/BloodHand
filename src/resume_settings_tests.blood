@@ -1,0 +1,136 @@
+namespace bloodhand
+
+priv fn resume_app(root:str) -> App needs {Local} fails {Problem} {
+    let app=temporary_app(root)?
+    save(join(app.home,"models.json"),parse(r#"{"models":{"large":{"context_window":500000},"small":{"context_window":272000}}}"#))?
+    app.settings=parse(r#"{"model_options":{"large":{"reasoning_effort":"low"},"small":{"reasoning_effort":"low","max_output_tokens":2048}}}"#)
+    app
+}
+
+test "resume model selection changes context unless the new model or the connection supplies a window" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-capacity")?
+        defer tmp.close_quiet()
+        let app=resume_app(tmp.path())?
+        for window in [0u64,480000,120000] {
+            let cfg=parse(r#"{"model":"large","provider":"openai-responses","context_window":500000,"reasoning_effort":"medium","model_defaults":{},"model_options":{}}"#)
+            if window==480000 {cfg.put("model_defaults",parse(r#"{"context_window":480000}"#))}
+            if window==120000 {cfg.put("model_options",parse(r#"{"small":{"context_window":120000}}"#))}
+            apply_run_overrides(app,mut cfg,parse(r#"{"model":"small"}"#))
+            assert cfg.s("model")=="small" && cfg.n("context_window")==or_num(window,272000)
+        }
+    }
+}
+
+test "resume explicit effort only is never fitted or allowed to reset the current window" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-explicit")?
+        defer tmp.close_quiet()
+        let app=resume_app(tmp.path())?
+        let cfg=parse(r#"{"model":"large","context_window":500000,"reasoning_effort":"medium"}"#)
+        for effort in ["high","max"] {
+            apply_run_overrides(app,mut cfg,options(["--effort",effort.clone()])?.overrides)
+            assert cfg.n("context_window")==500000 && cfg.s("reasoning_effort")==effort
+            assert cfg.s("model")=="large" && cfg.size()==3
+        }
+    }
+}
+
+test "resume same model keeps explicit effort tier limits and window until an actual model switch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-retain")?
+        defer tmp.close_quiet()
+        let app=resume_app(tmp.path())?
+        let cfg=parse(r#"{"model":"large","provider":"openai-responses","context_window":500000,"reasoning_effort":"high","max_output_tokens":8000,"service_tier":"priority","model_defaults":{"reasoning_effort":"medium"},"model_options":{"large":{"reasoning_effort":"low","context_window":400000,"max_output_tokens":4000,"service_tier":"flex"},"small":{"reasoning_effort":"low","max_output_tokens":2048}}}"#)
+        let saved=cfg.json()
+        apply_run_overrides(app,mut cfg,options(["--model","large"])?.overrides)
+        assert cfg.json()==saved
+        apply_run_overrides(app,mut cfg,options(["--model","large","--effort","medium"])?.overrides)
+        assert cfg.s("reasoning_effort")=="medium" && cfg.n("max_output_tokens")==8000 && cfg.n("context_window")==500000 && cfg.s("service_tier")=="priority"
+        apply_run_overrides(app,mut cfg,options(["--model","small"])?.overrides)
+        assert cfg.s("model")=="small" && cfg.s("reasoning_effort")=="low" && cfg.n("max_output_tokens")==2048
+        assert cfg.n("context_window")==272000 && cfg.get("service_tier").raw.is_null()
+        cfg=parse(saved)
+        cfg.put("model_options",parse(r#"{"small":{"reasoning_effort":"low"}}"#))
+        apply_run_overrides(app,mut cfg,options(["--model","large"])?.overrides)
+        assert cfg.s("reasoning_effort")=="high" && cfg.n("context_window")==500000
+    }
+}
+
+test "resume interactive model and effort apply from the first frame through reloads without changing saved defaults" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-resume-frame")?
+        defer tmp.close_quiet()
+        let app=resume_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,options(["--model","large","--effort","high"])?.overrides)?
+        let path=join(dir,"config.json")
+        let saved=read(path)
+        let id=leaf(dir)
+        for (opt,model,effort) in [(options(["--resume",id.clone()])?,"large","high"),(options(["--resume",id.clone(),"--model","large"])?,"large","high"),
+            (options(["--resume",id.clone(),"--model","large","--effort","medium"])?,"large","medium"),(options(["--resume",id,"--model","small"])?,"small","low")] {
+            let c=setup_console(app,opt,true)?
+            let shown=c.config.json()
+            assert c.config.s("model")==model && c.config.s("reasoning_effort")==effort
+            assert c.config.n("context_window")==if model=="large" {500000u64} else {272000u64}
+            assert c.config.n("max_output_tokens")==if model=="large" {0u64} else {2048u64}
+            resume_console(mut c,dir)?
+            assert c.config.json()==shown && read(path)==saved
+        }
+    }
+}
+
+test "resume headless request retains explicit effort and sends the new window after the saved status note" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-resume-wire")?
+        defer tmp.close_quiet()
+        let app=resume_app(tmp.path())?
+        let dir=new_session(app,app.cwd,false,false,options(["--model","large","--effort","high"])?.overrides)?
+        let path=join(dir,"config.json")
+        let saved=read(path)
+        let first=open_session(dir,false,Output {})?
+        submit(app,mut first,"first",[])?
+        let prior=status_line(first)
+        add_note(mut first.items,first.cfg,prior)
+        checkpoint(mut first)?
+        let id=leaf(dir)
+        for opt in [options(["--resume",id.clone(),"-p","next"])?,options(["--resume",id.clone(),"--model","large","-p","next"])?,
+            options(["--resume",id.clone(),"--model","large","--effort","high","-p","next"])?,options(["--resume",id,"--model","small","-p","next"])?] {
+            let s=open_session(lookup(app,opt.id,false)?,false,Output {})?
+            apply_run_overrides(app,mut s.cfg,opt.overrides)
+            let status=status_line(s)
+            s.items.push(user_message(RESPONSES,opt.prompt,[]))
+            add_note(mut s.items,s.cfg,status)
+            let body=parse(request_body(s.cfg,"",s.items,model_tools(app,RESPONSES,false,false),"",false))
+            let small=opt.overrides.s("model")=="small"
+            assert body.s("model")==if small {"small"} else {"large"}
+            assert body.get("reasoning").s("effort")==if small {"low"} else {"high"}
+            assert body.n("max_output_tokens")==if small {2048u64} else {0u64}
+            let input=body.get("input")
+            assert input.json().contains("/ 500,000 tokens")
+            assert input.at(input.size()-1).json().contains(if small {"/ 272,000 tokens"} else {"/ 500,000 tokens"})
+            assert read(path)==saved
+        }
+    }
+}
+
+test "resume queued work keeps run overrides until a new selection takes precedence without replaying retry ids" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-run-queue")?
+        defer tmp.close_quiet()
+        let app=resume_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,options(["--model","large"])?.overrides)?
+        let job=boundary_job(app,dir)?
+        let out=Output {control:job.clone(),path:join(job,"events.jsonl")}
+        let overrides=parse(r#"{"model":"small","reasoning_effort":"medium","retry_turn":12}"#)
+        for task in ["a","b","c"] {let _=queue_message(job,obj([("text",js(task)),("queued",jb(true))]))?}
+        let a=next_with_settings(app,dir,out,true,overrides)?.get("overrides")
+        assert a.s("model")=="small" && a.s("reasoning_effort")=="medium" && !a.has("retry_turn")
+        defer_settings(app,dir,job,parse(r#"{"progress_updates":false}"#))?
+        let b=next_with_settings(app,dir,out,true,a)?.get("overrides")
+        assert a.json()==b.json()
+        defer_settings(app,dir,job,parse(r#"{"model":"large","reasoning_effort":"high"}"#))?
+        let c=next_with_settings(app,dir,out,true,b)?
+        assert c.s("text")=="c" && !c.has("overrides")
+        assert load(join(dir,"config.json")).s("reasoning_effort")=="high"
+    }
+}

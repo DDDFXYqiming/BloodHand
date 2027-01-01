@@ -1,0 +1,61 @@
+namespace bloodhand
+
+test "context contract status sent to the model displays usage and omits missing capacities" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-context")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.meta.put("turn",jn(1))
+        s.meta.put("last_context_tokens",jn(1000))
+        for cap in [500000u64,0] {
+            s.cfg.put("context_window",if cap==0 {J {}} else {jn(cap)})
+            let status=status_line(s)
+            assert status.contains(if cap==0 {"context 1,000 tokens |"} else {"context 1,000 / 500,000 tokens |"})
+            let items:Vec<J>=[]
+            add_note(mut items,s.cfg,status)
+            let body=parse(request_body(s.cfg,"",items,model_tools(app,RESPONSES,false,false),"",false))
+            let last=body.get("input").at(0)
+            assert last.s("role")=="developer" && content_text(last.get("content"))==status
+        }
+    }
+}
+
+test "context contract the terminal displays current occupancy and a separate session cache percentage" {
+    let c=Console {app:sample_app(),overrides:J {}}
+    c.config=obj([("context_window",jn(500000))])
+    c.usage=parse(r#"{"last_context_tokens":450000,"input_tokens":600000,"cached_tokens":300000,"output_tokens":8000}"#)
+    assert console_usage(c)=="context 450.0K/500.0K (90%) · session in 600.0K (50% cached) out 8.0K"
+    c.config=J {}
+    assert console_usage(c).starts_with("context 450.0K · ")
+    assert usage_share(1,8)=="12%" && usage_share(3,8)=="38%"
+}
+
+test "context contract new sessions use cached windows then the bundled table and keep unknown capacities unset" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-window")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let first=new_session(app,app.cwd,true,false,obj([("model",js("gpt-6-astra"))]))?
+        assert load(join(first,"config.json")).n("context_window")==272000
+        save(join(app.home,"models.json"),parse(r#"{"models":{"gpt-6.1-sol":{"context_window":123456}}}"#))?
+        let next=new_session(app,app.cwd,true,true,obj([("model",js("gpt-6.1-sol"))]))?
+        assert load(join(next,"config.json")).n("context_window")==123456
+        assert model_info(app,"unknown-model").n("context_window")==0
+    }
+}
+
+test "context contract gateway Claude windows match base models and all Claude and GPT windows have pricing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-catalog")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for model in ["claude-sonnet-4-6","claude-opus-4-7","claude-opus-4-6","claude-opus-4-8","claude-haiku-5-5"] {
+            assert model_info(app,"gw-anthropic-$model").n("context_window")==1000000
+        }
+        assert model_info(app,"gw-anthropic-claude-haiku-4-5").n("context_window")==200000
+        for model in app.catalog.get("windows").keys() {
+            if model.starts_with("claude-") || model.starts_with("gpt-") {assert app.catalog.get("pricing").has(model)}
+        }
+    }
+}

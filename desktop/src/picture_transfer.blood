@@ -1,0 +1,45 @@
+namespace bloodhand_desktop
+
+priv fn picture_content(args:u64) -> Vec<u8> needs {WebCall,std.Unsafe} fails {Failure} {
+    let request=0u64
+    if WebCall.get(wv_method(args,3),args,mut request)<0 || request==0 {fail failed("未收到图片请求")}
+    defer wv_drop(request)
+    let stream=0u64
+    if WebCall.get(wv_method(request,7),request,mut stream)<0 || stream==0 {fail failed("未收到图片数据")}
+    defer wv_drop(stream)
+    let data=std.bytes.Bytes.new()
+    let block:[u8;16384]=[0;16384]
+    loop {
+        let count=0u32
+        if WebCall.read_bytes(wv_method(stream,3),stream,mut block,16384,mut count)<0 || count>16384 {fail failed("无法读取图片")}
+        if count==0 {break}
+        if data.len()+count.to_u64()>89478488 {fail failed("图片过大")}
+        data.push_bytes(block[0..count.to_u64()])
+    }
+    let encoded=data.into_str_lossy()
+    std.enc.base64_decode_vec(encoded,.Standard) catch {_=>fail failed("图片编码错误")}
+}
+
+priv fn picture_kind(bytes:[u8]) -> str {
+    if bytes.len>=8 && bytes[0..8].eq(b"\x89PNG\r\n\x1a\n") {return "png"}
+    if bytes.len>=3 && bytes[0..3].eq(b"\xff\xd8\xff") {return "jpg"}
+    if bytes.len>=6 && (bytes[0..6].eq(b"GIF87a") || bytes[0..6].eq(b"GIF89a")) {return "gif"}
+    if bytes.len>=12 && bytes[0..4].eq(b"RIFF") && bytes[8..12].eq(b"WEBP") {return "webp"}
+    ""
+}
+
+priv fn native_picture(args:u64,action:str,name:str) -> Data needs {ThumbnailWin,WebCall,Native,std.Unsafe} fails {Failure} {
+    let bytes=picture_content(args)?
+    let kind=picture_kind(bytes)
+    if action=="picture-copy" {
+        if kind!="png" {fail failed("需要 PNG 图片")}
+        bloodhand_desktop.native_host.clipboard_write_png(bytes) catch {_=>fail failed("无法复制图片")}
+        return object([("copied",flag(true))])
+    }
+    let lower=std.text.lower(name)
+    if kind.is_empty() || !(lower.ends_with(".$kind") || kind=="jpg" && lower.ends_with(".jpeg")) {fail failed("图片文件名或格式无效")}
+    let path=native_pick("save",name)?.s("path")
+    if path.is_empty() {return object([("cancelled",flag(true))])}
+    std.sys.Fs.write_atomic(path,bytes) catch {_=>fail failed("无法保存图片")}
+    object([("saved",flag(true))])
+}

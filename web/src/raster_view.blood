@@ -1,0 +1,28 @@
+namespace bloodhand_web
+
+priv fn inline_raster(src:str) -> bool {
+    if !src.starts_with("data:image/") || src.len()>26666720 {return false}
+    let start=0u64
+    for kind in ["png","jpeg","webp","gif","bmp"] {
+        let prefix="data:image/$kind;base64,"
+        if src.starts_with(prefix) {start=prefix.len();break}
+    }
+    if start==0 || src.len()<=start || (src.len()-start)%4!=0 {return false}
+    let end=src.len()
+    if src.byte(end-1)=='=' {end-=1}
+    if src.byte(end-1)=='=' {end-=1}
+    for i in start..end {
+        let b=src.byte(i)
+        if !(b>='a' && b<='z' || b>='A' && b<='Z' || b>='0' && b<='9' || b=='+' || b=='/') {return false}
+    }
+    true
+}
+
+priv fn raster_view(mut v:web.View<Msg>,src:str,alt:str,body:(mut web.View<Msg>)->()) {
+    v.custom("img") {v=>
+        if src.starts_with("/resource/") {v.attr("src",src)}
+        else if inline_raster(src) {v.attr("srcset",src)}
+        v.attr("alt",alt)
+        body(mut v)
+    }
+}

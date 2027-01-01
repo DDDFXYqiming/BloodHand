@@ -1,0 +1,161 @@
+namespace bloodhand
+
+priv const DYNAMIC_CLIENT: str = "dynamic_agent_client"
+priv const CHATGPT_AUTH_PATH: str = "/auth/callback"
+
+priv fn install_id(app: App) -> str needs { Local } fails { Problem } {
+    let lock = acquire(join(app.home,".auth.lock"),true)?
+    defer close_file(move lock)
+    let path = join(app.home,"host_id")
+    let saved = read(path).trim()
+    if saved.starts_with("urn:uuid:") && saved.len() == 45 { return saved }
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail problem("Unable to obtain a host ID.") }
+    bytes[6] = bytes[6] & 15u8 | 64u8
+    bytes[8] = bytes[8] & 63u8 | 128u8
+    let hex = std.enc.hex_str(bytes)
+    let value = "urn:uuid:${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+    private_write(path,"$value\n")?
+    value
+}
+
+@derive(Copy)
+priv struct LoginChallenge {
+    priv verifier:view str
+    priv nonce:view str
+    priv state:view str
+}
+
+priv fn login_params(account:J,host:str,challenge:LoginChallenge,redirect:str) -> J {
+    let id = first(account.s("client_id"),DYNAMIC_CLIENT)
+    let scopes = "openid profile email offline_access resource.invoke $PLAN_SCOPE"
+    let query = obj([("client_id",js(id)),("response_type",js("code")),("redirect_uri",js(redirect)),("scope",js(scopes)),
+        ("resource",js(OPENAI_URL)),("state",js(challenge.state.to_owned())),("nonce",js(challenge.nonce.to_owned())),("code_challenge",js(pkce(challenge.verifier))),
+        ("code_challenge_method",js("S256")),("ext_agent_host_id",js(host))])
+    if id == DYNAMIC_CLIENT { query.put("agent_name_hint",js("BloodHand")) }
+    else if !account.s("email").is_empty() { query.put("login_hint",account.get("email")) }
+    query
+}
+
+priv fn token_claims(token: str, id: str, nonce: str) -> J needs { std.sys.Clock } fails { Problem } {
+    let fields = token.split(".")
+    if fields.len() != 3 || fields[1].len() > 1048576 || fields[2].is_empty() { fail invalid("id_token","Malformed ID token.") }
+    let bytes = std.enc.base64_decode_vec(fields[1],.UrlNoPad) catch { _ => fail invalid("id_token","Invalid ID token encoding.") }
+    let data = decode_object(std.text.from_utf8(bytes) ?? "","ID token")?
+    let aud = data.get("aud")
+    if data.s("iss") != AUTH_ORIGIN { fail invalid("issuer","ID token issuer mismatch.") }
+    if aud.text() != id && !aud.list().contains(js(id)) { fail invalid("audience","ID token audience mismatch.") }
+    if data.num("exp") < now() - 60.0 { fail invalid("expired","The ID token has expired.") }
+    if data.s("nonce") != nonce || nonce.is_empty() { fail invalid("nonce","The ID token does not match this sign-in.") }
+    if data.s("sub").is_empty() { fail invalid("subject","No subject in the ID token.") }
+    data
+}
+
+priv fn registered_id(existing: J, callback: J) -> str fails { Problem } {
+    let current = existing.s("client_id")
+    let issued = callback.s("client_id")
+    if !current.is_empty() {
+        if !issued.is_empty() && issued != current { fail problem("Client ID does not match this registration.") }
+        return current
+    }
+    if issued.is_empty() || issued == DYNAMIC_CLIENT { fail problem("No registered client ID was issued.") }
+    issued
+}
+
+priv fn remote_callback(port:u64,ssh:bool,container:bool) -> str {
+    if ssh {return "This is a remote machine. Forward the sign-in port first with ssh -L $port:127.0.0.1:$port <this host> and open the link on your own computer."}
+    if container {return "Sign-in ends at 127.0.0.1:$port inside this container. Publish that port or sign in on your own machine."}
+    ""
+}
+
+priv fn plan_login(app: App, args: [str]) -> J needs { Local } fails { Problem } {
+    plan_login_channel(app,args,J {})?
+}
+
+priv fn plan_login_channel(app:App,args:[str],channel:J) -> J needs {Local} fails {Problem} {
+    let requested = std.num.parse_u64(first(flag_value(args,"--port"),"1455")) ?? 65536
+    if requested > 65535 { fail problem("Invalid login port.") }
+    let existing = if member(args,"--new-account") { J {} } else { active_account(auth_store(app)?) }
+    let host = install_id(app)?
+    let verifier = random_id(32)?
+    let state = random_id(32)?
+    let nonce = random_id(32)?
+    let listener = oauth_listen(requested) catch { _ => oauth_listen(0)? }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { e => fail network(e) }
+    let notice=remote_callback(port.to_u64(),!env("SSH_CONNECTION").is_empty() || !env("SSH_TTY").is_empty(),!windows() && (file("/.dockerenv") || file("/run/.containerenv")))
+    if !notice.is_empty() {warn(notice)}
+    let open=!member(args,"--no-browser") && notice.is_empty()
+    let redirect = "http://127.0.0.1:$port$CHATGPT_AUTH_PATH"
+    let params = login_params(existing,host,LoginChallenge {verifier:verifier,nonce:nonce,state:state},redirect)
+    let url="$AUTH_ORIGIN/api/accounts/authorize?${form(params)}"
+    if channel.has("flow") {send_signin(app,channel,obj([("url",js(url))]))?}
+    else {authorize(url,open,"ChatGPT")?}
+    let reply = oauth_reply(listener,CHATGPT_AUTH_PATH,state,600000)?
+    let id = registered_id(existing,reply)?
+    let body=registration_fields(id,reply,verifier,redirect)
+    let token = oauth_post(app,"$AUTH_ORIGIN/api/accounts/oauth/token",body,false)?
+    save_registration(app,existing,token,id,nonce,host)?
+}
+
+priv fn registration_fields(id:str,reply:J,verifier:str,redirect:str) -> J {
+    obj([("grant_type",js("authorization_code")),("client_id",js(id)),("code",reply.get("code")),
+        ("code_verifier",js(verifier)),("redirect_uri",js(redirect)),("resource",js(OPENAI_URL))])
+}
+
+priv fn save_registration(app:App,existing:J,token:J,id:str,nonce:str,host:str) -> J needs {Local} fails {Problem} {
+    let claims = token_claims(token.s("id_token"),id,nonce)?
+    let subject = claims.s("sub")
+    if !existing.s("subject").is_empty() && existing.s("subject") != subject { fail problem("Use `bloodhand login --new-account` to add this account.") }
+    let lock = acquire(join(app.home,".auth.lock"),true)?
+    defer close_file(move lock)
+    let data = auth_store(app)?
+    let accounts = data.get("accounts")
+    let prev = accounts.get(subject)
+    let account=prev.clone()
+    account.merge(obj([("subject",js(subject)),("email",claims.get("email")),("issuer",claims.get("iss")),
+        ("client_id",js(id)),("ext_agent_host_id",js(host))]))
+    apply_tokens(mut account,token)?
+    accounts.put(subject, account.clone())
+    data.put("accounts",move accounts)
+    data.put("active",js(subject))
+    store_auth(app,data)?
+    let result = account.pick(["email","subject","plan_usage"])
+    result.put("first",jb(prev.s("client_id").is_empty()))
+    result
+}
+
+priv fn revocation_fields(entry:J) -> J {
+    obj([("token",entry.get("refresh_token")),("token_type_hint",js("refresh_token")),("client_id",entry.get("client_id"))])
+}
+
+priv fn forget_grant(app:App,data:J) needs {Local} fails {Problem} {
+    let entry=active_account(data)
+    let accounts=data.get("accounts")
+    accounts.put(data.s("active"),entry.omit(["access_token","refresh_token","id_token","expires_at"]))
+    let saved=data.clone()
+    saved.put("accounts",move accounts)
+    store_auth(app,saved)?
+}
+
+priv fn plan_logout(app: App) -> bool needs { Local } fails { Problem } {
+    let lock = acquire(join(app.home,".auth.lock"),true)?
+    defer close_file(move lock)
+    let data = auth_store(app)?
+    let entry = active_account(data)
+    if entry.s("refresh_token").is_empty() { return true }
+    let revoked = false
+    for i in 1..=3u64 {
+        let info = oauth_metadata(app,"$AUTH_ORIGIN/.well-known/openid-configuration") ?? J {}
+        let url = info.s("revocation_endpoint")
+        if auth_url(url) && oauth_root(url).0 == AUTH_ORIGIN {
+            let body=revocation_fields(entry)
+            if (try oauth_fetch(app,url,body,false)) is .Ok(reply) {
+                revoked = reply.status >= 200 && reply.status < 300
+                if reply.status < 500 { break }
+            }
+        }
+        if i < 3 { pause(i * 1000) }
+    }
+    forget_grant(app,data)?
+    revoked
+}

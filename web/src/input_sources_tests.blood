@@ -1,0 +1,99 @@
+namespace bloodhand_web
+
+test "input model source menu opens locally with checked source, Escape restores focus and arrows browse on demand" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.picker_connection="a"
+    click(mut s,"source-menu","",mut cmds)
+    assert s.input_flow.source_open && s.last_model==0 && s.input_flow.source_cursor==0
+    let view=web.View.new<Msg>()
+    selector(s,mut view)
+    let html=view.render_html(.Static)
+    assert html.contains("aria-controls=\"model-list\"") && html.contains("role=\"menuitemradio\"")
+    assert html.contains("aria-checked=\"true\"") && html.contains("aria-expanded=\"true\"")
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert !s.input_flow.source_open && s.menu=="model" && s.last_model==0
+    click(mut s,"source-menu","",mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("ArrowDown\tArrowDown\t0\t0\t0"),mut cmds)
+    assert s.input_flow.source_cursor==1 && s.last_model==0 && s.input_flow.activating==0
+    assert global_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert s.picker_connection=="b" && s.last_model!=0 && current_connection(s)=="a" && s.input_flow.activating==0
+    s.chosen="session"
+    let existing=web.View.new<Msg>()
+    selector(s,mut existing)
+    assert existing.render_html(.Static).contains("picker-switch")
+}
+
+test "input model source with missing sign in opens account settings and is excluded from search" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"settings":{"active_connection":"a"},"connections":[{"id":"a","models":["open"]},{"id":"b","models":["restricted"],"setup":true}]}"#)
+    s.input="restr"
+    let rows=picker_rows(s)
+    assert rows.len()==1 && rows[0].custom
+    click(mut s,"source-browse","b",mut cmds)
+    assert s.modal=="settings" && s.prefs.tab=="account" && s.last_model==0 && s.input_flow.activating==0
+}
+
+test "open conversation can browse a connection without switching the default and moves only after an explicit pick" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.connection="a"
+    s.chosen="thread"
+    s.composer="原草稿"
+    click(mut s,"source-menu","",mut cmds)
+    assert s.input_flow.source_open
+    click(mut s,"source-browse","b",mut cmds)
+    let id=s.last_model
+    assert id>0 && s.connection=="a" && s.picker_connection=="b" && s.last_config==0
+    accept(mut s,id,parse(r#"{"models":["shared"]}"#),mut cmds)
+    click(mut s,"pick-model",model_id("b","shared"),mut cmds)
+    assert s.last_config>id && s.input_flow.activating==0 && s.menu.is_empty()
+    assert s.composer=="原草稿" && current_connection(s)=="a"
+    assert s.state.get("settings").s("active_connection")=="a"
+}
+
+test "source discovery coalesces input ignores closed panels and waits before offering an unlisted model" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"settings":{"active_connection":"a"},"connections":[{"id":"a"},{"id":"b","name":"Proxy"},{"id":"c","setup":true}]}"#)
+    s.input="deep"
+    let start=s.seq
+    search_models(mut s,mut cmds)
+    let id=s.seq
+    assert id==start+1 && models_loading(s) && picker_rows(s).is_empty()
+    s.input="DeepSeek V4.1 Flash"
+    search_models(mut s,mut cmds)
+    assert id==s.seq && picker_rows(s).is_empty()
+    accept(mut s,id,parse(r#"{"models":["group/deepseek-v4.1-flash"]}"#),mut cmds)
+    let matches=picker_rows(s)
+    assert !models_loading(s) && matches.len()==1 && !matches[0].custom
+    assert matches[0].id==model_id("b","group/deepseek-v4.1-flash")
+    s.input="other"
+    search_models(mut s,mut cmds)
+    assert id==s.seq && picker_rows(s)[0].custom
+    browse_models(mut s,"b",mut cmds)
+    s.input="alpha"
+    search_models(mut s,mut cmds)
+    let stale=s.seq
+    assert stale>s.last_model
+    dismiss(mut s)
+    accept(mut s,stale,parse(r#"{"models":["stale"]}"#),mut cmds)
+    assert !s.input_flow.cached_models.contains("a") && !models_loading(s)
+}
+
+test "failed or replaced model source lookups cannot populate custom results for an old connection" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"settings":{"active_connection":"a"},"connections":[{"id":"a"},{"id":"b","name":"Before"},{"id":"c"}]}"#)
+    s.input="typed"
+    let start=s.seq
+    search_models(mut s,mut cmds)
+    let last=s.seq
+    assert last==start+2 && models_loading(s)
+    assert flow_failed(mut s,last,Value {},mut cmds)
+    assert models_loading(s)
+    s.state=parse(r#"{"settings":{"active_connection":"a"},"connections":[{"id":"a"},{"id":"b","name":"After"}]}"#)
+    accept(mut s,last-1,parse(r#"{"models":["typed-old"]}"#),mut cmds)
+    assert !models_loading(s) && picker_rows(s)[0].custom && !s.input_flow.cached_models.contains("b")
+}

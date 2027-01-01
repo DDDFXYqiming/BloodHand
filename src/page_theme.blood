@@ -1,0 +1,27 @@
+namespace bloodhand
+
+priv fn browser_events(bridge:str) -> str fails {Problem} {
+    let anchor=r#"19:"select"}"#
+    if bridge.split(anchor).len()!=2 {fail problem("Unsupported Blood Web event table.")}
+    let hook=r#"else if(n==="popstate")te("popstate",()=>"#
+    if bridge.split(hook).len()!=2 {fail problem("Unsupported Blood Web history binding.")}
+    let initial=r#"else if(n==="popstate")((h)=>{if(h)queueMicrotask(()=>{if(!m)e(je,g,"/"+h)});return te})(s?.location?.hash)("popstate",()=>"#
+    bridge.replace(anchor,r#"19:"select",20:"contextmenu"}"#).replace(hook,initial)
+}
+
+priv fn page_theme(settings:J) -> str {
+    match first(settings.s("web_theme"),settings.s("theme")) {
+        "light"=>"light"
+        "auto" | "system"=>"system"
+        _=>"dark"
+    }
+}
+
+priv fn initial_page(app:App,token:str) -> str needs {std.sys.Fs} fails {Problem} {
+    let settings=read_object(join(app.home,"config.json")) ?? app.settings.clone()
+    let theme=page_theme(settings)
+    let html=required(join(app.assets,"index.html"))?.replace("__BLOODHAND_STATE__",token)
+    if theme=="system" {return html}
+    html.replace("<html lang=\"zh-CN\">","<html lang=\"zh-CN\" data-theme=\"$theme\">")
+}
+

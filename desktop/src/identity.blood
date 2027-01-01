@@ -1,0 +1,15 @@
+namespace bloodhand_desktop
+
+priv const WINDOWS_ID: str = "io.github.dddfxyqiming.bloodhand"
+
+@target(os: "windows")
+priv shareable extern service WindowsIdentity {
+    fn set(@ptr id: [u16]) -> i32 = "SetCurrentProcessExplicitAppUserModelID";
+}
+
+priv fn desktop_identity() -> bool needs { WindowsIdentity } {
+    let name: Vec<u16>=[]
+    for i in 0..WINDOWS_ID.len() { name.push(WINDOWS_ID.byte(i).to_u16()) }
+    name.push(0)
+    WindowsIdentity.set(name.view_of())>=0
+}

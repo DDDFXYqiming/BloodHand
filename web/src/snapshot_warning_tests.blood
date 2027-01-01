@@ -1,0 +1,16 @@
+namespace bloodhand_web
+
+test "snapshot warning remains visible after a finished command and does not break its output pair" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="test"
+    s.busy=true
+    process_events(mut s,parse(r#"{"events":[{"type":"tool_start","name":"bash","args":{"command":"printf ready"}},{"type":"snapshot_warning","text":"File changes from this turn cannot be undone."},{"type":"tool_end","name":"bash","result":"ready\n[exit 0, 0.1s]"}]}"#),mut cmds)
+    assert s.records.len()==3 && s.records[0].s("kind")=="snapshot_warning"
+    assert group_end(s.records,1)==3
+    s.busy=false
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("cannot be undone.") && page.contains("snapshot-warning") && page.contains("tool-output")
+}

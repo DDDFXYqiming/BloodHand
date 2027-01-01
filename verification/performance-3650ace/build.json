@@ -1,0 +1,122 @@
+{
+  "date": "2026-12-31",
+  "target": "Windows 11 x64",
+  "blood": "0.0.26",
+  "reference": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "version": "0.1.0",
+  "native_flags": [
+    "--release",
+    "--opt",
+    "3",
+    "--lto",
+    "thin"
+  ],
+  "wasm_opt": "3",
+  "lint_findings": 0,
+  "verdict_cache": false,
+  "initial_runs": {
+    "main": {
+      "picked": 1056,
+      "executed": 1056,
+      "passed": 1055,
+      "failed": 1,
+      "skipped": 0,
+      "refused": 0
+    },
+    "web": {
+      "picked": 375,
+      "executed": 375,
+      "passed": 375,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "desktop": {
+      "picked": 71,
+      "executed": 71,
+      "passed": 71,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    }
+  },
+  "initial_passed": 1501,
+  "initial_failed": 1,
+  "unique_tests": 1502,
+  "retry": {
+    "test": "Bash distinguishes an ordinary exit 124 from a timeout and terminates the background process group",
+    "initial_observation": "No ready marker before the three second limit",
+    "original_deadline_seconds": 3,
+    "source_changed": false,
+    "isolated_attempts": 3,
+    "isolated_passed": 3
+  },
+  "unique_tests_passing_after_retry": 1502,
+  "extra_bench_tool_tests_repeated": 16,
+  "packages": {
+    "BloodHand-Windows-x64-3650ace": {
+      "bytes": 17874840,
+      "sha256": "8c431a34a33ffc29c070a658e85ce322c31d273d561d1d59bc6c595772143bf0",
+      "files": {
+        "bloodhand.exe": {
+          "bytes": 35758080,
+          "sha256": "d00435ba487f5179c21aad5f285d180e7f7084c141b8f8bba918b0209feca303"
+        },
+        "bloodhand-desktop.exe": {
+          "bytes": 5720576,
+          "sha256": "9108d2760ce054e57e63075c67605a43bbc0f050f7a0f4f091657cef72cd89a5"
+        },
+        "assets/app.wasm": {
+          "bytes": 2063227,
+          "sha256": "5ab3ca8631c309b319002be13d498a6b211d20b00b27ff7a4ecf2231c3a8574e"
+        },
+        "SHA256SUMS": {
+          "bytes": 3592,
+          "sha256": "a42e74d439ed91b98db8f7f870ad6498b440dc96d3bcd99cf9ebc6fa76ff62aa"
+        }
+      }
+    },
+    "BloodHand-Windows-x64-3650ace-optimized": {
+      "bytes": 12247786,
+      "sha256": "0ba2d771189c84a3d8112c433a3ffedf204559b5a38fb77504b6c6db745daad4",
+      "files": {
+        "bloodhand.exe": {
+          "bytes": 16535040,
+          "sha256": "2fc9806390614ffbbc0774d83c5e408d4df450bff66d3c281dc04d294735a699"
+        },
+        "bloodhand-desktop.exe": {
+          "bytes": 3406848,
+          "sha256": "bd4538696393dfa9b25abf692e3430ceea79a047e36cb1fda0acd3428da030d8"
+        },
+        "assets/app.wasm": {
+          "bytes": 3174895,
+          "sha256": "3526a895d0fc16c35b521e2e685cd9fda09ec07594528713dd850daa3541d840"
+        },
+        "SHA256SUMS": {
+          "bytes": 3592,
+          "sha256": "693e7b0232416e13059ed38921447454c488fd18556090bd21f2fc552445766a"
+        }
+      }
+    }
+  },
+  "baseline_source_sha256": "795e08b2e24446eb7644e7a66d799984f33b39fcffed543def8939934bc1e393",
+  "programs": {
+    "benchmark": "ab26f88f1648ba6c85b5d22336fc95fd5a61b15a2722c761cc07b555c118cf63",
+    "summary": "582aa03ba5d2bc1d76a17c28ea5031f7332ccadfcf40d855917edd7e8790c3e0",
+    "delivered_trials": "927a45ad9b1be6f686fc23b037f45f17465f825f8e303470c0fb3181b8cb06b5"
+  },
+  "checks": {
+    "upstream": true,
+    "version": true,
+    "check": true,
+    "trace": true,
+    "handoff": true,
+    "live": true,
+    "terminal": true,
+    "mcp": true,
+    "extracted_desktop": true,
+    "terminal_probe_initial": "timed out after interrupt",
+    "synchronized_terminal_repeat_passed": 6,
+    "extra_desktop_passed": 3
+  }
+}

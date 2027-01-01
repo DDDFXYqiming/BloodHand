@@ -1,0 +1,16 @@
+namespace bloodhand_web
+
+test "work presentation legacy reasoning does not replace status or reach rendered history" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let data=parse(r#"{"config":{"show_thinking":true},"info":{"id":"a"},"messages":[{"kind":"reasoning","text":"hidden"},{"kind":"tool_call","text":"pytest -q","description":"检查测试"},{"kind":"thought","text":"hidden"},{"kind":"tool_result","text":"success"},{"kind":"assistant","text":"done"}]}"#)
+    accept_session(mut s,data,mut cmds)
+    assert s.records.len()==3 && s.records[0].s("description")=="检查测试" && s.records[0].s("text")=="pytest -q"
+    assert s.records[1].s("text")=="success" && s.records[2].s("text")=="done"
+    process_events(mut s,parse(r#"{"events":[{"type":"tool_start","name":"bash","args":{"command":"pwd","description":"检查目录"}},{"type":"reasoning","delta":"hidden"}]}"#),mut cmds)
+    assert s.tool=="检查目录" && s.thinking.is_empty() && s.records.len()==4
+    assert s.records[3].s("description")=="检查目录" && s.records[3].s("text")=="pwd"
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    assert v.nodes.len()>5
+}

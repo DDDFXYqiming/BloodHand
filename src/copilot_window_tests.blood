@@ -1,0 +1,93 @@
+namespace bloodhand
+
+test "Copilot imported token totals and measured windows survive resume while usage reflects only billing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-0")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let config=load(join(dir,"config.json"))
+        config.put("provider",js(COPILOT))
+        config.put("api_base",js(COPILOT_URL))
+        config.put("model",js("auto"))
+        config.put("context_window",jn(320000))
+        save(join(dir,"config.json"),config)?
+        let s=open_session(dir,true,Output {})?
+        let answer=Answer {window:200000,context:198000,usage:obj([("input_tokens",jn(6230))])}
+        account(mut s,answer,0.1)?
+        assert status_line(s).contains("context 198,000 / 200,000 tokens")
+        assert s.meta.n("input_tokens")==6230
+        checkpoint(mut s)?
+        let next=open_session(dir,true,Output {})?
+        assert next.cfg.n("context_window")==200000 && next.meta.n("input_tokens")==6230
+        for limit in [128000u64,272000u64,410000u64] {
+            answer.window=limit
+            account(mut next,answer,0.1)?
+            assert next.cfg.n("context_window")==std.num.min<u64>(limit,320000)
+        }
+        next.cfg.put("context_window",jn(8192))
+        apply_sdk_limit(mut next)
+        assert next.cfg.n("context_window")==8192 && load(join(dir,"config.json")).n("context_window")==320000
+        next.cfg.put("model",js("other"))
+        next.cfg.put("context_window",jn(600000))
+        apply_sdk_limit(mut next)
+        assert next.cfg.n("context_window")==600000
+    }
+}
+
+test "Copilot new tool output changes the status estimate without extra charges or changing other providers" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-1")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=opening_session(app)?
+        s.cfg.put("model",js("auto"))
+        s.cfg.put("provider",js(COPILOT))
+        s.cfg.put("context_window",J {})
+        let answer=Answer {window:200000,context:150000,usage:obj([("input_tokens",jn(30))])}
+        account(mut s,answer,0.2)?
+        s.context_estimate=151087
+        assert status_line(s).contains("context 151,087 / 200,000 tokens | total in 30")
+        assert s.meta.n("last_context_tokens")==150000 && s.meta.n("input_tokens")==30
+        s.cfg.put("provider",js(CHAT))
+        assert status_line(s).contains("context 150,000 / 200,000 tokens")
+        account(mut s,answer,0.2)?
+        assert s.context_estimate==0 && s.meta.n("input_tokens")==60
+    }
+}
+
+test "Copilot automatic model uses measured limits or model defaults without borrowing a different catalog entry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-2")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=obj([("provider",js(COPILOT)),("model",js("auto"))])
+        model_settings(app,mut cfg,"auto")
+        assert cfg.n("context_window")==0
+        sdk_window(mut cfg,obj([("model",js("auto")),("limit",jn(200000))]),0)
+        assert cfg.n("context_window")==200000
+        cfg.put("model_defaults",obj([("context_window",jn(4096))]))
+        model_settings(app,mut cfg,"auto")
+        assert cfg.n("context_window")==4096
+    }
+}
+
+test "Copilot invalid settings fail before launching the runtime and environment excludes unofficial overrides" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-Copilot-3")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=obj([("provider",js(COPILOT)),("model",js("auto"))])
+        for raw in [r#"{"auth":"none"}"#,r#"{"api_base":"https://elsewhere.invalid"}"#,r#"{"max_output_tokens":1024}"#,r#"{"request_extra":{"x":1}}"#,r#"{"gateway":{"id":"other"}}"#] {
+            let bad=cfg.clone()
+            bad.merge(parse(raw))
+            let .Err(err)=try copilot_call(app,bad,J {},Output {}) else {assert false;return}
+            assert err.message.contains("official endpoint")
+        }
+        assert !directory(join(app.home,"copilot-sdk"))
+        for name in ["COPILOT_PROVIDER","COPILOT_PROVIDER_API_KEY","COPILOT_API_URL","GITHUB_COPILOT_API_TOKEN"] {
+            assert !inherit_env(name,sdk_environment())
+        }
+        for name in ["GH_TOKEN","GITHUB_TOKEN","COPILOT_GITHUB_TOKEN","PATH"] {assert inherit_env(name,sdk_environment())}
+    }
+}

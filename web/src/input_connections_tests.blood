@@ -1,0 +1,176 @@
+namespace bloodhand_web
+
+priv fn connection_form_state() -> State {
+    let s=favorite_state()
+    let page=parse(r#"{"items":[{"id":"a","name":"Cloud","model":"beta","config":{"model":"beta","provider":"openai-responses","auth":"none"}},{"id":"b","name":"Other","model":"two","config":{"model":"two"}}]}"#)
+    s.form=handui.panel("connections",page.raw)
+    s.panel="connections"
+    s
+}
+
+test "input connection check is scoped async deduplicated and unaffected by failure or late success" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    let saved=parse(r#"{"id":"a","ok":true,"check_required":true}"#)
+    connection_saved(mut s,saved,mut cmds)
+    let old=s.connections.active.get("a") ?? 0
+    probe_connection(mut s,"a",mut cmds)
+    assert old!=0 && old==s.seq && !s.form.waiting
+    form_clicked(mut s,"form-edit","0",mut cmds)
+    s.form.edit("name","my edits")
+    connection_saved(mut s,saved,mut cmds)
+    let next=s.connections.active.get("a") ?? 0
+    assert old!=next && s.old_reads.contains(old)
+    probe_connection(mut s,"b",mut cmds)
+    let other=s.connections.active.get("b") ?? 0
+    assert finish_probe(mut s,other,parse(r#"{"models":["two"]}"#),false)
+    assert finish_probe(mut s,next,Value {},false)
+    assert (s.connections.statuses.get("a") ?? "").contains("手动输入")
+    assert (s.connections.results.get("b") ?? Value {}).get("models").texts()==["two"]
+    assert s.form.field("name")=="my edits"
+    probe_connection(mut s,"a",mut cmds)
+    let retry=s.connections.active.get("a") ?? 0
+    assert retry!=0
+    let _=notify(mut s,.Timeout(10000+retry),mut cmds)
+    accept(mut s,retry,parse(r#"{"models":["stale"]}"#),mut cmds)
+    assert !s.connections.results.contains("a") && (s.connections.statuses.get("a") ?? "").contains("超时")
+}
+
+test "input connection edits lock during save and credential failure preserves the submitted fields" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    form_clicked(mut s,"form-edit","0",mut cmds)
+    s.form.edit("key","temporary")
+    s.form.edit("name","modified")
+    form_clicked(mut s,"form-apply","",mut cmds)
+    let id=s.form_id
+    assert id!=0 && s.form.waiting
+    form_clicked(mut s,"form-cancel","",mut cmds)
+    assert s.form.mode=="edit" && s.form_id==id
+    assert form_result(mut s,id,parse(r#"{"error":"storage failure"}"#),mut cmds)
+    assert !s.form.waiting && s.form.field("key")=="temporary" && s.form.field("name")=="modified"
+    assert s.input_flow.form_key.is_empty()
+    s.form.edit("config","{")
+    form_clicked(mut s,"form-apply","",mut cmds)
+    assert s.form_id==0 && !s.form.notice.is_empty() && s.form.field("config")=="{"
+}
+
+test "input picker discovery rejects a mismatched default scope and keeps manual entry after failure" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"models_scope":"original","settings":{"active_connection":"a"},"connections":[{"id":"a"},{"id":"b"}]}"#)
+    browse_models(mut s,"a",mut cmds)
+    let id=s.last_model
+    accept(mut s,id,parse(r#"{"models_scope":"later","models":["private"]}"#),mut cmds)
+    assert s.models.is_empty() && s.last_state>0 && !s.input_flow.model_error.is_empty()
+    browse_models(mut s,"b",mut cmds)
+    let request=s.last_model
+    assert flow_failed(mut s,request,Value {},mut cmds)
+    assert s.menu=="model" && !s.input_flow.model_error.is_empty() && s.model=="beta"
+    s.input="hand-typed"
+    let rows=picker_rows(s)
+    assert rows.len()==1 && rows[0].custom && parse(rows[0].id).s("connection")=="b"
+    browse_models(mut s,"a",mut cmds)
+    assert s.input_flow.model_error.is_empty() && s.last_model>request
+}
+
+test "input choosing another source activates it before model selection and waits for confirmed defaults" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    s.composer="keep draft"
+    browse_models(mut s,"b",mut cmds)
+    let first_request=s.last_model
+    accept(mut s,first_request,parse(r#"{"models":["two","three"]}"#),mut cmds)
+    assert s.connection.is_empty() && s.menu=="model"
+    assert model_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    let id=s.input_flow.activating
+    assert id>0 && s.input_flow.activated=="b" && s.input_flow.picked=="two"
+    submit(mut s,mut cmds,false)
+    assert s.last_submit==0 && s.composer=="keep draft"
+    accept(mut s,id,parse(r#"{"id":"b","ok":true}"#),mut cmds)
+    let reload=s.last_state
+    assert reload>id
+    accept(mut s,reload,parse(r#"{"settings":{"active_connection":"b"},"config":{"model":"default","reasoning_effort":"high"},"models_scope":"new"}"#),mut cmds)
+    assert s.model=="two" && s.connection=="b" && s.next_route.model=="two" && s.input_flow.activated.is_empty()
+}
+
+test "input group mouse activation retains the panel and rolls back a rejected switch" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    let target=model_id("b","shared")
+    click(mut s,"pick-model",target,mut cmds)
+    let first_id=s.input_flow.activating
+    assert first_id>0 && s.connection=="b" && s.model=="shared" && s.menu=="model"
+    assert flow_failed(mut s,first_id,Value {},mut cmds)
+    assert current_connection(s)=="a" && s.model=="beta" && s.menu=="model"
+    click(mut s,"pick-model",target,mut cmds)
+    let retry=s.input_flow.activating
+    accept(mut s,retry,parse(r#"{"id":"b","ok":true}"#),mut cmds)
+    let overview=s.last_state
+    accept(mut s,overview,parse(r#"{"settings":{"active_connection":"b"},"config":{"model":"default"},"models_scope":"changed"}"#),mut cmds)
+    assert s.connection=="b" && s.model=="shared" && s.menu=="model" && s.picker_connection=="b"
+}
+
+test "input model list starts from the current model saves display order and rolls back failed toggles" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    let start=s.seq
+    form_clicked(mut s,"form-models","0",mut cmds)
+    let item=connection_item(s,s.form.target)
+    assert s.seq==start && effective_choices(s,item).is_empty()
+    change_choices(mut s,"choose","",mut cmds)
+    let read=s.connections.active.get("a") ?? 0
+    let save=s.connections.saving.get("a") ?? 0
+    assert read>0 && save>read && effective_choices(s,item)==["beta"]
+    assert finish_probe(mut s,read,parse(r#"{"models":["z","x","y"]}"#),false)
+    assert choices_response(mut s,save,parse(r#"{"ok":true}"#),mut cmds)
+    assert card_rows(s,item)==["beta","z","x","y"]
+    for name in ["y","z"] {
+        change_choices(mut s,"toggle",name,mut cmds)
+        let next=s.connections.saving.get("a") ?? 0
+        assert next>save && choices_response(mut s,next,parse(r#"{"ok":true}"#),mut cmds)
+    }
+    assert effective_choices(s,item)==["beta","z","y"]
+    s.connections.query="custom"
+    change_choices(mut s,"toggle","custom",mut cmds)
+    assert effective_choices(s,item)==["beta","z","y","custom"]
+    let failed=s.connections.saving.get("a") ?? 0
+    assert choices_response(mut s,failed,Value {},mut cmds)
+    assert effective_choices(s,item)==["beta","z","y"] && s.connections.query=="custom"
+    change_choices(mut s,"all","",mut cmds)
+    let last=s.connections.saving.get("a") ?? 0
+    assert choices_response(mut s,last,parse(r#"{"ok":true}"#),mut cmds)
+    assert effective_choices(s,item).is_empty()
+}
+
+test "input model limits stay per model and preserve manual limits tier and intentional removal" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    form_clicked(mut s,"form-edit","0",mut cmds)
+    let stale=s.connections.lookup
+    assert stale!=0
+    connection_input(mut s,"service_tier","priority",mut cmds)
+    connection_input(mut s,"model","two",mut cmds)
+    let id=s.connections.lookup
+    let result=parse(r#"{"model":"two","metadata":{"context_window":8000,"max_output_tokens":4000,"service_tier":"fast"}}"#)
+    assert !limits_response(mut s,stale,result)
+    assert limits_response(mut s,id,result)
+    let cfg=parse(s.form.field("config"))
+    let options=cfg.get("model_options").get("two")
+    assert options.n("context_window")==8000 && options.n("max_output_tokens")==4000 && !options.has("service_tier")
+    assert !cfg.has("context_window") && cfg.s("service_tier")=="priority"
+    connection_input(mut s,"context_window","",mut cmds)
+    connection_input(mut s,"max_output_tokens","",mut cmds)
+    lookup_limits(mut s,mut cmds)
+    assert s.connections.lookup==0 && !parse(s.form.field("config")).has("model_options")
+    s.form.edit("config",r#"{"model":"private","context_window":45000}"#)
+    lookup_limits(mut s,mut cmds)
+    assert s.connections.lookup==0
+    connection_input(mut s,"model","unlisted",mut cmds)
+    assert parse(s.form.field("config")).n("context_window")==45000
+    connection_input(mut s,"context_window","",mut cmds)
+    connection_input(mut s,"model","custom",mut cmds)
+    let failed=s.connections.lookup
+    assert failed!=0 && flow_failed(mut s,failed,Value {},mut cmds)
+    assert parse(s.form.field("config")).s("model")=="custom" && !s.form.waiting
+}

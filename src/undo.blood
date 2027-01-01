@@ -1,0 +1,310 @@
+namespace bloodhand
+
+priv fn path_for_restore(store: Store, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !snapshot_relative(name) { fail problem("Refusing to restore an invalid path.") }
+    let dest = join(store.cwd, name)
+    let next = store.cwd.clone()
+    let names = name.split("/")
+    for i in 0..names.len() {
+        next = join(next, names[i])
+        let st=std.sys.Fs.lstat(next) catch {e=>{
+            if e.kind is .NotFound {return dest}
+            fail restore_check_error(name)
+        }}
+        if i+1==names.len() && st.kind is .Symlink {return dest}
+        if i + 1 < names.len() && !(st.kind is .Dir) || i + 1 == names.len() && !(st.kind is .File) ||
+            folded(real(next)) != folded(next) {
+            fail invalid("blocked", "A link, directory or other file is in the way: $name")
+        }
+    }
+    dest
+}
+
+priv fn link_at_leaf(store:Store,name:str) -> str needs {std.sys.Fs} fails {Problem} {
+    let path=path_for_restore(store,name)?
+    let target=std.sys.Fs.read_link(path) catch {_=>fail restore_check_error(name)}
+    if target.is_empty() || target.contains("\0") {fail restore_check_error(name)}
+    target
+}
+
+priv fn verify_workfile(store: Store, name: str, version: Revision) needs { Local } fails { Problem } {
+    let path = path_for_restore(store, name)?
+    if version.mode.is_empty() {
+        if (try std.sys.Fs.lstat(path)).is_ok() { fail invalid("blocked", "A file not in this snapshot would be overwritten: $name") }
+        return
+    }
+    if version.mode=="120000" {
+        let target=link_at_leaf(store,name)?
+        if !revision_data(store,version)?.view_of().eq(target) {fail invalid("conflict","Link changed while preparing the restore: $name")}
+        return
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) catch { _ => fail invalid("conflict", "Cannot verify $name.") }
+    if !data.view_of().eq(revision_data(store, version)?.view_of()) {
+        fail invalid("conflict", "File changed while preparing the restore: $name")
+    }
+}
+
+priv fn put_version(store: Store, path: str, v: Revision) needs { Local } fails { Problem } {
+    let dest = path_for_restore(store, path)?
+    if v.mode.is_empty() {
+        std.sys.Fs.remove(dest) catch { _ => fail problem("Cannot remove $path") }
+        clear_empty_ancestors(store,path)
+        return
+    }
+    if v.mode=="120000" {
+        let target=revision_data(store,v)?.into_str() catch {_=>fail restore_check_error(path)}
+        if target.is_empty() || target.contains("\0") {fail restore_check_error(path)}
+        let dir=parent(dest)
+        mkdir(dir)?
+        let _=path_for_restore(store,path)?
+        let temp=join(dir,".bloodhand-link-${random_id(12)?}")
+        std.sys.Fs.symlink(target,temp) catch {_=>fail problem("Cannot recreate symbolic link $path.")}
+        errdefer erase_file(temp)
+        std.sys.Fs.rename(temp,dest) catch {_=>fail problem("Cannot replace symbolic link $path.")}
+        return
+    }
+    if !member(["100644", "100755"], v.mode) { fail problem("Cannot restore this file type.") }
+    let bytes = revision_data(store, v)?
+    mkdir(parent(dest))?
+    let _ = path_for_restore(store, path)?
+    let mode: u32 = if v.mode == "100755" { 493 } else { 420 }
+    let output = std.sys.AtomicFile.create(dest, mode) catch { _ => fail problem("Cannot create $path") }
+    if (try output.write_all(bytes.view_of())).is_err() {
+        output.abort()
+        fail problem("Cannot write $path")
+    }
+    output.commit() catch { _ => fail problem("Cannot replace $path") }
+}
+
+priv fn revert_applied(store: Store, steps: [FileStep]) -> bool needs { Local } {
+    let complete = true
+    let n = steps.len
+    while n > 0 {
+        n -= 1
+        let item = steps[n]
+        if (try verify_workfile(store, item.name, item.result)).is_err() ||
+            (try put_version(store, item.name, item.previous)).is_err() { complete = false }
+        else if item.empty_dir && (try mkdir(join(store.cwd,item.name))).is_err() {complete=false}
+    }
+    complete
+}
+
+priv fn apply_plan(store: Store, plan: FilePlan, force: bool) needs { Local } fails { Problem } {
+    for action in plan.actions {
+        protect_repository(store,action.name)?
+        if action.state == "blocked" {fail restore_blocked(action.name)}
+        if action.state == "conflict" && !force {
+            fail invalid("conflict", "${action.name} changed after the agent edited it. Review it before overwriting those changes.")
+        }
+        if action.state!="layout" && !action.empty_dir {verify_workfile(store, action.name, action.previous)?}
+    }
+    for i in 0..plan.actions.len() {
+        let action = plan.actions[i]
+        let result = try {
+            protect_repository(store,action.name)?
+            if action.empty_dir {discard_empty_directory(store,action.name)?}
+            verify_workfile(store, action.name, action.previous)?
+            put_version(store, action.name, action.result)?
+        }
+        if result is .Err(error) {
+            if action.empty_dir && !exists(join(store.cwd,action.name)) {mkdir(join(store.cwd,action.name)) ?? ()}
+            if !revert_applied(store, plan.actions[0..i]) {
+                fail invalid("partial_restore", "Could not restore all files. Refer to private checkpoint ${plan.current}.")
+            }
+            fail error.clone()
+        }
+    }
+}
+
+priv fn plan_data(plan: FilePlan) -> J {
+    let files: Vec<J> = []
+    let names: Vec<str> = []
+    let blocked = false
+    let conflict = false
+    let evidence = plan.checkpoint.clone()
+    for action in plan.actions {
+        let status = if action.result.mode.is_empty() { "A" } else if action.previous.mode.is_empty() { "D" } else { "M" }
+        let kind = action.state
+        if kind == "blocked" { blocked = true }
+        if kind == "conflict" { conflict = true }
+        files.push(obj([("path", js(action.name)), ("status", js(status)), ("kept", jb(kind == "kept")),
+            ("conflict", jb(kind == "conflict" || kind=="blocked")), ("blocked", jb(kind == "blocked"))]))
+        if names.len() < 20 { names.push(action.name.clone()) }
+        evidence.push("\0${action.name}\0${action.previous.mode}\0${action.previous.hash}\0${action.result.mode}\0${action.result.hash}\0$kind\0${action.empty_dir}")
+        if action.result.hash.is_empty() && !action.result.mode.is_empty() { evidence.push(fingerprint(action.result.content.view_of())) }
+    }
+    let listing = std.text.join(names, ", ")
+    if files.len() > 20 { listing.push(" and ${files.len() - 20} more") }
+    obj([("commit", js(plan.checkpoint)), ("label", js(plan.label)), ("files", arr(files)), ("listing", js(listing)),
+        ("hash", js(fingerprint(evidence))), ("conflict", jb(conflict)), ("blocked", jb(blocked))])
+}
+
+priv fn undo_files(store: Store, body: J) -> J needs { Local } fails { Problem } {
+    check_restore_busy(store)?
+    let guard = store_lock(store)?
+    defer close_file(move guard)
+    let entries = snapshot_entries(store)?
+    let plan = undo_plan(store, entries, body.s("commit"))?
+    let preview = plan_data(plan)
+    if body.flag("preview", false) {preview_stats(store,plan,mut preview)?;return preview}
+    if body.has("hash") && preview.s("hash") != body.s("hash") { fail invalid("conflict", "Review the changed files again.") }
+    if !body.s("commit").is_empty() && plan.actions.is_empty() {return preview}
+    apply_plan(store, plan, body.flag("force", false))?
+    if (try save_entries(store, entries[0..plan.index])).is_err() {
+        if !revert_applied(store, plan.actions) { fail invalid("partial_restore", "Cannot save index or roll back. Recover from ${plan.current}.") }
+        fail problem("Could not update the file history. The files have been put back.")
+    }
+    if preview.flag("conflict", false) {
+        save_recovery(store, plan, false)?
+        preview.put("recovery", js(plan.current))
+        let overwritten:Vec<str>=[]
+        for step in plan.actions {if step.state=="conflict" {overwritten.push(step.name.clone())}}
+        preview.put("overwritten",strings(overwritten))
+    } else { erase_file(join(store.dir, ".state/undo-backup.json")) }
+    preview
+}
+
+priv fn save_recovery(store: Store, plan: FilePlan, selected: bool) needs { Local } fails { Problem } {
+    let files: Vec<J> = []
+    for item in plan.actions {
+        if !selected && item.state != "conflict" { continue }
+        files.push(obj([("path", js(item.name)), ("mode", js(item.result.mode)), ("oid", js(item.result.hash))]))
+    }
+    let backup = obj([("before", js(plan.current)), ("files", arr(files)), ("label", js(plan.label))])
+    if !selected { save(join(store.dir, ".state/undo-backup.json"), backup)?; return }
+    let recent = join(store.dir, ".state/file-reverts.json")
+    let history = load(recent).list()
+    history.push(backup)
+    let from = if history.len() > 16 { history.len() - 16 } else { 0 }
+    save(recent, arr(history[from..history.len()]))?
+}
+
+priv fn recovery_record(dir: str, key: str) -> J needs { std.sys.Fs } {
+    let forced = load(join(dir, ".state/undo-backup.json"))
+    if forced.has("before") && (key.is_empty() || forced.s("before") == key) { return forced }
+    let history = load(join(dir, ".state/file-reverts.json")).list()
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        if key.is_empty() || history[i].s("before") == key { return history[i].clone() }
+    }
+    J {}
+}
+
+priv fn expire_recovery(dir: str, key: str) needs { std.sys.Fs } fails { Problem } {
+    let forced = join(dir, ".state/undo-backup.json")
+    if load(forced).s("before") == key { erase_file(forced); return }
+    let history = join(dir, ".state/file-reverts.json")
+    let keep: Vec<J> = []
+    for entry in load(history).list() { if entry.s("before") != key { keep.push(entry.clone()) } }
+    if keep.is_empty() { erase_file(history) } else { save(history, arr(keep))? }
+}
+
+priv fn restore_files(app: App, dir: str, body: J) -> J needs { Local } fails { Problem } {
+    let lock = session_lock(dir)?
+    defer close_file(move lock)
+    let store = snapshot_store(app, dir, read_object(join(dir, "config.json"))?.s("workdir"))?
+    restore_selection(store,body)?
+}
+
+priv fn restore_selection(store:Store,body:J) -> J needs {Local} fails {Problem} {
+    check_restore_busy(store)?
+    let dir=store.dir.clone()
+    let guard = store_lock(store)?
+    defer close_file(move guard)
+    let recover = body.s("op") == "recover"
+    let items = if recover { recovery_record(dir, body.s("recovery")) } else { J {} }
+    let entries = snapshot_entries(store)?
+    let commit = ""
+    let boundary=J {}
+    let names: Vec<str> = []
+    let expected = obj([])
+    if recover {
+        commit = items.s("before")
+        if !valid_oid(commit) { fail invalid("conflict","There are no overwritten changes to put back.") }
+        for item in items.get("files").list() {
+            names.push(item.s("path"))
+            expected.put(item.s("path"), item.clone())
+        }
+    } else {
+        let at = record_index(entries, "")?
+        boundary=entries[at].clone()
+        commit = entries[at].s("commit")
+        if !body.s("commit").is_empty() && body.s("commit") != commit { fail invalid("conflict", "The checkpoint changed. Review the latest changes and try again.") }
+        for item in body.get("paths").list() {
+            if !snapshot_relative(item.text()) { fail problem("Invalid file.") }
+            if !names.contains(item.text()) { names.push(item.text()) }
+        }
+    }
+    if names.is_empty() { fail problem("Select at least one file.") }
+    for name in names {
+        if !snapshot_relative(name) {fail problem("Invalid file name.")}
+        if (try std.sys.Fs.lstat(join(store.cwd,name))) is .Ok(st) && st.kind is .Dir {
+            protect_repository(store,name)?
+            fail invalid("blocked","A directory occupies the selected file path: $name")
+        }
+    }
+    let live=snapshot_capture(store,"Before file restore")?
+    let latest=live.s("commit")
+    let saved = tree_at(store, commit)?
+    let current = tree_at(store, latest)?
+    let check = !recover && !body.s("to").is_empty()
+    let checked: Map<str, Revision> = if check { tree_at(store, body.s("to"))? } else { Map.new() }
+    let plan = FilePlan { current: latest, checkpoint: commit.clone(), label: items.s("label"), index: 0 }
+    for name in names {
+        if !snapshot_relative(name) { fail problem("Invalid file name.") }
+        if is_excluded(boundary,name) || is_excluded(live,name) || snapshot_blocked(store,name) {
+            if recover {fail invalid("blocked","Cannot recover an excluded file: $name")}
+            continue
+        }
+        let old = at_version(current, name)
+        let target = at_version(saved, name)
+        protect_repository(store,name)?
+        if old == target { continue }
+        if old.mode=="160000" || target.mode=="160000" {fail nested_problem(name)}
+        if recover {
+            let desired = expected.get(name)
+            let matched = if desired.has("oid") { desired.s("mode") == old.mode && desired.s("oid") == old.hash }
+                else { desired.s("expected") == (if old.mode.is_empty() { "" } else { fingerprint(revision_data(store, old)?.view_of()) }) }
+            if !matched { fail invalid("conflict", "The file changed since it was restored: $name") }
+        } else if check && at_version(checked, name) != old { fail invalid("conflict", "The file has changed: $name") }
+        if old.mode.is_empty() && exists(join(store.cwd, name)) { fail invalid("blocked", "An unrelated file is in the way: $name") }
+        plan.actions.push(FileStep { name: name.clone(), state: "restore", previous: old, result: target })
+    }
+    let data = plan_data(plan)
+    if body.flag("preview", false) {preview_stats(store,plan,mut data)?;return data}
+    if body.has("hash") && data.s("hash") != body.s("hash") { fail invalid("conflict", "Review these changes again.") }
+    apply_plan(store, plan, false)?
+    if recover {
+        expire_recovery(dir, commit)?
+        if !plan.actions.is_empty() { queue_note(dir, "[harness] the user put back their own changes to these files: ${data.s("listing")}.")? }
+    }
+    else if !plan.actions.is_empty() {
+        save_recovery(store, plan, true) catch { e => {
+            if !revert_applied(store, plan.actions) { fail invalid("partial_restore", "Cannot save recovery details or roll back. Recover from ${plan.current}.") }
+            fail e.clone()
+        } }
+        data.put("recovery", js(plan.current))
+        let label = entries[entries.len() - 1].s("label")
+        queue_note(dir, "[harness] the user undid the file changes made since their message “$label”; these files are back to their earlier state: ${data.s("listing")}.")?
+    }
+    data
+}
+
+priv fn queue_note(dir: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    let path = join(dir, ".state/notes.json")
+    let notes = load(path).list()
+    notes.push(js(text))
+    save(path, arr(notes))?
+}
+
+priv fn undo(app: App, dir: str, body: J) -> J needs { Local } fails { Problem } {
+    let lock = session_lock(dir)?
+    defer close_file(move lock)
+    let store = snapshot_store(app, dir, read_object(join(dir, "config.json"))?.s("workdir"))?
+    let result = undo_files(store, body)?
+    if !body.flag("preview", false) && result.get("files").size() > 0 {
+        queue_note(dir, "[harness] the user undid the file changes made since their message “${result.s("label")}”; these files are back to their earlier state: ${result.s("listing")}.")?
+    }
+    result
+}

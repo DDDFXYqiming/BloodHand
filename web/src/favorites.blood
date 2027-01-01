@@ -1,0 +1,383 @@
+namespace bloodhand_web
+
+priv const FAVORITE_KEY:str="bloodhand.favoriteByConnection"
+
+priv fn current_connection(s:State) -> str {
+    first(s.connection,first(s.state.get("settings").s("active_connection"),"current"))
+}
+
+priv fn connection_favorites(s:State,cid:str) -> Vec<str> {
+    if s.favorites.has(cid) {s.favorites.get(cid).texts()} else {s.connections.legacy_favorites.clone()}
+}
+
+priv fn browse_models(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
+    s.input_flow.source_open=false
+    for (request,_) in s.connections.discovering.entries() {
+        let _=s.old_reads.insert(request)
+        cmds.fetch_abort(request)
+    }
+    s.connections.discovering=Map.new()
+    s.connections.attempted=Set.new()
+    if s.last_model!=0 {let _=s.old_reads.insert(s.last_model)}
+    s.last_model=0
+    s.picker_connection=id.clone()
+    s.input_flow.waiting_model=id.clone()
+    s.input_flow.model_error=""
+    s.highlighted_model=""
+    s.input=""
+    s.models.clear()
+    s.model_icons=Value {}
+    if s.connections.saving.contains(id) {return}
+    if (try s.input_flow.cached_models.get(id)) is .Ok(data) {
+        s.models=data.get("models").texts()
+        s.model_icons=data.get("icons")
+    }
+    let values=if !s.chosen.is_empty() && current_connection(s)==id {Value {}} else {obj([("connection_id",val(id))])}
+    if s.discovery.request!=0 && s.discovery.connection==id && s.discovery.session==s.chosen {
+        s.last_model=s.discovery.request
+        s.discovery.request=0
+    } else {s.last_model=send(mut s,mut cmds,"models",values)}
+    cmds.focus_sel("#model-picker")
+}
+
+priv fn search_models(mut s:State,mut cmds:web.Cmds<u32>) {
+    s.highlighted_model=""
+    if s.menu!="model" || s.input.trim().is_empty() {return}
+    let selected=first(s.picker_connection,current_connection(s))
+    for group in s.state.get("connections").entries() {
+        let cid=group.s("id")
+        if cid.is_empty() || cid==selected || group.yes("setup") || s.connections.saving.contains(cid) ||
+            s.connections.attempted.contains(cid) || s.input_flow.cached_models.contains(cid) || !effective_choices(s,group).is_empty() {continue}
+        let request=send_to(mut s,mut cmds,"models",obj([("connection_id",val(cid))]),"")
+        let _=s.connections.attempted.insert(cid)
+        let _=s.connections.discovering.put(request,group.clone())
+    }
+}
+
+priv fn model_search_reply(mut s:State,id:u32,data:Value) -> bool {
+    let .Some(group)=s.connections.discovering.remove(id) else {return false}
+    if s.menu!="model" || !data.get("models").raw.is_array() {return true}
+    let cid=group.s("id")
+    if s.connections.saving.contains(cid) || !s.state.get("connections").entries().contains(group) {return true}
+    let _=s.input_flow.cached_models.put(cid.clone(),data.clone())
+    true
+}
+
+priv fn models_loading(s:State) -> bool {
+    s.last_model!=0 && s.models.is_empty() || !s.input.trim().is_empty() && s.connections.discovering.len()>0
+}
+
+priv fn picker_model(s:State) -> str {
+    if s.busy {first(s.deferred.s("model"),s.model)} else {s.model.clone()}
+}
+
+priv fn model_connection(s:State) -> str {
+    if s.busy {first(s.deferred.s("connection_id"),current_connection(s))} else {current_connection(s)}
+}
+
+priv fn model_route(id:str) -> str {
+    let lower=std.text.lower(id)
+    for prefix in ["copilot","substrate","azure","bedrock","vertex"] {
+        if lower.starts_with("$prefix-") {return prefix.clone()}
+    }
+    if (try id.find("/")) is .Ok(i) {return id[0..i].clone()}
+    ""
+}
+
+priv fn source_label(conn:Value,id:str,models:[str]) -> str {
+    let name=first(conn.s("name"),conn.s("id"))
+    let route=model_route(id)
+    if !route.is_empty() {
+        for m in models {
+            if std.text.lower(model_route(m))!=std.text.lower(route) {return "$name › $route"}
+        }
+    }
+    name
+}
+
+priv fn composer_model(s:State) -> str {
+    let name=picker_model(s)
+    let model=pretty_model(name)
+    let rows=s.state.get("connections").entries()
+    let current=model_connection(s)
+    for item in rows {
+        if item.s("id")==current {
+            let cached=s.input_flow.cached_models.get(current) ?? Value {}
+            let ids=if cached.has("models") {cached.get("models").texts()} else {item.get("models").texts()}
+            let label=source_label(item,name,ids)
+            if rows.len()>1 {return "$model · $label"}
+            if label!=first(item.s("name"),current) {return "$model · ${model_route(name)}"}
+        }
+    }
+    model
+}
+
+priv fn model_id(conn:str,name:str) -> str {
+    obj([("connection",val(conn)),("model",val(name))]).raw.encode()
+}
+
+priv struct ModelOption {
+    priv id:str
+    priv name:str
+    priv source:str
+    priv star:bool
+    priv current:bool
+    priv custom:bool=false
+}
+
+priv fn picker_rows(s:State) -> Vec<ModelOption> {
+    let active=model_connection(s)
+    let selected=first(s.picker_connection,current_connection(s))
+    let current=picker_model(s)
+    if s.connections.saving.contains(selected) {return []}
+    let groups=s.state.get("connections").entries()
+    if groups.is_empty() {groups.push(obj([("id",val(selected))]))}
+    let query=std.text.lower(s.input.trim())
+    let stars:Vec<ModelOption>=[]
+    let others:Vec<ModelOption>=[]
+    for group in groups {
+        let cid=group.s("id")
+        if cid!=selected && (query.is_empty() || group.yes("setup")) {continue}
+        let cached=s.input_flow.cached_models.get(cid) ?? Value {}
+        let list=if cid==selected && !s.models.is_empty() {s.models.clone()}
+            else if cached.has("models") {cached.get("models").texts()} else {effective_choices(s,group)}
+        let fallback=if cid==active {current.clone()} else {first(cached.s("current"),group.s("model"))}
+        if list.is_empty() && !fallback.is_empty() {list.push(fallback)}
+        let fav=connection_favorites(s,cid)
+        let seen=Set.new<str>()
+        for name in list {
+            if name.is_empty() || seen.contains(name) {continue}
+            let _=seen.insert(name.clone())
+            let source=source_label(group,name,list)
+            if !query.is_empty() && !std.text.lower(name).contains(query) && !std.text.lower(source).contains(query) &&
+                !std.text.lower(pretty_model(name)).contains(query) {continue}
+            let label=if groups.len()>1 {source.clone()} else if source!=first(group.s("name"),cid) {model_route(name)} else {""}
+            let item=ModelOption {id:model_id(cid,name),name:name.clone(),source:label,star:fav.contains(name),current:cid==active && name==current}
+            if item.star {stars.push(move item)} else {others.push(move item)}
+        }
+    }
+    for row in move others {stars.push(move row)}
+    if !query.is_empty() && stars.is_empty() && !models_loading(s) {
+        let name=s.input.trim()
+        stars.push(ModelOption {id:model_id(selected,name),name,source:"",star:false,current:false,custom:true})
+    }
+    stars
+}
+
+priv fn favorite_patch(s:State,cid:str,names:[str]) -> Value {
+    let per=obj([(cid.clone(),strings(names))])
+    obj([("patch",obj([(FAVORITE_KEY,per)])),("client",val(s.client)),("seq",num(s.seq.to_u64()+1))])
+}
+
+priv fn toggle_star(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
+    let row=parse(id)
+    let cid=row.s("connection")
+    let model=row.s("model")
+    if cid.is_empty() || model.is_empty() {return}
+    let kept:Vec<str>=[]
+    let found=false
+    for name in connection_favorites(s,cid) {
+        if name==model {found=true}
+        else if !name.is_empty() && !kept.contains(name) {kept.push(name.clone())}
+    }
+    if !found {kept.push(model)}
+    let values:Vec<(str,Value)>=[]
+    if s.favorites.raw is .Object {keys,values:old} {
+        for i in 0..keys.len() {
+            let key=keys.get(i)
+            if key!=cid {values.push((key.clone(),Value {raw:old.get(i).clone()}))}
+        }
+    }
+    values.push((cid.clone(),strings(kept)))
+    s.prior_favorites=s.favorites.clone()
+    s.favorites=obj(values)
+    s.highlighted_model=id.clone()
+    let data=favorite_patch(s,cid,kept)
+    s.saving_star=send(mut s,mut cmds,"ui_state",data)
+    cmds.focus_sel("#model-picker")
+}
+
+priv fn restore_stars(mut s:State) {
+    s.favorites=std.mem.replace(mut s.prior_favorites,Value {})
+    s.saving_star=0
+}
+
+priv fn choose_row(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
+    pick_row(mut s,id,false,mut cmds)
+}
+
+priv fn pick_row(mut s:State,id:str,close:bool,mut cmds:web.Cmds<u32>) {
+    if s.input_flow.activating!=0 || !s.input_flow.activated.is_empty() || !s.chosen.is_empty() && s.last_config!=0 {return}
+    let row=parse(id)
+    let cid=row.s("connection")
+    let model=row.s("model")
+    if cid.is_empty() || model.trim().is_empty() {return}
+    s.input_flow.source_open=false
+    let same=cid==current_connection(s)
+    if !same && !s.chosen.is_empty() {
+        let patch=obj([("connection_id",val(cid)),("model",val(model))])
+        apply_settings(mut s,mut cmds,patch)
+        dismiss(mut s)
+        cmds.focus_sel("#composer")
+        return
+    }
+    if !same {
+        let req=obj([("id",val(cid)),("operation",val("activate"))])
+        for group in s.state.get("connections").entries() {
+            if group.s("id")==cid && group.s("model").is_empty() {
+                req=obj([("id",val(cid)),("operation",val("activate")),("model",val(model))])
+                break
+            }
+        }
+        s.input_flow.activating=send_to(mut s,mut cmds,"connection",obj([("request",req)]),"")
+        s.input_flow.previous_route=obj([("model",val(s.model)),("connection",val(s.connection))])
+        s.connection=cid.clone()
+        s.model=model.clone()
+        s.input_flow.activated=cid
+        s.input_flow.picked=model
+        s.input_flow.keep_picker=!close
+        if close {cmds.focus_sel("#composer")}
+        return
+    }
+    s.connection=cid.clone()
+    if s.chosen.is_empty() || model!=s.model || s.deferred.has("model") {
+        if s.chosen.is_empty() {
+            let levels=(s.input_flow.cached_models.get(cid) ?? Value {}).get("efforts")
+            if levels.has(model) {s.levels=levels.get(model).texts()}
+        }
+        let effort=s.effort.clone()
+        choose_model(mut s,mut cmds,model,effort)
+    }
+    if close {
+        s.menu=""
+        cmds.focus_sel("#composer")
+    } else {
+        s.menu="model"
+        s.highlighted_model=id.clone()
+        cmds.focus_sel("#model-picker")
+    }
+}
+
+priv fn highlighted(s:State,rows:[ModelOption]) -> u64 {
+    let best=0u64
+    let query=std.text.lower(s.input.trim())
+    let active=current_connection(s)
+    let exact:Option<u64>=.None
+    for i in 0..rows.len {
+        if rows[i].id==s.highlighted_model {return i}
+        if query.is_empty() && rows[i].current {best=i}
+        if !query.is_empty() && std.text.lower(rows[i].name)==query {
+            if exact.is_none() || parse(rows[i].id).s("connection")==active {exact=.Some(i)}
+        }
+    }
+    exact ?? best
+}
+
+priv fn model_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if s.menu!="model" || key.composing || s.input_flow.source_open {return false}
+    let star=std.text.lower(key.key)=="d" && (key.mods & (web.MOD_META|web.MOD_CTRL))!=0
+    if !star && key.key!="Enter" && key.key!="ArrowDown" && key.key!="ArrowUp" {return false}
+    if key.repeat && (star || key.key=="Enter") {return true}
+    let rows=picker_rows(s)
+    if rows.is_empty() {return true}
+    let i=highlighted(s,rows)
+    if star {if !rows[i].custom {toggle_star(mut s,rows[i].id,mut cmds)}}
+    else if key.key=="Enter" {pick_row(mut s,rows[i].id,true,mut cmds)}
+    else {
+        let delta=if key.key=="ArrowUp" {rows.len()-1} else {1u64}
+        let at=(i+delta)%rows.len()
+        s.highlighted_model=rows[at].id.clone()
+        cmds.scroll_to_sel("#model-option-$at",false)
+    }
+    true
+}
+
+priv fn model_options(s:State,mut v:web.View<Msg>) {
+    if !s.input_flow.model_error.is_empty() {
+        small_text(mut v,"muted",s.input_flow.model_error)
+        button(mut v,"soft",binding("model-source",s.picker_connection),"",page_label(s,"重试","Try again"))
+    }
+    let rows=picker_rows(s)
+    let index=highlighted(s,rows)
+    let stars=s.input.trim().is_empty() && !rows.is_empty() && rows[0].star
+    for i in 0..rows.len() {
+        let row=rows[i]
+        if stars && i==0 {small_text(mut v,"section-label",page_label(s,"收藏","Favorites"))}
+        if stars && i>0 && rows[i-1].star && !row.star {small_text(mut v,"section-label",page_label(s,"全部模型","All models"))}
+        v.div {v=>
+            v.key(row.id)
+            v.on_pointer_enter(.Click("highlight-model",row.id.clone()))
+            v.class(if i==index {"model-row highlighted"} else {"model-row"})
+            v.button {v=>
+                v.id("model-option-$i")
+                v.class(if row.current {"choice current"} else {"choice"})
+                v.role("option")
+                v.attr("aria-selected",if row.current {"true"} else {"false"})
+                v.attr("data-connection",parse(row.id).s("connection"))
+                v.type_attr("button")
+                v.attr("title",row.name)
+                v.on_focus(.Click("source-focus",""))
+                v.on_click(.Click("pick-model",row.id.clone()))
+                let mark=s.model_icons.s(row.name)
+                if !mark.is_empty() && !row.custom {
+                    v.img("/api/model-icons/$mark.svg","") {v=>v.class("model-symbol");v.attr("loading","lazy")}
+                }
+                small_text(mut v,"model-name",if row.custom {"使用「${row.name}」"} else {pretty_model(row.name)})
+                if row.current {icon(mut v,"check")}
+                if !row.source.is_empty() {small_text(mut v,"muted",row.source)}
+            }
+            if !row.custom {
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class(if row.star {"model-star on"} else {"model-star"})
+                    let label=if row.star {page_label(s,"取消收藏","Remove from favorites")} else {page_label(s,"收藏","Favorites")}
+                    v.attr("aria-label","$label ${row.name}")
+                    v.attr("title","$label · Ctrl+D")
+                    v.on_focus(.Click("source-focus",""))
+                    v.on_click(.Click("star-model",row.id.clone()))
+                    v.text(if row.star {"★"} else {"☆"})
+                }
+            }
+        }
+    }
+    if models_loading(s) {small_text(mut v,"muted",page_label(s,"正在读取模型…","Loading the models this service offers…"))}
+    else if s.input.trim().is_empty() && s.models.is_empty() && s.input_flow.model_error.is_empty() && s.input_flow.cached_models.contains(s.picker_connection) {
+        small_text(mut v,"muted",page_label(s,"此服务未列出模型，可输入模型名称使用。","This service does not list its models. Type a model's name to use it."))
+    }
+}
+
+priv struct PickerFetch {
+    priv request:u32=0
+    priv connection:str=""
+    priv session:str=""
+    priv scope:str=""
+}
+
+priv fn warm_picker(mut s:State,mut cmds:web.Cmds<u32>) {
+    if !s.ready || s.auth || !s.state.yes("ready") || s.recovering || s.menu=="model" || s.model.is_empty() {return}
+    let connection=current_connection(s)
+    let scope=s.state.s("models_scope")
+    if s.discovery.session==s.chosen && s.discovery.connection==connection && s.discovery.scope==scope {return}
+    if s.discovery.request!=0 {
+        let _=s.old_reads.insert(s.discovery.request)
+        cmds.fetch_abort(s.discovery.request)
+    }
+    s.discovery=PickerFetch {connection:connection.clone(),session:s.chosen.clone(),scope:scope.clone()}
+    if s.connections.saving.contains(connection) {return}
+    let args=if s.chosen.is_empty() {obj([("connection_id",val(connection))])} else {Value {}}
+    s.discovery.request=send(mut s,mut cmds,"models",args)
+}
+
+priv fn picker_warmed(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || s.discovery.request!=id {return false}
+    s.discovery.request=0
+    if s.discovery.session!=s.chosen || s.discovery.connection!=current_connection(s) || s.connections.saving.contains(s.discovery.connection) {return true}
+    if s.discovery.scope!=s.state.s("models_scope") || !data.get("models").raw.is_array() {return true}
+    if s.chosen.is_empty() && !data.s("models_scope").is_empty() && !s.discovery.scope.is_empty() && data.s("models_scope")!=s.discovery.scope {
+        refresh(mut s,mut cmds)
+        return true
+    }
+    let _=s.input_flow.cached_models.put(s.discovery.connection.clone(),data.clone())
+    s.model_icons=data.get("icons")
+    true
+}

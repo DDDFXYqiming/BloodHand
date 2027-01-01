@@ -1,0 +1,51 @@
+{
+  "source": "FreeHand 0.2.1",
+  "input": "recorded Responses replies and Bash logs, DeepSeek-V4.1 Flash High",
+  "scope": "single-user headless tasks, no edits, compaction or retries",
+  "tasks": {
+    "fix-git": {
+      "requests": 8,
+      "followups": 7,
+      "bash": 9,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 8,
+      "rejected_wrong_call_id": true
+    },
+    "log-summary-date-ranges": {
+      "requests": 6,
+      "followups": 5,
+      "bash": 5,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 6,
+      "rejected_wrong_call_id": true
+    },
+    "constraints-scheduling": {
+      "requests": 4,
+      "followups": 3,
+      "bash": 3,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 4,
+      "rejected_wrong_call_id": true
+    },
+    "sqlite-db-truncate": {
+      "requests": 5,
+      "followups": 4,
+      "bash": 4,
+      "same_stop": true,
+      "same_reply": true,
+      "same_transcript": true,
+      "same_token_totals": true,
+      "summary_events": 5,
+      "rejected_wrong_call_id": true
+    }
+  }
+}

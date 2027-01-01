@@ -1,0 +1,149 @@
+namespace bloodhand_web
+
+priv struct SettingsQuota {
+    priv read:u32=0
+    priv install:u32=0
+    priv confirm:str=""
+    priv page:Value=Value {}
+    priv issue:str=""
+}
+
+priv fn request_quota(mut s:State,fresh:bool,mut cmds:web.Cmds<u32>) {
+    if s.prefs.quota.read!=0 || s.prefs.quota.install!=0 {return}
+    s.prefs.quota.read=send(mut s,mut cmds,"limits",obj([("fresh",bit(fresh))]))
+}
+
+priv fn quota_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 {return false}
+    if id==s.prefs.quota.read {
+        s.prefs.quota.read=0
+        if data.get("items").raw.is_array() {s.prefs.quota.page=data.clone()}
+        else {s.prefs.quota.issue=first(data.s("error"),page_label(s,"无法读取订阅限额。","Could not load plan limits."))}
+        return true
+    }
+    if id!=s.prefs.quota.install {return false}
+    s.prefs.quota.install=0
+    if !data.yes("ok") {s.prefs.quota.issue=first(data.s("error"),first(data.s("detail"),page_label(s,"Codex CLI 未安装。","Codex CLI was not installed.")))}
+    request_quota(mut s,true,mut cmds)
+    true
+}
+
+priv fn quota_matches(item:Value,service:str) -> bool {
+    service.is_empty() || item.s("service")==service
+}
+
+priv fn quota_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="quota-cancel" {s.prefs.quota.confirm="";return true}
+    if name=="quota-refresh" {
+        s.prefs.quota.issue=""
+        s.prefs.quota.confirm=""
+        request_quota(mut s,true,mut cmds)
+        return true
+    }
+    if name!="quota-install" && name!="quota-confirm" {return false}
+    if s.prefs.quota.install!=0 || s.prefs.quota.read!=0 || arg.is_empty() {return true}
+    for item in s.prefs.quota.page.get("items").entries() {
+        if !quota_matches(item,s.prefs.usage.service) || item.s("id")!=arg || item.s("state")!="missing" || !item.yes("can_install") {continue}
+        if name=="quota-install" {s.prefs.quota.confirm=arg.clone();return true}
+        if s.prefs.quota.confirm!=arg {return true}
+        s.prefs.quota.confirm=""
+        s.prefs.quota.issue=""
+        let body=obj([("service",val(arg)),("confirm",bit(true))])
+        s.prefs.quota.install=send(mut s,mut cmds,"limits-install",body)
+        break
+    }
+    true
+}
+
+priv fn quota_name(s:State,minutes:u64) -> str {
+    if minutes>=10080 {return page_label(s,"每周限额","Weekly limit")}
+    if minutes>=1440 {
+        let days=(minutes+720)/1440
+        return page_label(s,"$days 天限额","$days-day limit")
+    }
+    if minutes==0 {return page_label(s,"限额","Limit")}
+    let hours=(minutes+30)/60
+    page_label(s,"$hours 小时限额","${hours}h limit")
+}
+
+priv fn quota_reset(s:State,at:f64) -> str {
+    let now=usage_number(s.prefs.page,"as_of")
+    if at==0.0 || now==0.0 {return ""}
+    let mins=if at>now {((at-now)/60.0+0.5).to_u64()} else {0u64}
+    let d=mins/1440
+    let h=mins%1440/60
+    let m=mins%60
+    let duration=if d>0 {page_label(s,"$d 天 $h 小时","${d}d ${h}h")}
+        else if h>0 {page_label(s,"$h 小时 $m 分钟","${h}h ${m}m")} else {page_label(s,"$m 分钟","${m}m")}
+    page_label(s,"${duration}后重置","Resets in $duration")
+}
+
+priv fn quota_notice(s:State,item:Value,mut v:web.View<Msg>) {
+    let name=item.s("name")
+    let source=item.s("source")
+    let id=item.s("id")
+    let missing=item.s("state")=="missing"
+    let note=if missing {page_label(s,"$name 仅通过 $source 提供订阅剩余额度。请安装后登录。","$name reports remaining plan limits through $source. Install it and sign in to see your limits here.")}
+        else if item.s("state")=="signed_out" {page_label(s,"已安装 $source，尚未登录。","The $source is installed but not signed in.")}
+        else {page_label(s,"$source 暂时无法报告限额。","The $source could not report your limits.")}
+    v.div {v=>
+        v.class("prefs-quota-note")
+        v.p {v=>v.text(note);if !item.s("detail").is_empty() {v.text(" ");v.text(item.s("detail"))}}
+        if missing && !item.s("install").is_empty() {v.code {v=>v.text(item.s("install"))}}
+        if !item.s("login").is_empty() {v.code {v=>v.text(item.s("login"))}}
+        if s.prefs.quota.install!=0 {small_text(mut v,"muted",page_label(s,"正在安装…","Installing…"))}
+        else if missing && item.yes("can_install") {
+            if s.prefs.quota.confirm==id {
+                let command=item.s("install")
+                v.p {v=>v.text(page_label(s,"确认安装 Codex CLI？将执行「$command」并从 npm 为当前用户全局安装。安装后请运行 codex login 登录。可运行 npm uninstall -g @openai/codex 卸载。","Install the Codex CLI? Run “$command” to download and globally install it from npm for this user. Then run codex login to sign in. Uninstall with npm uninstall -g @openai/codex."))}
+                v.div {v=>
+                    v.class("connection-actions")
+                    button(mut v,"soft",binding("quota-cancel",""),"",page_label(s,"取消","Cancel"))
+                    button(mut v,"solid",binding("quota-confirm",id),"",page_label(s,"安装","Install"))
+                }
+            } else {button(mut v,"soft",binding("quota-install",id),"",page_label(s,"安装 Codex CLI…","Install Codex CLI…"))}
+        }
+    }
+}
+
+priv fn quota_cards(s:State,scope:str,mut v:web.View<Msg>) {
+    let shown=false
+    for item in s.prefs.quota.page.get("items").entries() {
+        if !quota_matches(item,scope) {continue}
+        if !shown {settings_section(mut v,page_label(s,"订阅限额","Plan limits"),"");shown=true}
+        let active=item.s("state")=="ok"
+        v.div {v=>
+            v.class("settings-cards prefs-quota")
+            v.div {v=>v.class("card");v.strong {v=>v.text(item.s("name"))};v.span {v=>v.text(item.s("plan"))}}
+            if active {
+                for w in item.get("windows").entries() {
+                    if !w.get("used_percent").raw.is_number() {continue}
+                    let used=std.num.min<f64>(100.0,usage_number(w,"used_percent"))
+                    let left=(100.5-used).to_u64()
+                    v.div {v=>
+                        v.class("card")
+                        settings_label(mut v,quota_name(s,w.n("minutes")),quota_reset(s,usage_number(w,"resets_at")))
+                        v.strong {v=>v.text(page_label(s,"剩余 $left%","$left% left"))}
+                        v.span {v=>
+                            v.class(if left<=10 {"prefs-limit low"} else {"prefs-limit"})
+                            v.attr("aria-hidden","true")
+                            v.attr("style","--remaining:$left%")
+                        }
+                    }
+                }
+            } else {quota_notice(s,item,mut v)}
+        }
+        let source=item.s("source")
+        let url=item.s("manage")
+        v.p {v=>
+            v.class("section-note")
+            if active {v.text(page_label(s,"由 $source 报告已登录账户的限额。","Reported by the $source for the account it is signed in to. "))}
+            if web_link(url) {v.a(url) {v=>v.attr("target","_blank");v.attr("rel","noopener noreferrer");v.text(page_label(s,"管理用量 ↗","Manage usage ↗"))}}
+        }
+    }
+    if !s.prefs.quota.issue.is_empty() {small_text(mut v,"preferences-error",s.prefs.quota.issue)}
+    if shown || !s.prefs.quota.issue.is_empty() {
+        if s.prefs.quota.read!=0 {small_text(mut v,"muted",page_label(s,"正在检查…","Checking…"))}
+        else if s.prefs.quota.install==0 {button(mut v,"soft",binding("quota-refresh",""),"",page_label(s,"重新检查","Check again"))}
+    }
+}

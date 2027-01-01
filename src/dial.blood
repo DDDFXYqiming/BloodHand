@@ -1,0 +1,185 @@
+namespace bloodhand
+
+priv fn dial_failure() -> Problem {invalid("ws_unavailable","WebSocket connection failed.")}
+
+priv fn dial_addresses(literals:[str],port:u16,allow_private:bool) -> Vec<std.sys.SocketAddr> fails {Problem} {
+    let firsts:Vec<std.sys.SocketAddr>=[]
+    let seconds:Vec<std.sys.SocketAddr>=[]
+    for literal in literals {
+        if http.parse_ip(literal).is_none() || !allow_private && http.is_private(literal) {fail dial_failure()}
+        let ip=std.sys.IpAddr.parse(literal) catch {_=>fail dial_failure()}
+        let address=std.sys.SocketAddr.from_ip(ip,port)
+        if firsts.is_empty() || address.is_v6()==firsts[0].is_v6() {firsts.push(address)}
+        else {seconds.push(address)}
+    }
+    if firsts.is_empty() {fail dial_failure()}
+    let result:Vec<std.sys.SocketAddr>=[]
+    for i in 0..std.num.max<u64>(firsts.len(),seconds.len()) {
+        if i<firsts.len() {result.push(firsts[i])}
+        if i<seconds.len() {result.push(seconds[i])}
+    }
+    result
+}
+
+priv fn resolve_dial(host:str,port:u16,allow_private:bool) -> Vec<std.sys.SocketAddr> needs {http.HostLookup} fails {Problem} {
+    let literals=http.HostLookup.resolve(host) catch {_=>fail dial_failure()}
+    dial_addresses(literals,port,allow_private)?
+}
+
+priv fn next_dial(at:u64,deadline:u64,remaining:u64) -> u64 {
+    if at>=deadline || remaining==0 {return deadline}
+    at+std.num.min<u64>(250000000,(deadline-at)/(remaining+1))
+}
+
+priv fn close_attempts(move pending:Vec<std.os.Fd>) needs {std.sys.Net} {
+    for fd in move pending {std.sys.Net.close_quiet(move fd)}
+}
+
+priv fn dial_left(out:Output,deadline:u64) -> u64 needs {std.sys.Clock,std.sys.Fs} fails {Problem} {
+    if stopped(out) || std.tasks.scope_cancelled() {fail interrupted()}
+    let at=std.sys.Clock.now()
+    if at>=deadline {fail invalid("ws_unavailable","WebSocket connection timed out.")}
+    deadline-at
+}
+
+priv fn dial_tcp(targets:[std.sys.SocketAddr],out:Output,deadline:u64) -> std.os.Fd needs {Local} fails {Problem} {
+    let pending=Vec.new_linear<std.os.Fd>()
+    defer close_attempts(move pending)
+    let poll=std.sys.Poll.open() catch {_=>fail dial_failure()}
+    defer {std.sys.Poll.close(mut poll) ?? ()}
+    let keys:Vec<u64>=[]
+    let next=0u64
+    let due=0u64
+    while next<targets.len || !keys.is_empty() {
+        let left=dial_left(out,deadline)?
+        let at=deadline-left
+        if next<targets.len && (keys.is_empty() || at>=due) {
+            let address=targets[next]
+            next+=1
+            let started=try std.sys.Net.connect_start(address)
+            match move started {
+                .Ok(std.os.TcpConnectStart.Connected {fd})=>return move fd
+                .Ok(std.os.TcpConnectStart.InProgress {fd})=>{
+                    let registered=try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token {raw:next},std.sys.Interest.of(.Writable))
+                    if registered.is_err() {std.sys.Net.close_quiet(move fd);continue}
+                    keys.push(next)
+                    pending.push_linear(move fd)
+                    due=next_dial(at,deadline,targets.len-next)
+                }
+                .Err(_)=>()
+            }
+            continue
+        }
+        let delay=if next<targets.len {due-at} else {left}
+        let events:Vec<std.sys.PollEvent>=[]
+        let _=std.sys.Poll.wait(mut poll,mut events,.Some(std.num.min<u64>(delay,100000000))) catch {_=>fail dial_failure()}
+        let _=dial_left(out,deadline)?
+        for event in events {
+            let i=0u64
+            while i<keys.len() && keys[i]!=event.token.raw {i+=1}
+            if i==keys.len() {continue}
+            let _=keys.swap_remove(i) catch {_=>fail dial_failure()}
+            let fd=pending.swap_remove(i) catch {_=>fail dial_failure()}
+            let _=std.sys.Poll.deregister_fd(mut poll,fd.borrow()) ?? ()
+            if (try std.sys.Net.connect_finish(fd)).is_ok() {return move fd}
+            std.sys.Net.close_quiet(move fd)
+            due=0
+        }
+    }
+    fail dial_failure()
+}
+
+priv fn authority_host(host:str) -> str {
+    if host.starts_with("[") && host.ends_with("]") {return host[1..host.len()-1].clone()}
+    host.clone()
+}
+
+priv fn dial_authority(host:str,port:u16) -> str {
+    let name=authority_host(host)
+    if name.contains(":") {"[$name]:$port"} else {"$name:$port"}
+}
+
+priv fn skip_proxy(host:str,port:u16,rules:str) -> bool {
+    let bare=std.text.lower(authority_host(host))
+    if member(["localhost","127.0.0.1","::1"],bare) {return true}
+    let authority=dial_authority(bare,port)
+    for part in rules.split(",") {
+        let entry=std.text.lower(part.trim())
+        if entry=="*" || entry==authority || authority_host(entry)==bare {return true}
+        let name=without(entry,".")
+        if !name.is_empty() && (bare==name || bare.ends_with(".$name") || authority.ends_with(".$name")) {return true}
+    }
+    false
+}
+
+priv fn dial_proxy(url:http.Url) -> str needs {std.sys.Env} {
+    if skip_proxy(url.host,url.port,first(env("no_proxy"),env("NO_PROXY"))) {return ""}
+    let plain=first(env("http_proxy"),env("HTTP_PROXY"))
+    if url.scheme is .Https {first(env("https_proxy"),first(env("HTTPS_PROXY"),plain))} else {plain}
+}
+
+priv fn tunnel_request(host:str,port:u16,userinfo:str) -> str fails {Problem} {
+    let authority=dial_authority(host,port)
+    if !safe_header(authority) || authority.contains(" ") {fail dial_failure()}
+    let header="CONNECT $authority HTTP/1.1\r\nHost: $authority\r\n"
+    if !userinfo.is_empty() {
+        let (username,password)=cut(userinfo,":")
+        let value="${decoded(username.replace("+","%2B"))}:${decoded(password.replace("+","%2B"))}"
+        header.push("Proxy-Authorization: Basic ${std.enc.base64_str(value,.Standard)}\r\n")
+    }
+    header.push("\r\n")
+    header
+}
+
+priv fn tunnel_ready(fd:std.os.Fd,writing:bool,out:Output,deadline:u64) needs {Local} fails {Problem} {
+    let p=watch(fd,writing)?
+    defer {std.sys.Poll.close(mut p) ?? ()}
+    let events:Vec<std.sys.PollEvent>=[]
+    let left=dial_left(out,deadline)?
+    let _=std.sys.Poll.wait(mut p,mut events,.Some(std.num.min<u64>(left,100000000))) catch {_=>fail dial_failure()}
+}
+
+priv fn tunnel_connect(fd:std.os.Fd,header:str,deadline:u64,out:Output) needs {Local} fails {Problem} {
+    let sent=0u64
+    while sent<header.len() {
+        let _=dial_left(out,deadline)?
+        let bytes:[u8]=header
+        let n=std.sys.Net.send_vectored2(fd,bytes[sent..],b"") catch {
+            std.sys.IoError {kind:.WouldBlock,..}=>{tunnel_ready(fd,true,out,deadline)?;continue}
+            _=>fail dial_failure()
+        }
+        if n==0 {fail dial_failure()}
+        sent+=n
+    }
+    let reply=std.bytes.Bytes.new()
+    while reply.len()<65536 {
+        let _=dial_left(out,deadline)?
+        let n=std.sys.Net.recv_upto(fd,mut reply,1) catch {
+            std.sys.IoError {kind:.WouldBlock,..}=>{tunnel_ready(fd,false,out,deadline)?;continue}
+            _=>fail dial_failure()
+        }
+        if n==0 {fail dial_failure()}
+        let size=reply.len()
+        if size>=4 && reply.view_of()[size-4..].eq(b"\r\n\r\n") {
+            let status=cut(reply.into_str_lossy(),"\r\n").0.split(" ")
+            if status.len()<2 || !status[0].starts_with("HTTP/1.") || status[1]!="200" {fail dial_failure()}
+            return
+        }
+    }
+    fail dial_failure()
+}
+
+priv fn socket_path(url:http.Url,local:bool,out:Output,deadline:u64) -> std.os.Fd needs {Local,http.HostLookup} fails {Problem} {
+    let targets=resolve_dial(url.host,url.port,local)?
+    let proxy=dial_proxy(url)
+    if proxy.is_empty() {return dial_tcp(targets,out,deadline)?}
+    let parsed=std.url.parse_view(proxy) catch {_=>fail dial_failure()}
+    if parsed.scheme!="http" || parsed.host.is_empty() {fail invalid("ws_unavailable","WebSocket proxy transport unavailable.")}
+    let port=parsed.port ?? 8080
+    let peers=resolve_dial(parsed.host,port,true)?
+    let header=tunnel_request(url.host,url.port,parsed.userinfo)?
+    let fd=dial_tcp(peers,out,deadline)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    tunnel_connect(fd,header,deadline,out)?
+    move fd
+}

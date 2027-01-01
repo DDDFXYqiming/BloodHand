@@ -1,0 +1,86 @@
+namespace bloodhand
+
+priv fn document_worker(app: App) -> u8 needs { Local } fails { Problem } {
+    let body=decode_object(read_all()?,"Document request")?
+    let owner=body.s("controller")
+    if !controller_alive(app.home,owner) { fail problem("Desktop preview requires a running controller.") }
+    let listen=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:16}) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move listen)
+    let port=std.sys.Net.local_port(listen) catch { e => fail network(e) }
+    let host="127.0.0.1:$port"
+    let server=WebService {host:host.clone(),token:"",ticket:"",port,last:ticks()}
+    server.docs.host=host.clone()
+    let pdf=body.s("op")=="pdf"
+    let grant=if pdf { web_resource(mut server,app,body)? } else { preview_link(mut server.docs,app,body)? }
+    if pdf { grant.put("url",js("http://$host${grant.s("url")}")) }
+    let poll=watch(listen,false)?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    line(grant.json())
+    while ticks()-server.last<300000 && controller_alive(app.home,owner) {
+        if !ready(mut poll,250)? { continue }
+        let fd=std.sys.Net.accept(listen) catch {
+            std.sys.IoError {kind:.WouldBlock,..} => continue
+            e => fail network(e)
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Ok(req)=try read_request(fd) else { continue }
+        if req.verb!="GET" || req.headers.s("host")!=host { raw_response(fd,"403 Forbidden","text/plain",b"Forbidden","") ?? (); continue }
+        if pdf {
+            if !req.path.starts_with("/resource/") { raw_response(fd,"404 Not Found","text/plain",b"Not found","") ?? (); continue }
+            serve_resource(server,app,fd,without(req.path,"/resource/")) ?? ()
+        } else {
+            if (try preview_request(server.docs,fd,req)) is .Err(e) && e.code=="preview_size" {
+                raw_response(fd,"413 Payload Too Large","text/plain",b"Unavailable","") ?? ()
+            }
+        }
+    }
+    0
+}
+
+priv fn receive_preview(mut job: std.sys.IoChild, data: J) -> J needs { Local } fails { Problem } {
+    job.write_all(data.json()) catch { _ => fail problem("Document worker is unavailable.") }
+    job.close_stdin()
+    let buffer=std.bytes.Bytes.new()
+    let start=ticks()
+    while ticks()-start<10000 && buffer.len()<131072 {
+        let n=job.read_stdout_within(mut buffer,250000000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => continue
+            e => fail problem(e.kind.message())
+        }
+        if n==0 { break }
+        if buffer.view_of()[buffer.len()-1]=='\n' {
+            let grant=decode_object(buffer.into_str_lossy().trim(),"Preview response")?
+            if !grant.s("url").starts_with("http://127.0.0.1:") { break }
+            return grant
+        }
+    }
+    fail problem("Could not prepare a local preview. Check the file type, size and location.")
+}
+
+priv fn desktop_preview(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let path=std.text.lower(body.s("path"))
+    let pdf=path.ends_with(".pdf")
+    if !pdf && !preview_type(path).starts_with("text/html") { fail problem("Choose an HTML or PDF document.") }
+    let data=body.pick(["id","area","path"])
+    data.put("controller",js(app.owner))
+    data.put("op",js(if pdf { "pdf" } else { "preview" }))
+    let program=std.sys.Process.self_path() catch { _ => fail problem("No desktop worker available.") }
+    let cmd=command(program,["document-worker"],app.cwd,0)
+    let options=std.sys.SpawnOptions.piped()
+    options.detached=true
+    options.stderr=.Null
+    options.own_group=false
+    let job=std.sys.spawn_io(cmd,options) catch { e => fail problem(e.kind.message()) }
+    let grant=receive_preview(mut job,data) catch { e => { job.abort(); fail e.clone() } }
+    if body.flag("open",false) {
+        open_link(grant.s("url")) catch { e => { job.abort(); fail e.clone() } }
+    }
+    match move job.detach() {
+        .Ok(_) => grant
+        .Err(e) => {
+            let std.sys.IoDetachError {child:failed,..}=move e
+            failed.abort()
+            fail problem("Could not keep the preview open.")
+        }
+    }
+}

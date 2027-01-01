@@ -1,0 +1,60 @@
+namespace bloodhand_web
+
+priv fn session_address(id:str) -> str {
+    if id.is_empty() {"/"} else {"/#$id"}
+}
+
+priv fn address_id(id:str) -> bool {
+    if id.len()>160 {return false}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if c!='-' && c!='_' && !(c>='0' && c<='9') && !(c>='a' && c<='z') && !(c>='A' && c<='Z') {return false}
+    }
+    true
+}
+
+priv fn known_session(s:State,id:str) -> bool {
+    for row in s.sessions {if row.s("id")==id {return true}}
+    false
+}
+
+priv fn remember_address(mut s:State,mut cmds:web.Cmds<u32>) {
+    s.navigation.initial=false
+    cmds.storage_set(LAST_SESSION,s.chosen)
+    if s.navigation.address==s.chosen || !address_id(s.chosen) {return}
+    s.navigation.address=s.chosen.clone()
+    cmds.push_state(session_address(s.chosen))
+}
+
+priv fn restore_address(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.navigation.address==s.chosen {return}
+    s.navigation.address=s.chosen.clone()
+    cmds.replace_state(session_address(s.chosen))
+}
+
+priv fn address_changed(mut s:State,url:str,mut cmds:web.Cmds<u32>) {
+    let id=if url=="/" || url=="/#" {""} else if url.starts_with("/#") {url[2..].clone()} else {return}
+    if !address_id(id) {cmds.replace_state(session_address(s.chosen));return}
+    s.navigation.address=id.clone()
+    if s.navigation.initial {return}
+    cancel_history(mut s,mut cmds)
+    if id==s.chosen {return}
+    if s.sending || s.last_save!=0 || s.modal=="discard-edit" {restore_address(mut s,mut cmds);return}
+    if id.is_empty() {click(mut s,"new","",mut cmds)} else {click(mut s,"open",id,mut cmds)}
+    if s.navigation.history==0 && s.chosen!=id {remember_address(mut s,mut cmds)}
+}
+
+priv fn check_external_turn(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.chosen.is_empty() || s.busy || s.sending || s.last_open!=0 || s.last_submit!=0 || s.last_apply!=0 ||
+        s.navigation.history!=0 || s.recovering || !s.query.is_empty() || s.filter=="trash" {return}
+    if s.active.get("info").s("id")!=s.chosen {return}
+    for row in s.sessions {
+        if row.s("id")!=s.chosen {continue}
+        let revision=s.active.get("revision").raw.as_f64() ?? 0.0
+        let updated=row.get("updated").raw.as_f64() ?? 0.0
+        if row.yes("busy") || revision>0.0 && updated>revision || row.n("turns")>s.active.get("usage").n("turn") {
+            reload_current(mut s,mut cmds)
+        }
+        return
+    }
+}

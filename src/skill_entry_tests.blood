@@ -1,0 +1,82 @@
+namespace bloodhand
+
+test "skill entry user instructions precede project instructions while trust gates local skills and hides their bodies" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-skill-entry-0")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        write(join(app.cwd,"AGENTS.md"),"project rules")?
+        let plain=context_block(app,app.cwd,true)
+        assert !plain.contains("user_instructions") && !plain.contains("<skills>")
+        write(join(app.home,"AGENTS.md"),"always answer in French\n")?
+        let mine=join(app.home,"skills/release")
+        let other=join(app.cwd,".agents/skills/db-migrations")
+        mkdir(mine)?
+        mkdir(other)?
+        write(join(mine,"SKILL.md"),"---\nname: release\ndescription: >\n  Cut a release:\n  tag, build, publish.\n---\n# Steps\n")?
+        write(join(other,"SKILL.md"),"---\ndescription: \"Write and test a schema migration\"\n---\nbody\n")?
+        let request=context_block(app,app.cwd,true)
+        assert request.contains("always answer in French") && request.contains("project rules")
+        assert (request.find("always answer in French") ?? 0) < (request.find("project rules") ?? 0)
+        assert request.contains("release: Cut a release: tag, build, publish.") && request.contains("db-migrations: Write and test a schema migration")
+        assert !request.contains("# Steps")
+        let restricted=context_block(app,app.cwd,false)
+        assert restricted.contains("always answer in French") && !restricted.contains("project rules")
+        assert restricted.contains("Cut a release") && !restricted.contains("db-migrations")
+        assert !skill_listing(app,app.cwd,false).contains("db-migrations") && skill_listing(app,app.cwd,true).contains(join(other,"SKILL.md"))
+    }
+}
+
+test "skill entry shared and personal directories resolve duplicate names according to trust even with a BOM and a long header" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-skill-entry-1")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let root=real(tmp.path())
+        let patch=std.sys.EnvPatch.new().set("HOME",root)?.set("USERPROFILE",root)?
+        provide {std.sys.Env.Overlay(move patch)} {
+            app.home=join(root,".bloodhand")
+            let shared=join(root,".agents/skills/digest")
+            let mine=join(app.home,"skills/format-report")
+            let project=join(app.cwd,".agents/skills/format-report")
+            mkdir(shared)?
+            mkdir(project)?
+            let src=join(shared,"SKILL.md")
+            let desc="Compare the release notes with the changelog."
+            for bom in ["","\u{feff}"] {
+                write(src,"${bom}---\n#${" ".repeat(8000)}\nname: format-report\ndescription: \"$desc\"\n---\n# Draft\n")?
+                let rows=skill_listing(app,app.cwd,false).lines()
+                assert rows[0]=="format-report  $desc" && rows[1].trim()==src
+            }
+            mkdir(mine)?
+            write(join(mine,"SKILL.md"),"---\ndescription: Use personal rules\n---\n")?
+            write(join(project,"SKILL.md"),"---\ndescription: Use project rules\n---\n")?
+            for trusted in [false,true] {
+                let listing=skill_listing(app,app.cwd,trusted)
+                assert listing.contains("Use project rules")==trusted && listing.contains("Use personal rules")!=trusted
+                assert !listing.contains(desc)
+                let expected=if trusted {join(project,"SKILL.md")} else {join(mine,"SKILL.md")}
+                assert listing.lines()[1].trim()==expected
+            }
+        }
+    }
+}
+
+test "skill entry the CLI includes an indented separator in the folded description and displays the origin on its own line" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-skill-entry-2")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let root=join(app.home,"skills/verify-release")
+        mkdir(root)?
+        let source=join(root,"SKILL.md")
+        write(source,"---\ndescription: >-\n  Verify the package signature.\n  ---\n  Check the release manifest.\n---\nbody\n")?
+        let view=skill_listing(app,app.cwd,false)
+        assert view.lines()[0]=="verify-release  Verify the package signature. --- Check the release manifest."
+        assert view.lines()[1].trim()==source && view.contains("not trusted")
+        if !env("BLOODHAND_TEST_ENGINE").is_empty() {
+            let (printed,_)=print_command(app,["skills"],"",0)?
+            assert printed==view
+        }
+    }
+}

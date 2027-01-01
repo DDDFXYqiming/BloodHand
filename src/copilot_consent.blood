@@ -1,0 +1,63 @@
+namespace bloodhand
+
+priv fn sdk_storage_notice(app:App) -> str {
+    "With the system keychain turned off, the Copilot runtime can store your GitHub sign-in in a plaintext file under ${join(app.home,"copilot-sdk")}."
+}
+
+priv fn sdk_consent(terminal:bool,reply:str) fails {Problem} {
+    if !terminal {fail problem("Copilot sign-in needs your agreement. Pass --allow-plaintext or use a supported environment token.")}
+    if !member(["y","yes"],std.text.lower(reply.trim())) {fail problem("Nothing was saved.")}
+}
+
+priv fn sdk_permit(app:App,args:[str]) needs {std.sys.Stdio} fails {Problem} {
+    if member(args,"--allow-plaintext") {return}
+    line(sdk_storage_notice(app))
+    let terminal=std.sys.Stdio.is_tty(0)
+    let reply=if terminal {input_line("Keep the sign-in in that file? [y/N] ") ?? ""} else {""}
+    sdk_consent(terminal,reply)?
+}
+
+priv fn sdk_step(app:App,step:J,allowed:bool,answered:bool) -> J fails {Problem} {
+    let kind=step.s("kind")
+    let status=step.get("result").s("status")
+    if kind=="completed" && status=="completed" {return obj([("done",jb(true))])}
+    if status=="needs-plaintext-consent" {
+        if !allowed || answered {fail problem("GitHub authorized the sign-in, but it was not saved. ${sdk_storage_notice(app)} Run `bloodhand login copilot` again or use a supported environment token.")}
+        return obj([("allowPlaintext",jb(true))])
+    }
+    if kind=="device-code" {
+        let url=untrail(step.s("verificationUri"),"/")
+        let code=step.s("userCode")
+        if url!="https://github.com/login/device" || code.is_empty() || !command_chars(code) {fail problem("Unexpected Copilot verification address or code.")}
+        return obj([("url",js(url)),("code",js(code))])
+    }
+    if kind=="awaiting" {return obj([])}
+    if kind=="error" {fail problem("GitHub authorization failed or expired. Run `bloodhand login copilot` again.")}
+    if status=="declined" {fail problem("The GitHub sign-in was declined. Nothing was saved.")}
+    if status=="needs-account-selection" {fail problem("Copilot found several GitHub accounts. Use a supported environment token to choose one.")}
+    fail problem("Copilot sign-in stopped at a step BloodHand cannot answer. Use a supported environment token instead.")
+}
+
+priv fn sdk_request_failure(error:J,issuing:bool) -> Problem {
+    if issuing && std.text.lower(error.s("message")).contains("expired") {
+        return invalid("copilot_expired","The GitHub device code expired before it was authorized. Run `bloodhand login copilot` again.")
+    }
+    invalid("copilot","The Copilot runtime refused the request. Check the selected model, subscription, policy and runtime version.")
+}
+
+priv fn remember_copilot(app:App,status:J) needs {Local} fails {Problem} {
+    let lock=acquire(join(app.home,".auth.lock"),true)?
+    defer close_file(move lock)
+    let data=auth_store(app)?
+    if status.flag("isAuthenticated",false) {
+        let safe=obj([("isAuthenticated",jb(true)),("login",js(status.s("login"))),("authType",js(status.s("authType")))])
+        data.put(COPILOT,safe)
+    } else {data=data.omit([COPILOT])}
+    store_auth(app,data)?
+}
+
+priv fn sdk_signed_in(data:J) -> bool needs {std.sys.Env} {
+    if data.get(COPILOT).flag("isAuthenticated",false) {return true}
+    for name in ["COPILOT_GITHUB_TOKEN","GH_TOKEN","GITHUB_TOKEN"] {if !env(name).is_empty() {return true}}
+    false
+}

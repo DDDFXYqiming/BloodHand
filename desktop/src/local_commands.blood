@@ -1,0 +1,91 @@
+namespace bloodhand_desktop
+
+priv fn run_local(mut s: Model, intent: handui.Intent) {
+    let name=intent.name
+    if name=="error" { s.error=intent.arg.clone(); return }
+    if name=="shell" {
+        if !s.shell_job.is_empty() { s.error="已有命令在运行"; return }
+        let cfg=object([("model",text(s.model)),("reasoning_effort",text(s.effort)),("connection_id",text(s.connection))])
+        let body=object([("command",text(intent.arg)),("share",flag(intent.share)),("cwd",text(s.cwd)),("standalone",flag(s.standalone)),("overrides",cfg),("worktree",next_tree(s)),
+            ("expected_scope",text(s.state.s("models_scope"))),("expected_default",text(first(s.state.get("settings").s("active_connection"),"current")))])
+        s.sending=true
+        s.outgoing=s.draft.clone()
+        s.outgoing_images.clear()
+        s.outgoing_files.clear()
+        request(mut s,"shell-start",body)
+        return
+    }
+    if s.chosen.is_empty() && handui.needs_session(name) { s.error="还没有会话"; return }
+    s.draft=""
+    s.menu=""
+    persist_draft(mut s,"")
+    match name {
+        "new" => switch_to(mut s,"")
+        "pin" => click(mut s,"pinned","")
+        "archive" => click(mut s,"archived","")
+        "model" | "effort" | "rename" | "settings" | "help" => click(mut s,"popup",name)
+        "rewind" => click(mut s,"popup","rewind-pick")
+        "undo" => click(mut s,"undo","")
+        "diff" => click(mut s,"panel","changes")
+        "skills" | "export" | "context" => click(mut s,"panel",name)
+        "mcp" => click(mut s,"panel","servers")
+        "login" => click(mut s,"panel","connections")
+        "add-dir" | "remove-dir" => {
+            let body=if intent.arg.is_empty() { Data {} } else {
+                object([("path",text(intent.arg)),("cwd",text(s.cwd)),("standalone",flag(s.standalone)),("action",text(if name=="add-dir" {"add"}else{"remove"}))])
+            }
+            navigation(mut s,"search-dirs","",body)
+        }
+        "copy" => {
+            let n=s.timeline.len()
+            while n>0 {
+                n-=1
+                if s.timeline[n].s("kind")=="assistant" { s.clipboard=s.timeline[n].s("text"); return }
+            }
+            s.error="还没有可复制的回复"
+        }
+        _ => ()
+    }
+}
+
+priv fn poll_command(mut s: Model, cancel: bool) {
+    if s.shell_job.is_empty() { return }
+    let body=object([("job",text(s.shell_job)),("cancel",flag(cancel))])
+    request(mut s,"shell-poll",body)
+}
+
+priv fn command_reply(mut s: Model, req: Request, data: Data) {
+    if decode(req.body).s("job")!=s.shell_job { return }
+    if !data.s("error").is_empty() || s.shell_job!=data.s("job") {
+        s.error=first(data.s("error"),"命令连接已中断")
+        s.shell_job=""
+        return
+    }
+    if !data.yes("done") { return }
+    s.shell_job=""
+    let content="$ ${data.s("command")}\n${data.s("text")}\n[exit ${data.n("code")}]"
+    added(mut s,if data.yes("shared") { "shared" } else { "shell" },content)
+    if data.yes("elsewhere") {s.error="另一个窗口正在处理这个会话，本次输出未共享"}
+}
+
+test "private shell and slash commands do not submit tasks or consume images" {
+    let s=Model { ready:true,chosen:"abc",draft:"/help",images:["image"] }
+    submit(mut s,false)
+    assert s.menu=="help" && !s.sending
+    s.draft="!! echo test"
+    submit(mut s,false)
+    assert s.requests.len()==1 && s.requests[0].name=="shell-start"
+    let request=decode(s.requests[0].body)
+    assert !request.yes("share") && request.s("command")=="echo test"
+    accepted(mut s,object([("job",text("running")),("id",text("abc"))]))
+    assert s.draft.is_empty() && !s.busy && s.images.len()==1 && s.shell_job=="running"
+}
+
+test "desktop busy session shows shell output locally and warns about the other controller" {
+    let s=Model {ready:true,chosen:"abc",shell_job:"held",draft:"next"}
+    let reply=decode(r#"{"done":true,"job":"held","elsewhere":true,"shared":false,"code":0,"command":"printf hi","text":"hi"}"#)
+    let req=encode_request("shell-poll","abc",decode(r#"{"job":"held"}"#),1)
+    command_reply(mut s,req,reply)
+    assert s.timeline.len()==1 && s.timeline[0].s("kind")=="shell" && s.timeline[0].s("text").contains("hi")
+    assert s.error.contains("未共享") && s.draft=="next" && s.shell_job.is_empty()
+}

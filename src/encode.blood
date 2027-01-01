@@ -1,0 +1,84 @@
+namespace bloodhand
+
+priv fn estimate(v: std.json.Value) -> u64 {
+    match v {
+        .Str(text) => text.len() + 3
+        .List(items) => {
+            let size: u64 = 2
+            for i in 0..items.len() { size += estimate(items.get(i)) + 1 }
+            size
+        }
+        .Object { keys, values } => {
+            let size: u64 = 2
+            for i in 0..keys.len() { size += keys.get(i).len() + 4 + estimate(values.get(i)) }
+            size
+        }
+        _ => 12
+    }
+}
+
+priv fn append_json(mut out: std.bytes.Bytes, v: std.json.Value, strip_id: bool) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(value) => out.push_str(if value { "true" } else { "false" })
+        .Str(text) => std.json.push_str(mut out, text)
+        .Number { value } => out.push_str(value.text)
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                append_json(mut out, items.get(i), false)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let comma = false
+            for i in 0..keys.len() {
+                if strip_id && keys.get(i) == "id" { continue }
+                if comma { out.push_byte(',') }
+                std.json.push_str(mut out, keys.get(i))
+                out.push_byte(':')
+                append_json(mut out, values.get(i), false)
+                comma = true
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn frame_json(frame: J, items: [J], responses: bool, persistent: bool) -> str {
+    frame_prefix(frame,items,responses,persistent,J {})
+}
+
+priv fn frame_prefix(frame: J, items: [J], responses: bool, persistent: bool, prefix: J) -> str {
+    let size=estimate(frame.raw)+estimate(prefix.raw)+128
+    for item in items { size += estimate(item.raw) + 1 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte('{')
+    if frame.raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            std.json.push_str(mut out, keys.get(i))
+            out.push_byte(':')
+            append_json(mut out, values.get(i), false)
+            out.push_byte(',')
+        }
+    }
+    out.push_str(if responses { "\"input\":[" } else { "\"items\":[" })
+    let comma = false
+    if !prefix.raw.is_null() { append_json(mut out,prefix.raw,false); comma = true }
+    for item in items {
+        let strip = false
+        if responses {
+            let kind=item.string_view("type")
+            if kind == "reasoning" && item.string_view("encrypted_content").is_empty() { continue }
+            if !persistent && member(["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"], kind) { continue }
+            strip = member(["message", "reasoning", "function_call"], kind)
+        }
+        if comma { out.push_byte(',') }
+        append_json(mut out, item.raw, strip)
+        comma = true
+    }
+    out.push_str(if responses { "]}" } else { "]}\n" })
+    out.into_str_lossy()
+}

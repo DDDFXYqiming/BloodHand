@@ -1,0 +1,32 @@
+namespace bloodhand
+
+test "review state survives reopen, rejects stale reviews and suppresses duplicate indicators while running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-review")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let rows:Vec<J>=[parse(r#"{"id":"one","updated":100.5}"#),parse(r#"{"id":"two","updated":101.5,"busy":true}"#)]
+        let start=review_sessions(app,mut rows,J {})?
+        assert start.n("unread")==0 && start.n("running")==1
+        rows[0].put("updated",jf(101.5))
+        rows[1].put("updated",jf(107.0))
+        assert review_sessions(app,mut rows,J {})?.n("unread")==0
+        rows[1].merge(parse(r#"{"busy":false,"status":"interrupted"}"#))
+        let body=parse(r#"{"review_action":"review","review_targets":{"two":{"updated":101.5}}}"#)
+        assert review_sessions(app,mut rows,body)?.n("failed")==1
+        body.put("review_targets",parse(r#"{"two":{"updated":107}}"#))
+        let done=review_sessions(app,mut rows,body)?
+        assert done.n("unread")==0 && done.get("undo").size()==1
+        body.put("review_action",js("undo"))
+        body.put("review_targets",done.get("undo"))
+        assert review_sessions(app,mut rows,body)?.n("failed")==1
+        body.merge(parse(r#"{"id":"two","reading":true,"review_action":"open"}"#))
+        assert review_sessions(app,mut rows,body)?.n("unread")==0
+        body.put("review_action",js("unread"))
+        assert review_sessions(app,mut rows,body)?.n("unread")==1
+        body.put("review_action",js(""))
+        assert review_sessions(app,mut rows,body)?.n("unread")==1
+        body.put("review_action",js("open"))
+        assert review_sessions(app,mut rows,body)?.n("unread")==0
+    }
+}

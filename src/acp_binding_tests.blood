@@ -1,0 +1,142 @@
+namespace bloodhand
+
+priv fn editor_address() -> J needs {std.sys.Random} fails {Problem} {
+    obj([("port",jn(1)),("token",js(random_id(32)?)),("lease",js(random_id(16)?))])
+}
+
+test "ACP launches a private stdio process with literal variables and closes its stdin on release" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-stdio")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let var=r#"${HOME}"#
+        let server=editor_spec("host")
+        server.put("command",js(find_bash()))
+        server.put("args",strings(["-c",r#"printf '%s\n' "$BH_LITERAL"; sleep 0.35; cat > consumed.txt; printf closed > released.txt"#]))
+        server.put("env",arr([obj([("name",js("BH_LITERAL")),("value",js(var))])]))
+        let servers=acp_servers(arr([server]),app.cwd,configured_servers(app))?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        save_acp_binding(dir,servers,editor_address()?)?
+        let m=Mcp {name:"host",spec:servers.get("host")}
+        let intro=session_context_block(app,app.cwd,false,live_names(session_servers(app,dir)?))
+        assert intro.contains("\n- host\n") && !intro.contains("BH_LITERAL")
+        for path in [acp_marker(dir),join(dir,"session.json"),join(dir,"config.json")] {
+            assert !read(path).contains("BH_LITERAL")
+        }
+        assert !file(join(app.home,"config.json"))
+        let io=mcp_transport(app,m)?
+        let .Some(child)=move io else {fail problem("No stdio helper.")}
+        let buffer=std.bytes.Bytes.new()
+        let count=child.read_stdout_within(mut buffer,3000000000) ?? 0
+        let sent=(try child.write_all("private stdin")).is_ok()
+        mcp_close(.Some(move child))
+        assert count>0 && buffer.into_str_lossy().trim()==var && sent
+        assert read(join(app.cwd,"consumed.txt"))=="private stdin" && read(join(app.cwd,"released.txt"))=="closed"
+    }
+}
+
+priv fn editor_spec(name:str) -> J {
+    obj([("name",js(name)),("command",js("metrics")),("args",strings([])),("env",arr([]))])
+}
+
+test "ACP invalid configs reject malformed entries without returning private values" {
+    for raw in [r#"{"name":"bad name","command":"x","args":[],"env":[]}"#,
+        r#"{"name":"host","type":"sse","url":"http://localhost","headers":[]}"#,
+        r#"{"name":"host","type":"http","url":"file:///etc/hosts","headers":[]}"#,
+        r#"{"name":"host","type":"http","url":"http://user:pass@localhost","headers":[]}"#,
+        r#"{"name":"host","command":"x","args":[7],"env":[]}"#,
+        r#"{"name":"host","command":"x","args":[],"env":[{"name":"x=y","value":"z"}]}"#] {
+        let item=parse(raw)
+        item.put("secret",js("hidden-marker"))
+        let .Err(err)=try acp_servers(arr([item]),".",obj([])) else {fail problem("Invalid server accepted.")}
+        assert err.code=="-32602" && err.message=="Invalid session or MCP configuration."
+        assert !rpc_failed(jn(10),err).json().contains("hidden-marker")
+    }
+}
+
+test "ACP literal environment preserves newlines while HTTP metadata refuses header splitting and separators" {
+    provide {std.sys.Host} {
+        let item=editor_spec("host")
+        let literal=r#"${LITERAL}"#
+        let value="line-one\n$literal\r\nline-three"
+        item.put("env",arr([obj([("name",js("MULTILINE")),("value",js(value))])]))
+        let host=acp_servers(arr([item]),"/",obj([]))?.get("host")
+        assert expanded(host,"env").s("MULTILINE")==value
+        for (name,v) in [("Authorization","one\r\nX-Injected: two"),("Bad Name","value"),("Bad:Name","x")] {
+            let server=parse(r#"{"name":"host","type":"http","url":"http://localhost"}"#)
+            server.put("headers",arr([obj([("name",js(name)),("value",js(v))])]))
+            assert (try acp_servers(arr([server]),"/",obj([]))).is_err()
+        }
+    }
+}
+
+test "ACP global collisions or unreadable session binding block dispatch instead of exposing a global server" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-bad")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings.put("mcp_servers",obj([("host",editor_spec("host"))]))
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        assert (try acp_servers(arr([editor_spec("host")]),app.cwd,configured_servers(app))).is_err()
+        let marker=acp_marker(dir)
+        for text in ["not JSON","[]","{}",r#"{"names":null}"#,r#"{"names":["bad/name"],"port":1}"#] {
+            write(marker,text)?
+            let .Err(err)=try session_servers(app,dir) else {fail problem("Unreadable marker allowed.")}
+            assert err.code=="mcp_binding" && err.message.contains("unreadable")
+            assert (try save_acp_binding(dir,obj([]),editor_address()?)).is_err()
+            assert read(marker)==text
+        }
+        erase_file(marker)
+        let stored=read_object(join(dir,"session.json"))?
+        stored.put("acp_mcp_names",strings(["bad/name"]))
+        save(join(dir,"session.json"),stored)?
+        assert (try session_servers(app,dir)).is_err()
+        assert session_servers(app,"")?.has("host")
+    }
+}
+
+test "ACP missing marker blocks reused names until explicit reconnection and keeps removed names inactive" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-lost")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let specs=acp_servers(arr([editor_spec("host")]),app.cwd,obj([]))?
+        save_acp_binding(dir,specs,editor_address()?)?
+        assert session_servers(app,dir)?.get("host").flag("_acp",false)
+        erase_file(acp_marker(dir))
+        app.settings.put("mcp_servers",obj([("host",editor_spec("must-not-run")),("local",editor_spec("other"))]))
+        let .Err(err)=try session_servers(app,dir) else {fail problem("Global server unexpectedly visible.")}
+        assert err.message.contains("reconnect")
+        save_acp_binding(dir,obj([]),editor_address()?)?
+        let known=session_servers(app,dir)?
+        assert live_names(known)==["local"] && known.get("host").flag("_acp_removed",false)
+        let .Err(removed)=try mcp_local(app,"host",known.get("host"),obj([])) else {fail problem("Removed binding ran.")}
+        assert removed.message.contains("removed")
+        assert !read(acp_marker(dir)).contains("must-not-run")
+    }
+}
+
+test "ACP rebinding invalidates an existing channel and scopes removed names across sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-rotate")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let first=new_session(app,app.cwd,true,false,J {})?
+        let second=new_session(app,app.cwd,true,false,J {})?
+        let specs=acp_servers(arr([editor_spec("host")]),app.cwd,obj([]))?
+        let before=editor_address()?
+        let other=editor_address()?
+        save_acp_binding(first,specs,before)?
+        save_acp_binding(second,specs,other)?
+        let client=Mcp {name:"host",spec:specs.get("host"),marker:acp_marker(first),nonce:before.s("token")}
+        let peer=Mcp {name:"host",spec:specs.get("host"),marker:acp_marker(second),nonce:other.s("token")}
+        assert !mcp_expired(client) && !mcp_expired(peer)
+        assert channel_id("host",client.spec,client.nonce)!=channel_id("host",peer.spec,peer.nonce)
+        save_acp_binding(first,obj([]),editor_address()?)?
+        assert mcp_expired(client) && !mcp_expired(peer)
+        assert live_names(session_servers(app,first)?).is_empty()
+        assert live_names(session_servers(app,second)?)==["host"]
+        assert !read(join(first,"session.json")).contains(before.s("token"))
+    }
+}

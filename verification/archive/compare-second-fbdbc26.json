@@ -1,0 +1,174 @@
+[
+  {
+    "task": "sessions-1000",
+    "checked_bytes": 87600,
+    "before": {
+      "task": "sessions-1000",
+      "harness": "before",
+      "median_us": 253554.0,
+      "mean_us": 256946.22222222222,
+      "p95_us": 286951,
+      "trials_us": [
+        241404,
+        244874,
+        253554,
+        277851,
+        278283,
+        248686,
+        225633,
+        255280,
+        286951
+      ]
+    },
+    "after": {
+      "task": "sessions-1000",
+      "harness": "after",
+      "median_us": 258288.0,
+      "mean_us": 264784.77777777775,
+      "p95_us": 301884,
+      "trials_us": [
+        295744,
+        241984,
+        300633,
+        250029,
+        258288,
+        257322,
+        202664,
+        274515,
+        301884
+      ]
+    },
+    "median_gain_pct": -1.867057904824998,
+    "controller_cpu_before_us": null,
+    "controller_cpu_after_us": null
+  },
+  {
+    "task": "workspace-1000",
+    "checked_bytes": 11375200,
+    "before": {
+      "task": "workspace-1000",
+      "harness": "before",
+      "median_us": 119043.0,
+      "mean_us": 127133.88888888889,
+      "p95_us": 161516,
+      "trials_us": [
+        153471,
+        161516,
+        122654,
+        118083,
+        93527,
+        119043,
+        109154,
+        112921,
+        153836
+      ]
+    },
+    "after": {
+      "task": "workspace-1000",
+      "harness": "after",
+      "median_us": 122390.0,
+      "mean_us": 119498.0,
+      "p95_us": 139870,
+      "trials_us": [
+        139870,
+        132760,
+        127953,
+        128444,
+        109209,
+        100362,
+        98838,
+        115656,
+        122390
+      ]
+    },
+    "median_gain_pct": -2.8115890896566853,
+    "controller_cpu_before_us": 4218750,
+    "controller_cpu_after_us": 3796875
+  },
+  {
+    "task": "open-1200",
+    "checked_bytes": 1888640,
+    "before": {
+      "task": "open-1200",
+      "harness": "before",
+      "median_us": 20061.0,
+      "mean_us": 20228.444444444445,
+      "p95_us": 25245,
+      "trials_us": [
+        19526,
+        19264,
+        20691,
+        18760,
+        21648,
+        20061,
+        15055,
+        21806,
+        25245
+      ]
+    },
+    "after": {
+      "task": "open-1200",
+      "harness": "after",
+      "median_us": 17648.0,
+      "mean_us": 18606.777777777777,
+      "p95_us": 22965,
+      "trials_us": [
+        17648,
+        21810,
+        19242,
+        14982,
+        16695,
+        17049,
+        15208,
+        22965,
+        21862
+      ]
+    },
+    "median_gain_pct": 12.028313643387667,
+    "controller_cpu_before_us": 171875,
+    "controller_cpu_after_us": 156250
+  },
+  {
+    "task": "sidebar-1000",
+    "checked_bytes": 567120,
+    "before": {
+      "task": "sidebar-1000",
+      "harness": "before",
+      "median_us": 187801.0,
+      "mean_us": 186229.55555555556,
+      "p95_us": 221080,
+      "trials_us": [
+        192009,
+        205507,
+        187801,
+        221080,
+        206364,
+        180093,
+        153374,
+        172637,
+        157201
+      ]
+    },
+    "after": {
+      "task": "sidebar-1000",
+      "harness": "after",
+      "median_us": 180138.0,
+      "mean_us": 191827.33333333334,
+      "p95_us": 230202,
+      "trials_us": [
+        171495,
+        208624,
+        223706,
+        213305,
+        230202,
+        171334,
+        167538,
+        160104,
+        180138
+      ]
+    },
+    "median_gain_pct": 4.080382958557194,
+    "controller_cpu_before_us": 4359375,
+    "controller_cpu_after_us": 4625000
+  }
+]

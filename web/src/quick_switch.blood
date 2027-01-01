@@ -1,0 +1,191 @@
+namespace bloodhand_web
+
+priv struct QuickSwitch {
+    priv rows:Vec<QuickRow>=[]
+    priv timer:u32=0
+    priv request:u32=0
+    priv release:u32=0
+    priv overview:Value=Value {}
+    priv deferred:Value=Value {}
+    priv problem:str=""
+    priv archived:bool=false
+    priv archive_path:str=""
+    priv top:f64=0.0
+    priv bottom:f64=0.0
+}
+
+priv fn quick_redraw(mut s:State,found:Value) {
+    let rows=if s.input_flow.quick.overview.raw.is_null() {quick_rows(s,s.state,found)}
+        else {quick_rows(s,s.input_flow.quick.overview,found)}
+    s.input_flow.quick.rows=move rows
+    s.input_flow.search_index=0
+}
+
+priv fn quick_cancel(mut s:State,mut cmds:web.Cmds<u32>) {
+    let request=s.input_flow.quick.request
+    if request!=0 {
+        let _=s.old_reads.insert(request)
+        cmds.fetch_abort(request)
+    }
+    s.input_flow.quick.request=0
+    s.input_flow.quick.timer=0
+    s.input_flow.quick.release=0
+    s.input_flow.quick.deferred=Value {}
+    s.input_flow.quick.problem=""
+    s.input_flow.search_press=""
+}
+
+priv fn quick_close(mut s:State,mut cmds:web.Cmds<u32>) {
+    if !s.input_flow.search_press.is_empty() {s.sessions=s.state.children("sessions")}
+    quick_cancel(mut s,mut cmds)
+    s.input_flow.quick=QuickSwitch {}
+    s.input_flow.search_index=0
+    s.modal=""
+    s.input=""
+}
+
+priv fn quick_request(mut s:State,mut cmds:web.Cmds<u32>) {
+    let data=obj([("query",val(s.input.trim())),("cwd",val(s.cwd)),("standalone",bit(s.standalone))])
+    s.input_flow.quick.request=send(mut s,mut cmds,"state",data)
+}
+
+priv fn quick_open(mut s:State,mut cmds:web.Cmds<u32>) {
+    quick_close(mut s,mut cmds)
+    s.modal="search"
+    s.menu=""
+    if s.filter=="trash" || !s.query.is_empty() {
+        s.input_flow.quick.overview=obj([("projects",s.state.get("projects"))])
+        quick_request(mut s,mut cmds)
+    } else if !s.state.has("sessions") {refresh(mut s,mut cmds)}
+    quick_redraw(mut s,Value {})
+    cmds.focus_sel("#dialog-field")
+}
+
+priv fn quick_input(mut s:State,mut cmds:web.Cmds<u32>) {
+    quick_cancel(mut s,mut cmds)
+    if !s.input_flow.quick.archived && (!s.input.trim().is_empty() || !s.input_flow.quick.overview.raw.is_null() && !s.input_flow.quick.overview.has("sessions")) {
+        s.seq+=1
+        s.input_flow.quick.timer=6000+s.seq%1000
+        cmds.timeout(s.input_flow.quick.timer,160)
+    }
+    quick_redraw(mut s,Value {})
+    cmds.scroll_to_sel("#palette-first",false)
+}
+
+priv fn quick_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || s.input_flow.quick.request!=id {return false}
+    s.input_flow.quick.request=0
+    if s.modal!="search" {return true}
+    if !data.has("sessions") {
+        s.input_flow.quick.problem=first(data.s("error"),page_label(s,"未能搜索会话。","Could not search conversations."))
+        return true
+    }
+    if !s.input_flow.search_press.is_empty() {
+        s.input_flow.quick.deferred=data.clone()
+        return true
+    }
+    if s.input.trim().is_empty() {
+        s.input_flow.quick.overview=data.clone()
+        quick_redraw(mut s,Value {})
+    } else {quick_redraw(mut s,data)}
+    cmds.scroll_to_sel("#palette-first",false)
+    true
+}
+
+priv fn quick_press(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
+    if s.modal!="search" {return}
+    if !id.is_empty() {s.input_flow.search_press=id.clone()}
+    if s.input_flow.search_press.is_empty() {return}
+    s.seq+=1
+    s.input_flow.quick.release=7000+s.seq%1000
+    cmds.timeout(s.input_flow.quick.release,if id.is_empty() {0} else {2500})
+}
+
+priv fn quick_timer(mut s:State,id:u32,mut cmds:web.Cmds<u32>) -> bool {
+    if s.modal!="search" {return false}
+    if id==s.input_flow.quick.timer {
+        s.input_flow.quick.timer=0
+        quick_request(mut s,mut cmds)
+        return false
+    }
+    if id!=s.input_flow.quick.release {return false}
+    s.input_flow.quick.release=0
+    s.input_flow.search_press=""
+    let deferred=std.mem.replace(mut s.input_flow.quick.deferred,Value {})
+    if !deferred.has("sessions") {return false}
+    s.sessions=s.state.children("sessions")
+    if s.input.trim().is_empty() {
+        s.input_flow.quick.overview=deferred.clone()
+        quick_redraw(mut s,Value {})
+    } else {quick_redraw(mut s,deferred)}
+    cmds.scroll_to_sel("#palette-first",false)
+    true
+}
+
+priv fn quick_run(mut s:State,index:u64,mut cmds:web.Cmds<u32>) {
+    if s.modal!="search" || index>=s.input_flow.quick.rows.len() {return}
+    let action=s.input_flow.quick.rows[index].action.clone()
+    let arg=s.input_flow.quick.rows[index].arg.clone()
+    if action=="standalone-archive" {
+        quick_cancel(mut s,mut cmds)
+        s.input=""
+        s.input_flow.quick.archived=true
+        quick_redraw(mut s,Value {})
+        cmds.focus_sel("#dialog-field")
+        return
+    }
+    quick_close(mut s,mut cmds)
+    if action=="filter-sessions" {
+        s.browse=handui.Browse.new()
+        rail_show(mut s,true)
+        s.filter="search"
+        s.query=""
+        refresh(mut s,mut cmds)
+        cmds.focus_sel("#filter-sessions")
+    } else if action=="terminal" {
+        if !s.term.open {terminal_action(mut s,"tty-toggle","",mut cmds)}
+        cmds.focus_sel("#tty-in")
+    } else if action=="builtin" {
+        if s.chosen.is_empty() && handui.needs_session(arg) {
+            s.error=page_label(s,"还没有会话","There is no session yet")
+            return
+        }
+        run_builtin(mut s,mut cmds,handui.Intent {name:arg})
+    } else {click(mut s,action,arg,mut cmds)}
+}
+
+priv fn quick_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing {return false}
+    let n=s.input_flow.quick.rows.len()
+    if key.key=="Tab" {cmds.focus_sel("#dialog-field")}
+    else if key.key=="Escape" {
+        quick_close(mut s,mut cmds)
+        cmds.focus_sel("#composer")
+    } else if key.key=="Enter" {
+        if !key.repeat {
+            let i=s.input_flow.search_index
+            quick_run(mut s,i,mut cmds)
+        }
+    } else if key.key=="ArrowDown" || key.key=="ArrowUp" {
+        if n!=0 {
+            let i=s.input_flow.search_index%n
+            s.input_flow.search_index=if key.key=="ArrowUp" {(i+n-1)%n} else {(i+1)%n}
+            cmds.measure(84,"#palette-results")
+            let at=s.input_flow.search_index
+            cmds.measure(85,"#palette-option-$at")
+        }
+    } else {return false}
+    cmds.prevent_default()
+    true
+}
+
+priv fn quick_measured(mut s:State,id:u32,r:web.Rect,mut cmds:web.Cmds<u32>) {
+    if s.modal!="search" {return}
+    if id==84 {
+        s.input_flow.quick.top=r.top
+        s.input_flow.quick.bottom=r.top+r.height
+    } else if r.top<s.input_flow.quick.top || r.top+r.height>s.input_flow.quick.bottom {
+        let at=s.input_flow.search_index
+        cmds.scroll_to_sel(if at==0 {"#palette-first"} else {"#palette-option-$at"},false)
+    }
+}

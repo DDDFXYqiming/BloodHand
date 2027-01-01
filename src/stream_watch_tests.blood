@@ -1,0 +1,75 @@
+namespace bloodhand
+
+priv fn verify_stream_retry(error:Problem) fails {Problem} {
+    let state=RetryState {}
+    let cfg=parse(r#"{"stream_max_retries":1,"request_max_retries":0}"#)
+    let .Some(step)=next_retry(mut state,cfg,error,1.0) else {fail problem("No stream retry.")}
+    if step.layer!="stream" || step.attempt!=1 || state.requests!=0 || state.streams!=1 {fail problem("Incorrect retry layer.")}
+    if next_retry(mut state,cfg,error,1.0).is_some() {fail problem("Stream retry limit was ignored.")}
+}
+
+test "stream watch comments pings and keepalives expire at the grace limit and enter the stream retry path" {
+    provide {std.sys.Host} {
+        for heartbeat in [": keep-alive\n\n","event: ping\ndata: {\"type\":\"ping\"}\n\n","event: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":7}\r\n\r\n"] {
+            let clock=stream_watch(300,100,true)
+            let wire=""
+            let offset=0u64
+            let scanned=0u64
+            for n in 1..60 {
+                let stamp=100+n*20
+                watch_timeout(clock,stamp)?
+                wire.push(heartbeat)
+                let changed=stream_lines(Output {},wire,mut offset,mut scanned)
+                assert !changed
+                stream_received(mut clock,stamp,changed)
+            }
+            watch_timeout(clock,1299)?
+            let .Err(error)=try watch_timeout(clock,1300) else {fail problem("Kept a stale reply alive.")}
+            assert error.code=="stream_timeout" && error.message.contains("keep-alives")
+            verify_stream_retry(error)?
+        }
+    }
+}
+
+test "stream watch WebSocket ping frames preserve the connection but never postpone the reply deadline" {
+    let clock=stream_watch(300,400,true)
+    for n in 1..60 {socket_received(mut clock,400+n*20,http.WsEvent.Ping([]))?}
+    assert clock.progress==400 && clock.last==1580
+    let .Err(error)=try socket_received(mut clock,1600,http.WsEvent.Ping([])) else {fail problem("A stalled socket remained open.")}
+    assert error.code=="stream_timeout" && error.message.contains("keep-alives")
+    verify_stream_retry(error)?
+    let active=stream_watch(300,100,true)
+    for n in 1..81 {
+        let stamp=100+n*100
+        if n%7==0 {socket_received(mut active,stamp,http.WsEvent.Message(.Text("{}")))?}
+        else {socket_received(mut active,stamp,http.WsEvent.Ping([]))?}
+    }
+    assert active.progress==7800 && active.last==8100
+}
+
+test "stream watch partial reply data between heartbeats advances the deadline even for long requests" {
+    provide {std.sys.Host} {
+        let clock=stream_watch(300,0,true)
+        let offset=0u64
+        let scanned=0u64
+        let wire=""
+        for n in 1..101 {
+            let stamp=n*100
+            watch_timeout(clock,stamp)?
+            wire.push(":comment\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n")
+            if n%8==0 {wire.push("data: {\"type\":\"response.created\"}\n\n")}
+            let changed=stream_lines(Output {},wire,mut offset,mut scanned)
+            assert changed==(n%8==0)
+            stream_received(mut clock,stamp,changed)
+        }
+        assert clock.progress==9600 && clock.last==10000
+        watch_timeout(clock,10299)?
+        let .Err(e)=try watch_timeout(clock,10300) else {fail problem("A silent socket never expired.")}
+        assert e.message.contains("Timed out") && e.code=="stream_timeout"
+        let plain=stream_watch(300,0,false)
+        for n in 1..120 {
+            watch_timeout(plain,n*100)?
+            stream_received(mut plain,n*100,false)
+        }
+    }
+}

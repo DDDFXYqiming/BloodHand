@@ -1,0 +1,50 @@
+namespace bloodhand
+
+test "Windows Bash probes exclude WSL and refuse missing shells before a task starts" {
+    for path in ["",r#"C:\Windows\System32\bash.exe"#,"C:/windows/SysNative/bash.exe","D:/tools/WindowsApps/bash.exe"] {
+        assert !native_bash(path)
+    }
+    for verb in ["","check","send"] {
+        let .Err(e)=try bash_required(verb,"") else {assert false;return}
+        assert e.status==2 && e.message.contains("Git for Windows") && e.message.contains("BLOODHAND_BASH")
+        assert request_status(e.code)=="409 Conflict"
+        bash_required(verb,"C:/Git/bin/bash.exe")?
+    }
+    for verb in ["doctor","web","version"] {bash_required(verb,"")?}
+    assert native_bash("C:/Program Files/Git/bin/bash.exe")
+    provide {std.sys.Host} {
+        let .Err(err)=try shell_command("","echo hello",Location {cwd:"",dir:""},J {},false,0) else {assert false;return}
+        assert err.message.contains("Git for Windows")
+    }
+}
+
+test "Windows core environment and Bash command preserve system paths and quoting" {
+    let policy=obj([("inherit",js("core"))])
+    assert !inherit_env("MY_API_KEY",policy)
+    for key in ["SystemRoot","ComSpec","Temp","USERPROFILE","PATHEXT","PROGRAMDATA","ProgramFiles","LocalAppData","HOMEPATH"] {
+        assert inherit_env(key,policy)==windows()
+    }
+    if windows() {
+        provide {std.sys.Host} {
+            let script=r#"printf '%s' 'C:\Code Files\test.py'"#
+            let cmd=shell_command(find_bash(),script,Location {cwd:"C:/",dir:""},policy,false,0)?
+            assert cmd.args[0]=="-c" && !cmd.args[1].contains("Code Files")
+            let vars=cmd.env ?? []
+            assert vars.contains("__BLOODHAND_COMMAND=$script") && vars.contains("CHERE_INVOKING=1")
+        }
+    }
+}
+
+test "state files preserve raw line endings and never treat a missing file as valid" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-lf")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"prompt.md")
+        assert (try required(path)).is_err()
+        for _ in 0..24 {
+            write(path,"first\n第二行\n")?
+            assert required(path)?=="first\n第二行\n"
+            assert !required(path)?.contains("\r")
+        }
+    }
+}

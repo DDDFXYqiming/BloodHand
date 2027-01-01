@@ -1,0 +1,123 @@
+namespace bloodhand
+
+test "loop parity stream validation returns directly only for pending edits or nonretryable codes" {
+    let err=Problem {code:"stream_failure",remote:"validation_error",message:"No tool call found for function call output"}
+    let normal=RetryState {}
+    let pending=RetryState {pending_edit:true}
+    assert next_retry(mut normal,J {},err,1.0).is_some()
+    assert next_retry(mut pending,J {},err,1.0).is_none()
+    assert pending.streams==0 && normal.streams==1
+    err.remote="invalid_request_error"
+    assert next_retry(mut normal,J {},err,1.0).is_none()
+}
+
+test "loop parity a second offline edit keeps the original rollback tail and puts each notice ahead of its new user message" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-loop-parity-0")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let old=offline_session(app,user_message(RESPONSES,"provisional A",[]))?
+        assert old.items.len()==5 && old.items[3].s("role")=="developer"
+        assert content_text(old.items[4].get("content"))=="after restart" && old.notes.is_empty()
+        let path=join(old.dir,"transcript.json")
+        write(path,read(path).replace("provisional A","provisional B"))?
+        let resumed=open_session(old.dir,true,Output {})?
+        begin_turn_input(app,mut resumed,"second follow up",[],.None)?
+        assert resumed.pending && resumed.meta.n("transcript_edits")==2 && resumed.tail.len()==2
+        let wire=arr(resumed.items).json()
+        assert !wire.contains("provisional A") && wire.contains("provisional B") && wire.split("loaded your edited").len()==3
+        let reason=invalid("http_400","no tool call found for function call output with call_id persistent-task")
+        assert recover_rejection(mut resumed,reason)?
+        let restored=arr(resumed.items).json()
+        assert !restored.contains("provisional") && restored.split("after restart").len()==2 && restored.split("second follow up").len()==2
+        assert !resumed.pending && resumed.tail.is_empty()
+    }
+}
+
+test "loop parity a damaged offline edit retains accepted content and produces one warning before the new message" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-loop-parity-1")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.items=[user_message(RESPONSES,"keep me",[])]
+        checkpoint(mut s)?
+        let path=join(s.dir,"transcript.json")
+        let base=required(path)?
+        write(path,"{")?
+        let resumed=open_session(s.dir,true,Output {})?
+        assert resumed.saved_bytes==base.len()
+        begin_turn_input(app,mut resumed,"newest",[],.None)?
+        let body=arr(resumed.items).json()
+        assert body.contains("keep me") && body.split("could not be loaded").len()==2 && body.contains("newest")
+        assert content_text(resumed.items[resumed.items.len()-1].get("content"))=="newest"
+        assert !resumed.pending && read(join(s.dir,".state/transcript.invalid.json"))=="{"
+        let after=open_session(s.dir,true,Output {})?
+        offline_edit(mut after)?
+        assert after.notes.is_empty() && !after.pending
+    }
+}
+
+test "loop parity the prompt changes the first tool declaration only and restores the upstream default if missing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-loop-parity-2")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.cfg.put("progress_updates",jb(false))
+        let path=join(s.dir,"prompt.md")
+        write(path,"Tool: bash.\nQuoted Tool: bash.\n{transcript_path}")?
+        let text=model_prompt(app,s.dir,s.cfg,true)?
+        assert text=="Tools: bash, request_user_input.\nQuoted Tool: bash.\n${join(s.dir,"transcript.json")}"
+        assert model_prompt(app,s.dir,s.cfg,false)?.starts_with("Tool: bash.")
+        erase_file(path)
+        assert model_prompt(app,s.dir,s.cfg,false)?=="You are a coding agent.\n" && required(path)?=="You are a coding agent.\n"
+    }
+}
+
+test "loop parity a rejected summary restores the context estimate and any intervening delivered input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-loop-parity-3")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for provider in [RESPONSES,CHAT,CLAUDE] {
+            let s=summary_session(app,provider)?
+            let plan=ready_summary(s)?
+            assert apply_summary(mut s,plan,"main",arr([]),"short")?
+            let compressed=s.context_estimate
+            let job=boundary_job(app,s.dir)?
+            s.out.control=job.clone()
+            let _=queue_message(job,parse(r#"{"text":"retain this later instruction"}"#))?
+            assert deliver_inbox(mut s)?
+            let .Err(err)=try recover_failure(app,mut s,"main",arr([]),invalid("http_400","unsupported transcript")) else {assert false;return}
+            assert err.message.contains("repeated summary charges")
+            assert s.context_estimate>compressed && s.context_estimate==context_size(s,"main",arr([]))
+            assert arr(s.items).json().split("retain this later instruction").len()==2 && s.meta.has("rejected_compaction")
+        }
+    }
+}
+
+test "loop parity invalid commands never open the snapshot gate and only an accepted command publishes a live output path" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-loop-parity-4")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.gate.folder=join(tmp.path(),"waiting")
+        for raw in ["{}",r#"{"command":"echo bad","timeout_s":"+1"}"#,r#"{"command":null}"#] {
+            provide {Connected} {run_call(app,mut s,tool_input("bash",raw),1)?}
+            assert !s.gate.waited && s.meta.n("bash_calls")==0
+        }
+        s.gate=Gate {}
+        provide {Connected} {run_call(app,mut s,tool_input("bash",r#"{"command":"printf ok","timeout_s":" 3 "}"#),4)?}
+        let calls=0u64
+        for row in read(s.out.path).lines() {
+            let event=parse(row)
+            if event.s("type")!="tool_start" {continue}
+            calls+=1
+            if calls<4 {assert event.has("output") && event.get("output").raw.is_null()}
+            else {assert event.s("output")==join(s.dir,"log/outputs/t001_c4.txt") && file(event.s("output"))}
+        }
+        assert calls==4 && s.meta.n("tool_calls")==4 && s.meta.n("bash_calls")==1
+    }
+}

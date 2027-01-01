@@ -1,0 +1,69 @@
+namespace bloodhand_web
+
+test "file references keep office documents out of text uploads and never execute a slash command" {
+    for suffix in ["xlsx","pptx","docx","xls","pdf"] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        let name="带批注的文案.$suffix"
+        let path="/home/test/docs/$name"
+        s.composer="按批注修改"
+        click(mut s,"attach-path",path,mut cmds)
+        click(mut s,"attach-path",path,mut cmds)
+        assert s.files.len()==1 && s.attaching==0 && s.attachments.is_empty() && s.composer=="按批注修改"
+        assert handui.attachment_name(s.files[0])==name && handui.attachment_path(s.files[0])==path
+        assert handui.with_files(s.composer,s.files)=="按批注修改\n\n$path"
+        s.composer=""
+        submit(mut s,mut cmds,false)
+        assert s.sending && s.pending_files.len()==1 && s.pending_text.is_empty()
+        assert handui.with_files(s.pending_text,s.pending_files)==path
+    }
+}
+
+test "file references mixed with inline text preserve card names original paths and removal semantics" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.composer="帮我分析考勤"
+    let path="C:\\WeChat\\文档\\月度考勤.xls"
+    click(mut s,"attach-path",path,mut cmds)
+    click(mut s,"attach-path",path,mut cmds)
+    assert s.files.len()==1 && handui.attachment_name(s.files[0])=="月度考勤.xls"
+    let v=web.View.new<Msg>()
+    composer(s,mut v)
+    let title=false
+    for a in v.attrs {if a.name=="title" && a.val==path {title=true}}
+    assert title
+    s.files.push(handui.attach_text("notes.txt","Notes"))
+    assert handui.with_files(s.composer,s.files)=="帮我分析考勤\n\n$path\n\nnotes.txt:\n```txt\nNotes\n```"
+    click(mut s,"remove-text","0",mut cmds)
+    assert s.files.len()==1 && handui.attachment_name(s.files[0])=="notes.txt" && s.composer=="帮我分析考勤"
+}
+
+test "file references explicit editable paths quote spaces and embedded quotes without adding cards" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.input="\"C:\\Docs\\my paper.pdf\""
+    click(mut s,"insert-path","",mut cmds)
+    assert s.files.is_empty() && s.composer==r#""C:\\Docs\\my paper.pdf" "#
+    let path="/docs/月度考勤 \"final\" 1.xlsx"
+    click(mut s,"attach-path",path,mut cmds)
+    assert handui.with_files("",s.files)==std.json.encode(path)
+    click(mut s,"insert-path","bad\npath",mut cmds)
+    assert !s.error.is_empty() && s.composer==r#""C:\\Docs\\my paper.pdf" "#
+}
+
+test "picture zoom swiping past an unavailable image keeps a single picture stable" {
+    let s=pictures()
+    let cmds=web.Cmds.new<u32>()
+    s.pic.sources[1]="unavailable"
+    for i in 1u64..3u64 {
+        let _=gesture(mut s.pic.lens,"start",touch(470,230,1))
+        let action=gesture(mut s.pic.lens,"end",touch(310,230,1))
+        assert action=="next" && picture_input(mut s,action,mut cmds)
+        assert s.pic.index==i && s.pic.url.is_empty()==(i==1)
+    }
+    s.attachments.truncate(1)
+    click(mut s,"draft-picture","0",mut cmds)
+    let _=gesture(mut s.pic.lens,"start",touch(470,230,1))
+    let action=gesture(mut s.pic.lens,"end",touch(310,230,1))
+    assert picture_input(mut s,action,mut cmds) && s.pic.index==0 && s.pic.url==s.attachments[0]
+}

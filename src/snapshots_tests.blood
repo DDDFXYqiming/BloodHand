@@ -1,0 +1,163 @@
+namespace bloodhand
+
+test "undo restores bytes of edits and deletions and removes only the additions for this turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cp-restore")?
+        defer tmp.close_quiet()
+        let store = example_store(tmp.path())?
+        let a = join(store.cwd, "资料.txt")
+        let b = join(store.cwd, "gone.bin")
+        let c = join(store.cwd, "new[2].txt")
+        write(a, "a\r\nb\r\n")?
+        std.sys.Fs.write_atomic(b, b"x\0y")?
+        let start = snapshot_begin(store, "make changes", "")?
+        write(a, "updated\r\n")?
+        write(c, "temporary")?
+        erase_file(b)
+        let _ = snapshot_finish(store, start, true)?
+        write(join(store.cwd, "unrelated.txt"), "unrelated")?
+        let preview = undo_files(store, obj([("preview", jb(true))]))?
+        assert preview.get("files").size() == 3
+        assert read(a) == "updated\r\n" && !exists(b) && file(c)
+        let _ = undo_files(store, obj([("hash", preview.get("hash"))]))?
+        assert read(a) == "a\r\nb\r\n" && !exists(c)
+        assert std.sys.Fs.read(b)?.view_of().eq(b"x\0y")
+        assert read(join(store.cwd, "unrelated.txt")) == "unrelated"
+        assert snapshot_entries(store)?.is_empty()
+        assert (try undo_files(store, obj([("commit", js(start))]))).is_err()
+    }
+}
+
+test "undo uses three-way merge to protect a later edit in a different part of the same file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cp-merge")?
+        defer tmp.close_quiet()
+        let store = example_store(tmp.path())?
+        let path = join(store.cwd, "doc.md")
+        write(path, "draft\nb\nc\nd\ne\nf\nfoot\n")?
+        let start = snapshot_begin(store, "title", "")?
+        write(path, "title\nb\nc\nd\ne\nf\nfoot\n")?
+        let _ = snapshot_finish(store, start, true)?
+        write(path, "title\nb\nc\nd\ne\nf\npersonal\n")?
+        let result = undo_files(store, J {})?
+        assert result.get("files").at(0).flag("kept", false)
+        assert read(path) == "draft\nb\nc\nd\ne\nf\npersonal\n"
+    }
+}
+
+test "same-line conflicts abort the entire restore and a forced restore retains a recovery checkpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cp-conflict")?
+        defer tmp.close_quiet()
+        let store = example_store(tmp.path())?
+        let path = join(store.cwd, "file.md")
+        let new = join(store.cwd, "added.md")
+        write(path, "before")?
+        let start = snapshot_begin(store, "edit", "")?
+        write(path, "turn")?
+        write(new, "new")?
+        let _ = snapshot_finish(store, start, true)?
+        write(path, "mine")?
+        assert (try undo_files(store, J {})).is_err()
+        assert read(path) == "mine" && read(new) == "new"
+        let _ = undo_files(store, obj([("force", jb(true))]))?
+        assert read(path) == "before" && !file(new)
+        let backup = load(join(store.dir, ".state/undo-backup.json"))
+        assert valid_oid(backup.s("before"))
+        let saved = at_version(tree_at(store, backup.s("before"))?, "file.md")
+        assert revision_data(store, saved)?.view_of().eq(b"mine")
+    }
+}
+
+test "concurrent sessions cannot claim the other session's edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cp-overlap")?
+        defer tmp.close_quiet()
+        let store = example_store(tmp.path())?
+        let rows = [obj([("time", jn(11)), ("end_time", jn(15)), ("commit", js("a"))])]
+        let dir = join(parent(store.dir), "two")
+        mkdir(dir)?
+        save(join(dir, "config.json"), obj([("workdir", js(store.cwd))]))?
+        save(join(dir, "snapshots.json"), arr([obj([("owner", js("two")), ("time", jn(14)), ("commit", js("b"))])]))?
+        assert (try check_overlap(store, rows)).is_err()
+        save(join(dir, "snapshots.json"), arr([obj([("owner", js("two")), ("time", jn(15)), ("commit", js("b"))])]))?
+        check_overlap(store, rows)?
+    }
+}
+
+priv fn example_store(root: str) -> Store needs { Local } fails { Problem } {
+    let app = sample_app()
+    app.home = join(root, "home")
+    let dir = join(app.home, "sessions/trial")
+    let cwd = join(root, "工作台")
+    create_layout(dir)?
+    mkdir(cwd)?
+    save(join(dir, "config.json"), obj([("workdir", js(cwd))]))?
+    snapshot_store(app, dir, cwd)?
+}
+
+test "private Git store shares objects without touching the project index or its branch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cp-repo")?
+        defer tmp.close_quiet()
+        let store = example_store(tmp.path())?
+        let work = store.cwd
+        let _ = capture(store.git, ["init", "-q"], work, 10)?
+        let doc = join(work, "中文 说明.md")
+        write(doc, "before\r\n")?
+        let _ = capture(store.git, ["add", "--", "中文 说明.md"], work, 10)?
+        let index = fingerprint(std.sys.Fs.read(join(work, ".git/index"))?.view_of())
+        let branch = required(join(work, ".git/HEAD"))?
+        let start = snapshot_begin(store, "测试", "")?
+        write(doc, "after\r\n")?
+        let end = snapshot_finish(store, start, true)?
+        assert start != end
+        assert fingerprint(std.sys.Fs.read(join(work, ".git/index"))?.view_of()) == index
+        assert required(join(work, ".git/HEAD"))? == branch
+        assert file(join(store.repo, "objects/info/alternates"))
+        let diff = snapshot_diff(store, start, end)?
+        assert diff.get("files").size() == 1
+        assert diff.get("files").at(0).s("path") == "中文 说明.md"
+        let initial = at_version(tree_at(store, start)?, "中文 说明.md")
+        assert revision_data(store, initial)?.view_of().eq(b"before\r\n")
+    }
+}
+
+test "large generated ignored and nested files do not become new files during an undo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cp-skip")?
+        defer tmp.close_quiet()
+        let store = example_store(tmp.path())?
+        let cwd = store.cwd
+        mkdir(join(cwd, "node_modules"))?
+        mkdir(join(cwd, "nested"))?
+        let _ = capture(store.git, ["init", "-q"], join(cwd, "nested"), 10)?
+        write(join(cwd, ".gitignore"), "cache*\n")?
+        write(join(cwd, "cache.txt"), "sensitive")?
+        write(join(cwd, "node_modules/file"), "generated")?
+        write(join(cwd, "big[2].txt"), "0".repeat(SNAPSHOT_LIMIT+1))?
+        write(join(cwd, "big2.txt"), "literal")?
+        let before = snapshot_begin(store, "start", "")?
+        let tree = tree_at(store, before)?
+        assert tree.len() == 2
+        assert at_version(tree, "big2.txt").mode == "100644"
+        write(join(cwd, "big[2].txt"), "small")?
+        write(join(cwd, ".gitignore"), "")?
+        let end = snapshot_finish(store, before, true)?
+        let final_tree = tree_at(store, end)?
+        assert at_version(final_tree, "big[2].txt").mode == "100644"
+        let entries = snapshot_entries(store)?
+        assert is_excluded(entries[0], "cache.txt")
+        let plan = undo_plan(store, entries, "")?
+        assert plan.actions.len() == 1
+        assert plan.actions[0].name == ".gitignore"
+    }
+}
+
+test "unsafe snapshot paths are never expanded by the working directory" {
+    for path in ["", "/file", "../else", ".git/config", "folder/../file", "a//b", "x\\..\\y", "./abc"] {
+        assert !snapshot_relative(path)
+    }
+    assert snapshot_relative("资料/测试[1].md")
+    assert snapshot_relative(".gitignore")
+}

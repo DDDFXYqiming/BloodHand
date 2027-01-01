@@ -1,0 +1,125 @@
+namespace bloodhand
+
+priv fn document_port() -> u16 needs {std.sys.Net} fails {Problem} {
+    let fd=std.sys.Net.socket(.V4,.Stream) catch {e=>fail network(e)}
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd,std.sys.SocketAddr.localhost(0)) catch {e=>fail network(e)}
+    std.sys.Net.local_port(fd) catch {e=>fail network(e)}
+}
+
+priv fn needs_document_server(req:Request) -> bool {
+    if req.verb!="POST" || req.path!="/api" {return false}
+    let data=parse(req.body)
+    data.s("op")=="preview" || data.s("op")=="file-action" && data.s("action")=="browser"
+}
+
+priv fn start_documents(mut poll:std.sys.Poller,port:u16) -> std.os.Fd needs {std.sys.Net,std.sys.Poll} fails {Problem} {
+    let server=std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions {backlog:32}) catch {e=>fail network(e)}
+    errdefer std.sys.Net.close_quiet(move server)
+    std.sys.Poll.register_fd(mut poll,server.borrow(),std.sys.Token {raw:2},std.sys.Interest.of(.Readable)) catch {e=>fail network(e)}
+    move server
+}
+
+priv struct Documents {
+    priv host: str = ""
+    priv keys: Vec<str> = []
+    priv folders: Map<str,str> = Map.new()
+    priv roots:Map<str,str>=Map.new()
+}
+
+priv fn preview_type(path: str) -> str {
+    let lower=std.text.lower(path)
+    let .Ok(dot)=try lower.rfind(".") else { return "" }
+    match lower[dot+1..] {
+        "html" | "htm" => "text/html; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "js" | "mjs" => "text/javascript; charset=utf-8"
+        "json" => "application/json"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "svg" => "image/svg+xml"
+        "ico" => "image/x-icon"
+        "avif" => "image/avif"
+        "woff" => "font/woff"
+        "woff2" => "font/woff2"
+        "ttf" => "font/ttf"
+        "otf" => "font/otf"
+        "mp4" => "video/mp4"
+        "webm" => "video/webm"
+        "mp3" => "audio/mpeg"
+        "wav" => "audio/wav"
+        _ => ""
+    }
+}
+
+priv fn preview_link(mut docs: Documents, app: App, body: J) -> J needs { Local } fails { Problem } {
+    let dir=session_dir(app,body.s("id"))?
+    let root=if body.s("area")=="session" { dir.clone() } else { read_object(join(dir,"config.json"))?.s("workdir") }
+    let path=readable_file(root,body.s("path"),body.s("area")=="session")?
+    if !file(path) || !preview_type(path).starts_with("text/html") || leaf(path).starts_with(".") { fail problem("Choose an HTML file.") }
+    let folder=parent(path)
+    let grant=""
+    for key in docs.keys { if (docs.folders.get(key) ?? "")==folder && (docs.roots.get(key) ?? "")==root { grant=key.clone(); break } }
+    if grant.is_empty() {
+        if docs.keys.len()>=128 {
+            let _=docs.folders.remove(docs.keys[0])
+            let _=docs.roots.remove(docs.keys[0])
+            docs.keys=docs.keys.slice(1,docs.keys.len())
+        }
+        grant=random_id(24)?
+        let _=docs.folders.put(grant.clone(),folder)
+        let _=docs.roots.put(grant.clone(),root)
+        docs.keys.push(grant.clone())
+    }
+    let url="http://${docs.host}/$grant/${percent(leaf(path)).replace("+","%20")}"
+    obj([("url",js(url)),("filename",js(leaf(path)))])
+}
+
+priv fn preview_path(root: str, relative: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if root.is_empty() || folded(real(root))!=folded(root) { fail problem("Preview folder unavailable.") }
+    for part in relative.split("/") {
+        if !simple_name(part) { fail problem("Invalid preview path.") }
+        for i in 0..part.len() { if part.byte(i)<32 { fail problem("Invalid preview path.") } }
+    }
+    let path=relative_file(root,relative)?
+    if !file(path) || folded(path)!=folded(join(root,relative)) || preview_type(path).is_empty() { fail problem("Preview asset unavailable.") }
+    path
+}
+
+priv fn preview_request(docs: Documents, fd: std.os.Fd, req: Request) needs { Local } fails { Problem } {
+    if req.verb!="GET" || req.headers.s("host")!=docs.host { raw_response(fd,"403 Forbidden","text/plain",b"Forbidden","")?; return }
+    let (key,relative)=cut(without(decoded(req.path.replace("+","%2B")),"/"),"/")
+    let .Ok(path)=try granted_document(docs,key,relative) else { raw_response(fd,"404 Not Found","text/plain",b"Not found","")?; return }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,30000000) catch { _ => fail invalid("preview_size","Preview asset too large or unavailable.") }
+    let source="http://${docs.host}/$key/"
+    let header="HTTP/1.1 200 OK\r\nContent-Type: ${preview_type(path)}\r\nContent-Length: ${data.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n"
+    header.push("X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nAccess-Control-Allow-Origin: *\r\n")
+    header.push("Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' $source; style-src 'unsafe-inline' $source; img-src data: blob: $source; font-src data: $source; media-src $source; connect-src $source; base-uri 'none'; form-action 'none'; object-src 'none'\r\n\r\n")
+    transmit(fd,header,data.view_of(),Output {},10000)?
+}
+
+priv fn granted_document(docs:Documents,key:str,relative:str) -> str needs {Local} fails {Problem} {
+    let folder=docs.folders.get(key) ?? ""
+    let source=docs.roots.get(key) ?? ""
+    let path=preview_path(folder,relative)?
+    if source.is_empty() || !inside(real(source),path) && !related_file(source,path) {fail problem("Preview no longer available.")}
+    path
+}
+
+test "web document access only allows public static assets below the approved parent" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp=std.r#test.TempDir.with_prefix("bh-html")?
+        defer tmp.close_quiet()
+        let root=real(tmp.path())
+        mkdir(join(root,"styles"))?
+        mkdir(join(root,".secrets"))?
+        for name in ["index.html","styles/color.css","data.json","run.sh",".secrets/token.json"] { write(join(root,name),"data")? }
+        for name in ["index.html","styles/color.css","data.json"] { assert file(preview_path(root,name)?) }
+        for name in ["styles/../index.html","/index.html",".secrets/token.json","styles\\color.css","run.sh","data.json:bad"] {
+            assert (try preview_path(root,name)) is .Err(_)
+        }
+        assert preview_type("file.MJS").starts_with("text/javascript")
+    }
+}

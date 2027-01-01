@@ -1,0 +1,102 @@
+{
+  "date": "2026-12-31",
+  "platform": "Windows 11 x64",
+  "compiler": "Blood 0.0.26",
+  "product_version": "0.1.0",
+  "reference": {
+    "repository": "https://github.com/microsoft/FreeHand",
+    "branch": "main",
+    "version": "0.2.2",
+    "checked": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+    "ported": null,
+    "verified": null
+  },
+  "checks": {
+    "inventory_matches": true,
+    "prompt_matches": true,
+    "matches_lock": true
+  },
+  "verdict_cache": false,
+  "engine": "native",
+  "suites": {
+    "core_and_trials": {
+      "picked": 1050,
+      "executed": 1050,
+      "passed": 1050,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "web_and_shared": {
+      "picked": 375,
+      "executed": 375,
+      "passed": 375,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "desktop": {
+      "picked": 71,
+      "executed": 71,
+      "passed": 71,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    }
+  },
+  "total_passed": 1496,
+  "check_exit": 0,
+  "lint_exit": 0,
+  "lint_advice": 60,
+  "version_exit": 0,
+  "sha256": {
+    "bloodhand.exe": "d00435ba487f5179c21aad5f285d180e7f7084c141b8f8bba918b0209feca303",
+    "bloodhand-desktop.exe": "9108d2760ce054e57e63075c67605a43bbc0f050f7a0f4f091657cef72cd89a5",
+    "assets/app.wasm": "5ab3ca8631c309b319002be13d498a6b211d20b00b27ff7a4ecf2231c3a8574e",
+    "assets/style.css": "6c76e9856cdd1848beadd7f6f30d78310afffe13e2d787226b52362bf8dff645",
+    "SHA256SUMS": "a42e74d439ed91b98db8f7f870ad6498b440dc96d3bcd99cf9ebc6fa76ff62aa",
+    "BloodHand-Windows-x64-3650ace.zip": "8c431a34a33ffc29c070a658e85ce322c31d273d561d1d59bc6c595772143bf0"
+  },
+  "portable_probe": "passed",
+  "live": {
+    "handoff": 0,
+    "live": 0,
+    "terminal": 0,
+    "mcp": 0
+  },
+  "scope": {
+    "previous_inventory": "coverage-022.json",
+    "declarations": "2194 Python declarations, 14 JS files, 1496 Blood declarations, 1710 explicit Python links",
+    "new_tests": [
+      "client/src/mcp_fields_tests.blood::editor argv keeps Windows paths and empty and quoted options without a shell",
+      "desktop/src/maintenance.blood::desktop carries stale status and exact notification language through the shared window",
+      "src/closure_tests.blood::Bash defaults and both settings surfaces share the documented limits",
+      "src/closure_tests.blood::Copilot idle lease is reclaimed while Bash is waiting without a subsequent provider request",
+      "src/closure_tests.blood::manual resume persists until the first real reply, stop, or second failure",
+      "src/locale_tests.blood::browser preference ignores unsupported languages and differentiates Chinese scripts",
+      "web/src/browser_history_tests.blood::Escape closes overlays before stopping a retry and does not consume the next draft",
+      "web/src/browser_history_tests.blood::browser follows work done in another window without replacing the editor or current draft",
+      "web/src/browser_history_tests.blood::browser history defends unsaved work and ignores an obsolete pop request",
+      "web/src/browser_history_tests.blood::browser history only pushes successful switches and never duplicates a popped entry",
+      "web/src/browser_history_tests.blood::browser retry rejection, recovery, second failure and stop keep user work and only the current error",
+      "web/src/file_drop_tests.blood::stale desktop service waits for saved drafts and clean editor before resuming this session"
+    ],
+    "scope_ledger": "scope-3650ace.md",
+    "frontend_flows": 20,
+    "viewports": [
+      [
+        1440,
+        900
+      ],
+      [
+        1024,
+        720
+      ],
+      [
+        390,
+        720
+      ]
+    ]
+  },
+  "limitations": "See closure-3650ace.md for offline coverage, reused evidence, exclusions and historical failures."
+}

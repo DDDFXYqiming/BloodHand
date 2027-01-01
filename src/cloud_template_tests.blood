@@ -1,0 +1,148 @@
+namespace bloodhand
+
+priv fn trial_cli(app:App,args:[str],vars:J) -> std.sys.Output needs {Local} fails {Problem} {
+    let cmd=command(env("BLOODHAND_TEST_ENGINE"),args,app.cwd,14)
+    let local=vars.clone()
+    local.put("BLOODHAND_HOME",js(app.home))
+    local.put("BLOODHAND_ASSETS",js(app.assets))
+    local.put("CLOUDSDK_CONFIG",js(app.cwd))
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),local))
+    pipe_input(cmd,"test-only-value\n")?
+}
+
+test "service template Amazon service identity matches complete regional addresses only" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-aws-id")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let spec=provide {std.sys.Env.Empty} {template_named(app,"bedrock")?}
+        assert spec.get("places").get("region").s("value")=="us-east-1"
+        assert !spec.has("deployment") && !template_named(app,"deepseek")?.has("places")
+        let cfg=spec.get("config")
+        assert !cfg.has("region") && cfg.s("api_base")=="https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"
+        let _=valid_connection(cfg)?
+        cfg.put("api_base",spec.get("address"))
+        let .Err(problematic)=try valid_connection(cfg) else {fail problem("Unfilled region accepted.")}
+        assert problematic.message.contains("region")
+        for url in ["https://bedrock-runtime.eu-central-1.amazonaws.com.evil.com/anthropic","https://evil.com/bedrock-runtime.us-east-1.amazonaws.com/anthropic"] {
+            cfg.put("api_base",js(url))
+            assert service_of(app,cfg).is_empty() && connection_label(app,cfg)=="Current connection"
+        }
+        cfg.put("api_base",js(spec.s("address").replace("{region}","eu-north-1")))
+        assert service_of(app,cfg)=="bedrock" && connection_label(app,cfg)=="Amazon Bedrock"
+        let _=named_profile(mut app,"Amazon Bedrock",cfg,"trial",true)?
+        assert auth_store(app)?.get("api_keys").s("AWS_BEARER_TOKEN_BEDROCK")=="trial"
+        assert app.settings.s("api_base")=="https://bedrock-runtime.eu-north-1.amazonaws.com/anthropic"
+        assert service_of(app,parse(r#"{"provider":"anthropic","api_base":"https://api.anthropic.com"}"#))=="anthropic"
+        assert service_of(app,parse(r#"{"provider":"openai-chat","api_base":"https://api.deepseek.com/v1"}"#))=="deepseek"
+    }
+}
+
+test "service template Amazon region and provider choose the exact request path header and unmodified model" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-aws-headers")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let bad=trial_cli(app,["login","bedrock","--region","evil.com/x"],J {})?
+        assert !(bad.status is .Code(0)) && bad.stderr.contains("not a region name") && !file(join(app.home,"auth.json"))
+        preset_cli(mut app,["login","bedrock","--region","eu-west-1"],"New sessions use Amazon Bedrock")?
+        let cfg=new_config(app,app.cwd,true,J {})?
+        assert cfg.s("provider")==CLAUDE && cfg.n("context_window")==1000000
+        assert request_url(cfg)=="https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic/v1/messages"
+        let headers=model_headers(cfg,"trial","")
+        assert headers.s("x-api-key")=="trial" && !headers.has("Authorization")
+        assert claude_request(cfg,"s",[],arr([])).s("model")=="global.anthropic.claude-opus-5-5"
+        let login=trial_cli(app,["login","bedrock-openai","--default"],parse(r#"{"AWS_REGION":"ap-southeast-2","AWS_DEFAULT_REGION":"us-west-2"}"#))?
+        assert login.status is .Code(0)
+        load_preferences(mut app)
+        let chat=new_config(app,app.cwd,true,J {})?
+        assert chat.s("provider")==CHAT && service_of(app,chat)=="bedrock-openai"
+        assert request_url(chat)=="https://bedrock-runtime.ap-southeast-2.amazonaws.com/openai/v1/chat/completions"
+        assert chat_request(chat,"s",[],arr([])).s("model")=="openai.gpt-oss-120b-1:0"
+        assert model_headers(chat,"trial","").s("Authorization")=="Bearer trial"
+    }
+}
+
+test "service template Vertex CLI names the project validates before saving and keeps bearer tokens out of settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-vertex-cli")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        for value in ["","evil.com/x","My_Project","1project"] {
+            let response=trial_cli(app,["login","vertex","--project=$value"],J {})?
+            assert !(response.status is .Code(0)) && response.stderr.contains("Google Cloud project ID")
+            assert !file(join(app.home,"config.json")) && !file(join(app.home,"auth.json"))
+        }
+        let response=trial_cli(app,["login","vertex","--project","my-project"],J {})?
+        assert response.status is .Code(0) && response.stdout.contains("Google Vertex AI in the project my-project.")
+        load_preferences(mut app)
+        let base="https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
+        let chat=new_config(app,app.cwd,true,J {})?
+        assert chat.s("provider")==CHAT && chat.s("auth")=="google" && chat.s("model")=="google/gemini-4-neon"
+        assert chat.s("api_base")=="$base/endpoints/openapi" && service_of(app,chat)=="vertex"
+        assert connection_label(app,chat)=="Google Vertex AI" && !file(join(app.home,"auth.json"))
+        assert model_headers(chat,"trial","").s("Authorization")=="Bearer trial"
+        let again=trial_cli(app,["login","vertex-claude"],parse(r#"{"CLOUDSDK_CORE_PROJECT":"my-project"}"#))?
+        assert again.status is .Code(0) && again.stderr.contains("gcloud auth application-default login")
+        load_preferences(mut app)
+        let cfg=new_config(app,app.cwd,true,J {})?
+        assert cfg.s("provider")==CLAUDE && cfg.s("auth")=="google" && cfg.s("api_base")==base && cfg.s("model")=="claude-opus-5-5"
+        let wire=claude_request(cfg,"sys",[],arr([]))
+        assert request_url(cfg)=="$base/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
+        assert wire.s("anthropic_version")=="vertex-2023-10-16" && !wire.has("model")
+        let headers=model_headers(cfg,"trial","")
+        assert headers.s("Authorization")=="Bearer trial" && !headers.has("x-api-key")
+    }
+}
+
+test "service template Vertex discovery asks for sign in or a model ID and never lists over HTTP" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-vertex-adc")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let patch=std.sys.EnvPatch.new().set("CLOUDSDK_CONFIG",app.cwd)?.set("GOOGLE_APPLICATION_CREDENTIALS","")?
+            .set("GOOGLE_OAUTH_ACCESS_TOKEN","")?.set("CLOUDSDK_AUTH_ACCESS_TOKEN","")?.set("GOOGLE_CLOUD_PROJECT","")?
+            .set("CLOUDSDK_CORE_PROJECT","")?.set("GCLOUD_PROJECT","")?
+        provide {std.sys.Env.Overlay(move patch)} {
+            let spec=template_named(app,"vertex")?
+            assert spec.s("signin")==GOOGLE_LOGIN && spec.get("places").get("project").s("value").is_empty()
+            let cfg=spec.get("config")
+            assert !cfg.has("api_key_env") && cfg.s("auth")=="google" && (try valid_connection(cfg)).is_err()
+            cfg.put("api_base",js(spec.s("address").replace("{project}","my-project")))
+            assert !connection_credential(cfg,obj([])).flag("ready",true)
+            let .Err(login)=try discover(app,cfg) else {fail problem("Listed models while signed out.")}
+            assert login.code=="discovery_credentials" && login.message.contains("gcloud auth application-default login")
+            assert adc_path()==join(app.cwd,"application_default_credentials.json")
+            write(adc_path(),"{}")?
+            assert google_problem().is_empty() && connection_credential(cfg,obj([])).flag("ready",false)
+            let .Err(unsupported)=try discover(app,cfg) else {fail problem("Discovered Vertex models.")}
+            assert unsupported.code=="discovery_unsupported" && unsupported.message.contains("enter a model ID")
+            let override=std.sys.EnvPatch.new().set("GOOGLE_APPLICATION_CREDENTIALS",join(app.cwd,"missing.json"))?
+            provide {std.sys.Env.Overlay(move override)} {assert google_problem().contains("does not exist")}
+        }
+    }
+}
+
+test "service template Vertex credential expiry refusal rotation and retry rules are independent of the transcript" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-vertex-lifetime")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"application_default_credentials.json")
+        write(path,"{}")?
+        let stamp=model_stamp(path)
+        let entry=cloud_refresh(Reply {status:200,body:r#"{"access_token":"trial","expires_in":3600}"#},path,stamp,1000.0)?
+        assert reuse_ticket(entry,path,stamp,1200.0,false) && !reuse_ticket(entry,path,stamp,1200.0,true)
+        assert !reuse_ticket(entry,path,stamp,4375.0,false) && !reuse_ticket(entry,path,stamp,4600.0,false)
+        write(path,"{\"changed\":true}")?
+        assert !reuse_ticket(entry,path,model_stamp(path),1100.0,false)
+        let refreshed=false
+        let err=Problem {code:"http_401",auth_kind:"google",message:"refused"}
+        assert refresh_signin(err,mut refreshed) && !refresh_signin(err,mut refreshed)
+        let .Err(expired)=try cloud_refresh(Reply {status:400},path,stamp,1000.0) else {fail problem("Accepted revoked login.")}
+        let .Err(network)=try cloud_refresh(Reply {status:503},path,stamp,1000.0) else {fail problem("Accepted unavailable service.")}
+        assert expired.code=="credentials" && expired.message.contains("gcloud auth application-default login")
+        assert network.code=="http_503"
+    }
+}

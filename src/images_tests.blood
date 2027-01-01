@@ -1,0 +1,36 @@
+namespace bloodhand
+
+priv const TINY_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+test "PNG frame validation rejects incomplete or damaged files" {
+    let data = std.enc.base64_decode_vec(TINY_PNG, .Standard)?
+    assert complete_image(data)
+    assert !complete_image(data[0..data.len() - 3])
+    data[21] = 2
+    assert !complete_image(data)
+    assert !complete_image(b"\xff\xd8\xff")
+}
+
+test "removing a local file cannot break the prior snapshot or leak assistant paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-image")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = join(root, "pic.png")
+        for protocol in [RESPONSES, CHAT, CLAUDE] {
+            std.sys.Fs.write_atomic(path, std.enc.base64_decode_vec(TINY_PNG, .Standard)?)?
+            let cfg = obj([("provider", js(protocol)), ("workdir", js(root))])
+            let item = user_message(protocol, "hello", ["pic.png"])
+            assert map_images(root,cfg,mut item,.History)
+            let ref = image_url(item.get("content").at(1))
+            assert ref.starts_with(BLOB) && ref.len() == BLOB.len() + 64
+            write(path, "changed")?
+            assert map_images(root,cfg,mut item,.Send)
+            assert image_url(item.get("content").at(1)) == "data:image/png;base64,$TINY_PNG"
+            item.put("role", js("assistant"))
+            assert !has_images(item)
+        }
+        assert (try read_image(root, "../no")).is_err()
+        assert (try local_image(root, root, "file://external/share/a.png")).is_err()
+    }
+}

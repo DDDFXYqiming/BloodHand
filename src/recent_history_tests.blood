@@ -1,0 +1,30 @@
+namespace bloodhand
+
+test "bounded history agrees with full sorting through ties, filtering, missing rows and legacy fallbacks" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-history-limit")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let root=join(app.home,"sessions")
+        mkdir(root)?
+        for i in 0..101u64 {
+            let dir=join(root,"test-$i")
+            mkdir(join(dir,".state"))?
+            let cwd=if i%3==0 {js("elsewhere")} else {js(app.cwd)}
+            if i!=100 {save(join(dir,"session.json"),obj([("title",js("row-$i")),("archived",jb(i%4==0)),("cwd",cwd),("interactive",jb(i%2==1))]))?}
+            save(join(dir,".state/meta.json"),obj([("turn",jn(1))]))?
+            if i%17!=0 {save(join(dir,"messages.json"),arr([obj([("time",jn(i/3))])]))?}
+        }
+        let expected=overview(app,false,"")
+        let cwd=folded(app.cwd)
+        for filter in [RecentFilter {limit:0},RecentFilter {limit:1,interactive:true},RecentFilter {limit:7,archived:true},RecentFilter {limit:30,all:true},RecentFilter {limit:1000}] {
+            let baseline:Vec<J>=[]
+            for row in expected {
+                if baseline.len()==filter.limit {break}
+                if !filter.all && folded(row.s("cwd"))!=cwd || row.flag("archived",false)!=filter.archived || filter.interactive && !row.flag("interactive",false) {continue}
+                baseline.push(row.clone())
+            }
+            assert recent_history(app,filter)==baseline
+        }
+    }
+}

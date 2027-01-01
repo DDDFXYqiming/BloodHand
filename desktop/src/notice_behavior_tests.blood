@@ -1,0 +1,137 @@
+namespace bloodhand_desktop
+
+test "native notifications bound titles by display cells and clear all cards when turned off" {
+    let s=Model {ready:true,chosen:"elsewhere"}
+    for i in 0..4 {
+        completed_notice(mut s,"s$i","Session $i\n${"界".repeat(90)}","done")
+    }
+    assert s.notices.len()==3 && s.notices[0].id=="s3" && s.notices[2].id=="s1"
+    for card in s.notices {
+        assert !card.title.contains("\n") && card.title.ends_with("…")
+        assert ui.tokens.str_width_with(card.title,.Unicode)<=36 && card.body=="回复已完成"
+    }
+    completed_notice(mut s,"s2","状态改变","error")
+    assert s.notices.len()==3 && s.notices[0].id=="s2" && s.notices[0].body.contains("失败")
+    observe_sessions(mut s,decode(r#"{"settings":{"notify":"off"}}"#))
+    assert s.notices.is_empty()
+}
+
+test "native notification cards stay inside the smallest desktop scene and route dismissal and navigation" {
+    let s=Model {ready:true,chosen:"current",home:"home",cwd:"home"}
+    for id in ["one","two","three"] {
+        completed_notice(mut s,id,"把这些论文都下载下来，然后翻译成中文，保持它们原有的 PDF 排版，再把图表里的文字也一起翻译好","done")
+    }
+    let host=ui.Window.headless(.Light)
+    let scene=ui.Scene.open<Msg>(1024,720.0,510.0)
+    scene.prefer(.Instant)
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    let root=ui.key("app").child("main")
+    for note in s.notices {
+        let card=root.child("background-notice-${note.id}")
+        let .Some(rect)=scene.rect_of(card) else {assert false;return}
+        assert rect.x>=0.0 && rect.x+rect.w<=712.0 && rect.y+rect.h<=510.0
+        let .Some(close)=scene.rect_of(card.child("dismiss-notice/${note.id}")) else {assert false;return}
+        assert close.x+close.w<=rect.x+rect.w
+    }
+    press_control(mut scene,mut s,mut host,root.child("background-notice-three").child("dismiss-notice/three"))
+    assert s.notices.len()==2 && s.chosen=="current"
+    press_control(mut scene,mut s,mut host,root.child("background-notice-two").child("open/two"))
+    assert s.chosen=="two" && s.notices.len()==1 && s.notices[0].id=="one"
+}
+
+test "native no project persistence separates the launch directory from an old conversation workdir" {
+    let s=Model {ready:true,standalone:true,cwd:"older-session/workspace",home:"launch",compact:true}
+    let saved=desktop_selection(s)
+    assert saved.yes("standalone") && saved.s("cwd")=="launch"
+    let next=Model {}
+    let req=encode_request("state","",Data {},next.generation)
+    receive(mut next,req,object([("desktop",saved),("launch_cwd",text("new-launch"))]))
+    assert next.standalone && next.cwd=="new-launch" && next.compact
+    project(mut next,"folder")
+    project(mut next,"null")
+    let selected=desktop_selection(next)
+    assert !selected.yes("standalone") && selected.s("cwd")=="folder"
+    project(mut next,"@")
+    assert next.standalone && next.cwd=="new-launch"
+}
+
+test "native update settings only change after confirmation and errors leave the active draft alone" {
+    let s=Model {ready:true,updates:decode(r#"{"managed":true,"automatic":true}"#)}
+    maintenance_action(mut s,"automatic")
+    assert s.maintenance_pending && s.requests.len()==1 && !decode(s.requests[0].body).yes("value")
+    let first_req=s.requests[0].clone()
+    receive(mut s,first_req,decode(r#"{"managed":true,"automatic":false}"#))
+    assert !s.maintenance_pending && !s.updates.yes("automatic")
+    maintenance_action(mut s,"automatic")
+    let second=s.requests[1].clone()
+    assert decode(second.body).yes("value")
+    s.draft="继续当前任务"
+    s.sending=true
+    receive(mut s,second,decode(r#"{"error":"preference unavailable"}"#))
+    assert !s.maintenance_pending && !s.updates.yes("automatic") && s.sending && s.draft=="继续当前任务"
+    assert s.error=="preference unavailable"
+}
+
+test "native pending service notice is nonblocking during a turn and cannot force an install" {
+    for notice in ["应用已更新，本地服务将在当前任务结束后自动切换到新版。","The app was updated. The local service will switch to the new version when running tasks finish."] {
+        let s=Model {ready:true,chosen:"work",busy:true,draft:"任务完成后，请继续检查更新结果。"}
+        let req=encode_request("state","work",Data {},s.generation)
+        receive(mut s,req,object([("updates",object([("notice",text(notice))]))]))
+        assert s.info==notice && s.menu.is_empty() && s.busy && s.draft=="任务完成后，请继续检查更新结果。"
+        s.menu="confirm-update"
+        maintenance_action(mut s,"install")
+        assert s.requests.is_empty() && !s.maintenance_pending && !s.error.is_empty()
+    }
+}
+
+test "native startup defers Windows visibility until presentation and honors the selected theme" {
+    let s=Model {}
+    assert window_spec(s,true).kind is .Standard {visible:false,..}
+    assert window_spec(s,false).kind is .Standard {visible:true,..}
+    s.first_frame=true
+    s.dark=true
+    let shown=window_spec(s,true)
+    assert shown.theme is .Dark && shown.kind is .Standard {visible:true,..}
+}
+
+priv fn test_finish(mut s:Model,payload:str) -> Data {
+    finish_from_view(mut s,std.enc.base64_str(payload,.Standard))
+}
+
+test "foreground WebView child suppresses current completions and reports other conversations only in app" {
+    let s=Model {ready:true,web_host:true,focused:true}
+    let a=test_finish(mut s,r#"{"id":"active","active":true,"notify":true}"#)
+    let b=test_finish(mut s,r#"{"id":"other","title":"Review","notify":true}"#)
+    assert !a.yes("toast") && b.yes("toast") && b.s("id")=="other" && b.s("title")=="Review"
+    assert s.badge.count==0 && s.notices.is_empty()
+    let _=test_finish(mut s,r#"{"id":"../bad","notify":true}"#)
+    focus_changed(mut s,false)
+    s.sessions=[decode(r#"{"id":"active","busy":true}"#)]
+    observe_sessions(mut s,decode(r#"{"sessions":[{"id":"active","busy":false}]}"#))
+    assert s.badge.count==0 && s.notices.is_empty()
+    let _=test_finish(mut s,r#"{"id":"active","active":true,"notify":false}"#)
+    assert s.badge.count==1 && s.notices.is_empty()
+    let _=test_finish(mut s,r#"{"id":"active","status":"replied","notify":true,"language":"zh-CN"}"#)
+    assert s.notices.len()==1 && s.notices[0].body=="回复已完成" && s.notices[0].good
+    let _=test_finish(mut s,r#"{"id":"active","status":"error","notify":true,"summary":"failed"}"#)
+    assert s.notices.len()==1 && s.notices[0].body=="failed" && !s.notices[0].good && s.badge.count==3
+    focus_changed(mut s,true)
+    assert s.notices.is_empty() && s.badge.count==0 && s.requests.is_empty()
+    s.badge.count=1
+    focus_changed(mut s,true)
+    assert s.badge.count==0
+}
+
+test "mixed DPI card placement keeps the display origin and card hover pauses the whole stack" {
+    let screen=monitor_corner([40i32,-1600,100,0,1000,-1600,130,0,980,0],1.25)
+    assert screen.right==0 && screen.origin.x== -690.0 && screen.origin.y==138.0
+    let s=Model {web_host:true,ready:true,focused:false}
+    for id in ["one","two","three","four"] {completed_notice(mut s,id,id,"done")}
+    assert s.notices.len()==3 && expire_notices(mut s,1)
+    assert !expire_notices(mut s,7000000000) && notice_hover(mut s,true,7000000001)
+    assert !expire_notices(mut s,10000000000) && s.notices.len()==3
+    assert notice_hover(mut s,false,10000000000) && !expire_notices(mut s,10000000000+3499999999)
+    assert expire_notices(mut s,10000000000+3500000000) && s.notices.is_empty() && s.badge.count==4
+    focus_changed(mut s,true)
+    assert s.badge.count==0
+}

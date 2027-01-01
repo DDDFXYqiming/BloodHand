@@ -1,0 +1,61 @@
+namespace bloodhand
+
+priv fn conversation_keys() -> Vec<str> {["progress_updates","request_user_input","next_question"]}
+
+priv fn conversation_flags(settings:J,previous:J) -> J {
+    let result=obj([])
+    for key in conversation_keys() {
+        let prior=previous.flag(key,key!="next_question")
+        let value=settings.get(key)
+        result.put(key,jb(if value.raw.is_null() {key!="next_question"} else {settings.flag(key,prior)}))
+    }
+    result
+}
+
+priv fn global_flags(app:App,previous:J) -> J needs {std.sys.Fs} {
+    let .Ok(settings)=try read_object(join(app.home,"config.json")) else {
+        let known=previous.pick(conversation_keys())
+        known.merge(app.settings.pick(conversation_keys()))
+        return conversation_flags(known,J {})
+    }
+    conversation_flags(settings,previous)
+}
+
+priv fn active_flags(app:App,cfg:J,job:str,busy:bool) -> J needs {std.sys.Fs} {
+    if busy && !job.is_empty() {
+        let snapshot=load(join(job,"conversation.json"))
+        if snapshot.raw.is_object() {return conversation_flags(snapshot,cfg)}
+        return conversation_flags(cfg,J {})
+    }
+    global_flags(app,cfg)
+}
+
+priv fn begin_preferences(app:App,mut s:Session) needs {std.sys.Fs} fails {Problem} {
+    if !s.interactive || member(["acp","acp-worker"],s.out.mode) {return}
+    let control=s.out.control
+    let flags=global_flags(app,s.cfg)
+    if !control.is_empty() && file(join(control,"run.json")) {
+        let path=join(control,"conversation.json")
+        let saved=load(path)
+        if s.out.turn==0 && saved.raw.is_object() {flags=conversation_flags(saved,s.cfg)}
+        else {save(path,flags)?}
+    }
+    s.cfg.merge(flags)
+}
+
+priv fn save_conversation(app:App,patch:J) needs {Local} fails {Problem} {
+    validate_session_patch(patch,true)?
+    update_settings(app,patch)?
+    if !patch.has("next_question") || patch.flag("next_question",false) {return}
+    for row in entries(join(app.home,"runs")) {
+        let id=row.name
+        if !simple_name(id) {continue}
+        let .Ok(dir)=try session_dir(app,id) else {continue}
+        let turn=load(join(dir,".state/meta.json")).s("suggestion_turn")
+        if turn.len()!=32 || !std.enc.is_lower_hex(turn) {continue}
+        let path=join(run_folder(app,id),"suggest-$turn/result.json")
+        if file(path) && load(path).s("status")=="pending" {
+            if (try suggest(app,dir,obj([("turn",js(turn)),("cancel",jb(true))]))).is_err() && file(path) && load(path).s("status")=="pending" {warn("Could not cancel a pending suggestion.")}
+        }
+    }
+}

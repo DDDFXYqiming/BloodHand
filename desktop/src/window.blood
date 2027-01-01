@@ -1,0 +1,159 @@
+namespace bloodhand_desktop
+
+priv fn sidebar(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let side = fill(mut v, t.card, 14.0, 18.0, 0.0)
+    v.col("side", ui.Box { w: .Fixed(239.0), h: .Fill, style: side, gap: 12.0 }) { mut v =>
+        v.row("identity", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            if !s.logo.is_none() { v.image("logo",ui.Size { w:28.0,h:28.0 },s.logo) }
+            v.text("brand", "BloodHand", t.heading)
+            v.space()
+            act(mut v, "refresh", "刷新", "", t.quiet)
+        }
+        v.button_box("new", "+   新对话", .Fill, .Fixed(36.0), t.primary, .New)
+        let current=if s.state.s("cwd")==s.cwd {s.state.s("project_name")} else {""}
+        wide(mut v,"popup",if s.standalone {"无项目"} else {short(first(current,filename(s.cwd)),31)},"project",t.tab)
+        v.row("tabs", ui.Box { gap: 2.0 }) { mut v =>
+            pill(mut v, "filter", "搜索", "search", if s.filter == "search" { t.marked } else { t.quiet })
+            pill(mut v, "filter", "归档", "archive", if s.filter == "archive" { t.marked } else { t.quiet })
+            pill(mut v, "filter", "回收站", "trash", if s.filter == "trash" { t.marked } else { t.quiet })
+        }
+        if s.filter == "search" { field(mut v, "filter", "搜索对话", s.input, t.editor, 36.0) }
+        let counts=s.state.get("activity")
+        let label=if counts.n("running")+counts.n("unread")==0 { "活动" } else { "活动   ${counts.n("running")} 运行 · ${counts.n("unread")} 待看" }
+        if counts.n("answers")>0 {label.push(" · ${counts.n("answers")} 待答")}
+        wide(mut v,"activity",label,"",if handui.is_activity(s.filter) { t.marked } else { t.tab })
+        if handui.is_activity(s.filter) {
+            wide(mut v,"filter","待回答  ${counts.n("answers")}","answers",if s.filter=="answers" {t.marked} else {t.quiet})
+            for (a,b) in [("running","failed"),("unread","all")] {
+                v.row("filters-$a", ui.Box {gap:4.0}) { mut v =>
+                    for key in [a.clone(),b.clone()] {
+                        pill(mut v,"filter",handui.activity_name(key),key,if s.filter==key { t.marked } else { t.quiet })
+                    }
+                }
+            }
+            if (s.filter=="failed" || s.filter=="unread") && counts.n(s.filter)>0 { wide(mut v,"mark","全部标为已查看","review",t.tab) }
+            if s.receipts.raw is .Object {keys,..} && keys.len()>0 { wide(mut v,"mark","撤销已查看","undo",t.tab) }
+        } else if s.filter.is_empty() && !s.browse.group.is_empty() {
+            wide(mut v,"sidebar-page","‹  返回","back",t.tab)
+            field(mut v,"browse","筛选当前列表",s.browse.query,t.editor,36.0)
+        } else { v.text("label", if s.filter == "trash" { "选择以恢复" } else { "最近对话" }, t.light) }
+        v.scroll("sessions", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            for item in handui.navigation(s.state.raw,s.filter,s.chosen,s.cwd,s.browse) {
+                if item.browse { wide(mut v,"sidebar-page",short(item.title,35),item.key,t.quiet); continue }
+                if item.project { wide(mut v,"project",short(item.title,36),item.key,t.tab); continue }
+                let prefix=if item.questions>0 { "${item.questions} 个问题 · " } else if item.busy { "●  " } else if item.unread { "未读 · " } else if item.drafted { "草稿 · " } else if item.pinned { "◆  " } else { "" }
+                wide(mut v,if s.filter=="trash" { "restore" } else { "open" },"$prefix${short(item.title,28)}   ${item.age}",item.key,if s.chosen==item.key { t.marked } else { t.quiet })
+            }
+        }
+        v.row("foot", ui.Box { gap: 4.0 }) { mut v =>
+            pill(mut v, "popup", "设置", "settings", t.quiet)
+            pill(mut v, "panel", "用量", "stats", t.quiet)
+            v.space()
+            v.text("version", s.state.s("version"), t.light)
+        }
+    }
+}
+
+priv fn draw(_w: ui.app.Main, s: Model, mut v: ui.View<Msg>) {
+    if s.web_host {
+        let reveal=fill(mut v,ui.Color.from_rgb(0,1.0/255.0),0.0,0.0,0.0)
+        v.col("webview",ui.Box {w:.Fill,h:.Fill,align:.Start}) {mut v=>
+            v.rect("reveal",ui.Box {w:.Fixed(1.0),h:.Fixed(1.0),style:reveal})
+        }
+        return
+    }
+    let t = theme(mut v, s.dark)
+    let base = fill(mut v, t.paper, 0.0, 0.0, 0.0)
+    let body = fill(mut v, t.paper, 22.0, 15.0, 0.0)
+    bind_keys(s,mut v)
+    v.row("app", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+        if !s.compact { sidebar(s, mut v, t) }
+        v.col("main", ui.Box { w: .Fill, h: .Fill, style: body, gap: 12.0 }) { mut v =>
+            if s.disconnected {
+                v.text_box("offline","本地服务连接已断开。请重新连接后核对上一项操作。",.Fill,.Hug,t.strong)
+                act(mut v,"maintenance","重新连接","reconnect",t.primary)
+            }
+            v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                act(mut v, "nav", "☰", "", t.tab)
+                v.text("name", short(first(s.title, "新对话"), 44), t.heading)
+                v.space()
+                act(mut v,"tty","终端","",if s.panel == "terminal" { t.marked } else { t.quiet })
+                if !s.chosen.is_empty() {
+                    pill(mut v,"find","查找","show",if s.find.open { t.marked } else { t.quiet })
+                    pill(mut v, "popup", "会话", "session", t.quiet)
+                    pill(mut v, "popup", "工作台", "work", t.tab)
+                }
+            }
+            if s.find.open && s.panel.is_empty() && s.menu.is_empty() { find_view(s,mut v,t) }
+            for note in s.notices {
+                v.row("background-notice-${note.id}",ui.Box {w:.Fill,gap:5.0,align:.Center}) { mut v =>
+                    v.col("caption",ui.Box {w:.Fill,gap:2.0}) { mut v =>
+                        v.text_box("title",notice_title(note.title,if s.compact {36} else {28}),.Fill,.Hug,t.strong)
+                        v.text_box("status",note.body,.Fill,.Hug,t.light)
+                    }
+                    pill(mut v,"open","查看",note.id,t.tab)
+                    pill(mut v,"dismiss-notice","关闭",note.id,t.quiet)
+                }
+            }
+            if !s.info.is_empty() || !s.error.is_empty() {
+                v.row("notice", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                    v.text_box("message", short(first(s.error, s.info), 360), .Fill, .Hug, if s.error.is_empty() { t.light } else { t.strong })
+                    act(mut v, "close", "×", "", t.quiet)
+                }
+            }
+            if !s.menu.is_empty() || !s.panel.is_empty() {
+                v.row("inspector", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("title", heading(first(s.menu, s.panel)), t.heading)
+                    v.space()
+                    act(mut v, "close", "返回对话", "", t.tab)
+                }
+                v.scroll("work", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    if !s.menu.is_empty() { menu(s, mut v, t) }
+                    else if s.panel == "terminal" { desktop_terminal(s,mut v,t) }
+                    else if s.panel == "picture" { draw_picture(s,mut v,t,s.photo,true) }
+                    else if !handui.title(s.panel).is_empty() && !s.work.raw.is_null() { form_view(s,mut v,t) }
+                    else { workbench(s, mut v, t) }
+                }
+            } else {
+                v.scroll("chat", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    conversation(s, mut v, t)
+                }
+            }
+            pending(s, mut v, t)
+            if !s.shell_job.is_empty() { act(mut v,"shell-stop","本机命令运行中 · 停止命令","",t.tab) }
+            if s.draft.trim().starts_with("!") { v.text("shell-local",if s.draft.trim().starts_with("!!") { "仅本机执行，输出不共享" } else { "在本机执行，输出将共享给模型" },t.light) }
+            if s.busy { v.text_box("activity", short(s.status, 160), .Fill, .Hug, t.strong) }
+            if !s.hint.text.is_empty() && hint_allowed(s) { wide(mut v,"suggested","${s.hint.text}    ⇥","",t.tab) }
+            if !s.matches.is_empty() {
+                let start=s.selected_file/4*4
+                for i in start..std.num.min<u64>(s.matches.len(),start+4) {
+                    wide(mut v,"mention",s.matches[i],"$i",if s.selected_file==i { t.marked } else { t.tab })
+                }
+            }
+            field(mut v, "draft", "发送消息", s.draft, t.editor, 50.0)
+            if !s.matches.is_empty() {
+                v.on_key(.Tab,ui.Mods {},.Click("mention","${s.selected_file}"))
+                v.on_key(.Up,ui.Mods {},.Click("cycle","up"))
+                v.on_key(.Down,ui.Mods {},.Click("cycle","down"))
+            }
+            if !s.hint.text.is_empty() && hint_allowed(s) {
+                v.on_key(.Tab,ui.Mods {},.Click("suggested",""))
+                v.on_key(.Right,ui.Mods {},.Click("suggested",""))
+            }
+            v.on_key(.Enter, ui.Mods {}, .Submit)
+            v.on_key(.Enter, ui.Mods { cmd: true }, .Queue)
+            v.row("controls", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                pill(mut v, "popup", "+", "attach", t.tab)
+                pill(mut v, "popup", short(filename(s.model), 31), "model", t.tab)
+                if !s.levels.is_empty() { pill(mut v, "popup", first(s.effort, "默认"), "effort", t.tab) }
+                v.space()
+                if s.busy {
+                    v.button_styled("stop", "停止", t.marked, .Stop)
+                    v.button_styled("queue", "排队", t.tab, .Queue)
+                }
+                v.button_styled("send", if s.busy { "补充" } else { "发送  ↑" }, t.primary, .Submit)
+            }
+            meter(s, mut v, t)
+        }
+    }
+}

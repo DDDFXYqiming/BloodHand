@@ -1,0 +1,133 @@
+namespace bloodhand
+
+priv const INSTALL_MARKER: str = "bloodhand-install.json"
+priv const UPDATE_FORMAT: str = "bloodhand-release-v1"
+priv const RELEASE_LIMIT: u64 = 268435456
+
+priv fn native_name() -> str { if windows() { "bloodhand.exe" } else { "bloodhand" } }
+priv fn client_name() -> str { if windows() { "bloodhand-desktop.exe" } else { "bloodhand-desktop" } }
+
+priv fn release_target() -> str {
+    let os = match std.os.target() {
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Linux => "linux"
+        .Wasm => "wasm"
+    }
+    let arch = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x86_64" }
+    "$os-$arch"
+}
+
+priv fn release_parts(version: str) -> Vec<u64> {
+    if version.len() > 128 || !version.contains(".") { return [] }
+    let parts: Vec<u64> = []
+    for part in version.split(".") {
+        if part.is_empty() { return [] }
+        for i in 0..part.len() { if part.byte(i) < '0' || part.byte(i) > '9' { return [] } }
+        let parsed: Option<u64>=try std.num.parse_u64(part)
+        let .Some(n)=parsed else { return [] }
+        parts.push(n)
+    }
+    parts
+}
+
+priv fn newer_version(version: str, current: str) -> bool {
+    let a = release_parts(version)
+    let b = release_parts(current)
+    if a.is_empty() || b.is_empty() { return false }
+    for i in 0..std.num.max<u64>(a.len(),b.len()) {
+        let x = if i < a.len() { a[i] } else { 0u64 }
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        if x != y { return x > y }
+    }
+    false
+}
+
+priv fn release_paths() -> Vec<str> {
+    let paths:Vec<str>=[native_name(),client_name(),"assets/catalog.json","assets/prompt.md","assets/progress.md","assets/questions.json",
+     "assets/reminder.md","assets/app.wasm","assets/index.html","assets/style.css","assets/mark.svg","assets/bloodhand.ico","assets/model-icons.LICENSE",
+     "assets/model-icons.json","assets/model-metadata.json","assets/vendor/blood-dom.min.js","assets/vendor/blood-web.LICENSE",
+     "assets/settings.css","LICENSE","THIRD_PARTY_NOTICES.md"]
+    for lang in supported_languages() {paths.push("assets/locale-$lang.json")}
+    if windows() {
+        paths.push("assets/vendor/WebView2.LICENSE")
+        paths.push(if std.os.host_cpu() is .Aarch64 {"assets/vendor/WebView2Loader-arm64.dll"} else {"assets/vendor/WebView2Loader-x64.dll"})
+    }
+    paths
+}
+
+priv fn release_payload(raw: str, public_key: str) -> J fails { Problem } {
+    let envelope = decode_object(raw,"Release envelope")?
+    let payload = envelope.s("manifest")
+    let signature = envelope.s("signature")
+    if public_key.len() != 64 || signature.len() != 128 || !std.enc.is_lower_hex(public_key) || !std.enc.is_lower_hex(signature) {
+        fail invalid("update_signature","Missing or malformed release signature or public key.")
+    }
+    let key: [u8;32] = [0u8;32]
+    let proof: [u8;64] = [0u8;64]
+    let _ = std.enc.hex_decode(public_key,mut key) catch { _ => fail problem("Invalid update key.") }
+    let _ = std.enc.hex_decode(signature,mut proof) catch { _ => fail problem("Invalid release signature.") }
+    if !(std.crypto.ed25519_verify_bytes(key,payload,proof) is .Valid) {
+        fail invalid("update_signature","Release signature did not verify with the pinned key.")
+    }
+    let data = decode_object(payload,"Release manifest")?
+    if data.s("format") != UPDATE_FORMAT || data.s("target") != release_target() || release_parts(data.s("version")).is_empty() {
+        fail problem("Release is not for this application, platform or version format.")
+    }
+    let files = data.get("files")
+    let allowed = release_paths()
+    if !files.raw.is_object() || files.size() != allowed.len() { fail problem("Incomplete or unexpected release contents.") }
+    for name in allowed {
+        let sha = files.s(name)
+        if sha.len() != 64 || !std.enc.is_lower_hex(sha) { fail problem("Invalid release digest for $name.") }
+    }
+    data
+}
+
+priv fn release_read(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_regular_bounded_nofollow(path,RELEASE_LIMIT) catch { _ => fail problem("Cannot read release file ${leaf(path)}.") }
+}
+
+priv fn make_release(path: str, version: str, seed: [u8;32]) -> J needs { std.sys.Fs } fails { Problem } {
+    if release_parts(version).is_empty() { fail problem("Invalid release version.") }
+    let hashes = obj([])
+    for name in release_paths() {
+        let file = release_read(join(path,name))?
+        if file.len() == 0 { fail problem("Empty release file: $name") }
+        hashes.put(name,js(fingerprint(file.view_of())))
+    }
+    let data = obj([("format",js(UPDATE_FORMAT)),("target",js(release_target())),("version",js(version)),("files",hashes)])
+    let payload = data.json()
+    let signature = std.crypto.ed25519_sign_bytes(seed,payload)
+    obj([("manifest",js(payload)),("signature",js(std.enc.hex_str(signature)))])
+}
+
+priv fn update_source(source: str) -> bool {
+    if source.starts_with("https://") { return valid_base(source) && mcp_url(source) }
+    absolute(source)
+}
+
+priv fn update_download(app: App, source: str, name: str, max: u64) -> std.bytes.Bytes needs { Local } fails { Problem } {
+    if !update_source(source) { fail problem("Expected a local release directory or HTTPS release origin.") }
+    if absolute(source) {
+        let root = real(source)
+        let path = join(root,name)
+        if root.is_empty() || folded(real(path)) != folded(path) { fail problem("Unexpected release path: $name") }
+        return std.sys.Fs.read_regular_bounded_nofollow(path,max) catch { _ => fail problem("Cannot read release file $name.") }
+    }
+    let folder = safe_folder(app.home,"downloads")?
+    let path = join(folder,"part-${random_id(12)?}")
+    defer erase_file(path)
+    let base = untrail(source,"/")
+    let args: Vec<str> = ["-q","--fail","--silent","--globoff","--proto","=https","--connect-timeout","10",
+        "--max-time","50","--max-filesize","$max","--output",path.clone(),"--url","$base/$name"]
+    let result = capture(curl_program()?,args,folder,55)?
+    if !(result.status is .Code(0)) { fail problem("Release download failed for $name.") }
+    std.sys.Fs.read_regular_bounded_nofollow(path,max) catch { _ => fail problem("Invalid release download: $name.") }
+}
+
+priv fn update_catalog(app: App, source: str, key: str) -> (J,str) needs { Local } fails { Problem } {
+    let data = update_download(app,source,"release.json",262144)?
+    let text = data.into_str() catch { _ => fail problem("Expected a UTF-8 release manifest.") }
+    (release_payload(text,key)?,text)
+}

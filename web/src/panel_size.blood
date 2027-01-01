@@ -1,0 +1,207 @@
+namespace bloodhand_web
+
+priv struct PanelSize {
+    priv tab:str=""
+    priv edited:Set<str>=Set.new()
+    priv overlay:bool=false
+    priv side:u64=0
+    priv drawer:u64=0
+    priv active:str=""
+    priv tapped:str=""
+    priv pointer:u32=0
+    priv x:f64=0.0
+    priv original:f64=0.0
+    priv screen:f64=0.0
+    priv height:f64=0.0
+    priv terminal:u64=260
+}
+
+priv fn store_layout(mut s:State,key:str,value:str,mut cmds:web.Cmds<u32>) {
+    let _=s.sizing.edited.insert(key.clone())
+    cmds.storage_set(key,value)
+    let data=obj([("patch",obj([(key.clone(),val(value))])),("client",val(s.client)),("seq",num(s.seq.to_u64()+1))])
+    let _=send_to(mut s,mut cmds,"ui_state",data,"")
+}
+
+priv fn layout_value(mut s:State,key:str,value:str) {
+    if s.sizing.edited.contains(key) {return}
+    if key=="bloodhand.termHeight" {
+        let n=std.num.parse_u64(value) ?? 0
+        if n>=120 && n<=8192 {s.sizing.terminal=n}
+    } else if key=="bloodhand.panelTab" {
+        if workbench_tab(value) {s.sizing.tab=value.clone()}
+    } else if key=="bloodhand.rail" {
+        if value!="hidden" && value!="shown" {return}
+        s.input_flow.hidden_rail=value=="hidden"
+        if !s.input_flow.phone {s.collapsed=s.input_flow.hidden_rail}
+    } else {
+        let n=std.num.parse_u64(value) ?? 0
+        if key=="bloodhand.sideWidth" && (value.is_empty() || n>=210 && n<=420) {s.sizing.side=n}
+        if key=="bloodhand.drawerWidth" && (value.is_empty() || n>=340 && n<=900) {s.sizing.drawer=n}
+    }
+}
+
+priv fn restore_layout(mut s:State,data:Value) {
+    for key in ["bloodhand.sideWidth","bloodhand.drawerWidth","bloodhand.termHeight","bloodhand.panelTab","bloodhand.rail"] {
+        if !data.has(key) {continue}
+        layout_value(mut s,key,data.s(key))
+        let _=s.sizing.edited.insert(key.clone())
+    }
+}
+
+priv fn store_width(mut s:State,name:str,mut cmds:web.Cmds<u32>) {
+    if name=="terminal" {
+        store_layout(mut s,"bloodhand.termHeight","${s.sizing.terminal}",mut cmds)
+        measure_terminal(s,mut cmds)
+        return
+    }
+    let n=if name=="side" {s.sizing.side} else {s.sizing.drawer}
+    store_layout(mut s,"bloodhand.${name}Width",if n==0 {""} else {"$n"},mut cmds)
+}
+
+priv fn rail_floating(s:State) -> bool {
+    let width=s.sizing.screen
+    s.input_flow.phone || width>0.0 && (width<=1000.0 || width<=1320.0 && !s.panel.is_empty())
+}
+
+priv fn rail_covering(s:State) -> bool {
+    if s.input_flow.phone {s.collapsed} else {rail_floating(s) && s.sizing.overlay}
+}
+
+priv fn rail_hidden(s:State) -> bool {
+    if rail_floating(s) {!rail_covering(s)} else {s.collapsed}
+}
+
+priv fn rail_show(mut s:State,open:bool) {
+    if s.input_flow.phone {s.collapsed=open}
+    else if rail_floating(s) {s.sizing.overlay=open}
+    else {s.collapsed=!open}
+}
+
+priv fn size_screen(mut s:State,width:f64) -> bool {
+    if width<=0.0 || s.sizing.screen==width {return false}
+    let floated=rail_floating(s)
+    s.sizing.screen=width
+    if floated!=rail_floating(s) {s.sizing.overlay=false}
+    true
+}
+
+priv fn panel_styles(s:State) -> str {
+    let style="--bh-message-size:${preference_size(s)}px"
+    if s.sizing.side!=0 {style.push(";--rail-width:${s.sizing.side}px")}
+    if s.sizing.drawer!=0 {style.push(";--drawer-width:${s.sizing.drawer}px")}
+    style
+}
+
+priv fn panel_limits(p:PanelSize,name:str) -> (u64,u64,u64) {
+    if name=="terminal" {
+        let ceiling=if p.height>320.0 {(p.height-200.0).to_u64()} else if p.height==0.0 {8192u64} else {120u64}
+        return (120,ceiling,std.num.min<u64>(ceiling,p.terminal))
+    }
+    if name=="side" {return (210,420,if p.side>0 {p.side} else {264u64})}
+    let max=if p.screen>690.0 {std.num.min<u64>(900,(p.screen-350.0).to_u64())} else {900u64}
+    let width=if p.drawer>0 {p.drawer} else if p.screen>0.0 {(p.screen*0.42+0.5).to_u64()} else {500u64}
+    (340,max,std.num.max<u64>(340,std.num.min<u64>(width,max)))
+}
+
+priv fn panel_size(mut p:PanelSize,name:str,requested:f64) {
+    let (small,large,_)=panel_limits(p,name)
+    let n=if requested<small.to_f64() {small} else if requested>large.to_f64() {large} else {(requested+0.5).to_u64()}
+    if name=="side" {p.side=n} else if name=="terminal" {p.terminal=n} else {p.drawer=n}
+}
+
+priv fn displayed_limits(s:State,name:str) -> (u64,u64,u64) {
+    let (small,large,current)=panel_limits(s.sizing,name)
+    if name=="terminal" {return (small,large,current)}
+    let screen=s.sizing.screen
+    if name=="side" || screen<=760.0 {return (small,large,current)}
+    let shown=!rail_floating(s) && !rail_hidden(s)
+    let side=if shown {panel_limits(s.sizing,"side").2} else {0u64}
+    let limit=std.num.min<u64>(large,screen.to_u64()-side-350)
+    let width=if s.sizing.drawer==0 && preview_mode(s.panel) {(screen*0.48+0.5).to_u64()} else {current}
+    (small,limit,std.num.min<u64>(width,limit))
+}
+
+priv fn resize_by_key(mut s:State,name:str,event:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    let bounds=displayed_limits(s,name)
+    if !panel_key_from(mut s.sizing,name,bounds,event,mut cmds) {return false}
+    store_width(mut s,name,mut cmds)
+    follow_resize(s,mut cmds)
+    true
+}
+
+priv fn panel_key_from(mut p:PanelSize,name:str,bounds:(u64,u64,u64),event:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if event.composing {return false}
+    let (small,large,current)=bounds
+    let sign=if name=="side" {20.0} else {-20.0}
+    let width=match event.key {
+        "Home"=>small.to_f64()
+        "End"=>large.to_f64()
+        "ArrowUp" if name=="terminal"=>current.to_f64()+20.0
+        "ArrowDown" if name=="terminal"=>current.to_f64()-20.0
+        "ArrowLeft" if name!="terminal"=>current.to_f64()-sign
+        "ArrowRight" if name!="terminal"=>current.to_f64()+sign
+        _=>return false
+    }
+    cmds.prevent_default()
+    panel_size(mut p,name,width)
+    true
+}
+
+priv fn panel_pointer(mut p:PanelSize,name:str,kind:str,event:web.PointerEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if kind=="down" {
+        if event.buttons!=1 {return false}
+        cmds.prevent_default()
+        if p.tapped==name {
+            p.tapped=""
+            if name=="side" {p.side=0} else if name=="terminal" {p.terminal=260} else {p.drawer=0}
+            return true
+        }
+        p.active=name.clone()
+        p.pointer=event.pointer_id
+        p.x=if name=="terminal" {event.client_y} else {event.client_x}
+        p.original=panel_limits(p,name).2.to_f64()
+        cmds.measure(45,if name=="side" {".rail"} else if name=="terminal" {".tty"} else {".workspace"})
+        cmds.measure(46,".shell")
+        cmds.pointer_capture_sel("#resize-$name",event.pointer_id,true)
+        return true
+    }
+    if p.active!=name || p.pointer!=event.pointer_id {return false}
+    let shift=if name=="terminal" {event.client_y-p.x} else {event.client_x-p.x}
+    if kind=="move" {
+        panel_size(mut p,name,if name=="side" {p.original+shift} else {p.original-shift})
+    } else {
+        if kind=="up" && shift>-2.0 && shift<2.0 {p.tapped=name.clone();cmds.timeout(45,350)}
+        p.active=""
+        p.pointer=0
+        if kind=="up" {cmds.pointer_capture_sel("#resize-$name",event.pointer_id,false)}
+    }
+    true
+}
+
+priv fn resize_by_pointer(mut s:State,name:str,kind:str,event:web.PointerEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if !panel_pointer(mut s.sizing,name,kind,event,mut cmds) {return false}
+    if s.sizing.active.is_empty() {store_width(mut s,name,mut cmds);follow_resize(s,mut cmds)}
+    true
+}
+
+priv fn panel_handle(s:State,name:str,mut v:web.View<Msg>) {
+    let (small,large,current)=displayed_limits(s,name)
+    v.div {v=>
+        v.id("resize-$name")
+        v.class("resize-handle resize-$name")
+        v.attr("tabindex","0")
+        v.role("separator")
+        v.attr("aria-orientation",if name=="terminal" {"horizontal"} else {"vertical"})
+        v.attr("aria-label",if name=="terminal" {page_label(s,"调整终端高度","Resize terminal")} else if name=="side" {page_label(s,"调整侧栏宽度","Resize sessions sidebar")} else {page_label(s,"调整工作台宽度","Resize details panel")})
+        v.attr("aria-valuemin","$small")
+        v.attr("aria-valuemax","$large")
+        v.attr("aria-valuenow","$current")
+        v.on_keydown(.PanelKey(name.clone()))
+        v.on_pointer_down(.PanelPointer(name.clone(),"down"))
+        v.on_pointer_move(.PanelPointer(name.clone(),"move"))
+        v.on_pointer_up(.PanelPointer(name.clone(),"up"))
+        v.on_pointer_cancel(.PanelPointer(name.clone(),"cancel"))
+        v.on_lost_pointer_capture(.PanelPointer(name.clone(),"cancel"))
+    }
+}

@@ -1,0 +1,12 @@
+namespace bloodhand_web
+
+test "composer model names trim gateway and date suffixes without changing the selected model ID" {
+    for (id,label) in [("acme-dev-anthropic-claude-opus-5-5","Claude Opus 5.5"),("claude-sonnet-4-5-20250929","Claude Sonnet 4.5"),
+        ("gpt-5.1-codex","GPT-5.1 Codex"),("o4-mini","o4-mini"),("gemini-2.5-pro","Gemini 2.5 Pro"),
+        ("kimi-k2-0905-preview","Kimi K2 0905"),("my-own-model","My Own Model"),("relay-gpt-6.1-sol","GPT-6.1 Sol"),
+        ("deepseek-v4.1-flash","DeepSeek V4.1 Flash")] {
+        let s=State.open("local")
+        s.model=id.clone()
+        assert composer_model(s)==label && s.model==id
+    }
+}

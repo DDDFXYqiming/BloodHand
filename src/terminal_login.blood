@@ -1,0 +1,137 @@
+namespace bloodhand
+
+priv fn copy_login_url(label:str,link:str,interactive:bool) -> bool {
+    interactive && label=="ChatGPT" && link.starts_with("$AUTH_ORIGIN/api/accounts/authorize?") && safe_header(link)
+}
+
+priv fn terminal_auth_mode(mode:str) -> bool {
+    member(["signin","signin-services","signin-storage","signin-default","signout","signout-confirm"],mode)
+}
+
+priv fn terminal_credentials(c:Console) -> str needs {std.sys.Fs,std.sys.Env} fails {Problem} {
+    let cfg=if c.dir.is_empty() {new_config(c.app,c.app.cwd,true,c.overrides)?}
+        else {read_object(join(c.dir,"config.json"))?}
+    controller_credentials(cfg,auth_store(c.app)?)
+}
+
+priv fn setup_choices(mut c:Console,draft:str,missing:bool) {
+    c.auth_draft=draft.clone()
+    console_menu(mut c,"signin")
+    c.info=if missing {"尚未登录，消息已保留。"} else {"选择模型连接方式"}
+    pick_option(mut c,"使用 ChatGPT 登录","chatgpt")
+    pick_option(mut c,"输入 OpenAI API 密钥","openai")
+    pick_option(mut c,"输入 Anthropic API 密钥","anthropic")
+    pick_option(mut c,"其他服务、网关或本地服务器","other")
+    pick_option(mut c,"使用 GitHub Copilot 登录","copilot")
+}
+
+priv fn signout_choices(mut c:Console) needs {std.sys.Fs} fails {Problem} {
+    let state=auth_store(c.app)?
+    console_menu(mut c,"signout")
+    pick_option(mut c,"取消","cancel")
+    if !active_account(state).s("refresh_token").is_empty() {pick_option(mut c,"退出 ChatGPT","chatgpt")}
+    if state.get(COPILOT).flag("isAuthenticated",false) {pick_option(mut c,"退出 GitHub Copilot","copilot")}
+    for name in state.get("api_keys").keys() {
+        if valid_env(name) {pick_option(mut c,"移除保存的 $name","key/$name")}
+    }
+    if c.choices.len()==1 {console_menu(mut c,"");c.info="没有已保存的登录凭据。"}
+}
+
+priv fn back_to_composer(mut c:Console,notice:str) {
+    let text=std.mem.replace(mut c.auth_draft,"")
+    c.auth_args.clear()
+    c.auth_logout=false
+    console_menu(mut c,"")
+    fill_draft(mut c,text)
+    c.info=notice.clone()
+}
+
+priv fn choose_signin(mut c:Console,mode:str,value:str) {
+    if value=="cancel" {back_to_composer(mut c,"已取消，未修改登录凭据。");return}
+    if mode=="signout" {
+        c.auth_args=if value.starts_with("key/") {["--key-env",without(value,"key/")]} else {[value.clone()]}
+        c.auth_logout=true
+        console_menu(mut c,"signout-confirm")
+        pick_option(mut c,"保留","cancel")
+        pick_option(mut c,"确认退出或移除","confirm")
+        return
+    }
+    if mode=="signin" && value=="other" {
+        fill_draft(mut c,"")
+        filter_services(mut c,"")
+        return
+    }
+    if mode=="signin" && value=="copilot" {
+        console_menu(mut c,"signin-storage")
+        c.info=sdk_storage_notice(c.app)
+        pick_option(mut c,"继续，申请 GitHub 设备码","allow")
+        pick_option(mut c,"取消","cancel")
+        return
+    }
+    if mode=="signin-services" && value=="gateway" {
+        back_to_composer(mut c,"请在 ${join(c.app.home,"config.json")} 设置 api_base 和 provider。可用 bloodhand login --key-env NAME 保存密钥。")
+        return
+    }
+    if mode!="signout-confirm" {
+        c.auth_args=if mode=="signin-storage" {["copilot","--default","--allow-plaintext"]}
+            else if mode=="signin-services" {[value.clone(),"--default"]} else {[value.clone()]}
+        c.auth_logout=false
+    }
+    c.launch="@authentication"
+}
+
+priv fn adopt_signin(mut c:Console) needs {Local} fails {Problem} {
+    load_preferences(mut c.app)
+    if !c.app.config_error.is_empty() {fail problem(c.app.config_error)}
+    if !terminal_credentials(c)?.is_empty() && c.job.is_empty() {
+        let kept=c.overrides.omit(connection_fields()).omit(["connection_id","model_defaults","accounts"])
+        let fresh=new_config(c.app,c.app.cwd,true,kept)?
+        if controller_credentials(fresh,auth_store(c.app)?).is_empty() {
+            if c.dir.is_empty() {c.overrides=kept;c.config=fresh}
+            else {
+                let s=open_session(c.dir,true,Output {})?
+                if s.items.is_empty() && s.meta.n("turn")==0 {
+                    let id=c.app.settings.s("active_connection")
+                    if !id.is_empty() {select_console_route(mut c,id,fresh.s("model"),false)?}
+                }
+            }
+        }
+    }
+    if c.dir.is_empty() {c.config=new_config(c.app,c.app.cwd,true,c.overrides)?}
+    c.sign_in=plan_text(c.app,c.config,"")
+}
+
+priv fn offer_new_default(mut c:Console,service:str) {
+    let label=c.app.catalog.get("services").get(service).s("label")
+    console_menu(mut c,"signin-default")
+    c.info="密钥已保存。是否将 $label 用于新会话？"
+    pick_option(mut c,"是，切换新会话的默认连接","yes")
+    pick_option(mut c,"否，保留当前默认连接","no")
+}
+
+priv fn select_new_default(mut c:Console,yes:bool) needs {Local} fails {Problem} {
+    if yes {
+        let service=arg_at(c.auth_args,0)
+        let spec=c.app.catalog.get("services").get(service)
+        if !member(["openai","anthropic"],service) || spec.s("provider").is_empty() {fail problem("Unknown provider.")}
+        default_connection(c.app,spec.s("provider"),service_fields(spec,c.auth_args)?,spec.s("label"))?
+    }
+    adopt_signin(mut c)?
+    back_to_composer(mut c,if yes {"已保存密钥并更新新会话的默认连接。"} else {"已保存密钥，默认连接未变。"})
+}
+
+priv fn terminal_authenticate(mut c:Console) needs {Interactive} fails {Problem} {
+    let action=if c.auth_logout {"logout"} else {"login"}
+    let service=arg_at(c.auth_args,0)
+    let offer=!c.auth_logout && member(["openai","anthropic"],service) &&
+        first(c.app.settings.s("provider"),RESPONSES)!=c.app.catalog.get("services").get(service).s("provider") &&
+        has_signin(c.app,auth_store(c.app)?)
+    let status=authentication_cli(c.app,action,c.auth_args)?
+    if status!=0 {fail problem("登录状态未改变。")}
+    if offer {offer_new_default(mut c,service);return}
+    if !c.auth_logout {adopt_signin(mut c)?}
+    else {c.sign_in=plan_text(c.app,c.config,"")}
+    let notice=if c.auth_logout {"已更新登录状态。"} else if !terminal_credentials(c)?.is_empty() {"当前会话仍需凭据。用 /login 重新选择。"}
+        else if c.auth_draft.is_empty() {"登录成功。"} else {"消息已回到输入框，按 Enter 发送。"}
+    back_to_composer(mut c,notice)
+}

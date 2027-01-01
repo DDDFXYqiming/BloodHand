@@ -1,0 +1,79 @@
+namespace bloodhand
+
+priv fn undo_question(mut c:Console,mode:str,keep:str,apply:str) {
+    console_menu(mut c,mode)
+    pick_option(mut c,keep,"cancel")
+    pick_option(mut c,apply,"apply")
+}
+
+priv fn menu_undo(mut c:Console,offer:bool) needs {Local} fails {Problem} {
+    if offer {
+        let last=load(join(c.dir,".state/undo-backup.json"))
+        if valid_oid(last.s("before")) && last.get("files").size()>0 {
+            c.undo_backup=last.s("before")
+            let names:Vec<str>=[]
+            for item in last.get("files").list() {
+                if names.len()>=20 {break}
+                names.push(item.s("path"))
+            }
+            c.info=std.text.join(names,", ")
+            undo_question(mut c,"undo-backup","继续撤销上一轮","找回自己的修改")
+            return
+        }
+    }
+    let change=undo(c.app,c.dir,obj([("preview",jb(true))]))?
+    let files=change.get("files")
+    for item in files.list() {
+        if item.flag("blocked",false) {fail restore_blocked(item.s("path"))}
+    }
+    if files.size()==0 {
+        let _=undo(c.app,c.dir,change.pick(["hash"]))?
+        c.info="这一轮没有文件变更。再次输入 /undo 可继续回退。"
+        return
+    }
+    let label=change.s("label")
+    push_line(mut c,"meta","恢复到“$label”之前的文件")
+    for i in 0..std.num.min<u64>(30,files.size()) {
+        let item=files.at(i)
+        let action=match item.s("status") {
+            "A"=>"移除新增文件"
+            "D"=>"恢复已删文件"
+            _=>"还原文件"
+        }
+        push_line(mut c,"meta","$action  ${item.s("path")}")
+    }
+    if files.size()>30 {push_line(mut c,"meta","另有 ${files.size()-30} 个文件")}
+    c.undo_hash=change.s("hash")
+    c.info=change.s("listing")
+    undo_question(mut c,"undo","保留当前文件","还原这些文件")
+}
+
+priv fn choose_undo(mut c:Console,mode:str,value:str) needs {Local} fails {Problem} {
+    if mode=="undo-backup" {
+        if value=="apply" {
+            let result=restore_files(c.app,c.dir,obj([("op",js("recover")),("recovery",js(c.undo_backup))]))?
+            c.info="已找回 ${result.get("files").size()} 个文件的个人修改。"
+        } else {
+            let key=c.undo_backup.clone()
+            {
+                let guard=session_lock(c.dir)?
+                defer close_file(move guard)
+                if load(join(c.dir,".state/undo-backup.json")).s("before")==key {expire_recovery(c.dir,key)?}
+            }
+            menu_undo(mut c,false)?
+        }
+        return
+    }
+    if value!="apply" {c.info="已保留当前文件。";return}
+    let preview=undo(c.app,c.dir,obj([("preview",jb(true))]))?
+    if preview.s("hash")!=c.undo_hash {fail invalid("conflict","Review the changed files again.")}
+    if mode=="undo" && preview.flag("conflict",false) {
+        let names:Vec<str>=[]
+        for item in preview.get("files").list() {if item.flag("conflict",false) {names.push(item.s("path"))}}
+        c.info="这些文件与后续修改冲突：${std.text.join(names,", ")}"
+        undo_question(mut c,"undo-overwrite","保留个人修改，不恢复任何文件","覆盖这些修改，随后可用 /undo 找回")
+        return
+    }
+    let result=undo(c.app,c.dir,obj([("force",jb(mode=="undo-overwrite")),("hash",js(c.undo_hash))]))?
+    c.info="已还原 ${result.get("files").size()} 个文件。下一条消息会告知模型。"
+}

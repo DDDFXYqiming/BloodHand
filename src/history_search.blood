@@ -1,0 +1,194 @@
+namespace bloodhand
+
+priv struct SearchChanges {
+    priv body:Vec<str>=[]
+    priv reset:bool=false
+    priv next:u64=0
+    priv tail:str=""
+    priv reads:u64=0
+}
+
+priv fn search_changes(path:str,size:u64,offset:u64,tail:str) -> SearchChanges needs {std.sys.Fs} fails {Problem} {
+    let changes=SearchChanges {}
+    changes.reset=offset==0 || size<=offset
+    if size==0 {return changes}
+    let file=std.sys.Fs.open(path,.Read) catch {_=>fail problem("History is unavailable.")}
+    defer close_file(move file)
+    let begin=if changes.reset {0u64} else {offset}
+    if begin>0 {
+        let n=std.num.min<u64>(begin,128)
+        let bytes=std.bytes.Bytes.new()
+        log_segment(file,begin-n,n,mut bytes)?
+        if bytes.len()!=n || fingerprint(bytes.view_of())!=tail {begin=0;changes.reset=true}
+    }
+    let raw=std.bytes.Bytes.new()
+    log_segment(file,begin,size-begin,mut raw)?
+    if raw.len()!=size-begin {fail problem("History changed during search.")}
+    let text=raw.into_str_lossy()
+    let starts:Vec<u64>=[]
+    let cursor=begin
+    for line in std.text.lines_views(text) {
+        cursor+=line.len()+1
+        if cursor>size {break}
+        changes.next=cursor
+        changes.reads+=1
+        let row=parse(line)
+        let kind=row.s("kind")
+        if kind=="rewind" {
+            if begin!=0 {return search_changes(path,size,0,"")?}
+            if row.n("users")<starts.len() {
+                changes.body.truncate(starts[row.n("users")])
+                starts.truncate(row.n("users"))
+            }
+            continue
+        }
+        if kind!="user" && kind!="assistant" || row.flag("context_only",false) {continue}
+        if user_turn(row) {starts.push(changes.body.len())}
+        let value=row.s("text")
+        if kind=="user" && value.starts_with("<context>") && value.contains("</context>") {
+            value=cut(value,"</context>").1.trim_start()
+        }
+        if !value.is_empty() {changes.body.push(value)}
+    }
+    if changes.next==0 {changes.next=begin}
+    if changes.next>0 {
+        let n=std.num.min<u64>(changes.next,128)
+        let bytes=std.bytes.Bytes.new()
+        log_segment(file,changes.next-n,n,mut bytes)?
+        changes.tail=fingerprint(bytes.view_of())
+    }
+    changes
+}
+
+priv fn search_excerpt(body:str,needle:str) -> str {
+    for raw in std.text.lines_views(body) {
+        let line=raw.trim()
+        let lower=std.text.lower(line)
+        let at=lower.find(needle) ?? lower.len()
+        if at==lower.len() {continue}
+        let count=std.text.char_count(lower[0..at])
+        let begin=if count>40 {count-40} else {0u64}
+        let byte=prefix_chars(line,begin).len()
+        let marker=if begin>0 {"…"} else {""}
+        return "$marker${prefix_chars(line[byte..].clone(),count-begin+std.num.max<u64>(80,std.text.char_count(needle)))}"
+    }
+    ""
+}
+
+priv fn search_index_db(path:str) -> bsqlite.Database needs {std.sys.Fs} fails {Problem} {
+    let db=if path==":memory:" {bsqlite.Database.open_memory([],.Exclusive) catch {e=>fail ui_store_error(e)}}
+        else {bsqlite.Database.open_rw(path) catch {e=>fail ui_store_error(e)}}
+    let _=db.exec("CREATE TABLE IF NOT EXISTS history (sid TEXT PRIMARY KEY, stamp TEXT, pos INTEGER, tail TEXT); CREATE TABLE IF NOT EXISTS messages(sid TEXT,body TEXT,folded TEXT); CREATE INDEX IF NOT EXISTS by_session ON messages(sid);") catch {e=>{
+        bsqlite.Database.close(move db)
+        fail ui_store_error(e)
+    }}
+    move db
+}
+
+priv fn search_remove(mut db:bsqlite.Database,id:str) needs {std.sys.Fs} fails {Problem} {
+    let _=db.exec_params("DELETE FROM messages WHERE sid=?",[bsqlite.OwnedVal.text(id)]) catch {e=>fail ui_store_error(e)}
+    let _=db.exec_params("DELETE FROM history WHERE sid=?",[bsqlite.OwnedVal.text(id)]) catch {e=>fail ui_store_error(e)}
+}
+
+priv fn search_refresh(mut db:bsqlite.Database,root:str,items:[J]) -> u64 needs {std.sys.Fs} fails {Problem} {
+    let existing=db.query("SELECT sid,stamp,pos,tail FROM history") catch {e=>fail ui_store_error(e)}
+    let prior=Map.new<str,u64>()
+    for i in 0..existing.len() {let _=prior.insert(ui_text(existing,i,0),i)}
+    let seen=Set.new<str>()
+    let count=0u64
+    let _=db.exec("BEGIN IMMEDIATE") catch {e=>fail ui_store_error(e)}
+    for row in items {
+        let id=row.s("id")
+        let path=join(join(root,id),"log/journal.jsonl")
+        let .Ok(stat)=try std.sys.Fs.stat(path) else {continue}
+        let stamp="${stat.len}-${stat.modified.ns}"
+        let _=seen.insert(id.clone())
+        let start=0u64
+        let previous=""
+        if (try prior.get(id)) is .Ok(at) {
+            if ui_text(existing,at,1)==stamp {continue}
+            if existing.cell(at,2) is .Some(n) {start=(n.as_i64() ?? 0).to_u64()}
+            previous=ui_text(existing,at,3)
+        }
+        let changes=search_changes(path,stat.len,start,previous)?
+        count+=changes.reads
+        if changes.reset {search_remove(mut db,id)?}
+        for line in changes.body {
+            let _=db.exec_params("INSERT INTO messages(sid,body,folded) VALUES(?,?,?)",[bsqlite.OwnedVal.text(id),
+                bsqlite.OwnedVal.text(line),bsqlite.OwnedVal.text(std.text.lower(line))]) catch {e=>fail ui_store_error(e)}
+        }
+        let _=db.exec_params("INSERT OR REPLACE INTO history(sid,stamp,pos,tail) VALUES(?,?,?,?)",[bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(stamp),.Int(changes.next.to_i64()),bsqlite.OwnedVal.text(changes.tail)]) catch {e=>fail ui_store_error(e)}
+    }
+    for i in 0..existing.len() {
+        let id=ui_text(existing,i,0)
+        if !seen.contains(id) {search_remove(mut db,id)?}
+    }
+    let _=db.exec("COMMIT") catch {e=>fail ui_store_error(e)}
+    count
+}
+
+priv fn search_items(app:App) -> Vec<J> needs {std.sys.Fs} {
+    let root=join(app.home,"sessions")
+    let items:Vec<J>=[]
+    for entry in entries(root) {
+        if !(entry.kind is .Dir) || !simple_name(entry.name) {continue}
+        let dir=join(root,entry.name)
+        let item=summary_entry(dir)
+        if !item.flag("interactive",false) || item.s("cwd").is_empty() {continue}
+        if item.s("title").is_empty() {item.put("title",js(first_user_text(dir)))}
+        items.push(move item)
+    }
+    items.sort_by_key(|item| -(item.num("asked")*1000000.0).to_i64())
+    items
+}
+
+priv fn search_query(app:App,items:[J],needle:str,limit:u64,path:str) -> Vec<J> needs {std.sys.Fs} fails {Problem} {
+    let db=search_index_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _=search_refresh(mut db,join(app.home,"sessions"),items)?
+    let result:Vec<J>=[]
+    let aliases=app.settings.get("web_projects").get("names")
+    for row in items {
+        if result.len()>=limit {break}
+        let folder=row.s("project")
+        let name=project_display(aliases,folder)
+        let line=""
+        if !std.text.lower(row.s("title")).contains(needle) && !std.text.lower(name).contains(needle) && !std.text.lower(leaf(folder)).contains(needle) {
+            let hits=db.query_params("SELECT body FROM messages WHERE sid=? AND instr(folded,?) ORDER BY rowid LIMIT 1",
+                [bsqlite.OwnedVal.text(row.s("id")),bsqlite.OwnedVal.text(needle)]) catch {e=>fail ui_store_error(e)}
+            line=search_excerpt(ui_text(hits,0,0),needle)
+            if line.is_empty() {continue}
+        }
+        let item=row.clone()
+        item.put("line",js(line))
+        item.put("project_name",js(name))
+        result.push(move item)
+    }
+    result
+}
+
+priv fn search_history(app:App,query:str,limit:u64,cancelled:bool) -> Vec<J> needs {std.sys.Fs} {
+    let needle=std.text.lower(query.trim())
+    if needle.is_empty() || limit==0 || cancelled {return []}
+    let .Ok(lock)=move (try acquire(join(app.home,".search.lock"),true)) else {
+        return search_query(app,search_items(app),needle,limit,":memory:") ?? []
+    }
+    defer close_file(move lock)
+    let items=search_items(app)
+    let path=join(app.home,"search.sqlite3")
+    if !exists(path) || folded(real(path))==folded(join(real(app.home),"search.sqlite3")) {
+        if file(path) {
+            if (try std.sys.Fs.open(path,.Read)) is .Ok(fd) {
+                let header=std.bytes.Bytes.new()
+                log_segment(fd,0,16,mut header) ?? ()
+                close_file(move fd)
+                if header.len()>0 && !header.view_of().eq(b"SQLite format 3\0") && !exists("$path.invalid") {
+                    std.sys.Fs.rename(path,"$path.invalid") ?? ()
+                }
+            }
+        }
+        if (try search_query(app,items,needle,limit,path)) is .Ok(found) {return found.clone()}
+    }
+    search_query(app,items,needle,limit,":memory:") ?? []
+}

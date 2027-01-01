@@ -1,0 +1,138 @@
+namespace bloodhand
+
+priv struct ModelTab {
+    priv id:str
+    priv name:str
+    priv models:Vec<str>=[]
+    priv hints:Vec<str>=[]
+    priv cfg:J=J {}
+    priv probe:str=""
+    priv started:u64=0
+}
+
+priv struct ModelMenu {
+    priv tabs:Vec<ModelTab>=[]
+    priv rows:Vec<u64>=[]
+    priv tab:u64=0
+    priv query:str=""
+    priv used:bool=false
+    priv listing:bool=false
+    priv error:str=""
+}
+
+priv fn unit_rate(value:J) -> str {
+    let .Some(amount)=value.raw.as_f64() else {return "—"}
+    if amount<0.0 || amount>=1.0e300 {return "—"}
+    if amount==0.0 {return "$$0"}
+    let per=amount*1000000.0
+    if per>=1000000.0 || per<0.0001 {return "$$${jf(per).json()}"}
+    let digits:u64=0
+    let scale=per
+    while scale<100000.0 && digits<9 {scale*=10.0;digits+=1}
+    let rate=decimal(per,digits)
+    if digits>0 {
+        while rate.ends_with("0") {rate=untrail(rate,"0")}
+        rate=untrail(rate,".")
+    }
+    "$$$rate"
+}
+
+priv fn model_hint(name:str,rates:J,known:J) -> str {
+    let base=base_model(name)
+    let price=rates.get(base)
+    for key in [name.clone(),base.clone(),std.text.lower(base)] {
+        if price.size()>0 {break}
+        price=known.get(key).get("pricing")
+    }
+    if price.size()==0 {return ""}
+    let cells:Vec<str>=[]
+    for (field,label) in [("input","in"),("cached_input","read"),("cache_write","write"),("output","out")] {
+        cells.push("$label ${unit_rate(price.get(field))}")
+    }
+    std.text.join(cells,"  ")
+}
+
+priv fn model_tab_title(c:Console) -> str {
+    if c.picker.listing {return "正在获取模型列表    Esc 取消"}
+    let tabs:Vec<str>=[]
+    let search=!c.picker.query.is_empty()
+    for i in 0..c.picker.tabs.len() {
+        let name=c.picker.tabs[i].name
+        tabs.push(if i==c.picker.tab {"[ $name ]"} else {name.clone()})
+    }
+    let prefix=if search {"搜索所有连接    "} else {"选择模型    "}
+    "$prefix${std.text.join(tabs,"    ")}"
+}
+
+priv fn model_action_hint(c:Console) -> str {
+    if c.picker.listing {return "正在检查已保存的连接"}
+    if c.selected>=c.picker.rows.len() {return first(c.picker.error,"此处暂无模型，可输入模型 ID")}
+    let index=c.picker.rows[c.selected]
+    let name=c.picker.tabs[index].name
+    if index==0 {return "当前连接 · 可以输入列表以外的模型 ID"}
+    if c.picker.used {"在 $name 上继续此对话，新会话的默认连接保持不变"}
+    else {"使用 $name 启动此会话，并设为新会话的默认连接"}
+}
+
+priv fn model_rows(mut c:Console,query:str) {
+    c.choices.clear()
+    c.values.clear()
+    c.picker.rows.clear()
+    c.selected=0
+    c.picker.query=query.trim().clone()
+    let needle=std.text.lower(c.picker.query)
+    let exact=false
+    for i in 0..c.picker.tabs.len() {
+        if needle.is_empty() && i!=c.picker.tab {continue}
+        let tab=c.picker.tabs[i]
+        let all=needle.is_empty() || std.text.lower(tab.name).contains(needle)
+        for j in 0..tab.models.len() {
+            let model=tab.models[j]
+            if !all && !std.text.lower(model).contains(needle) {continue}
+            let current=i==0 && model==c.config.s("model")
+            if current && needle.is_empty() {c.selected=c.values.len()}
+            if i==c.picker.tab && model==c.picker.query {exact=true}
+            let caption=model.clone()
+            if current && c.terminal {caption.push("  ✓")}
+            if !needle.is_empty() {caption.push("  ·  ${tab.name}")}
+            if j<tab.hints.len() && !tab.hints[j].is_empty() {caption.push("    ${tab.hints[j]}")}
+            c.choices.push(move caption)
+            c.values.push(model.clone())
+            c.picker.rows.push(i)
+        }
+    }
+    if !exact && !needle.is_empty() && !c.picker.tabs.is_empty() {
+        c.choices.push("使用 “${c.picker.query}”  ·  ${c.picker.tabs[c.picker.tab].name}")
+        c.values.push(c.picker.query.clone())
+        c.picker.rows.push(c.picker.tab)
+    }
+}
+
+priv fn advance_models(mut c:Console,left:bool) {
+    let n=c.picker.tabs.len()
+    if n<=1 || c.picker.listing {return}
+    c.picker.tab=(c.picker.tab+if left {n-1} else {1})%n
+    fill_draft(mut c,"")
+    model_rows(mut c,"")
+}
+
+priv fn finish_listing(mut c:Console) needs {std.sys.Fs} {
+    let rates=c.app.catalog.get("pricing")
+    let known=model_directory(c.app).get("models")
+    let kept:Vec<ModelTab>=[]
+    for entry in c.picker.tabs {
+        if !kept.is_empty() && entry.models.is_empty() {continue}
+        let tab=entry.clone()
+        for model in tab.models {tab.hints.push(model_hint(model,rates,known))}
+        kept.push(move tab)
+    }
+    c.picker.tabs=move kept
+    c.picker.listing=false
+    if c.picker.tabs.is_empty() || c.picker.tabs.len()==1 && c.picker.tabs[0].models.is_empty() {
+        c.info=first(c.picker.error,"暂无可选模型，可用 /model NAME 指定模型")
+        console_menu(mut c,"")
+        return
+    }
+    let query=c.draft.clone()
+    model_rows(mut c,query)
+}

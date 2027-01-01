@@ -1,0 +1,121 @@
+namespace trials
+
+priv const SCHEDULE: str = "constraints-scheduling"
+priv const TASK_ICS: str = "342def78177f9bc41bea4d11af679bc385a9dda2ac8a1e425be384a5b7f937b6"
+priv const TEST_ICS: str = "1422b345ba3aacdfc4184e962811b6379988435896c50d8cf62903e70990c5d1"
+
+priv fn calendars() -> Vec<(str, str)> {
+    [("alice", "5a5d45804bffd339c2479d49e76fe817b38244d14d389afe1de583443808ecbc"),
+     ("bob", "c97e85dbcdd756758f8a80f4db5fd5c1dcacee79298e4d2262f46de5ff680b50"),
+     ("carol", "32a0f8687637df0a12b8e5c56d49c4192bc3e790856943632d70f237c7c1363b")]
+}
+
+priv fn calendar_data(dir: str, src: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let sum = ""
+    for pair in calendars() {
+        let name = "${pair.0}_calendar.ics"
+        if !src.is_empty() {
+            write(join(dir, name), data(join(src, "environment/inputs/$name"), pair.1)?)?
+        }
+        let raw = read(join(dir, name))
+        if digest(raw.replace("\r\n", "\n")) != pair.1 { fail bad("Calendar was modified: $name") }
+        sum.push("${pair.0} ${digest(raw)}\n")
+    }
+    digest(sum)
+}
+
+priv fn slot(s: str) -> u64 {
+    if s.len() != 16 || !s.starts_with("202401") || !s.ends_with("Z") || s.byte(8) != 'T' { return 0 }
+    for i in 6..15u64 {
+        if i != 8 && (s.byte(i) < '0' || s.byte(i) > '9') { return 0 }
+    }
+    let d = std.num.parse_u64(s[6..8]) ?? 0
+    let h = std.num.parse_u64(s[9..11]) ?? 24
+    let m = std.num.parse_u64(s[11..13]) ?? 60
+    let v = std.num.parse_u64(s[13..15]) ?? 60
+    if d < 15 || d > 19 || h > 23 || m > 59 || v > 59 { return 0 }
+    ((d * 24 + h) * 60 + m) * 60 + v
+}
+
+priv fn timestamp(event: str, key: str) -> u64 {
+    let raw = after(event, "$key:")
+    if raw.len() < 16 || raw.floor_char_boundary(16) != 16 { return 0 }
+    slot(raw[0..16])
+}
+
+priv fn ics_events(raw: str) -> Vec<str> {
+    let blocks = raw.replace("\r\n", "\n").split("BEGIN:VEVENT")
+    let events: Vec<str> = []
+    for i in 1..blocks.len() {
+        if blocks[i].contains("END:VEVENT") { events.push(before(blocks[i], "END:VEVENT")) }
+    }
+    events
+}
+
+priv fn invited(event: str) -> bool {
+    if !event.contains("SUMMARY:Team Planning Meeting") { return false }
+    for pair in calendars() {
+        let address = "${pair.0}@example.com"
+        if !event.contains(address) { return false }
+        let found = for line in event.lines() {
+            let folded = std.text.lower(line)
+            if (folded.starts_with("attendee:") || folded.starts_with("attendee;")) && folded.ends_with(address) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn calendar_constraints(start: u64, events: [(u64, u64)]) -> bool {
+    let d = start / 86400
+    let t = start % 86400
+    let end = t + 3600
+    if d < 15 || d > 19 || t < 10 * 3600 || end > 14 * 3600 || t < 45000 && end > 43200 { return false }
+    for pair in events { if start < pair.1 && start + 3600 > pair.0 { return false } }
+    true
+}
+
+priv fn calendar_ok(dir: str, raw: str) -> bool needs { std.sys.Fs } {
+    if !raw.trim().starts_with("BEGIN:VCALENDAR") || !raw.trim().ends_with("END:VCALENDAR") ||
+        !raw.contains("VERSION:2.0") || !raw.contains("PRODID:") { return false }
+    let first = timestamp(raw, "DTSTART")
+    let team = for event in ics_events(raw) { if invited(event) { break event.clone() } } else { "" }
+    let start = timestamp(team, "DTSTART")
+    if start == 0 || timestamp(team, "DTEND") != start + 3600 { return false }
+    let blocked: Vec<(u64,u64)> = []
+    for pair in calendars() {
+        for entry in ics_events(read(join(dir, "${pair.0}_calendar.ics"))) {
+            let from = timestamp(entry, "DTSTART")
+            let to = timestamp(entry, "DTEND")
+            if from == 0 || to <= from { return false }
+            blocked.push((from, to))
+            if pair.0 == "carol" && to % 86400 >= 60300 { blocked.push((to, to + 900)) }
+        }
+    }
+    if first % 86400 >= 43200 || !calendar_constraints(first, blocked) { return false }
+    for day in 15..20u64 {
+        for minute in 540..781u64 {
+            let proposed = day * 86400 + minute * 60
+            if proposed < first && calendar_constraints(proposed, blocked) { return false }
+            if first / 86400 == 15 && day > 15 && proposed % 86400 == first % 86400 && calendar_constraints(proposed, blocked) { return false }
+        }
+    }
+    true
+}
+
+test "calendar validator treats meeting ends as exclusive and enforces lunch" {
+    let busy = [(slot("20240116T100000Z"),slot("20240116T103000Z"))]
+    assert calendar_constraints(slot("20240116T103000Z"), busy)
+    assert !calendar_constraints(slot("20240116T102900Z"), busy)
+    assert !calendar_constraints(slot("20240116T110100Z"), busy)
+    assert calendar_constraints(slot("20240116T123000Z"), busy)
+    assert !calendar_constraints(slot("20240116T130100Z"), busy)
+    assert slot("20240116T136100Z") == 0
+    assert slot("20240116T130000") == 0
+}
+
+test "a mention does not replace an attendee property" {
+    let text = "SUMMARY:Team Planning Meeting\nATTENDEE:alice@example.com\nATTENDEE;CN=Bob:mailto:bob@example.com\n"
+    assert !invited("${text}DESCRIPTION:carol@example.com")
+    assert invited("${text}ATTENDEE:mailto:carol@example.com")
+}

@@ -1,0 +1,60 @@
+namespace bloodhand
+
+test "mentions preserve unicode and whitespace, prefer basenames and respect Git exclusions" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp=std.r#test.TempDir.with_prefix("bh-mentions")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let _=git_fixture(app)?
+        write(join(app.cwd,".gitignore"),"ignore-me\n")?
+        write(join(app.cwd,"ignore-me"),"secret")?
+        mkdir(join(app.cwd,"amounts"))?
+        write(join(app.cwd,"amounts/a"),"a")?
+        write(join(app.cwd,"2026 Amounts.tsv"),"a")?
+        write(join(app.cwd,"Amount 国家.csv"),"a")?
+        let req=obj([("q",js("amount"))])
+        let list=search_names(app,req,false)?
+        assert list==["Amount 国家.csv","2026 Amounts.tsv","amounts/a"]
+        assert search_names(app,obj([("q",js("ignore-me"))]),false)?.is_empty()
+        assert search_names(app,obj([("q",js("amnt"))]),false)?.is_empty()
+        assert search_names(app,obj([("q",js("amnt"))]),true)?.contains("amounts/")
+    }
+}
+
+test "additional folders are per-project, do not silently grant trust and can be removed when missing" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp=std.r#test.TempDir.with_prefix("bh-add-dir")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let external=join(temp.path(),"dataset")
+        mkdir(external)?
+        let path=join(external,"金额.csv")
+        write(path,"data")?
+        let req=obj([("action",js("add")),("path",js(external))])
+        assert search_dirs(app,req)?.get("items").size()==1
+        assert search_dirs(app,req)?.get("items").size()==1
+        assert trust(app,external)!="trusted"
+        let found=search_names(app,obj([("q",js("dataset/金额"))]),false)?
+        assert found.len()==1 && folded(found[0])==folded(real(path))
+        assert search_names(app,obj([("standalone",jb(true))]),false)?.is_empty()
+        std.sys.Fs.rename(external,join(temp.path(),"moved")) ?? ()
+        req.put("action",js("remove"))
+        assert search_dirs(app,req)?.get("items").size()==0
+    }
+}
+
+test "session file browser cannot save through project file operations" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp=std.r#test.TempDir.with_prefix("bh-area")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,"",true,true,J {})?
+        let body=obj([("path",js("prompt.md")),("area",js("session")),("op",js("file"))])
+        let info=workspace_request(dir,body)?
+        body.put("op",js("write"))
+        body.put("hash",info.get("hash"))
+        body.put("text",js("unused"))
+        assert (try workspace_request(dir,body)) is .Err(_)
+        assert read(join(dir,"prompt.md"))==info.s("text")
+    }
+}

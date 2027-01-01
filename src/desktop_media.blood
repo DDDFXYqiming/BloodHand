@@ -1,0 +1,14 @@
+namespace bloodhand
+
+priv fn desktop_image(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let input = body.pick(["id","area","path","reply"])
+    input.put("op",js("image"))
+    let data = resource_bytes(app,input)?
+    let raw = image.decode(data.view_of(),image.Caps { max_pixels:40000000 }) catch { _ => fail problem("Could not decode the requested image.") }
+    let longest = std.num.max<u32>(raw.w,raw.h).to_f64()
+    let max = if body.flag("large",false) { 1600.0 } else { 720.0 }
+    let resized = resize_image(move raw,max/longest)?
+    let oriented = orient_image(move resized,orientation_tag(data.view_of()))
+    obj([("width",jn(oriented.w.to_u64())),("height",jn(oriented.h.to_u64())),
+        ("rgba",js(std.enc.base64_str(oriented.pixels,.Standard)))])
+}

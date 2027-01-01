@@ -1,0 +1,53 @@
+namespace bloodhand_web
+
+test "input Office paths become local references without decoding document bytes" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"reference-dialog","",mut cmds)
+    assert s.modal=="attach-path"
+    s.input="/Users/test/文案.docx\n/Users/test/表格.xlsx\n/Users/test/讲稿.pptx"
+    s.composer="按批注修改"
+    click(mut s,"reference-paths","",mut cmds)
+    assert s.files.len()==3 && s.attaching==0 && s.composer=="按批注修改"
+    for file in s.files {assert !parse(file).has("text") && parse(file).has("path")}
+    submit(mut s,mut cmds,false)
+    assert s.pending_body.s("text")=="按批注修改\n\n/Users/test/文案.docx\n\n/Users/test/表格.xlsx\n\n/Users/test/讲稿.pptx"
+}
+
+test "input Shift path confirmation inserts quoted editable paths with no cards or preview requests" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.input="/Users/test/my paper.pdf"
+    assert on(mut s,.Click("reference-paths",""),web.Event.text(web.EVENT_CLICK,"1,0"),mut cmds)
+    assert s.composer==r#""/Users/test/my paper.pdf" "# && s.files.is_empty() && s.attaching==0
+    s.input=r#"C:\fakepath\hidden.xlsx"#
+    click(mut s,"reference-paths","",mut cmds)
+    assert !s.error.is_empty() && s.files.is_empty()
+}
+
+test "input WeChat cards deduplicate original paths preserve size and compose alongside inline text" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let source="/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/temp/drag/考勤统计-1.xls"
+    let data=parse(r#"{"items":[{"name":"考勤统计-1.xls","path":"/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/temp/drag/考勤统计-1.xls","bytes":17,"text":"spreadsheet bytes"}]}"#)
+    s.composer="帮我分析考勤"
+    assert attach_uploaded(mut s,data).is_empty() && attach_uploaded(mut s,data).is_empty()
+    click(mut s,"attach-path",source,mut cmds)
+    assert s.files.len()==1 && s.composer=="帮我分析考勤"
+    let v=web.View.new<Msg>()
+    composer(s,mut v)
+    let title=false
+    let icon=false
+    let text=""
+    for a in v.attrs {
+        if a.name=="title" && a.val==source {title=true}
+        if a.name=="class" && a.val.contains("type-spreadsheet") {icon=true}
+    }
+    for node in v.nodes {text.push(node.value)}
+    assert title && icon && text.contains("XLS · 17 B") && !text.contains(source)
+    s.files.push(handui.attach_text("notes.txt","Notes"))
+    let body=handui.with_files(s.composer,s.files)
+    assert body.starts_with("帮我分析考勤\n\n$source\n\nnotes.txt:") && body.contains("Notes") && !body.contains("spreadsheet bytes")
+    click(mut s,"remove-text","0",mut cmds)
+    assert s.files.len()==1 && handui.attachment_name(s.files[0])=="notes.txt"
+}

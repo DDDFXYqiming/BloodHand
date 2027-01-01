@@ -1,0 +1,298 @@
+namespace bloodhand
+
+test "terminal surface replay closes each successful turn preserves interrupted turns and clocks an unfinished shell" {
+    let c=terminal_fixture()
+    c.log=parse(r#"[{"kind":"user","text":"first","ts":101},{"kind":"assistant","text":"done","ts":176},{"kind":"user","text":"second","ts":178},{"kind":"interrupt","ts":180},{"kind":"user","text":"third","ts":185},{"kind":"assistant","text":"hello","ts":189}]"#).list()
+    replay_terminal(mut c,true,900000,200.0)
+    let text=command_screen(c,100)
+    assert text.contains("✓ Worked for 1m 15s") && text.contains("✓ Worked for 4s")
+    assert text.contains("╰─ Interrupted") && text.contains("Resumed") && !text.contains("Worked for 2s")
+    assert text.find("✓ Worked for 1m")?<text.find("› second")? && text.find("Interrupted")?<text.find("› third")?
+    c.job="running"
+    c.log.push(parse(r#"{"kind":"tool_call","text":"pytest -q tests","ts":192}"#))
+    replay_terminal(mut c,true,900000,200.0)
+    assert working_seconds(c,900000)==15
+    assert command_activity(c,60,900000)==" │  $$ pytest -q tests · 8s"
+    assert ui.tokens.str_width_with(command_activity(c,18,900000),.Unicode)<=18
+    assert terminal_duration(3605)=="1h 00m"
+}
+
+test "terminal surface commands list grouped descriptions mark selection and never echo sign in arguments" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-local-echo")?
+        defer tmp.close_quiet()
+        let (c,_)=menu_sample(tmp.path(),false)?
+        let menu=slash_choices("/",0,composer_commands(c))
+        let help=console_help(80)
+        assert menu[0]=="/diff" && menu[1]=="/undo"
+        for entry in terminal_commands() {
+            assert help.contains("/${entry.name}") && help.contains(entry.about) && help.contains(entry.group)
+        }
+        fill_draft(mut c,"/")
+        update_completion(mut c)
+        let lines=picker_lines(c,38,9)
+        assert lines.len()==8 && lines[0].text.starts_with("❯ /diff") && lines[1].text.starts_with("  /undo")
+        for line in lines {assert ui.tokens.str_width_with(line.text,.Unicode)<=38}
+        assert completion_key(mut c,110,terminal.MOD_CTRL)? && c.completion.index==1
+        fill_draft(mut c,"")
+        run_input(mut c,"/theme",false)?
+        assert c.log[c.log.len()-1].s("text")=="› /theme" && c.job.is_empty()
+        cancel_input(mut c,false)?
+        c.job="busy"
+        assert (try run_input(mut c,"/login private-fixture",false)) is .Err(_)
+        assert c.log[c.log.len()-1].s("text")=="› /login" && !command_screen(c,90).contains("private-fixture")
+        assert c.history[c.history.len()-1]=="/login"
+    }
+}
+
+test "terminal surface model shortcut returns to the exact draft and modified enter inserts a newline" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-picker-draft")?
+        defer tmp.close_quiet()
+        let (c,_)=menu_sample(tmp.path(),false)?
+        fill_draft(mut c,"work later")
+        c.pos=4
+        console_key(mut c,112,terminal.MOD_ALT)?
+        assert c.mode=="model" && c.draft.is_empty()
+        console_key(mut c,terminal.KEY_ESCAPE,0)?
+        assert c.mode.is_empty() && c.draft=="work later" && c.pos==4
+        for mods in [terminal.MOD_CTRL,terminal.MOD_SHIFT,terminal.MOD_ALT] {
+            console_key(mut c,terminal.KEY_ENTER,mods)?
+        }
+        assert c.draft=="work\n\n\n later" && c.job.is_empty()
+    }
+}
+
+test "terminal surface picker aligns wide labels wraps long names and keeps the active tab visible" {
+    let c=terminal_fixture()
+    c.mode="model"
+    c.choices=["中文内容    rate","short    rate"]
+    let aligned=picker_lines(c,40,10)
+    let x=aligned[0].text.find("rate")?
+    let y=aligned[1].text.find("rate")?
+    assert ui.tokens.str_width_with(aligned[0].text[0..x],.Unicode)==ui.tokens.str_width_with(aligned[1].text[0..y],.Unicode)
+    assert aligned[0].style.bg==style_for("band",false).fg
+    let name="large-model-1234567890-long-id"
+    c.choices=[name.clone(),"short"]
+    let rows=picker_lines(c,18,10)
+    let joined=""
+    for row in rows {
+        assert ui.tokens.str_width_with(row.text,.Unicode)<=18
+        joined.push(row.text.trim())
+    }
+    assert joined.contains(name) && !joined.contains("…")
+    for i in 0..8 {c.picker.tabs.push(ModelTab {id:"$i",name:"connection $i"})}
+    c.picker.tab=4
+    let heading=picker_heading(c,40)
+    assert heading.starts_with("‹") && heading.ends_with("›") && heading.contains("connection 4")
+    c.picker.query="unknown"
+    c.choices.clear()
+    assert picker_heading(c,40).contains("没有匹配项")
+    for width in [60u64,80u64,120u64] {
+        let lines=shortcut_lines(width)
+        assert lines.len()==if width==120 {6u64} else {9u64}
+        for line in lines {assert ui.tokens.str_width_with(line,.Unicode)<=width}
+    }
+}
+
+test "terminal surface repeated log prefixes stay on the same record after the window changes width" {
+    let c=terminal_fixture()
+    for i in 0..30 {push_line(mut c,"info","repeated log prefix reading the body number $i")}
+    size_console(mut c,72,12)
+    c.page=6
+    let before=console_rows(c,c.viewport_w-2)
+    let source=before[before.len()-viewport_lines(c)-c.page].source
+    size_console(mut c,30,14)
+    let after=console_rows(c,c.viewport_w-2)
+    assert source>1 && after[after.len()-viewport_lines(c)-c.page].source==source
+}
+
+test "terminal surface footer reduces the bar before cost hints and percentage while shell mode uses one mark" {
+    let c=terminal_fixture()
+    c.config=parse(r#"{"model":"gpt-6.1-sol","reasoning_effort":"high","context_window":100}"#)
+    c.usage=parse(r#"{"cost_usd":1.23,"last_context_tokens":42,"auth":"chatgpt"}"#)
+    c.app.settings.put("context_bar",js("wide"))
+    assert layout_terminal_status(c,160).meter==48
+    assert layout_terminal_status(c,100).meter>=8 && layout_terminal_status(c,100).meter<40
+    assert layout_terminal_status(c,80).meter==16
+    let row=layout_terminal_status(c,70)
+    assert row.left.contains("? for shortcuts") && row.tail=="42% context   ≈$$1.23" && row.meter==0
+    assert layout_terminal_status(c,60).tail=="42% context" && layout_terminal_status(c,60).left.contains("? for shortcuts")
+    assert layout_terminal_status(c,40).left=="gpt-6.1-sol · high" && layout_terminal_status(c,40).tail=="42% context"
+    assert layout_terminal_status(c,30).tail.is_empty()
+    c.job="busy"
+    assert layout_terminal_status(c,120).left.contains("enter queues a message")
+    fill_draft(mut c,"!ls")
+    assert console_editor(c,70)[0].text=="! ls▏"
+}
+
+test "terminal surface both palettes color code without backgrounds and keep a single accent across the context meter" {
+    for light in [false,true] {
+        let screen=sample_screen(80,20)
+        let rows:Vec<TextRow>=[]
+        wrap_reply(mut rows,"```python\ndef f():\n    return 'x'  # why\n```\n",78,light)
+        assert rows.len()==2 && rows[0].code && rows[1].code
+        draw_code(mut screen,rows[0],1,light)
+        draw_code(mut screen,rows[1],2,light)
+        let accent=style_for("accent",light).fg
+        assert accent==if light {terminal.rgb(107,63,242)} else {terminal.rgb(164,139,255)}
+        assert terminal.cell_style(screen.grid,3,1).fg==accent
+        assert terminal.cell_style(screen.grid,15,2).fg==style_for("str",light).fg
+        let comment=terminal.cell_style(screen.grid,19,2)
+        assert comment.fg==style_for("dim",light).fg && comment.attr.bits==terminal.ATTR_ITALIC.bits && comment.bg is .Default
+        meter_bar(mut screen,0,5,24,50.0,light,false)
+        for i in 0..24 {
+            let expected=if i<12 {accent} else {style_for("rule",light).fg}
+            assert terminal.cell_style(screen.grid,i,5).fg==expected
+        }
+        assert meter_ink(0,8,light).fg==if light {terminal.rgb(212,148,0)} else {terminal.rgb(255,196,46)}
+        assert meter_ink(7,8,light).fg==if light {terminal.rgb(15,163,214)} else {terminal.rgb(34,195,243)}
+    }
+}
+
+test "terminal surface file suggestions filter generated bytecode in a plain directory and in git" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-mentions-generated")?
+        defer tmp.close_quiet()
+        let root=tmp.path()
+        mkdir(join(root,"__pycache__"))?
+        write(join(root,"__pycache__/calc.cpython-312.pyc"),"cache")?
+        write(join(root,"old.pyc"),"cache")?
+        write(join(root,"calc.py"),"x = 1\n")?
+        assert scan_names(root,true)==["calc.py"]
+        let git=std.sys.which("git",.BinaryOnly) ?? ""
+        if !git.is_empty() {
+            let _=repo_output(command(git,["init","-q"],root,5),false)?
+            assert scan_names(root,true)==["calc.py"]
+        }
+    }
+}
+
+test "terminal surface result summary keeps the session path at the end of one physical line" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-headless-summary")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,false,false,J {})?
+        let event=obj([("session",js(dir)),("model",js("group/long model\nname")),("status",js("done")),
+            ("usage",parse(r#"{"input_tokens":1234,"cached_tokens":617,"output_tokens":8}"#))])
+        let result=terminal_result_line(event)
+        assert result.contains("50% cached") && result.ends_with("done · session $dir")
+        assert !result.contains("\n") && !result.contains("\r") && result.len()>60
+    }
+}
+
+test "terminal surface signed in Copilot remains selectable with an empty current model list" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-copilot-menu")?
+        defer tmp.close_quiet()
+        let (c,_)=menu_sample(tmp.path(),false)?
+        let auth=auth_store(c.app)?
+        auth.put(COPILOT,obj([("isAuthenticated",jb(true))]))
+        store_auth(c.app,auth)?
+        let id=named_profile(mut c.app,"GitHub Copilot",obj([("provider",js(COPILOT))]),"",false)?
+        let _=change_profile(mut c.app,model_op(id,strings(["copilot-only"])))?
+        run_input(mut c,"/model",false)?
+        assert c.mode=="model" && c.picker.tabs.len()==3 && !c.picker.listing
+        c.picker.tabs[0].models.clear()
+        finish_listing(mut c)
+        model_rows(mut c,"copilot-only")
+        assert c.values[0]=="copilot-only"
+        run_input(mut c,"copilot-only",false)?
+        let config=read_object(join(c.dir,"config.json"))?
+        assert config.s("connection_id")==id && config.s("provider")==COPILOT
+        assert config.s("model")=="copilot-only" && config.s("auth")=="auto"
+        for key in ["gateway","request_extra","max_output_tokens"] {assert config.get(key).raw.is_null()}
+    }
+}
+
+test "terminal surface journal replay keeps pasted context tags full replies and no reply padding" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-replay-lines")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let pasted="example </context>\n\nwith <context> and pasted tags"
+        let reply="Intro.\n\n${"long reply ".repeat(2100)}\n\n```sh\necho test    \n```"
+        journal(dir,1,"user",obj([("text",js("<context>\nenvironment\n</context>\n\n$pasted"))]))?
+        journal(dir,1,"assistant",obj([("text",js(reply))]))?
+        journal(dir,1,"finish",obj([("status",js("replied")),("summary",js(head(reply,2000)))]))?
+        let c=Console {app:app.clone(),overrides:J {},terminal:true}
+        resume_console(mut c,dir)?
+        assert c.log[0].s("text")==pasted && c.log[1].s("text")==reply
+        let lines=terminal_lines(c.log[1],true,false)
+        assert lines[0]==" ├─ Intro." && !std.text.join(lines,"\n").contains("\n\n\n")
+        for line in lines {assert line.trim_end()==line}
+        let summary="很长的回答。".repeat(400)
+        let escaped=r#"\u5f88\u957f\u7684\u56de\u7b54\u3002"#.repeat(400)
+        let raw=head("{\"summary\": \"$escaped\"}",3000)
+        let event=obj([("kind",js("tool_call")),("tool",js("finish")),("args",js(raw))])
+        let item=obj([("type",js("function_call")),("name",js("finish")),("arguments",js(obj([("summary",js(summary))]).json()))])
+        save(join(dir,"transcript.json"),obj([("items",arr([item]))]))?
+        let log:Vec<J>=[event.clone()]
+        recover_terminal_entries(mut log,dir)
+        assert log[0].s("summary")==summary && !log[0].flag("partial",true)
+        save(join(dir,"transcript.json"),parse(r#"{"items":[]}"#))?
+        log=[event.clone()]
+        recover_terminal_entries(mut log,dir)
+        let cut=log[0].s("summary")
+        assert log[0].flag("partial",false) && summary.starts_with(cut) && std.text.char_count(cut)>400
+        assert log[0].s("text").contains("not kept in the log")
+    }
+}
+
+priv fn secret_feed(mut editor:SecretEditor,mut screen:terminal.Screen,bytes:[u8]) fails {Problem} {
+    screen.keys_from_start()
+    while !editor.done {
+        let event=screen.read_event(bytes)
+        if event is .None {break}
+        secret_event(mut editor,screen,event)?
+    }
+}
+
+test "terminal surface hidden key editor masks characters accepts a bracketed paste and cancels without saving" {
+    let screen=sample_screen(80,20)
+    let editor=SecretEditor {}
+    secret_feed(mut editor,mut screen,"sk-12345")?
+    let dots=secret_prompt("DeepSeek",editor.value.len(),80)
+    assert dots.contains("DeepSeek API key") && dots.ends_with("••••••••") && !dots.contains("sk-1")
+    secret_feed(mut editor,mut screen,"\x7f6\r")?
+    assert editor.done && editor.value=="sk-12346"
+    editor=SecretEditor {}
+    secret_feed(mut editor,mut screen,"\x1b[200~ sk-pasted\n\x1b[201~")?
+    assert !editor.done && editor.value=="sk-pasted"
+    secret_feed(mut editor,mut screen,"\r")?
+    assert editor.done
+    editor=SecretEditor {}
+    let escape=terminal.Event.Key {code:terminal.KEY_ESCAPE,mods:0,kind:terminal.KEY_PRESS}
+    assert (try secret_event(mut editor,screen,escape)) is .Err(_) && !editor.done
+    assert (try secret_feed(mut editor,mut screen,"\x1b[200~one\ntwo\x1b[201~")) is .Err(_)
+    assert editor.value.is_empty()
+}
+
+test "terminal surface selected service becomes the session provider without exposing the saved key" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for (query,service) in [("deepseek","deepseek"),("ai/ml api","aimlapi")] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-setup-service")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let c=Console {app:app.clone(),overrides:J {},terminal:true}
+            setup_choices(mut c,"",true)
+            run_input(mut c,"4",false)?
+            let screen=sample_screen(80,20)
+            terminal_feed(mut c,mut screen,query)?
+            console_key(mut c,terminal.KEY_ENTER,0)?
+            assert c.auth_args==[service.clone(),"--default"]
+            let spec=app.catalog.get("services").get(service)
+            let fields=service_fields(spec,c.auth_args)?
+            set_key(app,spec.s("api_key_env"),"local-only")?
+            default_connection(app,spec.s("provider"),fields,spec.s("label"))?
+            adopt_signin(mut c)?
+            ensure_session(mut c)?
+            let cfg=read_object(join(c.dir,"config.json"))?
+            assert cfg.s("provider")==spec.s("provider") && cfg.s("model")==spec.s("model")
+            assert cfg.s("api_base")==fields.s("api_base") && cfg.s("api_key_env")==spec.s("api_key_env")
+            assert !cfg.json().contains("local-only") && terminal_credentials(c)?.is_empty() && c.job.is_empty()
+        }
+    }
+}

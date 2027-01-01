@@ -1,0 +1,196 @@
+namespace bloodhand
+
+priv fn html_count(n:u64,word:str) -> str {
+    "${commas(n)} $word${if n==1 {""} else {"s"}}"
+}
+
+priv fn html_stats(meta:J) -> str {
+    if meta.size()==0 {return ""}
+    let n=meta.n("input_tokens")
+    let cached=if n==0 {""} else {" (${decimal(meta.n("cached_tokens").to_f64()*100.0/n.to_f64(),0)}% cached)"}
+    let stats:Vec<str>=[html_count(meta.n("model_calls"),"model call"),html_count(meta.n("tool_calls"),"tool call"),
+        "${commas(n)} tokens in$cached","${commas(meta.n("output_tokens"))} out"]
+    let amount="$$${decimal(meta.num("cost_usd"),2)}"
+    stats.push(if !meta.flag("cost_known",true) {"cost unknown"} else if meta.s("auth")=="chatgpt" {"≈$amount at API prices"} else {amount})
+    if meta.n("transcript_edits")>0 {stats.push(html_count(meta.n("transcript_edits"),"context edit"))}
+    std.text.join(stats," · ")
+}
+
+priv fn export_stats(meta:J) -> str {
+    let input=meta.n("input_tokens")
+    let cache=if input>0 {meta.n("cached_tokens").to_f64()*100.0/input.to_f64()} else {0.0}
+    let cost=if meta.flag("cost_known",true) && meta.has("cost_usd") {" · $$${decimal(meta.num("cost_usd"),4)}"} else {""}
+    "${meta.n("model_calls")} model calls · ${meta.n("tool_calls")} tool calls · input $input (${decimal(cache,0)}% cached) · output ${meta.n("output_tokens")}$cost"
+}
+
+priv fn exported_output(result:J) -> str {
+    let text=result.s("text")
+    let last=text.rfind("\n[exit ") ?? text.len()
+    let body=untrail(text[0..last].clone(),"\n")
+    let lines=std.text.lines_views(body)
+    if lines.len()<=60 {return body}
+    let out=""
+    for i in 0..30 {out.push("${lines[i]}\n")}
+    out.push("… ${lines.len()-60} lines …")
+    for i in (lines.len()-30)..lines.len() {out.push("\n${lines[i]}")}
+    out
+}
+
+priv fn export_outcome(result:J) -> str {
+    if result.flag("killed",false) {"killed (timeout)"} else {"exit ${result.n("exit_code")}"}
+}
+
+priv fn export_block(lang:str,text:str) -> str {
+    let fence="````"
+    while text.contains(fence) {fence.push("`")}
+    "$fence$lang\n$text\n$fence\n\n"
+}
+
+priv fn step_result(events:[J],i:u64) -> J {
+    if i>=events.len() || events[i].s("kind")!="tool_result" {return J {}}
+    if !events[i].s("call_id").is_empty() && events[i-1].s("call_id")!=events[i].s("call_id") {return J {}}
+    events[i].clone()
+}
+
+priv fn export_markdown(dir:str,title:str,events:[J],summary:str,info:J,config:J) -> str {
+    let page="# $title\n\nBloodHand session `${leaf(dir)}` · ${info.s("cwd")} · ${first(config.s("provider"),RESPONSES)} ${config.s("model")} · started ${info.s("created")}\n\n"
+    let i=0u64
+    while i<events.len {
+        let event=events[i]
+        i+=1
+        let kind=event.s("kind")
+        let text=first(event.s("display"),event.s("text"))
+        if kind=="user" {
+            let label=if event.flag("queued",false) {" (queued while the model worked)"} else {""}
+            page.push("## You$label\n\n$text\n\n")
+        } else if kind=="shared" {page.push("## You (shared)\n\n${export_block("text",text)}")}
+        else if kind=="assistant" && !text.is_empty() {page.push("## Model\n\n$text\n\n")}
+        else if kind=="tool_call" || kind=="tool_result" {
+            let result=if kind=="tool_call" {step_result(events,i)} else {event.clone()}
+            let body=if kind=="tool_call" {"$$ $text"} else {""}
+            if result.raw.is_object() {
+                if kind=="tool_call" {i+=1; body.push("\n")}
+                let output=exported_output(result)
+                if !output.is_empty() {body.push("$output\n")}
+                body.push("[${export_outcome(result)}, ${decimal(result.num("duration_s"),1)}s]")
+            }
+            page.push(export_block("console",body))
+        } else if kind=="interrupt" {page.push("> ⏹ interrupted\n\n")}
+        else if kind=="transcript_edit" {
+            let who=if event.s("when")=="between turns" {"You edited"} else {"The model edited"}
+            page.push("> ↺ $who the context: $text\n\n")
+        } else if member(["question","error","refusal"],kind) && !text.is_empty() {page.push("> $text\n\n")}
+    }
+    if !summary.is_empty() {page.push("---\n\n$summary\n")}
+    page
+}
+
+priv fn export_pictures(dir:str,event:J) -> str needs {std.sys.Fs} {
+    let html=""
+    for image in event.get("images").list() {
+        let ref=image.text()
+        if !ref.starts_with(BLOB) {continue}
+        if (try read_image(dir,without(ref,BLOB))) is .Ok(bytes) {
+            let mime=image_mime(bytes.view_of())
+            html.push("<img alt=\"\" src=\"data:$mime;base64,${std.enc.base64_str(bytes.view_of(),.Standard)}\">")
+        }
+    }
+    html
+}
+
+priv fn export_duration(seconds:u64) -> str {
+    if seconds<60 {return "${seconds}s"}
+    let tail=if seconds%60<10 {"0${seconds%60}"} else {"${seconds%60}"}
+    if seconds<3600 {return "${seconds/60}m ${tail}s"}
+    let m=(seconds/60)%60
+    let mins=if m<10 {"0$m"} else {"$m"}
+    "${seconds/3600}h ${mins}m ${tail}s"
+}
+
+priv struct ExportTurn {
+    priv work:str=""
+    priv pending:str=""
+    priv steps:u64=0
+    priv failed:u64=0
+    priv reply:bool=false
+    priv start:f64=0.0
+    priv end:f64=0.0
+}
+
+priv fn export_fold(turn:ExportTurn) -> str {
+    if turn.steps==0 {return turn.pending.clone()}
+    let keep=if turn.reply {""} else {" open"}
+    let duration=if turn.start>0.0 && turn.end-turn.start>=1.0 {" for ${export_duration((turn.end-turn.start).to_u64())}"} else {""}
+    let plural=if turn.steps==1 {""} else {"s"}
+    let failed=if turn.failed>0 {"<span>${turn.failed} failed</span>"} else {""}
+    let summary="<summary><span>Worked$duration</span><span>${turn.steps} step$plural</span>$failed</summary>"
+    "<details class=\"entry work\"$keep>$summary<div class=\"steps\">${turn.work}</div></details>\n${turn.pending}"
+}
+
+priv fn export_step(mut turn:ExportTurn,event:J,result:J) {
+    let command=event.s("text")
+    let words=event.s("description").trim()
+    let name=if words.is_empty() {"<code>${html_escape(cut(command,"\n").0)}</code>"} else {html_escape(words)}
+    let failed=result.raw.is_object() && (result.flag("killed",false) || result.n("exit_code")!=0)
+    let bad=if failed {" bad"} else {""}
+    let took=if result.has("duration_s") {"${decimal(result.num("duration_s"),1)}s"} else {""}
+    let side=if !result.raw.is_object() {"interrupted"} else if failed {
+        if took.is_empty() {export_outcome(result)} else {"${export_outcome(result)} · $took"}
+    } else {took.clone()}
+    let body="<pre class=\"out\"><code>$$ ${export_code(command,"bash")}</code></pre>"
+    let output=exported_output(result)
+    if !output.is_empty() {body.push("<pre class=\"out\">${html_escape(output)}</pre>")}
+    turn.work.push(turn.pending)
+    turn.pending=""
+    turn.reply=false
+    turn.steps+=1
+    if failed {turn.failed+=1}
+    turn.work.push("<div class=\"entry\"><details><summary><span class=\"name\">$name</span><span class=\"side$bad\">$side</span></summary>$body</details></div>")
+}
+
+priv fn export_html(dir:str,title:str,events:[J],meta:J,info:J,config:J) -> str needs {std.sys.Fs} {
+    let safe=html_escape(title)
+    let summary=html_stats(meta)
+    let facts:Vec<str>=[]
+    for fact in [config.s("model"),config.s("reasoning_effort"),info.s("cwd"),prefix_chars(info.s("created").replace("T"," "),16)] {
+        if !fact.is_empty() {facts.push(fact.clone())}
+    }
+    let page="<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>$safe</title><style>$EXPORT_STYLE</style></head><body><header><h1>$safe</h1>"
+    for fact in [std.text.join(facts," · "),summary] {
+        if !fact.is_empty() {page.push("<div class=\"label\">${html_escape(fact)}</div>")}
+    }
+    page.push("</header>\n")
+    let turn=ExportTurn {}
+    let i=0u64
+    while i<events.len {
+        let event=events[i]
+        i+=1
+        let kind=event.s("kind")
+        let text=first(event.s("display"),event.s("text"))
+        let stamp=event.num("ts")
+        if kind=="user" {
+            page.push(export_fold(turn))
+            turn=ExportTurn {start:stamp,end:stamp}
+            let label=if event.flag("queued",false) {"<div class=\"label\">Sent while the model worked</div>"} else {""}
+            page.push("<div class=\"entry mine\">$label<div class=\"you\">${html_escape(text)}</div>${export_pictures(dir,event)}</div>\n")
+            continue
+        }
+        turn.end=std.f64.max(turn.end,stamp)
+        if kind=="assistant" && !text.is_empty() {
+            turn.reply=true
+            turn.pending.push("<div class=\"entry reply\">${export_markup(text)}</div>\n")
+        } else if kind=="tool_call" {
+            let result=step_result(events,i)
+            if result.raw.is_object() {i+=1;turn.end=std.f64.max(turn.end,result.num("ts"))}
+            export_step(mut turn,event,result)
+        } else if kind=="shared" {
+            turn.pending.push("<div class=\"entry\"><div class=\"label\">You · shared output</div><pre class=\"out\">${html_escape(text)}</pre></div>\n")
+        } else if member(["question","error","refusal","transcript_edit","compaction","interrupt"],kind) {
+            let note=if kind=="interrupt" {"⏹ interrupted"} else {html_escape(text)}
+            turn.pending.push("<div class=\"entry label\">$note</div>\n")
+        }
+    }
+    page.push(export_fold(turn))
+    page.push("</body></html>")
+    page
+}

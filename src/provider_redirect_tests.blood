@@ -1,0 +1,54 @@
+namespace bloodhand
+
+priv fn redirect_case(app:App,base:str,operation:str) -> Problem needs {Local} {
+    if operation=="models" || operation=="form" {
+        let get=operation=="models"
+        let verb=if get {"GET"} else {"POST"}
+        let headers=if get {obj([("Authorization",js("Bearer local-only"))])} else {obj([("Content-Type",js("application/x-www-form-urlencoded"))])}
+        let data=if get {""} else {form(obj([("grant_type",js("refresh_token"))]))}
+        let .Err(err)=try fetch_json_with_timeout(app,verb,"$base/$operation",headers,data,2500) else {return problem("followed a redirect")}
+        return err.clone()
+    }
+    let cfg=obj([("api_base",js(base)),("provider",js(operation)),("model",js("local")),("stream_idle_timeout_ms",jn(2500))])
+    let .Err(err)=try exchange_model(app,cfg,"",Credential {token:"local-only",kind:"key"},"{}",Output {},[]) else {return problem("followed a redirect")}
+    err.clone()
+}
+
+priv fn check_redirects(app:App,other:std.os.Fd) needs {Local} fails {Problem} {
+    let path=join(app.cwd,"redirect-port")
+    let until=ticks()+5000
+    while !file(path) && ticks()<until {pause(10)}
+    let port=std.num.parse_u64(required(path)?) ?? 0
+    if port==0 || port>65535 {fail problem("No local endpoint.")}
+    let poll=watch(other,false)?
+    defer {std.sys.Poll.close(mut poll) ?? ()}
+    for status in [301u64,302u64,303u64,307u64,308u64] {
+        for op in ["models","form",CHAT,RESPONSES,CLAUDE] {
+            let err=redirect_case(app,"http://127.0.0.1:$port/v1",op)
+            if err.code!="http_$status" || ready(mut poll,2)? {fail problem("Unexpected $op redirect result: ${err.message}")}
+            if op!="form" && op!="models" {
+                let state=RetryState {}
+                if !err.message.contains("final API address") || err.message.contains("do-not-repeat-reply") ||
+                    next_retry(mut state,obj([]),err,1.0).is_some() {fail problem("Unexpected model redirect policy")}
+            }
+        }
+    }
+}
+
+test "provider redirect GET form Chat Responses and Claude stop at the first address for every redirect status" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let exe=env("BLOODHAND_TEST_MCP")
+        if exe.is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-api-redirect")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let target=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move target)
+        let cmd=command(exe,["serve-redirects","${std.sys.Net.local_port(target)?}",VERSION],app.cwd,30)
+        let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+        child.close_stdin()
+        check_redirects(app,target) catch {e=>{child.abort();fail e.clone()}}
+        let result=child.close()?
+        assert exit_number(result.status)==0 && result.stdout.contains("redirect checks complete")
+    }
+}

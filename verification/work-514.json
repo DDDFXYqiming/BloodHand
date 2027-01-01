@@ -1,0 +1,1028 @@
+{
+  "tests/test_web_branch_picker.py::test_all_branches_can_be_searched_and_main_selected": {
+    "state": "partial",
+    "source": "web/src/branches.blood",
+    "test": "web/src/branch_menu_tests.blood::branch picker excludes the current head filters all branch names and stages a worktree without changing the draft",
+    "note": "独立弹窗从当前仓库读取所有分支，排除当前分支、忽略大小写、输入法合成时不提交。已接入现有会话切换与新工作树选择，尚需真实浏览器与 Git 联动验收。"
+  },
+  "tests/test_web_branch_picker.py::test_branch_picker_dismissal_search_reset_and_small_viewports": {
+    "state": "partial",
+    "source": "web/src/branch_menu.blood",
+    "test": "web/src/branch_menu_tests.blood::branch picker excludes the current head filters all branch names and stages a worktree without changing the draft",
+    "note": "重新打开清空搜索并焦点回到查询框；Escape、Tab 与窄屏断点关闭，方向键与 Home/End 跳转。点外侧与短视口边界待实机验收。"
+  },
+  "tests/test_web_branch_picker.py::test_only_current_branch_still_offers_actions_and_localized_search": {
+    "state": "partial",
+    "source": "web/src/branch_menu.blood",
+    "test": "web/src/branch_menu_tests.blood::branch picker isolates an existing session switch from late replies and keeps actions in a one branch repo",
+    "note": "空结果、无其他分支、打开 Git 面板、新建分支与中文搜索入口已实现，旧会话响应隔离。原生键盘焦点未实测。"
+  },
+  "tests/test_web_e2e_more.py::test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it": {
+    "state": "covered",
+    "source": "src/turns.blood",
+    "test": "src/turns_tests.blood::a stopped response keeps only visible text of the active attempt",
+    "note": "只保留被中断的当前尝试可见前缀并保存以供后续轮次继续，丢弃先前重试文本。"
+  },
+  "tests/test_web_e2e_more.py::test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_stays": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "web/src/input_flow_tests.blood::input busy polling survives failure and ignores stale stop and stream events after switching",
+    "note": "按运行标识轮询并忽略旧请求，保留排队消息。跨进程窗口同步尚无实测。"
+  },
+  "tests/test_web_e2e_more.py::test_before_the_list_comes_the_panel_says_so_and_fills_in": {
+    "state": "partial",
+    "source": "web/src/favorites.blood",
+    "test": "web/src/input_connections_tests.blood::input picker discovery rejects a mismatched default scope and keeps manual entry after failure",
+    "note": "连接切换时清空旧列表并等待匹配回包，失败保留手工输入。加载提示未做窗口验收。"
+  },
+  "tests/test_web_e2e_more.py::test_keys_toggle_the_sidebar_list_the_keys_rename_and_return_from_menus": {
+    "state": "covered",
+    "source": "web/src/terminal_view.blood",
+    "test": "web/src/popup_tests.blood::popup launchers route to distinct layers and the second session menu remains on the same button",
+    "note": "进入二级菜单后键盘查找、Esc、Tab、点外部和焦点回归已有实测。"
+  },
+  "tests/test_web_e2e_more.py::test_overview_changes_follow_a_running_turn_and_an_undo": {
+    "state": "partial",
+    "source": "web/src/diff_view.blood",
+    "test": "web/src/diff_layout_tests.blood::diff quick command refreshes once and stale changes cannot replace a historical turn",
+    "note": "命令完成与一轮结束时刷新当前概览，加载中合并刷新请求。历史视图不接收概览更新，撤销后滚动与概览窗口联动仍待验。"
+  },
+  "tests/test_web_e2e_more.py::test_sessions_are_pinned_and_archived_from_their_menu": {
+    "state": "covered",
+    "source": "web/src/session_undo.blood",
+    "test": "web/src/sidebar_session_tests.blood::sidebar archive, trash and undo never switch an unrelated session or swallow the original draft",
+    "note": "实测右键置顶、标为未读、归档、恢复与撤销，原草稿保持。"
+  },
+  "tests/test_web_e2e_more.py::test_settings_ask_before_removing_or_replacing_and_say_what_they_did": {
+    "state": "partial",
+    "source": "web/src/forms.blood",
+    "test": "web/src/input_connections_tests.blood::input connection edits lock during save and credential failure preserves the submitted fields",
+    "note": "保存期间禁用重复修改，认证失败保留字段。删除和替换的全部确认流程待验证。"
+  },
+  "tests/test_web_e2e_more.py::test_sidebar_limits_apply_independently_without_limiting_history": {
+    "state": "partial",
+    "source": "client/src/sidebar.blood",
+    "test": "client/src/browse.blood::short lists retain the selected project and conversation and restore the filtered parent page",
+    "note": "项目与会话保留选中项，历史独立分页，未穷尽全局与项目上限组合。"
+  },
+  "tests/test_web_e2e_more.py::test_the_conversation_is_not_read_out_word_by_word_and_every_button_has_a_name": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/photo_strip.blood::photo strip keeps all eight labels their order and an unsent draft when removing or previewing equal images",
+    "note": "会话正文没有逐字 live 朗读，工作状态单独通告，附件带无障碍名。未遍历全部按钮。"
+  },
+  "tests/test_web_e2e_more.py::test_the_drawer_leaves_the_input_in_sight_and_closes_from_beside_it": {
+    "state": "partial",
+    "source": "web/src/panels.blood",
+    "test": "web/src/state_tests.blood::switching sessions preserves local drafts and ignores the last workbench reply",
+    "note": "抽屉与输入区分离，切换清除旧工作区请求。侧边空白点击关闭待验证。"
+  },
+  "tests/test_web_e2e_more.py::test_the_effort_buttons_are_those_the_picked_model_takes": {
+    "state": "partial",
+    "source": "web/src/favorites.blood",
+    "test": "web/src/pending_effort.blood::pending effort distinguishes an explicit next level from one fitted to a new model",
+    "note": "模型选择后按可用等级拟合。未用实际服务验收所有等级组合。"
+  },
+  "tests/test_web_e2e_more.py::test_the_model_chip_opens_one_panel_at_once_with_the_models_and_the_effort": {
+    "state": "partial",
+    "source": "web/src/favorites.blood",
+    "test": "web/src/favorites_tests.blood::message path model picker ignores late lists after switching away and back or closing",
+    "note": "使用单一菜单状态，模型和思考等级共享选择区，过期列表不能替换当前选择。"
+  },
+  "tests/test_web_e2e_more.py::test_the_sidebar_lists_every_project_and_session_and_search_finds_projects": {
+    "state": "partial",
+    "source": "web/src/ui.blood",
+    "test": "src/project_overview_tests.blood::project overview duplicate names aliases search pinned and hidden conversations keep the underlying session unchanged",
+    "note": "项目别名搜索和会话检索已实现。项目菜单完整性未做真实窗口检查。"
+  },
+  "tests/test_web_e2e_more.py::test_try_again_keeps_images_and_completed_steps": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "src/project_overview_tests.blood::project overview retries reject missing malformed stale or duplicate turns without queueing or appending input",
+    "note": "重试拒绝已过期轮次，已完成工具不随流式失败清除，未复测真实图像请求体一致性。"
+  },
+  "tests/test_web_e2e.py::test_sse_last_event_id_replays_missed_events_without_full_reload": {
+    "state": "specific",
+    "source": "web/src/network.blood",
+    "test": "src/journal_window_tests.blood::opening history preserves a live prefix until the journal owns it and replays only complete new lines",
+    "note": "BloodHand 通过事件偏移量续读并在重开时合并流前缀，未实现同名 SSE Last-Event-ID 端点。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed": {
+    "state": "partial",
+    "source": "web/src/work_rows.blood",
+    "test": "src/checkpoint_guard_tests.blood::checkpoint lifecycle interrupted timeline marks unfinished tool stopped and keeps only one ending",
+    "note": "中断保留 stopped 状态并显示已停止，真实终止进程与状态联动仍需窗口测试。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question": {
+    "state": "partial",
+    "source": "web/src/local_commands.blood",
+    "test": "web/src/local_commands.blood::local builtins and private commands bypass the model without losing pending attachments",
+    "note": "个人命令绕过模型，连接管理可保存凭据。未使用真实供应商密钥跑该组合流程。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_state_machine_fuzz_invariants": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "web/src/pending_draft_tests.blood::message path late delivery cannot clear a different draft or start a second request after navigation",
+    "note": "验证了切换和延迟提交等状态不变量，尚无随机浏览器操作序列。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_the_composer_does_not_lose_or_misread_what_the_person_does": {
+    "state": "partial",
+    "source": "web/src/actions.blood",
+    "test": "web/src/state_tests.blood::submitting text cannot clear a newer message being drafted",
+    "note": "提交后保留新草稿并区分命令与普通消息，浏览器粘贴、组合键和命令输入混合序列待验。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_the_page_an_error_names_can_be_opened": {
+    "state": "covered",
+    "source": "web/src/work_section.blood",
+    "test": "web/src/work_section_tests.blood::error references only make HTTP addresses clickable and keep punctuation and literal markup",
+    "note": "错误里的裸 HTTP 地址可直接打开，末尾句点保留在链接之外，原始标记不解释为文件。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_two_tabs_on_one_session_stay_in_step": {
+    "state": "partial",
+    "source": "web/src/drafts.blood",
+    "test": "web/src/input_flow_tests.blood::input cross tab restore rereads attachments once and rejects stale reads after local edits",
+    "note": "恢复窗口时重读草稿并拒绝迟到回包。未用两个活跃浏览器实测。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_typing_with_nothing_focused_writes_in_the_input": {
+    "state": "partial",
+    "source": "web/src/page_typing.blood",
+    "test": "web/src/page_typing_tests.blood::page typing routes a printable key to the composer without capturing edits hotkeys or composition",
+    "note": "用官方 WindowKey 和输入框焦点事件转发单个可打印字符，避开输入法、热键及其他表单。无焦点浏览器真机待验。"
+  },
+  "tests/test_web_e2e.py::test_web_e2e_up_and_down_go_through_sent_messages_and_back_to_the_draft": {
+    "state": "partial",
+    "source": "web/src/input_history.blood",
+    "test": "web/src/input_history_tests.blood::input history newest sent text is recalled without submission and returns to the original draft",
+    "note": "上下键浏览已发送内容并返回原始草稿，不触发发送。跨窗口历史未验。"
+  },
+  "tests/test_web_feel.py::test_a_menu_grows_from_its_control_and_a_dialog_comes_forward": {
+    "state": "covered",
+    "source": "web/src/panels.blood",
+    "test": "web/src/popup_tests.blood::popup coordinates follow the button right edge and avoid colliding with viewport margins",
+    "note": "两层菜单、工作台四个标签及 390 像素窄窗对齐到按钮，外部点击和 Esc 已复测。"
+  },
+  "tests/test_web_feel.py::test_archiving_and_deleting_can_be_undone_from_the_toast": {
+    "state": "partial",
+    "source": "web/src/session_undo.blood",
+    "test": "web/src/workflow_view_tests.blood::view archive and confirmed trash get single action undo with isolated session identity",
+    "note": "归档与移到回收站成功后提供单次撤销。删除需要用户确认，撤销不再产生撤销入口，按原会话 ID 恢复；窗口焦点与计时尚未实测。"
+  },
+  "tests/test_web_feel.py::test_back_to_latest_travels_and_keeps_following": {
+    "state": "partial",
+    "source": "web/src/reading_position.blood",
+    "test": "web/src/workflow_view_tests.blood::view image correction observes layout size only for a bounded interval and respects cancellation",
+    "note": "回到底部恢复跟随，图片到达时重测高度并有限次纠偏，用户滚轮打断时取消。平滑动画与几何位置待浏览器验收。"
+  },
+  "tests/test_web_feel.py::test_before_a_model_is_connected_the_cursor_is_not_in_the_message_box_but_typing_goes_there": {
+    "state": "partial",
+    "source": "web/src/page_typing.blood",
+    "test": "web/src/page_typing_tests.blood::page typing routes a printable key to the composer without capturing edits hotkeys or composition",
+    "note": "未选择模型也可将页面输入转入消息框，未验首次安装的连接提示与初始焦点。"
+  },
+  "tests/test_web_feel.py::test_buttons_give_under_the_pointer": {
+    "state": "partial",
+    "source": "web/src/icons.blood",
+    "test": "",
+    "note": "增加按钮按压缩放及颜色渐变，需实测鼠标按下和释放。"
+  },
+  "tests/test_web_feel.py::test_chinese_covers_the_settings_pages_and_the_pickers": {
+    "state": "partial",
+    "source": "web/src/panels.blood",
+    "test": "web/src/pacing_tests.blood::general settings keep suggestions and progress and hide legacy reasoning controls",
+    "note": "设置与选择器主要文案中文，部分系统和服务标签为英文，未实现全局语言动态切换。"
+  },
+  "tests/test_web_feel.py::test_external_progress_keeps_the_open_work_and_reading_position": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "web/src/reading_tests.blood::conversation navigation follows the bottom until a reader scrolls away and hides the single turn menu",
+    "note": "完成刷新时沿用 follow 状态，脱离底部不会主动滚动，外部会话折叠和阅读位置未做窗口验收。"
+  },
+  "tests/test_web_feel.py::test_files_held_over_the_window_ring_the_input_in_the_logos_colours": {
+    "state": "partial",
+    "source": "web/src/window_bridge.blood",
+    "test": "web/src/file_drop_tests.blood::desktop drop highlights on entry and preserves Office and WeChat local references through submit",
+    "note": "Windows 由 IDropTarget 发送悬停和离开状态，输入框用四色外圈显示。物理拖入和实际颜色待验，独立浏览器的官方桥没有原生拖放入口。"
+  },
+  "tests/test_web_feel.py::test_making_a_connection_the_default_moves_its_badge_and_says_so": {
+    "state": "covered",
+    "source": "web/src/input_connections.blood",
+    "test": "web/src/settings_profile_tests.blood::a default connection change that finishes after settings closes refreshes without changing an open session",
+    "note": "实测 Orbit-Local 的默认标识、刷新保持及当前会话独立。"
+  },
+  "tests/test_web_feel.py::test_new_session_is_marked_only_while_no_session_is_open": {
+    "state": "partial",
+    "source": "web/src/ui.blood",
+    "test": "web/src/input_flow_tests.blood::input keyboard respects overlays and phone navigation preserves the project draft",
+    "note": "已处理新建和移动侧栏关闭，当前项 aria-current 需验证。"
+  },
+  "tests/test_web_feel.py::test_one_turn_has_no_rail_of_marks_beside_it": {
+    "state": "partial",
+    "source": "web/src/timeline.blood",
+    "test": "web/src/workflow_view_tests.blood::view timeline compacts the oldest turns into equal ranges and lets the reader enter and leave a preview",
+    "note": "少于两条用户消息不显示时间线，长会话合并较早轮次，最新消息保留独立刻度。窗口几何验收待补。"
+  },
+  "tests/test_web_feel.py::test_reduced_motion_leaves_everything_still": {
+    "state": "partial",
+    "source": "web/src/ui.blood",
+    "test": "",
+    "note": "prefers-reduced-motion 禁用动画、过渡，并将新增按压与弹窗效果限制在允许动态效果时。"
+  },
+  "tests/test_web_feel.py::test_the_model_in_use_is_listed_where_the_service_lists_none": {
+    "state": "partial",
+    "source": "web/src/favorites.blood",
+    "test": "web/src/input_connections_tests.blood::input picker discovery rejects a mismatched default scope and keeps manual entry after failure",
+    "note": "空列表保留手输入口，当前模型独占列表和星标显隐未完全核对。"
+  },
+  "tests/test_web_feel.py::test_watched_journal_append_does_not_jump_back_to_the_first_search_match": {
+    "state": "partial",
+    "source": "web/src/reading.blood",
+    "test": "web/src/workflow_view_tests.blood::view search follows every older cursor without moving an existing hit and releases the outstanding read",
+    "note": "追加与历史补页按原行号、行内偏移、相同文本行的序号维持选中。外部进程直接重写消息仍需实测。"
+  },
+  "tests/test_web_file_revert.py::test_confirm_whole_file_and_put_it_back": {
+    "state": "partial",
+    "source": "web/src/restore.blood",
+    "test": "src/rewind_tests.blood::selected restore pins its diff, supports literal paths and retains distinct recovery records",
+    "note": "按所选文件对比哈希并要求确认，保留后改文件保护。前端与真实工作树联动未跑。"
+  },
+  "tests/test_web_file_review.py::test_file_matrix_previews_menus_downloads_copy_and_finder": {
+    "state": "partial",
+    "source": "web/src/documents.blood",
+    "test": "web/src/work_click_tests.blood::document actions separate default preview source refresh folders and shared picture popup",
+    "note": "文件类型决定 CSV、Markdown、隔离 HTML 和图片预览。已接入下载、复制与系统操作，未做 Finder 实机验收。"
+  },
+  "tests/test_web_file_review.py::test_html_source_refresh_tabs_browser_actions_and_mobile": {
+    "state": "partial",
+    "source": "web/src/document_tabs.blood",
+    "test": "web/src/document_tab_tests.blood::document tabs preserve the original HTML frame and Markdown source and ignore closed reads",
+    "note": "HTML 预览和源码切换、另开浏览器、刷新与按路径保留标签已接入。预览框保留原始隔离设置；移动端尺寸、加载时序尚未实测。"
+  },
+  "tests/test_web_files.py::test_about_opens_the_user_config_without_an_active_session": {
+    "state": "partial",
+    "source": "web/src/panels.blood",
+    "test": "web/src/work_click_tests.blood::file actions wait for the matching session and external files offer only reveal and copy",
+    "note": "无活动会话可发起打开用户配置，真实系统应用启动和窄屏仍待验。"
+  },
+  "tests/test_web_files.py::test_file_links_in_saved_and_streaming_replies": {
+    "state": "partial",
+    "source": "web/src/work_click.blood",
+    "test": "web/src/work_click_tests.blood::file actions wait for the matching session and external files offer only reveal and copy",
+    "note": "历史和流式 Markdown 共用本地链接与文件操作，信息按当前会话鉴权。焦点、文件消失和原生打开未完整复测。"
+  },
+  "tests/test_web_files.py::test_files_resolve_against_current_workdir_and_survive_reload": {
+    "state": "partial",
+    "source": "src/workspace.blood",
+    "test": "src/worktree_file_tests.blood::worktree files HTML grants PDF downloads and image paths are checked again after removal",
+    "note": "根目录和下载边界已有测试，切换会话工作目录后下载、文件名响应头与缓存组合未复测。"
+  },
+  "tests/test_web_files.py::test_invalid_missing_outside_and_symlink_paths_are_refused": {
+    "state": "partial",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions only permit revealing exact external paths and do not follow relative escapes",
+    "note": "区分绝对路径定位与相对越界，下载和操作全路由符号链接矩阵仍待补。"
+  },
+  "tests/test_web_files.py::test_local_links_allow_whitespace_around_destination": {
+    "state": "covered",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_click_tests.blood::file links use local icons native controls and normalized destinations while discarding unsafe schemes",
+    "note": "解析前 trim，移除尖括号并保留名称内部空格，生成预览与更多操作按钮。"
+  },
+  "tests/test_web_files.py::test_local_markdown_links_have_open_and_menu_buttons": {
+    "state": "covered",
+    "source": "web/src/link_labels.blood",
+    "test": "web/src/work_click_tests.blood::file links use local icons native controls and normalized destinations while discarding unsafe schemes",
+    "note": "对本地、盘符、file URI、编码路径和配对括号目标均生成两个有名称的控件，不生成外链。"
+  },
+  "tests/test_web_files.py::test_native_actions_are_authenticated_post_only_and_use_argv": {
+    "state": "partial",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions distinguish browser editor and default applications without running a command",
+    "note": "POST 经本机鉴权，并用白名单和分离参数调用默认应用。macOS 启动参数与超时尚需系统验证。"
+  },
+  "tests/test_web_files.py::test_native_failures_and_linux_fallback": {
+    "state": "platform",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions distinguish browser editor and default applications without running a command",
+    "note": "Linux 走 xdg-open，原生启动成功、失败和退出码需 Linux 实机。"
+  },
+  "tests/test_web_files.py::test_nonlocal_schemes_do_not_become_file_controls": {
+    "state": "covered",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_click_tests.blood::file links use local icons native controls and normalized destinations while discarding unsafe schemes",
+    "note": "拒绝脚本、数据、协议相对、邮件、shell、相对 file URI 与页内锚点，不渲染可执行链接。"
+  },
+  "tests/test_web_files.py::test_open_settings_only_launches_the_user_config_on_request": {
+    "state": "partial",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions opening settings creates once and preserves malformed content",
+    "note": "只处理固定用户配置，首次创建、已存在保留内容已有测试，跨来源和系统打开组合未实测。"
+  },
+  "tests/test_web_files.py::test_padded_destinations_keep_web_links_and_scheme_checks": {
+    "state": "covered",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_click_tests.blood::file links use local icons native controls and normalized destinations while discarding unsafe schemes",
+    "note": "带空格的 HTTPS 保持为外链，标题与空格从本地路径中拆出，危险协议仍拒绝。"
+  },
+  "tests/test_web_files.py::test_programs_cannot_be_opened_and_html_downloads_cannot_execute": {
+    "state": "partial",
+    "source": "src/file_actions.blood",
+    "test": "src/file_actions_tests.blood::file actions distinguish browser editor and default applications without running a command",
+    "note": "可执行程序不提供直接打开，HTML 走隔离浏览器入口，未重跑所有下载响应头及超限用例。"
+  },
+  "tests/test_web_images.py::test_image_actions_copy_original_pixels_and_save_current_attachment": {
+    "state": "covered",
+    "source": "web/src/picture_view.blood",
+    "test": "src/picture_transfer_tests.blood::picture actions preserve embedded data and reject invalid types, filenames and URLs",
+    "note": "Chrome 切图后保存和 Windows 剪贴板、系统保存框均逐字节核对。"
+  },
+  "tests/test_web_images.py::test_image_preview_fits_both_axes_and_resizes_without_scrolling": {
+    "state": "partial",
+    "source": "web/src/picture_view.blood",
+    "test": "web/src/picture_tests.blood::picture zoom pinch and cancel keep the viewer open and swipes only step when fitted",
+    "note": "适应窗口、实际尺寸、缩放和手势按图重置，未测多视口像素布局。"
+  },
+  "tests/test_web_layout.py::test_panel_opens_immediately_and_ignores_closed_or_outdated_requests": {
+    "state": "partial",
+    "source": "web/src/document_tabs.blood",
+    "test": "web/src/document_tab_tests.blood::document tabs preserve the original HTML frame and Markdown source and ignore closed reads",
+    "note": "加载立即建立文档标签，切换、关闭、离开会话取消待处理请求并隔离迟到响应。原生绘制时刻待窗口验证。"
+  },
+  "tests/test_web_layout.py::test_sidebar_search_and_inbox_are_reachable_without_project_tabs": {
+    "state": "partial",
+    "source": "web/src/ui.blood",
+    "test": "web/src/input_flow_tests.blood::input keyboard respects overlays and phone navigation preserves the project draft",
+    "note": "提供快捷搜索和活动筛选，窄屏入口和无项目页可达性待验。"
+  },
+  "tests/test_web_panels.py::test_a_mark_without_a_base_does_not_consume_a_column_or_replace_existing_text": {
+    "state": "partial",
+    "source": "src/web_vt.blood",
+    "test": "src/web_vt_tests.blood::web terminal converts visual columns into bytes without splitting combining marks and wide glyphs",
+    "note": "VT 引擎解析 Unicode 组合字符，尚需覆盖光标位于行首且无基字符的三种组合。"
+  },
+  "tests/test_web_panels.py::test_colours_and_attributes_are_kept_per_cell": {
+    "state": "covered",
+    "source": "src/web_vt.blood",
+    "test": "src/web_vt_tests.blood::web terminal carries palette RGB bold and inverse runs with cursor mode and reply events",
+    "note": "从官方 vt 单元格按连续样式发送 CSS 片段，验证基础 16 色、256 色、RGB、粗体和反显。"
+  },
+  "tests/test_web_panels.py::test_combining_marks_stay_with_their_base_across_writes_and_at_the_margin": {
+    "state": "partial",
+    "source": "src/web_vt.blood",
+    "test": "src/web_vt_tests.blood::web terminal converts visual columns into bytes without splitting combining marks and wide glyphs",
+    "note": "跨 feed 保持重音和宽字符，转换字节偏移，尚缺刚好顶到右边界时组合序列的逐例断言。"
+  },
+  "tests/test_web_panels.py::test_combining_runs_stay_bounded_without_advancing_or_forcing_an_early_wrap": {
+    "state": "partial",
+    "source": "src/web_vt.blood",
+    "test": "src/web_vt_tests.blood::web terminal converts visual columns into bytes without splitting combining marks and wide glyphs",
+    "note": "官方 vt 的 MAX_GRAPHEME_SCALARS 为 16，参考实现上限 64。极端长组合串存在差异。"
+  },
+  "tests/test_web_panels.py::test_diff_lines_carry_their_numbers_and_file_for_a_review_comment_and_are_coloured": {
+    "state": "covered",
+    "source": "web/src/diff_line.blood",
+    "test": "web/src/diff_line_tests.blood::diff context additions and removals use their own numbered references and source highlighting",
+    "note": "按每个 hunk 单独推进增删行号，验证上下文、删除和新增输出 3/4/4/5、源路径以及引用操作。"
+  },
+  "tests/test_web_panels.py::test_full_screen_programs_get_their_alternate_screen_and_scroll_region_back": {
+    "state": "covered",
+    "source": "src/terminal_process.blood",
+    "test": "src/web_vt_tests.blood::web terminal erases inserts deletes and preserves the alternate screen and scroll region",
+    "note": "用官方 VT 测试 1049 备用屏还原和指定区域滚动，首尾行保留。"
+  },
+  "tests/test_web_panels.py::test_lines_scrolled_off_stay_in_the_scrollback_and_resizing_keeps_the_last_lines": {
+    "state": "covered",
+    "source": "src/terminal_process.blood",
+    "test": "src/web_vt_tests.blood::web terminal scrollback keeps previous lines and reports the visible cursor after resize",
+    "note": "VT 快照含回滚行数、可见光标与列，缩减高度后最后两行保留。"
+  },
+  "tests/test_web_panels.py::test_marks_keep_the_base_style_and_do_not_displace_the_next_character": {
+    "state": "partial",
+    "source": "src/web_vt.blood",
+    "test": "src/web_vt_tests.blood::web terminal converts visual columns into bytes without splitting combining marks and wide glyphs",
+    "note": "验证组合字符保留基字符颜色、后一个字符位置正确，尚未覆盖所有 emoji 变体选择符。"
+  },
+  "tests/test_web_panels.py::test_the_composer_names_a_model_as_people_say_it": {
+    "state": "covered",
+    "source": "web/src/model.blood",
+    "test": "web/src/model_name_tests.blood::composer model names trim gateway and date suffixes without changing the selected model ID",
+    "note": "根据系列、版本和日期展示名称，覆盖七个原例，原始模型标识不变。"
+  },
+  "tests/test_web_panels.py::test_the_shell_s_questions_are_answered_and_keys_follow_its_cursor_mode": {
+    "state": "partial",
+    "source": "web/src/terminal_line.blood",
+    "test": "web/src/terminal_line_tests.blood::web terminal application arrows and UTF8 paint spans keep the caret on a cell boundary",
+    "note": "根据 app_cursor 编码箭头键，保留 Ctrl/Alt 组合。VT 测试另验证位置查询，终端属性报告未比对全部字节。"
+  },
+  "tests/test_web_panels.py::test_the_terminal_moves_its_cursor_erases_and_overwrites_as_a_shell_expects": {
+    "state": "covered",
+    "source": "src/terminal_process.blood",
+    "test": "src/web_vt_tests.blood::web terminal erases inserts deletes and preserves the alternate screen and scroll region",
+    "note": "输入光标定位、擦行、删除字符和插空命令，按屏幕行断言输出。"
+  },
+  "tests/test_web_panels.py::test_wide_characters_take_two_cells_and_lines_wrap_at_the_edge": {
+    "state": "covered",
+    "source": "src/web_vt.blood",
+    "test": "src/web_vt_tests.blood::web terminal converts visual columns into bytes without splitting combining marks and wide glyphs",
+    "note": "中文双宽字符测试五列边界自动折行及光标列，前端使用 UTF8 字节光标。"
+  },
+  "tests/test_web_polish.py::test_a_gateway_is_not_taken_for_the_service_its_endpoint_once_named": {
+    "state": "partial",
+    "source": "src/login.blood",
+    "test": "src/settings_tests.blood::explicit provider overrides saved endpoint and gateway",
+    "note": "自定义网关保留显式供应商，界面名称和图标未做完整断言。"
+  },
+  "tests/test_web_polish.py::test_a_message_without_a_model_opens_the_way_to_connect_one_and_stays": {
+    "state": "partial",
+    "source": "web/src/input_connections.blood",
+    "test": "web/src/input_connections_tests.blood::input picker discovery rejects a mismatched default scope and keeps manual entry after failure",
+    "note": "无可用模型时保留选择器和手输入口，消息草稿至连接设置的全流程未复测。"
+  },
+  "tests/test_web_polish.py::test_a_working_conversation_is_seen_in_a_folded_project_and_its_dot_never_covers_a_title": {
+    "state": "partial",
+    "source": "client/src/sidebar.blood",
+    "test": "client/src/sidebar.blood::activity preserves server order as drafts tasks and unread marks change",
+    "note": "同时保留运行和未读数据，折叠项目工作标记及标题排版未完整验收。"
+  },
+  "tests/test_web_polish.py::test_folded_conversations_show_working_then_unread_until_reviewed": {
+    "state": "partial",
+    "source": "web/src/ui.blood",
+    "test": "web/src/interaction_tests.blood::hidden pages retain reminders until visible and activity only reviews the displayed versions",
+    "note": "页面可见和阅读后更新提醒，折叠项运行到未读的过渡动画未验。"
+  },
+  "tests/test_web_polish.py::test_the_model_picker_says_names_as_people_do_and_which_service_offers_each": {
+    "state": "partial",
+    "source": "web/src/model_name.blood",
+    "test": "web/src/model_name_tests.blood::composer model names trim gateway and date suffixes without changing the selected model ID",
+    "note": "系列和版本展示名已核对含网关前缀的模型，单连接时各源标记的全部布局需核对。"
+  },
+  "tests/test_web_polish.py::test_work_folds_on_its_own_side_of_a_message_sent_meanwhile_however_the_session_is_opened": {
+    "state": "partial",
+    "source": "web/src/work_section.blood",
+    "test": "web/src/work_section_tests.blood::work folds stop at queued messages answers and final assistant text",
+    "note": "按用户、排队消息和提问结果分隔工具组，最终答复独立。缺实时与外部进程原始 DOM 顺序验收。"
+  },
+  "tests/test_web_preview.py::test_desktop_picture_menu_distinguishes_files_from_attachments": {
+    "state": "covered",
+    "source": "web/src/picture_view.blood",
+    "test": "web/src/work_context_tests.blood::thumbnail menu acts on the original unsent attachment without opening a viewer and invalidates removed rows",
+    "note": "文件图包含项目操作，附件原图只有保存和复制。实测缩略图右键不打开大图。"
+  },
+  "tests/test_web_preview.py::test_document_layout_and_responsive_chrome": {
+    "state": "partial",
+    "source": "web/src/documents.blood",
+    "test": "web/src/document_tab_tests.blood::document tabs use the resolved type for an image alias keep the PDF and offer unsupported files inline",
+    "note": "PDF 在受控资源地址显示，默认 FitH，工具栏可切换。标签内保持独立状态并续期隐藏页面资源。内置阅读器实际缩放行为待各平台验收。"
+  },
+  "tests/test_web_preview.py::test_image_file_entry_points_share_popup": {
+    "state": "covered",
+    "source": "web/src/work_click.blood",
+    "test": "web/src/work_context_tests.blood::file context inline reply image previews its own group and updates the active image metadata after stepping",
+    "note": "工作台和会话记录的图片均可进入大图、另存和返回原页面。"
+  },
+  "tests/test_web_preview.py::test_image_symlink_with_document_name_uses_server_type": {
+    "state": "partial",
+    "source": "web/src/document_tabs.blood",
+    "test": "web/src/document_tab_tests.blood::document tabs use the resolved type for an image alias keep the PDF and offer unsupported files inline",
+    "note": "普通文档由 file-info 返回的已核准真实路径进行分类，图像别名打开统一预览并保留当前 PDF，未跑浏览器软链接实测。"
+  },
+  "tests/test_web_preview.py::test_preview_default_and_context_actions": {
+    "state": "covered",
+    "source": "web/src/documents.blood",
+    "test": "web/src/work_context_tests.blood::file context keeps the targeted inactive tab separate from the current breadcrumb and PDF controls",
+    "note": "默认预览、消息链接、右键非活动标签及面包屑下载实际文件均经核对。"
+  },
+  "tests/test_web_preview.py::test_reply_image_opens_popup_with_keyboard_without_changing_sidebar": {
+    "state": "partial",
+    "source": "web/src/picture.blood",
+    "test": "web/src/picture_tests.blood::picture zoom ignores late responses and cannot move across user messages",
+    "note": "可用按钮及键盘浏览回复图片，过期响应不能跨用户消息，未实测侧栏位置。"
+  },
+  "tests/test_web_preview.py::test_unsupported_document_stays_inline_and_file_browser_has_context_menu": {
+    "state": "covered",
+    "source": "web/src/documents.blood",
+    "test": "web/src/work_context_tests.blood::file context right click on the row name targets the same actions as more without opening it",
+    "note": "补齐浏览器真实右键事件，文件夹和中文文件绝对路径均经实测。"
+  },
+  "tests/test_web_progress.py::test_chinese_label_and_mobile_layout": {
+    "state": "partial",
+    "source": "web/src/panels.blood",
+    "test": "web/src/page_typing_tests.blood::progress settings use confirmed global values and omit unsupported switches on older services",
+    "note": "进度开关有中文说明、role 和 aria-checked，手机窄屏与触控布局待验。"
+  },
+  "tests/test_web_progress.py::test_desktop_restart_is_explicit_and_failure_stays_visible_above_settings": {
+    "state": "covered",
+    "source": "web/src/panels.blood",
+    "test": "web/src/restart_tests.blood::desktop restart is explicit escape cancels and a failed restart stays inside settings",
+    "note": "旧服务设置和关于页均先显示二次确认，Esc 只关闭确认。等待草稿写入成功后调用桌面重启桥，失败信息在设置对话框内单独显示，不写进度开关。"
+  },
+  "tests/test_web_progress.py::test_failed_save_leaves_the_switch_as_it_was": {
+    "state": "partial",
+    "source": "web/src/panels.blood",
+    "test": "web/src/page_typing_tests.blood::progress settings use confirmed global values and omit unsupported switches on older services",
+    "note": "开关沿用服务已确认值，保存未完成时不提前翻转。失败后的窗口通知未验。"
+  },
+  "tests/test_web_progress.py::test_old_service_explains_restart_instead_of_showing_an_unsupported_switch": {
+    "state": "covered",
+    "source": "web/src/settings_layout.blood",
+    "test": "web/src/restart_tests.blood::desktop restart controls are absent in a regular browser and supported settings keep switches",
+    "note": "服务 config 缺相应字段时隐藏无效开关，普通浏览器解释如何停止并重启 bloodhand web，桌面显示确认入口。"
+  },
+  "tests/test_web_progress.py::test_on_by_default_and_switches_without_a_cost_question": {
+    "state": "partial",
+    "source": "web/src/panels.blood",
+    "test": "web/src/page_typing_tests.blood::progress settings use confirmed global values and omit unsupported switches on older services",
+    "note": "从全局设置读取进度值，无额外费用确认，测试当前会话中的开关更新。实际服务跨进程保存待验。"
+  },
+  "tests/test_web_sent_files.py::test_a_message_offers_copy_and_undo_but_no_edit": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/sent_files_tests.blood::sent messages show pictures files and prose in order with no placeholder or empty text",
+    "note": "用户消息增加复制原始消息并保留回退，无直接编辑。仍另有分支操作。"
+  },
+  "tests/test_web_sent_files.py::test_file_only_message_has_a_pill_without_an_empty_bubble": {
+    "state": "covered",
+    "source": "web/src/sent_files.blood",
+    "test": "web/src/sent_files_tests.blood::sent messages show pictures files and prose in order with no placeholder or empty text",
+    "note": "单独路径生成文件卡，无空文本节点，文件名以转义文本输出。"
+  },
+  "tests/test_web_sent_files.py::test_image_only_message_has_no_placeholder_bubble": {
+    "state": "partial",
+    "source": "web/src/sent_files.blood",
+    "test": "web/src/sent_files_tests.blood::sent messages show pictures files and prose in order with no placeholder or empty text",
+    "note": "带图时不渲染占位正文，本地历史资源仍以查看按钮延迟取图。"
+  },
+  "tests/test_web_sent_files.py::test_images_wrap_above_files_and_text_live_and_after_reload": {
+    "state": "partial",
+    "source": "web/src/sent_files.blood",
+    "test": "web/src/sent_files_tests.blood::sent messages show pictures files and prose in order with no placeholder or empty text",
+    "note": "实时发送保留图像并按图、文件、正文排列，历史图像令牌延迟加载，未验窄屏换行。"
+  },
+  "tests/test_web_sent_files.py::test_old_messages_multiple_references_and_images_render_without_metadata": {
+    "state": "partial",
+    "source": "web/src/sent_files.blood",
+    "test": "web/src/sent_files_tests.blood::sent files detect separate paths beside paragraphs and decode Windows UNC and quoted names",
+    "note": "从历史纯文本分离多条引用并处理图片，长文件名使用省略样式，未验实际像素宽度。"
+  },
+  "tests/test_web_sent_files.py::test_parser_preserves_prose_commands_code_and_whitespace": {
+    "state": "covered",
+    "source": "web/src/sent_files.blood",
+    "test": "web/src/sent_files_tests.blood::sent files preserve prose shell code fences whitespace and malformed quoted paths",
+    "note": "逐例检查段落、命令、未闭合围栏、长引号、缩进、CRLF 以及 UNC 和 JSON 引号路径。"
+  },
+  "tests/test_web_sent_files.py::test_restoring_a_message_keeps_paths_out_of_current_draft": {
+    "state": "covered",
+    "source": "web/src/sent_files.blood",
+    "test": "web/src/sent_files_tests.blood::sent files restore old references once before an untouched draft",
+    "note": "恢复旧消息时按原始路径去重，去掉路径段后把原消息置于当前草稿之前。"
+  },
+  "tests/test_web_sent_files.py::test_sent_file_and_text_are_separate_live_after_reload_and_reopening": {
+    "state": "partial",
+    "source": "web/src/sent_files.blood",
+    "test": "web/src/sent_files_tests.blood::sent messages show pictures files and prose in order with no placeholder or empty text",
+    "note": "实时与重开走同一解析和渲染，后端完整保留原文。尚未做窗口反复刷新与切换。"
+  },
+  "tests/test_web_server_extras.py::test_sessions_are_pinned_and_archived_and_the_sidebar_lists_every_project": {
+    "state": "partial",
+    "source": "src/history.blood",
+    "test": "src/project_overview_tests.blood::project overview duplicate names aliases search pinned and hidden conversations keep the underlying session unchanged",
+    "note": "项目别名、置顶和归档筛选已有底层测试，按可见顺序的 API 组合未验。"
+  },
+  "tests/test_web_server_extras.py::test_sidebar_assembles_only_visible_rows": {
+    "state": "partial",
+    "source": "client/src/sidebar.blood",
+    "test": "src/sidebar.blood::sidebar filters by exact project and title before paging, skips archives and lists pinned first",
+    "note": "项目与标题先过滤再分页，但概览仍会收集完整会话数据。"
+  },
+  "tests/test_web_server_extras.py::test_sidebar_skips_unrelated_histories_and_reuses_unchanged_summaries": {
+    "state": "partial",
+    "source": "src/history_search.blood",
+    "test": "src/history_search_tests.blood::history search reuses an unchanged database across queries and isolated application restarts",
+    "note": "检索缓存复用未变化记录，尚未证明侧栏组装完全跳过无关历史。"
+  },
+  "tests/test_web_snapshot_wait.py::test_show_skipped_snapshot_for_a_completed_command": {
+    "state": "partial",
+    "source": "src/history.blood",
+    "test": "web/src/snapshot_warning_tests.blood::snapshot warning remains visible after a finished command and does not break its output pair",
+    "note": "快照超时警告在实时事件与历史回放中可见，置于命令之前以维持调用与输出配对。未跑真实超时后的窗口联动。"
+  },
+  "tests/test_web_streamed_images.py::test_failed_image_fallback_stays_stable_during_streaming": {
+    "state": "partial",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown media requests stay stable across pending loaded repeated and unavailable images",
+    "note": "失败记录为 unavailable 且续写不重发，未验证真实 DOM 节点身份。"
+  },
+  "tests/test_web_streamed_images.py::test_image_already_shown_at_block_end_does_not_revert_when_text_resumes": {
+    "state": "partial",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown media requests stay stable across pending loaded repeated and unavailable images",
+    "note": "续写和重复路径复用已加载资源，Markdown 块结束后原节点身份未验。"
+  },
+  "tests/test_web_streamed_images.py::test_multiple_and_repeated_images_keep_their_own_nodes": {
+    "state": "partial",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown media requests stay stable across pending loaded repeated and unavailable images",
+    "note": "相同快照可渲染多个图片，未验证浏览器是否复用对应元素。"
+  },
+  "tests/test_web_streamed_images.py::test_pending_image_request_survives_more_streamed_text": {
+    "state": "covered",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown media requests stay stable across pending loaded repeated and unavailable images",
+    "note": "按会话、轮次和路径记录 pending，请求未结束时续写不重复发起。"
+  },
+  "tests/test_web_streamed_images.py::test_reply_image_loads_before_stream_ends_and_keeps_its_node": {
+    "state": "partial",
+    "source": "web/src/inline.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown media requests stay stable across pending loaded repeated and unavailable images",
+    "note": "流式文本收到完整目标就请求图片，缓存后结束时不重发，未实测图片下载与 DOM 保持。"
+  },
+  "tests/test_web_streamed_images.py::test_streamed_image_survives_source_deletion_and_path_reuse": {
+    "state": "partial",
+    "source": "src/images.blood",
+    "test": "src/upstream_tests.blood::inline reply images survive path reuse, source removal and branching without leaking into file previews",
+    "note": "快照可在原文件删除和路径复用后保留，未在流式浏览器实测两张同名图的宽度。"
+  },
+  "tests/test_web_timeline.py::test_find_defaults_to_messages_and_can_include_work_without_retyping": {
+    "state": "covered",
+    "source": "web/src/reading.blood",
+    "test": "web/src/reading_tests.blood::conversation search spans formatting but not lines and includes work without changing the query",
+    "note": "对话内查找默认跳过工具、隐藏思考。保留关键字切换包含工作，可前后定位。"
+  },
+  "tests/test_web_timeline.py::test_find_fetches_old_work_and_stale_pages_cannot_overwrite_a_session": {
+    "state": "partial",
+    "source": "web/src/reading.blood",
+    "test": "web/src/workflow_view_tests.blood::view search follows every older cursor without moving an existing hit and releases the outstanding read",
+    "note": "检索持续按较早游标补页，非递减游标拒绝合并；重新输入、回忆与手工加载共享在途请求。关闭检索时取消未共享的请求，旧会话响应隔离。浏览器网络时序待验。"
+  },
+  "tests/test_web_timeline.py::test_find_reveals_matches_inside_both_scroll_areas": {
+    "state": "partial",
+    "source": "web/src/reading_match.blood",
+    "test": "web/src/workflow_view_tests.blood::view find keeps the query across sessions and marks the selected repeated line inside collapsed work",
+    "note": "工作区和工具详情自动展开，命中行以原始 UTF-8 偏移定位到唯一 mark，重复行按序号判别，滚动目标为标记本身。多级滚动容器的像素位置未实测。"
+  },
+  "tests/test_web_timeline.py::test_find_searches_the_conversation_that_replaced_the_one_on_screen": {
+    "state": "partial",
+    "source": "web/src/reading.blood",
+    "test": "web/src/workflow_view_tests.blood::view find keeps the query across sessions and marks the selected repeated line inside collapsed work",
+    "note": "保留打开的检索与工作记录选项，在新会话中重建匹配及选中位置。窗口异步切换未独立验收。"
+  },
+  "tests/test_web_timeline.py::test_find_spans_inline_formatting_but_not_separate_lines_or_paragraphs": {
+    "state": "covered",
+    "source": "web/src/reading.blood",
+    "test": "web/src/reading_tests.blood::conversation search spans formatting but not lines and includes work without changing the query",
+    "note": "逐行合并 Markdown 行内样式后匹配，可以跨加粗和代码，不跨两行。"
+  },
+  "tests/test_web_timeline.py::test_find_uses_original_offsets_when_lowercasing_would_expand_a_letter": {
+    "state": "covered",
+    "source": "web/src/reading.blood",
+    "test": "web/src/reading_tests.blood::conversation search keeps original UTF8 offsets through lowercasing and append",
+    "note": "对大小写折叠产生不同字节长度的行按原字符计算字节偏移，输出原始选中内容。"
+  },
+  "tests/test_web_timeline.py::test_finishing_a_reply_keeps_the_reading_position_or_follows_the_bottom": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "web/src/reading_tests.blood::conversation navigation follows the bottom until a reader scrolls away and hides the single turn menu",
+    "note": "当前会话刷新沿用阅读状态，回到底部继续跟随。未实测完整收尾帧。"
+  },
+  "tests/test_web_timeline.py::test_history_replay_scrolls_only_once": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "web/src/reading_tests.blood::conversation navigation follows the bottom until a reader scrolls away and hides the single turn menu",
+    "note": "仅在会话批量装载后滚到底部，尚未计量真实 DOM 重排次数。"
+  },
+  "tests/test_web_timeline.py::test_last_turn_jump_finishes_when_an_image_loads_mid_scroll": {
+    "state": "partial",
+    "source": "web/src/reading_position.blood",
+    "test": "web/src/workflow_view_tests.blood::view image correction observes layout size only for a bounded interval and respects cancellation",
+    "note": "跳转后检测实际内容高度变化，图片请求完成时重新定位；有限次数检查且可打断。浏览器图像实际解码及尺寸变化尚需验收。"
+  },
+  "tests/test_web_timeline.py::test_live_output_does_not_drag_reader_back_to_bottom": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "web/src/reading_tests.blood::conversation navigation follows the bottom until a reader scrolls away and hides the single turn menu",
+    "note": "读者上滚离开底部后拒绝事件触发滚动，工具输出单独滚动。窗口事件时序待验。"
+  },
+  "tests/test_web_timeline.py::test_long_chat_groups_preview_list_keyboard_and_mobile": {
+    "state": "partial",
+    "source": "web/src/timeline.blood",
+    "test": "web/src/workflow_view_tests.blood::view timeline compacts the oldest turns into equal ranges and lets the reader enter and leave a preview",
+    "note": "按锁定算法将较早消息均分为长刻度，保留最新两轮以上的独立刻度，提供悬浮预览与 Home/End、方向键和 Escape 操作。移动端位置、焦点实机待验。"
+  },
+  "tests/test_web_timeline.py::test_old_search_finishing_after_navigation_keeps_the_new_match_count": {
+    "state": "covered",
+    "source": "web/src/reading.blood",
+    "test": "web/src/reading_tests.blood::conversation search fetches a single earlier page and ignores its response in another session",
+    "note": "过期页不能覆盖已切换会话的检索结果。命中刷新只基于当前记录。"
+  },
+  "tests/test_web_timeline.py::test_rapid_recall_shares_a_page_request_and_never_replaces_new_typing": {
+    "state": "partial",
+    "source": "web/src/input_history.blood",
+    "test": "web/src/input_history_tests.blood::input history newest sent text is recalled without submission and returns to the original draft",
+    "note": "到达历史页边界共享 earlier_request，恢复草稿已测，快速连按与新输入抢占需验。"
+  },
+  "tests/test_web_timeline.py::test_turn_previews_jump_follow_scroll_and_clear": {
+    "state": "partial",
+    "source": "web/src/timeline.blood",
+    "test": "web/src/workflow_view_tests.blood::view timeline compacts the oldest turns into equal ranges and lets the reader enter and leave a preview",
+    "note": "滚动离开底部后测量锚点位置，二分选择当前轮次并同步 aria-current；回到最新重新跟随。未做视口像素验收。"
+  },
+  "tests/test_web_timeline.py::test_up_recalls_unloaded_session_inputs_before_other_sessions_without_rendering_work": {
+    "state": "partial",
+    "source": "web/src/input_history.blood",
+    "test": "web/src/input_history_tests.blood::input history newest sent text is recalled without submission and returns to the original draft",
+    "note": "当前记录优先于本地最近发送历史，较早分页仍可能同时载入工具记录。"
+  },
+  "tests/test_web_timeline.py::test_wheel_interrupts_a_timeline_jump": {
+    "state": "partial",
+    "source": "web/src/reading_position.blood",
+    "test": "web/src/workflow_view_tests.blood::view image correction observes layout size only for a bounded interval and respects cancellation",
+    "note": "记录滚轮事件并取消正在进行的图片高度纠偏，浏览器平滑动画中断待检。"
+  },
+  "tests/test_web_timeline.py::test_work_and_output_have_independent_bounded_scroll_areas": {
+    "state": "partial",
+    "source": "web/src/work_section.blood",
+    "test": "web/src/work_section_tests.blood::work folds stop at queued messages answers and final assistant text",
+    "note": "工作组及工具输出独立滚动，CSS 上限分别 320 和 160 像素，未做浏览器实际高度断言。"
+  },
+  "tests/test_web_tool_titles.py::test_a_long_sentence_from_the_model_gives_way_to_the_clock_beside_it": {
+    "state": "partial",
+    "source": "web/src/work_section.blood",
+    "test": "client/src/step_title.blood::step titles prefer one bounded description and fall back to the first nonempty command line",
+    "note": "工作区摘要用受限描述和 title，计时单独一栏。实时计时和窄屏截断仍需处理。"
+  },
+  "tests/test_web_tool_titles.py::test_a_question_left_for_later_skipped_or_from_an_older_service_reads_plainly": {
+    "state": "partial",
+    "source": "web/src/work_rows.blood",
+    "test": "web/src/work_rows_tests.blood::question rows group answers in one user message and wait without displaying internal request IDs",
+    "note": "渲染迟到回答使用 display 隐藏内部 ID，并识别跳过状态。旧版本未携带结构化字段时依赖文字。"
+  },
+  "tests/test_web_tool_titles.py::test_a_question_waits_as_a_sentence_and_its_answer_is_the_persons_reply": {
+    "state": "partial",
+    "source": "web/src/work_rows.blood",
+    "test": "web/src/work_rows_tests.blood::question rows group answers in one user message and wait without displaying internal request IDs",
+    "note": "等待使用明确的中文状态，结构化答案放入单个用户气泡，缺整组工作折叠。"
+  },
+  "tests/test_web_tool_titles.py::test_completed_history_uses_description_and_legacy_steps_keep_command_titles": {
+    "state": "covered",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_rows_tests.blood::work titles retain exact source and streamed output and use the final status only",
+    "note": "有描述时用描述和可查看的原始命令，旧记录回退到第一条命令行。"
+  },
+  "tests/test_web_tool_titles.py::test_description_and_raw_source_are_plain_text_and_full_source_is_not_truncated": {
+    "state": "covered",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_rows_tests.blood::work titles retain exact source and streamed output and use the final status only",
+    "note": "标题和原命令使用纯文本，长命令中的脚本内容按原次数转义并保留全部源码。"
+  },
+  "tests/test_web_tool_titles.py::test_description_is_the_step_title_and_click_or_keyboard_reveals_exact_source_and_output": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_rows_tests.blood::work titles retain exact source and streamed output and use the final status only",
+    "note": "原生 details 折叠标题和原命令，流式输出放在同一行的详情中。点击与键盘行为未做窗口实测。"
+  },
+  "tests/test_web_tool_titles.py::test_failed_described_command_opens_source_and_error_without_losing_title": {
+    "state": "covered",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_rows_tests.blood::work titles retain exact source and streamed output and use the final status only",
+    "note": "以最终状态判错，失败时自动展开并保留标题、原始命令和错误正文。"
+  },
+  "tests/test_web_tool_titles.py::test_multiple_command_groups_have_no_count_headers_live_or_in_history": {
+    "state": "covered",
+    "source": "web/src/work_section.blood",
+    "test": "web/src/work_section_tests.blood::work folds stop at queued messages answers and final assistant text",
+    "note": "相邻工具和中间说明在同组内按原顺序排列，不额外输出命令计数标题。"
+  },
+  "tests/test_web_tool_titles.py::test_the_answers_are_one_bubble_that_shows_two_lines_of_a_long_question": {
+    "state": "partial",
+    "source": "web/src/work_rows.blood",
+    "test": "web/src/work_rows_tests.blood::question rows group answers in one user message and wait without displaying internal request IDs",
+    "note": "同次多个回答显示在同一气泡，以分隔线区分，问题摘要限两行并可展开，未测实际高度。"
+  },
+  "tests/test_web_tool_titles.py::test_the_work_folds_on_each_side_of_an_answer_and_waiting_for_it_is_not_work": {
+    "state": "partial",
+    "source": "web/src/work_section.blood",
+    "test": "web/src/work_section_tests.blood::work folds stop at queued messages answers and final assistant text",
+    "note": "在提问结果前后各自按记录时间计算用时，跳过中间等待，测试两段各为五秒和七秒。实时计时待补。"
+  },
+  "tests/test_web_tool_titles.py::test_wait_by_id_and_its_skip_list_the_original_questions": {
+    "state": "partial",
+    "source": "src/question_history.blood",
+    "test": "src/question_history_tests.blood::question history restores titles for waits by id and separates visible late replies from raw input",
+    "note": "按请求 ID 恢复原始问题，跳过状态作为回答展示，未补完整交互回放。"
+  },
+  "tests/test_web_tool_titles.py::test_waiting_for_an_answer_is_said_in_the_language_of_the_interface": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_rows_tests.blood::question rows group answers in one user message and wait without displaying internal request IDs",
+    "note": "中文阻塞提问显示等待你的回答，英文全局语言切换待实现。"
+  },
+  "tests/test_web_ui.py::test_closing_either_search_aborts_the_pending_fetch": {
+    "state": "partial",
+    "source": "src/history_search.blood",
+    "test": "src/history_search_tests.blood::history search simultaneous queries reuse the cache and cancelled work never creates one",
+    "note": "服务端检索可取消，窗口检索切换已有请求隔离，关闭时两种检索均中止 fetch 的行为仍待验。"
+  },
+  "tests/test_web_ui.py::test_code_toolbar_preserves_wrap_focus_scroll_selection_and_original_copy": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown preview keeps its original code and suppresses recursive previews across streaming updates",
+    "note": "复制事件保留原始源码，换行开关作用于各自代码块，焦点、选择和卷动保留需浏览器验收。"
+  },
+  "tests/test_web_ui.py::test_diff_split_wrap_folds_current_file_and_live_refresh_position": {
+    "state": "partial",
+    "source": "web/src/diff_layout.blood",
+    "test": "web/src/diff_layout_tests.blood::diff pairs deletions and additions while keeping wrapped file focus and folds on live refresh",
+    "note": "差异按文件分组，增删行并排配对，支持换行、折叠和目录跳转，刷新期间保持旧节点与焦点，省去先清空再加载的跳动。浏览器像素级保持尚未验收。"
+  },
+  "tests/test_web_ui.py::test_file_link_style_does_not_style_type_icons_as_code_or_reserve_menu_space": {
+    "state": "partial",
+    "source": "web/src/link_labels.blood",
+    "test": "web/src/work_click_tests.blood::file links use local icons native controls and normalized destinations while discarding unsafe schemes",
+    "note": "本地图标独立 SVG，无代码块样式，语内菜单按钮间距未实测。"
+  },
+  "tests/test_web_ui.py::test_late_overview_refresh_does_not_replace_a_turn_diff": {
+    "state": "partial",
+    "source": "web/src/diff_view.blood",
+    "test": "web/src/diff_layout_tests.blood::diff quick command refreshes once and stale changes cannot replace a historical turn",
+    "note": "按请求 ID 和所选提交隔离当前概览与历史差异，切换时忽略未结束的旧请求。真实窗口竞态待验。"
+  },
+  "tests/test_web_ui.py::test_local_link_type_icons_are_escaped_local_svg": {
+    "state": "partial",
+    "source": "web/src/link_labels.blood",
+    "test": "web/src/work_click_tests.blood::file links use local icons native controls and normalized destinations while discarding unsafe schemes",
+    "note": "以本地 SVG 显示 CSV、PDF、图像、代码和普通文档，类别数量与原版有差异。"
+  },
+  "tests/test_web_ui.py::test_markdown_fence_preview_source_and_copy_while_streaming": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown preview keeps its original code and suppresses recursive previews across streaming updates",
+    "note": "Markdown 围栏默认预览，可开关原始源码并复制原文。已测未闭合与续写，真实焦点待验。"
+  },
+  "tests/test_web_ui.py::test_markdown_preview_keeps_nested_code_independent": {
+    "state": "covered",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown preview keeps its original code and suppresses recursive previews across streaming updates",
+    "note": "最外层 MD 围栏单独生成预览，内层 MD 和 JS 保留独立源码与换行控件。"
+  },
+  "tests/test_web_ui.py::test_new_conversation_closes_the_mobile_sidebar_and_preserves_project_draft": {
+    "state": "covered",
+    "source": "web/src/input_flow.blood",
+    "test": "web/src/input_flow_tests.blood::input keyboard respects overlays and phone navigation preserves the project draft",
+    "note": "新建对话关闭手机侧栏，并按项目保留原草稿。"
+  },
+  "tests/test_web_ui.py::test_palette_keyboard_groups_search_race_and_no_model_command": {
+    "state": "partial",
+    "source": "web/src/terminal_view.blood",
+    "test": "web/src/input_flow_tests.blood::input keyboard respects overlays and phone navigation preserves the project draft",
+    "note": "已有快捷搜索与覆盖层键盘处理，未实现完整分组命令面板和所有检索竞争验证。"
+  },
+  "tests/test_web_ui.py::test_preview_is_readonly_capped_authenticated_and_root_restricted": {
+    "state": "partial",
+    "source": "src/workspace.blood",
+    "test": "src/worktree_file_tests.blood::worktree files HTML grants PDF downloads and image paths are checked again after removal",
+    "note": "工作目录边界、隔离预览及文件授权已有底层测试，未逐路由测超限和只读组合。"
+  },
+  "tests/test_web_ui.py::test_preview_tabs_markdown_source_html_and_stale_requests": {
+    "state": "covered",
+    "source": "web/src/document_tabs.blood",
+    "test": "web/src/document_tab_tests.blood::document tabs preserve the original HTML frame and Markdown source and ignore closed reads",
+    "note": "工作台的源码、刷新及切换经过浏览器验证，关闭标签时拒绝迟到的响应。"
+  },
+  "tests/test_web_ui.py::test_quick_command_refreshes_changes_once": {
+    "state": "partial",
+    "source": "web/src/local_commands.blood",
+    "test": "web/src/diff_layout_tests.blood::diff quick command refreshes once and stale changes cannot replace a historical turn",
+    "note": "本机命令完成后仅触发一次当前变更刷新，未打开变更与历史视图不刷新；文件状态和实际请求计数仍需浏览器验证。"
+  },
+  "tests/test_web_ui.py::test_slow_attachment_survives_switch_away_and_back_before_completion": {
+    "state": "partial",
+    "source": "web/src/network.blood",
+    "test": "web/src/attachment_tests.blood::late file reads stay out of other conversations and text files remain separate from images",
+    "note": "迟到文本读取不泄漏到其他会话，切回原会话仍能继续的情况待补。"
+  },
+  "tests/test_web_ui.py::test_streamed_text_blocks_share_markdown_fences": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_markdown_tests.blood::work markdown preview keeps its original code and suppresses recursive previews across streaming updates",
+    "note": "同一流的 Markdown 按累积原文解析，未闭合和结束共用围栏。多段实际流事件未逐个验收。"
+  },
+  "tests/test_web_ui.py::test_switcher_does_not_offer_no_project_as_a_project": {
+    "state": "partial",
+    "source": "web/src/panels.blood",
+    "test": "web/src/interaction_tests.blood::browsing project history never shadows folder navigation",
+    "note": "独立工作区入口与项目列表分离，缺无项目时切换器完整 UI 测试。"
+  },
+  "tests/test_web_ui.py::test_work_summary_distinguishes_failed_from_stopped": {
+    "state": "covered",
+    "source": "web/src/work_section.blood",
+    "test": "web/src/work_section_tests.blood::work folds stop at queued messages answers and final assistant text",
+    "note": "区分主动停止与最终退出失败，失败数仅统计失败命令，自动展开失败所在工作组和命令。"
+  },
+  "tests/test_web_usage.py::test_usage_page_leads_with_the_total_and_shows_each_models_share": {
+    "state": "covered",
+    "source": "web/src/panels.blood",
+    "test": "web/src/settings_usage_tests.blood::usage chart legend and ring select the same model and reset with a different period",
+    "note": "真实模型用量页的日期刻度、悬停和图例联动已验证，比例使用离线样本。"
+  },
+  "tests/test_web_usage.py::test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_money_spent": {
+    "state": "partial",
+    "source": "web/src/usage.blood",
+    "test": "web/src/usage_tests.blood::usage shows current service totals and descending model shares separately from plan estimates",
+    "note": "按活动连接选中，套餐折算与 API 费用分开。历史日志缺逐次连接时退回会话配置，未展示套餐限额。"
+  },
+  "tests/test_web_workbench.py::test_a_commit_message_being_written_survives_staging_and_goes_once_committed": {
+    "state": "partial",
+    "source": "client/src/flow.blood",
+    "test": "client/src/git_workbench_tests.blood::git untracked labels and staging preserve the commit message until a successful commit",
+    "note": "暂存、刷新和取消提交都保留说明，确认提交后成功才清空，防重复请求。实际 Git 窗口流程未验。"
+  },
+  "tests/test_web_workbench.py::test_a_turn_says_what_it_is_doing": {
+    "state": "partial",
+    "source": "web/src/transcript.blood",
+    "test": "web/src/work_tests.blood::work presentation legacy reasoning does not replace status or reach rendered history",
+    "note": "工具描述、等待提问、回复及思考状态分开，仍需核对全部当前动作枚举。"
+  },
+  "tests/test_web_workbench.py::test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo": {
+    "state": "partial",
+    "source": "web/src/ui.blood",
+    "test": "web/src/interaction_tests.blood::hidden pages retain reminders until visible and activity only reviews the displayed versions",
+    "note": "活动列表区分运行和待查，提供查看与撤销入口，卡片折叠与标记回滚待验。"
+  },
+  "tests/test_web_workbench.py::test_closed_csv_preview_skips_localization_until_reopened": {
+    "state": "partial",
+    "source": "web/src/documents.blood",
+    "test": "web/src/document_tab_tests.blood::document tables preserve real rows columns margins and one based CSV row numbers with a read only limit",
+    "note": "CSV 支持行号、列头、只读限制和表格原生选区，关闭标签移除数据。语言切换期间未实测本地化遍历次数。"
+  },
+  "tests/test_web_workbench.py::test_context_settings_are_opt_in_and_save_current_or_new_defaults": {
+    "state": "partial",
+    "source": "src/compaction.blood",
+    "test": "src/compaction_tests.blood::compaction preserves the fallback window when disabled",
+    "note": "默认关闭可选压缩并保留上下文窗口，设置当前和未来会话两个作用域尚待窗口验证。"
+  },
+  "tests/test_web_workbench.py::test_drive_paths_are_navigable_and_match_git_in_changed_files": {
+    "state": "partial",
+    "source": "web/src/work_click.blood",
+    "test": "web/src/work_click_tests.blood::document actions separate default preview source refresh folders and shared picture popup",
+    "note": "Windows 盘符分层导航保持路径分隔符，Git 改动项路径归一化待验。"
+  },
+  "tests/test_web_workbench.py::test_files_shows_its_folder_as_steps_and_keeps_it_when_a_file_is_opened_and_closed": {
+    "state": "partial",
+    "source": "web/src/document_tabs.blood",
+    "test": "web/src/document_tab_tests.blood::document tabs preserve the original HTML frame and Markdown source and ignore closed reads",
+    "note": "文档按工作目录与会话文件区分，返回文件夹并记忆上次成功加载的目录，切换会话清空。文件页关闭后实际操作待验。"
+  },
+  "tests/test_web_workbench.py::test_git_names_an_untracked_file_as_a_person_would_and_offers_the_commit_once_something_is_staged": {
+    "state": "partial",
+    "source": "client/src/git.blood",
+    "test": "client/src/git_workbench_tests.blood::git untracked labels and staging preserve the commit message until a successful commit",
+    "note": "未跟踪显示中文标签，暂存后提供高亮提交，表单动作和提交内容已覆盖，窗口样式待验。"
+  },
+  "tests/test_web_workbench.py::test_more_terminals_than_fit_keep_the_one_in_use_in_sight_and_show_no_scrollbar": {
+    "state": "partial",
+    "source": "web/src/terminal_view.blood",
+    "test": "web/src/input_flow_tests.blood::terminal lifecycle deduplicates open preserves hidden focus retries and rejects results after navigation",
+    "note": "选中标签采用 sticky，隐藏横向滚动条，终端生命周期测试已补，窄屏真实位置待验。"
+  },
+  "tests/test_web_workbench.py::test_native_and_page_search_use_the_same_switcher": {
+    "state": "partial",
+    "source": "web/src/terminal_view.blood",
+    "test": "web/src/input_flow_tests.blood::input keyboard respects overlays and phone navigation preserves the project draft",
+    "note": "Web 由 Ctrl+K 打开搜索，原生菜单是否走同一入口需桌面验收。"
+  },
+  "tests/test_web_workbench.py::test_overview_commits_shows_the_branch_and_settings_is_one_window": {
+    "state": "partial",
+    "source": "client/src/git.blood",
+    "test": "src/git_tests.blood::Git header quick actions follow branch conditions and preserve pull request state",
+    "note": "已有分支状态、提交操作及单一设置对话框，未完整测试从概览提交。"
+  },
+  "tests/test_web_workbench.py::test_port_change_restores_text_attachments_preferences_and_session": {
+    "state": "partial",
+    "source": "web/src/drafts.blood",
+    "test": "web/src/input_flow_tests.blood::input cross tab restore rereads attachments once and rejects stale reads after local edits",
+    "note": "保存与恢复包含文本和附件，尚未验证端口变化下全部会话和视图偏好。"
+  },
+  "tests/test_web_workbench.py::test_preview_uses_different_cookie_host_and_blocks_service_origin": {
+    "state": "partial",
+    "source": "src/html_preview.blood",
+    "test": "src/html_preview.blood::web document access only allows public static assets below the approved parent",
+    "note": "HTML 在隔离源和受限 iframe 中加载，尚需浏览器验证 cookie 主机及跨源访问阻断。"
+  },
+  "tests/test_web_workbench.py::test_skill_settings_keep_shared_skills_read_only_and_separate_from_project": {
+    "state": "partial",
+    "source": "src/instructions.blood",
+    "test": "src/skill_entry_tests.blood::skill entry shared and personal directories resolve duplicate names according to trust even with a BOM and a long header",
+    "note": "共享和个人技能已按来源处理，未验证完整只读面板和项目区分。"
+  },
+  "tests/test_web_workbench.py::test_the_git_panel_of_a_folder_outside_a_repository_explains_and_offers_nothing_to_retry": {
+    "state": "partial",
+    "source": "client/src/git.blood",
+    "test": "client/src/git_workbench_tests.blood::git only current branch keeps localized search and creation and a folder without Git offers no actions",
+    "note": "非仓库仅返回一条说明，无重试按钮与底层 fatal 消息，实际非仓库窗口未验。"
+  },
+  "tests/test_web_workbench.py::test_workbench_panels_file_csv_git_and_safe_review": {
+    "state": "partial",
+    "source": "src/workspace.blood",
+    "test": "src/worktree_file_tests.blood::worktree files HTML grants PDF downloads and image paths are checked again after removal",
+    "note": "文件预览、CSV、Git 和安全还原分别有测试，完整工作区交互链仍需端到端验收。"
+  }
+}

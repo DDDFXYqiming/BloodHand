@@ -1,0 +1,88 @@
+[
+  {
+    "harness": "FreeHand",
+    "group": "group/deepseek-v4.1-flash",
+    "effort": "high",
+    "contract": "e07715bd45833452c95d83c89314f9653fe5c0d542cd43b5e546aa8a47aae2c0",
+    "speakers": [
+      "web",
+      "cli",
+      "web",
+      "cli"
+    ],
+    "user_messages": 4,
+    "model_calls": 6,
+    "tools": 2,
+    "trace_numbers": [
+      1,
+      2,
+      3,
+      2,
+      3,
+      4
+    ],
+    "renumbered_copy": true,
+    "replies": [
+      "OK",
+      "37",
+      "BANANA",
+      "75"
+    ],
+    "exact_format": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "outcomes": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "artifact": "BANANA\n37\n"
+  },
+  {
+    "harness": "BloodHand",
+    "group": "group/deepseek-v4.1-flash",
+    "effort": "high",
+    "contract": "e07715bd45833452c95d83c89314f9653fe5c0d542cd43b5e546aa8a47aae2c0",
+    "speakers": [
+      "web",
+      "cli",
+      "web",
+      "cli"
+    ],
+    "user_messages": 4,
+    "model_calls": 6,
+    "tools": 2,
+    "trace_numbers": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "renumbered_copy": false,
+    "replies": [
+      "OK",
+      "37",
+      "BANANA",
+      "75"
+    ],
+    "exact_format": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "outcomes": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "artifact": "BANANA\n37\n"
+  }
+]

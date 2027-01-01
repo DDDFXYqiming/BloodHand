@@ -1,0 +1,139 @@
+namespace trials
+
+priv struct Source {
+    priv mt: [u32; 624] = [0u32; 624]
+    priv index: u64 = 624
+}
+
+@overflow(wrap)
+priv fn source(seed: u32) -> Source {
+    let state = Source {}
+    state.mt[0] = 19650218
+    for i in 1..624u64 {
+        let prev = state.mt[i - 1]
+        state.mt[i] = 1812433253 * (prev ^ (prev >> 30)) + i.to_u32()
+    }
+    let i: u64 = 1
+    for step in 0..1247u64 {
+        let prev = state.mt[i - 1]
+        let first = step < 624
+        let factor: u32 = if first { 1664525 } else { 1566083941 }
+        let x = state.mt[i] ^ ((prev ^ (prev >> 30)) * factor)
+        state.mt[i] = if first { x + seed } else { x - i.to_u32() }
+        i += 1
+        if i == 624 { state.mt[0] = state.mt[623]; i = 1 }
+    }
+    state.mt[0] = 0x80000000
+    state
+}
+
+@overflow(wrap)
+priv fn next(mut state: Source) -> u32 {
+    if state.index == 624 {
+        for i in 0..624u64 {
+            let y = (state.mt[i] & 0x80000000) | (state.mt[(i + 1) % 624] & 0x7fffffff)
+            let mask: u32 = if y & 1 == 0 { 0 } else { 0x9908b0df }
+            state.mt[i] = state.mt[(i + 397) % 624] ^ (y >> 1) ^ mask
+        }
+        state.index = 0
+    }
+    let x = state.mt[state.index]
+    state.index += 1
+    x ^= x >> 11
+    x ^= (x << 7) & 0x9d2c5680
+    x ^= (x << 15) & 0xefc60000
+    x ^ (x >> 18)
+}
+
+priv fn rand(mut state: Source, bound: u64) -> u64 {
+    let bits: u64 = 1
+    while (1u64 << bits) <= bound { bits += 1 }
+    loop {
+        let n = next(mut state).to_u64() >> (32 - bits)
+        if n < bound { return n }
+    }
+}
+
+priv fn words(s: str, name: str) -> Vec<str> fails { Fault } {
+    let text = before(after(s, "\n$name = ["), "]")
+    let xs: Vec<str> = []
+    for line in text.lines() {
+        if line.trim().starts_with("#") { continue }
+        let fields = line.split("\"")
+        let i: u64 = 1
+        while i < fields.len() { xs.push(fields[i].clone()); i += 2 }
+    }
+    if xs.is_empty() { fail bad("Missing benchmark vocabulary $name") }
+    xs
+}
+
+priv fn category(mut state: Source) -> u64 {
+    let a = next(mut state) >> 5
+    let b = next(mut state) >> 6
+    let n = (a.to_f64() * 67108864.0 + b.to_f64()) / 9007199254740992.0
+    if n < 0.6 { 2 } else if n < 0.8 { 1 } else if n < 0.95 { 0 } else { 3 }
+}
+
+priv fn log_cases(dir: str, src: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let expected = data(join(src, "tests/test_outputs.py"), "2fc06a6ce1944ad82f84fb437395fa75ed8c0eadd385b92e375c27e5bc9cb2b4")?
+    let gen = data(join(src, "environment/log_generator_deterministic.py"), "beb6eff59979e9aa0be63ce8a0f1b0df1178f92871f04ba9f76fa70cf8beb81c")?
+    let names: Vec<str> = ["ERROR", "WARNING", "INFO", "DEBUG"]
+    let sources = words(gen, "sources")?
+    let messages: Vec<Vec<str>> = []
+    for level in names { messages.push(words(gen, "${std.text.lower(level)}_messages")?) }
+    let values: Vec<Vec<str>> = []
+    for key in ["users", "services", "files", "exceptions", "emails", "functions", "queries"] { values.push(words(gen, key)?) }
+    let labels: Vec<str> = ["user", "service", "file", "exception", "email", "func", "query"]
+    let counts: [u64; 15] = [0u64; 15]
+    let logs = join(dir, "logs")
+    make(logs)?
+    for k in 0..41u64 {
+        let day = if k < 29 { k + 3 } else { k - 28 }
+        let month: u64 = if k < 29 { 7 } else { 8 }
+        let date = "2025-${number(month)}-${number(day)}"
+        for j in 0..sources.len() {
+            let state = source((20250000 + month * 100 + day + j).to_u32())
+            let n = 200 + rand(mut state, 801)
+            let file = ""
+            for row in 0..n {
+                let level = category(mut state)
+                let msg = messages[level][rand(mut state, messages[level].len())].clone()
+                for i in 0..values.len() {
+                    if i == 3 { msg = msg.replace("{n}", "${1 + rand(mut state, 5000)}") }
+                    if i == 6 { msg = msg.replace("{args}", "${1 + rand(mut state, 10)}") }
+                    let value = values[i][rand(mut state, values[i].len())]
+                    msg = msg.replace("{${labels[i]}}", value)
+                }
+                let hour = number(rand(mut state, 24))
+                let minute = number(rand(mut state, 60))
+                let second = number(rand(mut state, 60))
+                file.push("$date $hour:$minute:$second [${names[level]}] $msg\n")
+                if level < 3 {
+                    if k == 40 { counts[level] += 1 }
+                    if k >= 34 { counts[level + 3] += 1 }
+                    if k >= 11 { counts[level + 6] += 1 }
+                    if month == 8 { counts[level + 9] += 1 }
+                    counts[level + 12] += 1
+                }
+            }
+            write(join(logs, "${date}_${sources[j]}.log"), file)?
+        }
+    }
+    let csv = "period,severity,count\n"
+    let ix: u64 = 0
+    for period in ["today", "last_7_days", "last_30_days", "month_to_date", "total"] {
+        for level in 0..3u64 {
+            let count = counts[ix]
+            if !expected.contains("[\"$period\", \"${names[level]}\", \"$count\"]") { fail bad("Generator mismatch at $period ${names[level]}: $count") }
+            csv.push("$period,${names[level]},$count\n")
+            ix += 1
+        }
+    }
+    csv
+}
+
+test "reproduce integer seeded event sequence" {
+    let rng = source(42)
+    assert next(mut rng) == 2746317213
+    assert next(mut rng) == 478163327
+}

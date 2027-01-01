@@ -1,0 +1,191 @@
+namespace bloodhand
+
+priv fn registration_grant(scope_text:str,nonce:str,sub:str) -> J needs {std.sys.Clock} {
+    let claims=obj([("iss",js(AUTH_ORIGIN)),("aud",js("issued")),("nonce",js(nonce)),("exp",jf(now()+600.0)),
+        ("sub",js(sub)),("email",js("dev@example.invalid"))])
+    obj([("access_token",js("local-first")),("refresh_token",js("local-second")),("expires_in",jn(3600)),
+        ("scope",js(scope_text)),("id_token",js("e30.${b64url(claims.json())}.eA"))])
+}
+
+priv fn local_grant(app:App) -> J needs {Local} fails {Problem} {
+    let host=install_id(app)?
+    let token=registration_grant("openid profile $PLAN_SCOPE","test","person")
+    let _=save_registration(app,J {},token,"issued","test",host)?
+    auth_store(app)?
+}
+
+test "plan registration new and returning accounts bind the client and host and store grants privately" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reg")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let host=install_id(app)?
+        let callback="http://127.0.0.1:1455/auth/callback"
+        let verifier=random_id(32)?
+        let start=login_params(J {},host,LoginChallenge {verifier:verifier,nonce:"nonce",state:"state"},callback)
+        assert host.starts_with("urn:uuid:") && host.len()==45 && start.s("ext_agent_host_id")==host
+        assert start.s("client_id")=="dynamic_agent_client" && start.s("agent_name_hint")=="BloodHand"
+        assert start.s("resource")==OPENAI_URL && start.s("scope")=="openid profile email offline_access resource.invoke $PLAN_SCOPE"
+        assert start.s("code_challenge_method")=="S256" && start.s("code_challenge")==pkce(verifier)
+        assert start.s("redirect_uri")==callback && start.s("nonce")=="nonce" && start.s("state")=="state"
+        let reply=parse(r#"{"code":"local","client_id":"issued"}"#)
+        let id=registered_id(J {},reply)?
+        let fields=parse_form(form(registration_fields(id,reply,verifier,callback)))
+        assert fields.s("client_id")==id && fields.s("resource")==OPENAI_URL && fields.s("redirect_uri")==callback
+        assert fields.s("grant_type")=="authorization_code" && fields.s("code")=="local" && fields.size()==6
+        assert pkce(fields.s("code_verifier"))==start.s("code_challenge")
+        let token=registration_grant(start.s("scope"),"nonce","person")
+        let saved=save_registration(app,J {},token,id,"nonce",host)?
+        assert saved.flag("first",false) && saved.flag("plan_usage",false) && !saved.has("access_token")
+        let store=auth_store(app)?
+        let old=active_account(store)
+        assert store.s("active")=="person" && old.s("client_id")==id && old.s("refresh_token")=="local-second"
+        if !windows() {
+            for name in ["auth.json","host_id"] {assert std.sys.Fs.stat(join(app.home,name))?.mode&0o777u16==0o600u16}
+        }
+        let again=login_params(old,install_id(app)?,LoginChallenge {verifier:verifier,nonce:"nonce",state:"state"},callback)
+        assert again.s("ext_agent_host_id")==host && again.s("client_id")==id && !again.has("agent_name_hint")
+        assert again.s("login_hint")=="dev@example.invalid" && registered_id(old,J {})?==id
+        let next=save_registration(app,old,token,id,"nonce",host)?
+        assert !next.flag("first",true) && active_account(auth_store(app)?).s("ext_agent_host_id")==host
+    }
+}
+
+test "plan registration a stale nonce missing registration and unexpected subject cannot replace the active account" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reg-subject")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let host=install_id(app)?
+        assert (try registered_id(J {},J {})).is_err()
+        assert (try registered_id(J {},obj([("client_id",js(DYNAMIC_CLIENT))]))).is_err()
+        let token=registration_grant(PLAN_SCOPE,"first","other")
+        assert (try save_registration(app,J {},token,"issued","second",host)).is_err()
+        assert !file(join(app.home,"auth.json"))
+        let prior=local_grant(app)?
+        assert (try save_registration(app,active_account(prior),token,"issued","first",host)).is_err()
+        assert auth_store(app)?==prior
+    }
+}
+
+test "plan registration grants without the requested scope disable plan use and empty refresh scopes keep the last explicit set" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reg-scope")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let host=install_id(app)?
+        let token=registration_grant("openid profile email offline_access","test","other")
+        let saved=save_registration(app,J {},token,"issued","test",host)?
+        assert !saved.flag("plan_usage",true) && !use_plan(transport_config(),active_account(auth_store(app)?))
+        let data=local_grant(app)?
+        let next=active_account(data)
+        apply_tokens(mut next,registration_grant("  \t  ","test","person"))?
+        assert next.get("scopes")==active_account(data).get("scopes") && next.flag("plan_usage",false)
+        apply_tokens(mut next,registration_grant("openid\t$PLAN_SCOPE\nprofile","test","person"))?
+        assert next.get("scopes")==strings(["openid",PLAN_SCOPE,"profile"]) && next.flag("plan_usage",false)
+        apply_tokens(mut next,token)?
+        assert !next.flag("plan_usage",true)
+    }
+}
+
+test "plan registration refresh clears only unusable grants across nested error shapes and preserves the other account and keys" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reg-refresh")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let host=install_id(app)?
+        let token=registration_grant(PLAN_SCOPE,"test","other")
+        let _=save_registration(app,J {},token,"issued","test",host)?
+        set_key(app,"BH_AUTH_KEY","local-only")?
+        let data=local_grant(app)?
+        for body in ["bad json",r#"{"error":{"code":"temporary"}}"#,r#"{"error":"temporarily_unavailable"}"#] {
+            assert (try apply_plan_refresh(app,data,Reply {status:503,body:body.clone()})).is_err()
+            assert auth_store(app)?==data
+        }
+        for body in [r#"{"error":"refresh_token_reused"}"#,r#"{"error":{"code":"invalid_grant"}}"#,
+            r#"{"error":{"type":"refresh_token_expired"}}"#,r#"{"code":"refresh_token_invalidated"}"#,
+            r#"{"error":"token_expired"}"#,r#"{"error":"invalid_refresh_token"}"#] {
+            store_auth(app,data)?
+            assert (try apply_plan_refresh(app,data,Reply {status:400,body:body.clone()})).is_err()
+            let cleaned=auth_store(app)?
+            let entry=active_account(cleaned)
+            for key in ["access_token","refresh_token","expires_at","id_token"] {assert !entry.has(key)}
+            assert entry.s("client_id")=="issued" && cleaned.s("active")=="person" && install_id(app)?==host
+            assert cleaned.get("accounts").get("other")==data.get("accounts").get("other")
+            assert cleaned.get("api_keys")==data.get("api_keys")
+        }
+    }
+}
+
+test "plan registration rotates a complete grant once then revokes the rotated value without losing the registration" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reg-rotate")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let host=install_id(app)?
+        let data=local_grant(app)?
+        let incomplete=Reply {status:200,body:r#"{"access_token":"incomplete","expires_in":3600}"#}
+        assert (try apply_plan_refresh(app,data,incomplete)).is_err() && auth_store(app)?==data
+        let complete=Reply {status:200,body:r#"{"access_token":"third","refresh_token":"fourth","expires_in":3600}"#}
+        assert apply_plan_refresh(app,data,complete)?=="third"
+        let fresh=auth_store(app)?
+        let acct=active_account(fresh)
+        assert plan_token(app,acct,false)?=="third" && acct.s("refresh_token")=="fourth"
+        assert acct.flag("plan_usage",false) && acct.s("id_token")==active_account(data).s("id_token")
+        let fields=revocation_fields(acct)
+        assert fields.size()==3 && fields.s("token")=="fourth" && fields.s("token_type_hint")=="refresh_token" && fields.s("client_id")=="issued"
+        forget_grant(app,fresh)?
+        let registration=active_account(auth_store(app)?)
+        assert !registration.has("refresh_token") && registration.s("client_id")=="issued" && install_id(app)?==host
+        assert !use_plan(transport_config(),registration)
+    }
+}
+
+priv fn submit_callback(port:u16,query:str) -> std.os.Fd needs {Local} fails {Problem} {
+    let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec {sec:3,nsec:0})) catch {e=>fail network(e)}
+    errdefer std.sys.Net.close_quiet(move fd)
+    nonblock(fd)?
+    transmit(fd,"GET $CHATGPT_AUTH_PATH?$query HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n",b"",Output {},3000)?
+    move fd
+}
+
+test "plan registration callback ignores a stale state and completes on the same local listener" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let sock=oauth_listen(0)?
+        defer std.sys.Net.close_quiet(move sock)
+        let port=std.sys.Net.local_port(sock)?
+        let stale=submit_callback(port,"code=old&state=stale")?
+        defer std.sys.Net.close_quiet(move stale)
+        let current=submit_callback(port,"code=new&state=current&client_id=issued")?
+        defer std.sys.Net.close_quiet(move current)
+        let reply=oauth_reply(sock,CHATGPT_AUTH_PATH,"current",7000)?
+        assert receive_packet(stale,Output {},3000)?.status==400 && receive_packet(current,Output {},3000)?.status==200
+        assert reply.s("code")=="new" && registered_id(J {},reply)?=="issued"
+    }
+}
+
+test "plan registration new and wide profile directories protect grants without changing unrelated folders" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.os.Libc} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-reg-home")?
+        defer tmp.close_quiet()
+        let newly=join(tmp.path(),"fresh")
+        let patch=std.sys.EnvPatch.new().set("BLOODHAND_HOME",newly)?
+        let selected=provide {std.sys.Env.Overlay(move patch)} {profile()?}
+        assert directory(selected)
+        if !windows() {
+            assert (std.sys.Fs.stat(selected)?.mode&0o777u16)==0o700u16
+            for name in ["old","foreign","used"] {
+                let dir=join(tmp.path(),name)
+                mkdir(dir)?
+                if name=="foreign" {private_write(join(dir,"other.txt"),"retain")?}
+                if name=="used" {private_write(join(dir,"auth.json"),"{}")?}
+                let fd=std.sys.Fs.open(dir,.ReadNonBlockNoFollow)?
+                defer close_file(move fd)
+                std.sys.set_file_mode(fd,0o755)?
+                protect_profile(dir)
+                let expected=if name=="foreign" {0o755u16} else {0o700u16}
+                assert (std.sys.Fs.stat(dir)?.mode&0o777u16)==expected
+            }
+        }
+    }
+}

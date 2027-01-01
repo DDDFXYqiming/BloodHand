@@ -1,0 +1,5 @@
+control	refX	refY	refW	refH	bhX	bhY	bhW	bhH	dX	dY	dW	dH
+images.first	480	337	480	270	480	337	480	270	0	0	0	0
+images.zoom	420	303	600	338	420	303	600	338	0	0	0	0
+images.second	590	312	260	320	590	312	260	320	0	0	0	0
+images.controls	16	60	358	32	16	60	358	32	0	0	0	0

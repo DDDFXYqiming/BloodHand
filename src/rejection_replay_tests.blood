@@ -1,0 +1,91 @@
+namespace bloodhand
+
+priv fn edited_for_recovery(app:App,change:J) -> Session needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,true,J {})?
+    let s=open_session(dir,true,Output {})?
+    s.cfg.put("provider",js(CHAT))
+    save(join(dir,"config.json"),s.cfg)?
+    s.items=[user_message(CHAT,"original",[]),assistant_message(CHAT,"first answer")]
+    checkpoint(mut s)?
+    s.items.push(change.clone())
+    s.pending=true
+    s.items.push(user_message(CHAT,"late user",["data:image/png;base64,$TINY_PNG"]))
+    remember_pending_user(mut s)
+    checkpoint(mut s)?
+    s
+}
+
+test "rejection replay reverts malformed Chat content and missing tool call ids once and retains the new message on restart" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-recover-schema")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for resume in [false,true] {
+            for reason in ["messages[1].content: missing field `url`","messages[1].content: unknown variant `unsupported_attachment`",
+                "Failed to deserialize the JSON body into the target type: messages[121]: missing field `tool_call_id` at line 1 column 153954"] {
+                let addition=if reason.contains("tool_call_id") {parse(r#"{"role":"tool","content":"result without an id"}"#)}
+                    else {parse(r#"{"role":"user","content":[{"type":"unsupported_attachment"}]}"#)}
+                let session=edited_for_recovery(app,addition)?
+                let late=session.items[3].clone()
+                let dir=session.dir.clone()
+                if resume {session=open_session(dir,true,Output {})?}
+                let err=invalid("http_422",reason)
+                assert session.pending && recover_rejection(mut session,err)?
+                assert !recover_rejection(mut session,err)?
+                let after=open_session(dir,true,Output {})?
+                assert !after.pending && after.tail.is_empty() && !after.meta.flag("transcript_edit_pending",true)
+                assert after.items[0]==user_message(CHAT,"original",[]) && after.items[1]==assistant_message(CHAT,"first answer")
+                assert after.items[2]==late && arr(after.items).json().split("late user").len()==2
+                let text=arr(after.items).json()
+                assert text.contains("HTTP 422") && !text.contains("result without an id")
+                for item in after.items {assert item!=addition}
+                let log=required(join(dir,"log/journal.jsonl"))?
+                assert log.split("transcript_revert").len()==2 && !log.contains("image_strip")
+            }
+        }
+    }
+}
+
+test "rejection replay only indexed schema errors revert a pending edit and repeated responses cannot repeat the repair" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-recover-bounds")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for (reason,expected) in [("tools[0]: missing field `name`",false),("reasoning_effort: invalid value",false),
+            ("messages[1].content: exceeds the service size limit",false),("missing field `url`",false),
+            ("messages[1]: unknown variant `input_text`, expected one of `text`, `image_url`, `file`",true),
+            ("messages[1].content: missing field `url`",true)] {
+            let addition=user_message(CHAT,"edited",["data:image/png;base64,$TINY_PNG"])
+            let s=edited_for_recovery(app,addition)?
+            let err=invalid("http_422",reason)
+            assert recover_rejection(mut s,err)?==expected
+            assert !recover_rejection(mut s,err)?
+            let after=open_session(s.dir,true,Output {})?
+            assert after.pending!=expected && (after.items[2]==addition)!=expected
+            let log=read(join(s.dir,"log/journal.jsonl"))
+            assert !log.contains("image_strip") && log.split("transcript_revert").len()==if expected {2u64} else {1u64}
+        }
+    }
+}
+
+test "rejection replay repairs input image chat and native shapes once and survives reopening" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-recover-image")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for kind in ["image","image_url","input_image"] {
+            let s=tool_session(app)?
+            s.cfg.put("provider",js(CHAT))
+            save(join(s.dir,"config.json"),s.cfg)?
+            let block=obj([("type",js(kind)),("image_url",js("data:image/png;base64,$TINY_PNG"))])
+            s.items=[obj([("role",js("user")),("content",arr([block]))])]
+            checkpoint(mut s)?
+            let err=invalid("http_422","invalid image data")
+            assert recover_rejection(mut s,err)? && !recover_rejection(mut s,err)?
+            let after=open_session(s.dir,true,Output {})?
+            assert !has_images(after.items[0]) && after.items[0].get("content").at(0).s("type")=="text"
+            assert !arr(after.items).json().contains(TINY_PNG) && arr(after.items).json().contains("removed")
+            assert required(join(s.dir,"log/journal.jsonl"))?.split("image_strip").len()==2
+        }
+    }
+}

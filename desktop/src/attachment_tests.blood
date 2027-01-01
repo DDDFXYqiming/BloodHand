@@ -1,0 +1,16 @@
+namespace bloodhand_desktop
+
+test "native file drafts survive navigation and sending does not erase newly added files" {
+    let doc=handui.attach_text("report.md","project")
+    let s=Model {ready:true,chosen:"one",files:[doc.clone()]}
+    switch_to(mut s,"two")
+    assert s.files.is_empty()
+    switch_to(mut s,"one")
+    assert s.files.len()==1 && s.files[0]==doc
+    submit(mut s,false)
+    let body=decode(s.requests[s.requests.len()-1].body)
+    assert body.s("text")=="report.md:\n```md\nproject\n```" && body.get("images").raw.len()==0
+    s.files=[handui.attach_path("extra.pdf","C:/extra.pdf")]
+    accepted(mut s,object([("id",text("one")),("run",text("a"))]))
+    assert s.files.len()==1 && handui.attachment_name(s.files[0])=="extra.pdf"
+}

@@ -1,0 +1,27 @@
+namespace bloodhand
+
+test "workbench file listing stays under its root and returns directory first rows with byte sizes and times" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-work-list")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,"",true,true,J {})?
+        let root=read_object(join(dir,"config.json"))?.s("workdir")
+        mkdir(join(root,"notes"))?
+        mkdir(join(root,".git"))?
+        write(join(root,"notes/one.csv"),"a,b\n1,2\n")?
+        write(join(root,"Z.md"),"# Z")?
+        write(join(root,"a.txt"),"abc")?
+        let list=workspace_request(dir,parse(r#"{"op":"files"}"#))?
+        assert list.s("root")==root && list.s("parent").is_empty() && !list.flag("cut",true)
+        let rows=list.get("items").list()
+        assert rows.len()==3 && rows[0].s("name")=="notes" && rows[0].flag("directory",false)
+        assert rows[1].s("name")=="a.txt" && rows[2].s("name")=="Z.md"
+        assert rows[1].n("bytes")==3 && rows[1].num("modified")>0.0 && !rows[1].flag("directory",true)
+        let child=workspace_request(dir,obj([("op",js("files")),("path",rows[0].get("path"))]))?
+        assert folded(child.s("parent"))==folded(root) && child.get("items").at(0).s("name")=="one.csv"
+        assert (try workspace_request(dir,parse(r#"{"op":"files","path":".."}"#))).is_err()
+        let session=workspace_request(dir,parse(r#"{"op":"files","area":"session"}"#))?
+        assert folded(session.s("root"))==folded(dir) && session.s("parent").is_empty()
+    }
+}

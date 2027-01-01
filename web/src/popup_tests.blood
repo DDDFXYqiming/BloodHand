@@ -1,0 +1,86 @@
+namespace bloodhand_web
+
+test "popup coordinates follow the button right edge and avoid colliding with viewport margins" {
+    let screen=web.Rect.parse("0,0,1707,735,1.5")
+    let session=web.Rect.parse("1587,16,30,30,1.5")
+    let popup=web.Rect.parse("0,0,192,204,1.5")
+    let more=web.Rect.parse("0,0,246,266,1.5")
+    assert place_popup(session,screen,popup,false).starts_with("left:1425px;top:52px;")
+    assert place_popup(session,screen,more,false).starts_with("left:1371px;top:52px;")
+    let branch=web.Rect.parse("648,516,71,28,1.5")
+    assert place_popup(branch,screen,web.Rect.parse("0,0,380,222,1.5"),false).starts_with("left:339px;bottom:225px;")
+    let where=web.Rect.parse("908,403,156,34,1.5")
+    assert place_popup(where,screen,web.Rect.parse("0,0,310,172,1.5"),true).starts_with("left:831px;top:443px;")
+    let tiny=web.Rect.parse("0,0,360,284,1")
+    assert place_popup(web.Rect.parse("2,230,30,32,1"),tiny,popup,false).starts_with("left:8px;bottom:60px;")
+    assert place_popup(web.Rect.parse("340,10,20,30,1"),tiny,popup,true).starts_with("left:160px;top:46px;")
+}
+
+test "popup launchers route to distinct layers and the second session menu remains on the same button" {
+    let s=State.open("local")
+    s.ready=true
+    s.cwd="/work"
+    s.state=parse(r#"{"ready":true,"git":true,"settings":{"web_language":"en"}}"#)
+    let cmds=web.Cmds.new<u32>()
+    let v=web.View.new<Msg>()
+    draw(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("session-actions") && html.contains("Attach images or files")
+    for binding in v.bindings {
+        if binding.msg is .Click(name,arg) {assert name!="menu" || arg!="add"}
+    }
+    click(mut s,"menu","conversation",mut cmds)
+    assert s.menu.is_empty()
+    s.chosen="current"
+    s.active=parse(r#"{"info":{"id":"current","title":"Example"}}"#)
+    click(mut s,"menu","conversation",mut cmds)
+    assert trigger(s)=="#session-actions"
+    let level=web.View.new<Msg>()
+    selector(s,mut level)
+    let first_page=level.render_html(.Static)
+    assert first_page.contains("More actions") && !first_page.contains("Export as Markdown")
+    click(mut s,"menu","conversation-more",mut cmds)
+    assert trigger(s)=="#session-actions"
+    let next=web.View.new<Msg>()
+    selector(s,mut next)
+    let second=next.render_html(.Static)
+    assert second.contains("Export as Markdown") && second.contains("Export as a web page") && !second.contains("Archive")
+    click(mut s,"menu","conversation",mut cmds)
+    assert s.menu.is_empty()
+    click(mut s,"menu","workspace",mut cmds)
+    assert trigger(s)=="#workspace-actions"
+    click(mut s,"panel","files",mut cmds)
+    assert s.menu.is_empty() && s.panel=="files"
+}
+
+test "popup geometry is populated by the host and late measurements cannot reopen dismissed menus" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.composer="保留草稿"
+    s.panel="files"
+    click(mut s,"menu","project",mut cmds)
+    assert s.menu=="project" && trigger(s)=="#project-chip"
+    assert !notify(mut s,.Measure(80,web.Rect.parse("270,150,100,30,1")),mut cmds)
+    assert !notify(mut s,.Measure(81,web.Rect.parse("0,0,640,460,1")),mut cmds)
+    assert notify(mut s,.Measure(82,web.Rect.parse("0,0,310,180,1")),mut cmds)
+    assert s.popup.style.starts_with("left:165px;top:186px;")
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert !notify(mut s,.Measure(82,web.Rect.parse("0,0,310,180,1")),mut cmds)
+    assert s.menu.is_empty() && s.composer=="保留草稿" && s.panel=="files"
+    click(mut s,"branch-menu","",mut cmds)
+    assert s.menu=="branches" && trigger(s)=="#branch-chip"
+    assert notify(mut s,.WindowBlur,mut cmds) && s.menu.is_empty() && s.panel=="files"
+}
+
+test "popup model never repeats the same routing group after connection discovery" {
+    let s=State.open("local")
+    s.model="group/deepseek-v4.1-flash"
+    s.effort="high"
+    s.levels=["medium","high"]
+    s.state=parse(r#"{"connections":[{"id":"current","name":"Local","models":["group/deepseek-v4.1-flash","other/deepseek-v4.1-flash"]}]}"#)
+    let v=web.View.new<Msg>()
+    model_control(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.split("· group").len()==2 && html.contains("高")
+    assert html.split("<button").len()==2
+}

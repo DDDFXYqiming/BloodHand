@@ -1,0 +1,51 @@
+namespace bloodhand_web
+
+priv struct DraftSync {
+    priv changed:Map<str,u64>=Map.new()
+    priv sent:Map<str,u32>=Map.new()
+    priv observed:Map<str,str>=Map.new()
+}
+
+priv fn remember_return(mut s:State,key:str,token:str) {
+    if token.is_empty() {return}
+    let _=s.returned.insert(token.clone())
+    let _=s.sync_drafts.observed.put(key.clone(),token.clone())
+}
+
+priv fn changed_parts(before:Value,after:Value) -> u64 {
+    let mask=0u64
+    if before.s("text")!=after.s("text") {mask+=1}
+    if before.get("images").texts()!=after.get("images").texts() || before.get("image_labels").texts()!=after.get("image_labels").texts() {mask+=2}
+    if before.get("files").texts()!=after.get("files").texts() {mask+=4}
+    if before.get("failed_files").texts()!=after.get("failed_files").texts() {mask+=8}
+    mask
+}
+
+priv fn draft_update(s:State,key:str) -> Value {
+    let value=stored_draft(s,key)
+    if value.has("acknowledge") || s.writing.contains(key) {return value}
+    let mask=s.sync_drafts.changed.get(key) ?? 15
+    let observed=s.sync_drafts.observed.get(key) ?? ""
+    obj([("changed_parts",num(mask)),("observed_return",val(observed)),("replacement",value)])
+}
+
+priv fn confirm_draft_save(mut s:State,id:u32,keys:[str]) {
+    for key in keys {
+        if (s.sync_drafts.sent.get(key) ?? 0)!=id {continue}
+        let _=s.sync_drafts.sent.remove(key)
+        if !s.dirty.contains(key) {let _=s.sync_drafts.changed.remove(key)}
+    }
+}
+
+priv fn merge_dirty_draft(mut s:State,key:str,previous:Value) {
+    let delta=changed_parts(previous,s.unsent.get(key) ?? Value {})
+    let old=s.sync_drafts.changed.get(key) ?? 0
+    let _=s.sync_drafts.changed.put(key.clone(),old|delta)
+}
+
+priv fn discard_stale_draft_read(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.input_flow.draft_read==0 {return}
+    let _=s.old_reads.insert(s.input_flow.draft_read)
+    cmds.fetch_abort(s.input_flow.draft_read)
+    s.input_flow.draft_read=0
+}

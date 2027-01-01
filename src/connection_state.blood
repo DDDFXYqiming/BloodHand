@@ -1,0 +1,128 @@
+namespace bloodhand
+
+priv fn connection_credential(cfg:J,store:J) -> J needs {std.sys.Fs,std.sys.Env} {
+    let mode=first(cfg.s("auth"),"auto")
+    let account=active_account(store)
+    let managed=cfg.s("provider")==COPILOT || mode=="google"
+    let variable=if mode=="google" {""} else if cfg.s("provider")==COPILOT {"COPILOT_GITHUB_TOKEN"}
+        else {first(cfg.get("gateway").s("api_key_env"),key_name(cfg.omit(["auth"])))}
+    let saved=!managed && !variable.is_empty() && !store.get("api_keys").s(variable).is_empty()
+    let source=if managed {
+        if offline_credentials(cfg,store) {"sign-in"} else {""}
+    } else if mode=="none" {"none"}
+    else if cfg.get("gateway").size()==0 && (mode=="chatgpt" || use_plan(cfg,account)) {
+        if use_plan(cfg,account) {"sign-in"} else {""}
+    } else if !variable.is_empty() && !env(variable).is_empty() {"environment"}
+    else if saved {"saved"} else {""}
+    obj([("source",js(source)),("variable",js(variable)),("saved",jb(saved)),("ready",jb(!source.is_empty()))])
+}
+
+priv fn connection_presets(app:App) -> J needs {std.sys.Env,std.sys.Fs} {
+    let items:Vec<J>=[]
+    for (id,name,data) in [("custom","自定义兼容服务",r#"{"provider":"openai-chat","auth":"api_key"}"#),
+        ("copilot","GitHub Copilot",r#"{"provider":"copilot","auth":"auto"}"#),
+        ("chatgpt","ChatGPT",r#"{"provider":"openai-responses","auth":"chatgpt"}"#),
+        ("ollama","Ollama",r#"{"provider":"openai-chat","auth":"none","api_base":"http://localhost:11434/v1"}"#),
+        ("lmstudio","LM Studio",r#"{"provider":"openai-chat","auth":"none","api_base":"http://localhost:1234/v1"}"#)] {
+        items.push(obj([("id",js(id)),("name",js(name)),("config",parse(data))]))
+    }
+    let services=app.catalog.get("services")
+    for id in services.keys() {
+        let spec=services.get(id)
+        let cfg=connection_settings(spec)
+        cfg.put("auth",js(first(spec.s("auth"),"api_key")))
+        let base=cfg.s("api_base")
+        let places=obj([])
+        for key in ["resource","region","project"] {
+            let needle="{$key}"
+            if !base.contains(needle) {continue}
+            let value=offered_place(key,spec)
+            places.put(key,place_info(key,value))
+            if service_place(key,value) {base=base.replace(needle,value)}
+        }
+        if !base.is_empty() {cfg.put("api_base",js(base))}
+        let template=obj([("id",js(id)),("name",spec.get("label")),("config",cfg)])
+        if places.size()>0 {
+            template.put("places",places)
+            template.put("address",spec.get("api_base"))
+        }
+        if spec.flag("deployment",false) {template.put("deployment",jb(true))}
+        if spec.s("auth")=="google" {template.put("signin",js(google_problem()))}
+        items.push(move template)
+    }
+    arr(items)
+}
+
+priv fn connection_overview(app:App) -> J needs {Local} fails {Problem} {
+    let selected=app.clone()
+    selected.settings=materialize(app,app.settings)?
+    let profiles=selected.settings.get("connections")
+    let auth=auth_store(app)?
+    let rows=public_connections(selected)
+    for row in mut rows {
+        let cfg=profiles.get(row.s("id")).get("config")
+        row.put("credential",connection_credential(cfg,auth))
+        row.put("default_model",app.catalog.get("defaults").get(first(cfg.s("provider"),RESPONSES)))
+        row.put("config",connection_settings(cfg))
+    }
+    obj([("active",selected.settings.get("active_connection")),("items",arr(rows)),("presets",connection_presets(app))])
+}
+
+priv fn provider_ready(settings:J,store:J) -> bool needs {std.sys.Fs,std.sys.Env} {
+    if settings.get("gateway").size()>0 {return true}
+    if !settings.s("active_connection").is_empty() {return connection_credential(settings,store).flag("ready",false)}
+    offline_credentials(settings,store)
+}
+
+priv fn connection_picker(app:App,id:str,model:str) -> J needs {Local} fails {Problem} {
+    let active=app.clone()
+    active.settings=materialize(app,app.settings)?
+    if id.is_empty() || !active.settings.get("connections").has(id) {fail invalid("connection_missing","Connection not found.")}
+    let overrides=obj([("connection_id",js(id))])
+    if !model.is_empty() {overrides.put("model",js(model))}
+    new_config(active,active.cwd,true,overrides)?
+}
+
+priv fn change_connection(app:App,before:J,changes:J) -> J needs {Local} fails {Problem} {
+    let id=changes.s("connection_id")
+    let cfg=connection_picker(app,id,changes.s("model"))?
+    let models=clean_models(arr([cfg.get("model")]))?
+    if models.size()==0 {fail problem("Choose a model (1–1000 characters).")}
+    let profile=app.settings.get("connections").get(id)
+    let original=if id==app.settings.s("active_connection") || !profile.has("config") {connection_settings(app.settings)} else {profile.get("config")}
+    if cfg.s("provider")!=CHAT && !connection_credential(original,auth_store(app)?).flag("ready",false) {
+        fail invalid("connection_login","Sign in to ${first(profile.s("name"),id)} in Settings before using its models.")
+    }
+    if cfg.get("model_options").size()==0 && !before.s("reasoning_effort").is_empty() {
+        cfg.put("reasoning_effort",before.get("reasoning_effort"))
+        fit_config(app,mut cfg,true)
+    }
+    let keys=connection_fields()
+    for key in ["accounts","model_defaults","connection_id"] {keys.push(key.clone())}
+    let next=before.omit(keys)
+    for key in keys {if !cfg.get(key).raw.is_null() {next.put(key,cfg.get(key))}}
+    next
+}
+
+priv fn discovery_failure(err:Problem) -> Problem {
+    let code=err.code
+    if code=="http_401" {return invalid("discovery_unauthorized","Authentication failed (HTTP 401). Check the API key or sign in again.")}
+    if code=="http_403" {return invalid("discovery_forbidden","Access denied (HTTP 403). Check this credential's permissions.")}
+    if member(["http_404","http_405"],code) {
+        return invalid("discovery_unsupported","Model list endpoint not found or unsupported (HTTP ${without(code,"http_")}). Check the address. A model ID can still be entered manually.")
+    }
+    if member(["http_408","http_504","timeout","stream_timeout"],code) {return invalid("discovery_timeout","Connection check timed out. Try again later.")}
+    if code.starts_with("http_") {
+        let status=std.num.parse_u64(without(code,"http_")) ?? 0
+        if status>=100 && status<=599 {return invalid("discovery_http","The service could not list models (HTTP $status). Try again later.")}
+    }
+    if code=="credentials" {return invalid("discovery_credentials","Credentials are unavailable. Check the key variable or sign in again.")}
+    if code=="signin" {return invalid("discovery_signin","Could not refresh the sign-in. Check the network or sign in again.")}
+    if member(["network","connect","stream_interrupted"],code) {return invalid("discovery_network","Could not reach the service. Check the address, network and TLS certificates.")}
+    invalid("discovery_unknown","Could not load models. This service may not support model discovery. A model ID can still be entered manually.")
+}
+
+priv fn connection_models(app:App,id:str) -> J needs {Local} fails {Problem} {
+    let cfg=connection_picker(app,id,"")?
+    picker_models(app,cfg,false,false)?.pick(["current","models","metadata"])
+}

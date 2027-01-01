@@ -1,0 +1,52 @@
+namespace trials
+
+priv fn browser_records(box:Sandbox) needs {Host} fails {Fault} {
+    let path=std.sys.Fs.resolve(box.work) catch {_=>fail bad("Missing test project")}
+    let cwd=std.json.encode(path)
+    let id="20261231-134501-123456"
+    let root=join(box.home,"sessions/$id")
+    make(join(root,".state"))?
+    make(join(root,"log/outputs"))?
+    write(join(root,"log/outputs/abc.txt"),"无法打开 missing.csv")?
+    write(join(box.work,"notes.md"),"# Notes\n\nA short project file.\n")?
+    let base=ROUTE[0..ROUTE.len()-1]
+    write(join(root,"config.json"),"$base,\"workdir\":$cwd}")?
+    write(join(root,"session.json"),"{\"id\":\"$id\",\"cwd\":$cwd,\"project\":$cwd,\"created\":\"2026-12-31T13:45:01+0800\",\"interactive\":true,\"title\":\"Orbit Review\"}")?
+    write(join(root,".state/meta.json"),r#"{"turn":3,"model_calls":3,"tool_calls":1,"status":"idle","last_context_tokens":6000,"input_tokens":6095,"output_tokens":166}"#)?
+    write(join(root,".state/workbench.json"),r#"{"outcome":"replied"}"#)?
+    write(join(root,"messages.json"),r#"[{"items":0,"commit":null,"text":"你好👋","time":1798695901},{"items":2,"commit":null,"text":"检查文件","time":1798695908}]"#)?
+    write(join(root,"transcript.json"),r#"{"items":[{"role":"user","content":"你好👋"},{"role":"assistant","content":"你好！"}]}"#)?
+    write(join(root,"log/journal.jsonl"),r#"{"kind":"user","text":"你好👋","ts":1798695901}
+{"kind":"assistant","text":"你好！今天想一起做点什么？","turn":1,"ts":1798695902}
+{"kind":"finish","turn":1,"ts":1798695903,"status":"replied","summary":""}
+{"kind":"user","text":"检查文件","ts":1798695908}
+{"kind":"assistant","text":"我先检查输入文件。","turn":2,"ts":1798695910}
+{"kind":"tool_call","tool":"bash","turn":2,"call_id":"abc","text":"cat missing.csv","args":"{\"description\":\"检查文件\",\"command\":\"cat missing.csv\"}","ts":1798695911}
+{"kind":"tool_result","turn":2,"call_id":"abc","exit_code":1,"duration_s":0.1,"tool":"bash","output":"abc.txt","ts":1798695912}
+{"kind":"assistant","turn":3,"text":"**检查完成**，请查看 `notes.md`。\n\n| 区域 | 数值 |\n|---|---|\n| 东 | 48 |\n| 西 | 27 |\n\n```text\neast + west = 75\n```\n\n```md\n# Review\n\n**Total** 75\n```","ts":1798695914}
+{"kind":"finish","turn":3,"ts":1798695915,"status":"replied","summary":""}
+"#)?
+}
+
+priv fn photo_fixture(folder:str,wide:bool) -> str needs {Host} fails {Fault} {
+    let w=if wide {480u32} else {260u32}
+    let h=if wide {270u32} else {320u32}
+    let pixels:Vec<u8>=[]
+    pixels.reserve(w.to_u64()*h.to_u64()*4)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let dx=x.to_i64()-w.to_i64()/2
+            let dy=y.to_i64()-h.to_i64()/2
+            let disk=dx*dx+dy*dy<3600
+            let band=y>x/4+80
+            pixels.push(if disk {254} else if wide {25} else {146})
+            pixels.push(if disk {195} else if band {111} else {49})
+            pixels.push(if disk {68} else if band {123} else {84})
+            pixels.push(255)
+        }
+    }
+    let data=image.png_encode(image.Image {w,h,pixels:move pixels}) catch {_=>fail bad("Cannot encode test picture")}
+    let target=join(folder,if wide {"wide.png"} else {"portrait.png"})
+    std.sys.Fs.write_atomic(target,data.view_of()) catch {_=>fail bad("Cannot write test picture")}
+    std.json.encode(target)
+}

@@ -1,0 +1,67 @@
+namespace bloodhand
+
+test "reference system prompt and interactive additions are pinned verbatim" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = resources()?
+        assert fingerprint(required(join(root, "prompt.md"))?) == "aea7a9a804c2c1fa32fc42b90b36dd4cc49cc320afddf1f8ea624766e010802c"
+        assert fingerprint(required(join(root, "progress.md"))?) == "1f9de4b150717eb0d0c749887ed0f409778c04047bbdb8d709e2a0531092d9df"
+        assert fingerprint(required(join(root, "questions.json"))?) == "7cac5f4a84bc7ebd259b968ff8093ad3f3429e874d1d813042a1879b0b6db65a"
+    }
+}
+
+test "headless only offers bash while interactive hosts can collect user input" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let app = open_app()?
+        for protocol in [CHAT, RESPONSES, CLAUDE] {
+            let one = model_tools(app, protocol, false, true)
+            assert one.size() == 1
+            let bash = if protocol == CHAT { one.at(0).get("function") } else { one.at(0) }
+            assert bash.s("name") == "bash"
+            let two = model_tools(app, protocol, true, true)
+            assert two.size() == 2 && model_tools(app, protocol, true, false).size() == 1
+            let q = if protocol == CHAT { two.at(1).get("function") } else { two.at(1) }
+            assert q.s("name") == "request_user_input"
+        }
+    }
+}
+
+test "progress reminders count visible progress only and reset on a visible reply" {
+    let r = Reminder {}
+    assert !progress_due(mut r, 60000)
+    observe_progress(mut r, 60001, "  ")
+    assert progress_due(mut r, 60001)
+    for i in 0..4u64 { observe_progress(mut r, 60002 + i, "") }
+    assert !progress_due(mut r, 70000)
+    observe_progress(mut r, 70001, "")
+    assert progress_due(mut r, 70002)
+    observe_progress(mut r, 90001, "")
+    assert progress_due(mut r, 140000)
+    observe_progress(mut r, 151000, "")
+    assert !progress_due(mut r, 260000)
+    observe_progress(mut r, 260001, "visible")
+    assert r.sent == 0 && r.silent == 0
+}
+
+test "question text is independent from a choice and a skipped answer is never consent" {
+    let req = parse(r#"{"id":"test","questions":[{"title":"Which project?","options":["A","B"]}]}"#)
+    assert reply_question(req, J {})?.s("status") == "skipped"
+    assert !reply_question(req, J {})?.has("answers")
+    assert reply_text(reply_question(req, strings(["C"]))?) == "Reply to test:\nWhich project?\nC"
+    assert (try reply_question(req, strings([" "]))).is_err()
+}
+
+test "question group validation never infers a missing selection" {
+    for bad in [r#"{"request_id":"id","wait":false}"#,r#"{"questions":[]}"#,
+        r#"{"questions":[{"title":"x","options":["a","b","c","d","e","f","g"]}]}"#,
+        r#"{"questions":[{"title":"question\nnew line"}]}"#,r#"{"wait":true,"request_id":"a","append":true}"#] {
+        assert (try validate_questions(parse(bad))).is_err()
+    }
+    validate_questions(parse(r#"{"request_id":"abc","wait":true}"#))?
+    validate_questions(parse(r#"{"questions":[{"title":"Need details?"}]}"#))?
+}
+
+test "append only accepts new independent questions" {
+    let reqs = parse(r#"{"a":{"id":"a","questions":[{"title":"Choose?"}]}}"#)
+    assert pending_questions(reqs, parse(r#"{"append":true,"questions":[{"title":"Choose?"}]}"#)).s("status") == "already_pending"
+    assert pending_questions(reqs, parse(r#"{"append":true,"questions":[{"title":"Where?"}]}"#)).raw.is_null()
+}

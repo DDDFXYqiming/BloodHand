@@ -1,0 +1,23 @@
+namespace handui
+
+pub struct NextRoute {
+    pub model:str=""
+    pub connection:str=""
+    pub effort:str=""
+    pub levels:Vec<str>=[]
+}
+
+pub fn NextRoute.invalidate(mut route:NextRoute) {
+    route.model=""
+    route.connection=""
+    route.levels.clear()
+}
+
+pub fn route_changed(previous:std.json.Value,current:std.json.Value) -> bool {
+    if previous.is_null() {return false}
+    let before=previous.get("settings") ?? .Null
+    let after=current.get("settings") ?? .Null
+    if before.is_object() && (before.get("active_connection") ?? .Null)!=(after.get("active_connection") ?? .Null) {return true}
+    let scope=(previous.get("models_scope") ?? .Null).as_str() ?? ""
+    !scope.is_empty() && scope!=((current.get("models_scope") ?? .Null).as_str() ?? "")
+}

@@ -1,0 +1,29 @@
+namespace bloodhand
+
+@derive(Copy)
+priv struct Reminder {
+    priv since: u64 = 0
+    priv silent: u64 = 0
+    priv sent: u64 = 0
+}
+
+priv fn progress_due(mut reminder: Reminder, at: u64) -> bool {
+    if reminder.silent == 0 || reminder.sent >= 3 { return false }
+    if reminder.silent < 5 && at - reminder.since < 60000 { return false }
+    reminder.sent += 1
+    reminder.silent = 0
+    reminder.since = at
+    true
+}
+
+priv fn observe_progress(mut reminder: Reminder, at: u64, text: str) {
+    if text.trim().is_empty() { reminder.silent += 1 }
+    else { reminder.since = at; reminder.silent = 0; reminder.sent = 0 }
+}
+
+priv fn progress_note(app:App,mut s:Session,mut reminder:Reminder,at:u64) needs {Local} fails {Problem} {
+    if !s.cfg.flag("progress_updates",false) || !progress_due(mut reminder,at) {return}
+    add_note(mut s.items,s.cfg,required(join(app.assets,"reminder.md"))?.trim())
+    journal(s.dir,s.out.turn,"progress_reminder",obj([("count",jn(reminder.sent))]))?
+    checkpoint(mut s)?
+}

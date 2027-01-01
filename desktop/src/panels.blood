@@ -1,0 +1,182 @@
+namespace bloodhand_desktop
+
+priv fn browse(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let folder = s.work.s("path")
+    if s.panel=="files" {
+        v.row("areas",ui.Box {gap:6.0}) { mut v =>
+            pill(mut v,"area","工作目录","",if s.area.is_empty() { t.marked } else { t.tab })
+            pill(mut v,"area","会话文件","session",if s.area=="session" { t.marked } else { t.tab })
+            if s.area.is_empty() && !folder.is_empty() {
+                act(mut v,"save-as","复制目录",folder,t.tab)
+                act(mut v,"editor-picker","用编辑器打开",folder,t.tab)
+                if s.standalone {
+                    act(mut v,"promote","复制为项目",".",t.tab)
+                    act(mut v,"move-project","移为项目",".",t.tab)
+                }
+            }
+        }
+    }
+    v.text_box("folder", folder, .Fill, .Hug, t.light)
+    v.row("top", ui.Box { gap: 6.0 }) { mut v =>
+        if !s.work.s("parent").is_empty() { act(mut v, s.panel, "上级目录", s.work.s("parent"), t.tab) }
+        if s.panel == "browse" { act(mut v, "project", "选择此目录", folder, t.primary) }
+        if std.os.target() is .Windows | .MacOs { act(mut v, "pick", "打开文件位置", "reveal", t.tab) }
+    }
+    for entry in s.work.get("directories").entries() { wide(mut v, s.panel, "▸   ${entry.text()}", "$folder/${entry.text()}", t.tab) }
+    for entry in s.work.get("files").entries() { wide(mut v, "file", entry.text(), "$folder/${entry.text()}", t.quiet) }
+}
+
+priv fn file_editor(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    v.text_box("file", first(s.work.s("file"), s.key), .Fill, .Hug, t.light)
+    let end = std.num.min<u64>(s.lines.len(), s.line_start + 40)
+    v.row("edits", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if s.panel == "context" {
+            pill(mut v, "context", "记录", "transcript", t.tab)
+            pill(mut v, "context", "提示词", "prompt", t.tab)
+        } else {
+            act(mut v, "files", "文件", std.path.parent_in(std.path.host_flavor(), s.key) ?? "", t.tab)
+            if s.area.is_empty() { act(mut v,"save-as","另存为",s.key,t.tab); act(mut v,"editor-picker","编辑器",s.key,t.tab) }
+            else { v.text("readonly","只读",t.light) }
+            if std.os.target() is .Windows | .MacOs { act(mut v, "pick", "打开位置", "reveal", t.tab) }
+        }
+        if s.line_start > 0 { pill(mut v, "page", "上一页", "${s.line_start - 40}", t.tab) }
+        if end < s.lines.len() { pill(mut v, "page", "下一页", "$end", t.tab) }
+        v.space()
+        if s.modified {
+            act(mut v, "discard", "放弃修改", "", t.tab)
+            act(mut v, "save", "保存", "", t.primary)
+        } else { v.text("state", "${s.lines.len()} 行", t.light) }
+    }
+    for i in s.line_start..end {
+        if s.panel=="file" && s.area=="session" {
+            v.text_box("r$i",s.lines[i],.Fill,.Hug,t.mono)
+            continue
+        }
+        v.row("row-${s.version}-$i", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.text("counter", "${i + 1}", t.light)
+            field(mut v, "line-$i", "第 ${i + 1} 行", s.lines[i], t.editor, 35.0)
+            act(mut v, "line_add", "+", "$i", t.tab)
+            act(mut v, "line_delete", "−", "$i", t.tab)
+        }
+    }
+}
+
+priv fn review(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let talk = s.menu == "rewind" && s.strategy == "conversation"
+    if s.menu == "rewind" {
+        v.row("scope", ui.Box { gap: 6.0 }) { mut v =>
+            for (key, label) in [("conversation","仅对话"),("code","仅文件"),("both","对话和文件")] {
+                pill(mut v, "strategy", label, key, if s.strategy == key { t.marked } else { t.tab })
+            }
+        }
+    }
+    if s.submitting { v.text("pending", "正在处理…", t.light); return }
+    if s.review.raw.is_null() && !talk { return }
+    let selected=s.review.s("text")
+    if selected.is_empty() && talk {
+        let n=s.first_turn
+        for item in s.timeline {
+            if !starts_turn(item) {continue}
+            if s.target=="$n" {selected=item.s("text");break}
+            n+=1
+        }
+    }
+    v.text_box("target", short(selected, 350), .Fill, .Hug, t.body)
+    if talk {
+        v.text_box("list","将移除此条及之后的对话，文件保持原样。",.Fill,.Hug,t.body)
+        if !s.review.s("off").is_empty() {v.text_box("off",s.review.s("off"),.Fill,.Hug,t.mono)}
+        else if !s.review.raw.is_null() && s.review.get("files").raw.len()==0 {v.text("empty","没有需要恢复的文件",t.light)}
+    }
+    else if !s.review.s("off").is_empty() {v.text_box("list",s.review.s("off"),.Fill,.Hug,t.mono)}
+    else {
+        for item in s.review.get("files").entries() {
+            let path=item.s("path")
+            v.row("review-$path",ui.Box {gap:6.0,align:.Center}) {mut v=>
+                v.text_box("name",path,.Fill,.Hug,t.mono)
+                v.text("stat",handui.restore_delta(item.raw),t.light)
+                v.text("result",handui.restore_action(item.raw),t.strong)
+            }
+        }
+    }
+    if !talk && (!s.review.s("off").is_empty() || s.review.yes("blocked")) { return }
+    if !talk && s.review.s("hash").is_empty() { return }
+    if !talk && s.review.get("files").raw.len() == 0 && (s.menu != "rewind" || s.strategy == "code") {
+        v.text("nochanges", "没有需要恢复的文件", t.light)
+        return
+    }
+    let conflict = !talk && s.review.yes("conflict")
+    if conflict { v.text_box("conflicts", "这些文件还有其他编辑。继续会覆盖冲突部分。", .Fill, .Hug, t.strong) }
+    act(mut v, "apply", if conflict { "确认覆盖冲突部分" } else { "确认${heading(s.menu)}" }, if conflict { "force" } else { "" }, t.primary)
+}
+
+priv fn diff_files(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let allowed = (s.key == "" || s.key == "latest") && !s.busy && !s.sending
+    let entries = s.work.get("files").entries()
+    v.row("scope", ui.Box { gap: 5.0 }) { mut v =>
+        pill(mut v, "changes", "本轮", "latest", if s.key == "all" || s.key == "past" { t.tab } else { t.marked })
+        pill(mut v, "changes", "全部", "all", if s.key == "all" { t.marked } else { t.tab })
+        if allowed && !entries.is_empty() { act(mut v, "undo", "撤销本轮", "", t.tab) }
+        if s.active.yes("can_recover") && !s.busy { act(mut v, "recover", "找回文件", "", t.tab) }
+    }
+    v.text_box("description", short(s.work.s("label"), 200), .Fill, .Hug, t.light)
+    for item in entries {
+        let path = item.s("path")
+        v.row(path, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            act(mut v, "file", short(path, 60), path, t.quiet)
+            v.text("stat", "+${item.n("added")}   −${item.n("deleted")}", t.strong)
+            v.space()
+            if allowed { act(mut v, "revert", "还原", path, t.tab) }
+        }
+    }
+    if s.work.yes("truncated") { v.text("truncated", "差异较长，当前仅显示前半部分", t.light) }
+    v.text_box("diff", first(s.display, "没有文件变更"), .Fill, .Hug, t.mono)
+}
+
+priv fn workbench(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    if s.work.raw.is_null() && s.panel != "详情" { v.text("loading", "读取中…", t.light); return }
+    match s.panel {
+        "files" | "browse" => browse(s, mut v, t)
+        "file" | "context" => file_editor(s, mut v, t)
+        "document" => document_panel(s,mut v,t)
+        "csv" | "markdown" => {
+            v.row("document",ui.Box {gap:8.0}) { mut v =>
+                act(mut v,"source",if s.area.is_empty() { "编辑源文件" } else { "查看源文件" },s.key,t.tab)
+                if s.area.is_empty() { act(mut v,"save-as","另存为",s.key,t.tab) }
+                if s.area.is_empty() { act(mut v,"editor-picker","用编辑器打开",s.key,t.tab) }
+                act(mut v,"files","文件",std.path.parent_in(std.path.host_flavor(),s.key) ?? "",t.tab)
+            }
+            if s.panel=="markdown" { formatted_reply(s,s.display,0,mut v,t) }
+            else {
+                let rows=s.work.get("rows").entries()
+                let end=std.num.min<u64>(rows.len(),s.line_start+40)
+                v.row("pages",ui.Box {gap:8.0}) { mut v =>
+                    if s.line_start>=40 { pill(mut v,"page","上一页","${s.line_start-40}",t.tab) }
+                    if end<rows.len() { pill(mut v,"page","下一页","$end",t.tab) }
+                    if s.work.yes("cut") { v.text("limit","仅显示前 1000 行",t.light) }
+                }
+                for i in s.line_start..end {
+                    let cells: Vec<str>=[]
+                    for item in rows[i].entries() { cells.push(item.text()) }
+                    v.text_box("r$i",std.text.join(cells,"    │    "),.Fill,.Hug,if i==0 { t.heading } else { t.mono })
+                }
+            }
+        }
+        "changes" => diff_files(s, mut v, t)
+        "stats" => for (key, label) in [("model_calls","模型请求"), ("input_tokens","输入 Token"), ("cached_tokens","缓存命中"),
+            ("output_tokens","输出 Token"), ("reasoning_tokens","思考 Token")] {
+                v.row(key, ui.Box { align: .Center }) { mut v =>
+                    v.text("key", label, t.body)
+                    v.space()
+                    v.text("value", "${s.work.get("total").n(key)}", t.heading)
+                }
+            }
+        _ => {
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                if s.panel == "export" && (std.os.target() is .Windows | .MacOs) { act(mut v, "pick", "另存为", "export", t.primary) }
+                if !s.display.is_empty() { act(mut v, "copy", "复制", s.display, t.tab) }
+            }
+            let tip = if s.work.yes("repository") { "没有变更" } else { "当前目录没有 Git 仓库" }
+            v.text_box("display", first(s.display, tip), .Fill, .Hug, t.mono)
+        }
+    }
+}

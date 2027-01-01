@@ -1,0 +1,20 @@
+namespace bloodhand
+
+test "JSON keeps exact unknown values and escapes" {
+    let record = parse(r#"{"name":"原始","extra":[1.20,{"ok":true}]}"#)
+    record.put("name", js("新\n值"))
+    record.bump("runs", 2)
+    record.bump("runs", 3)
+    assert record.n("runs") == 5
+    assert record.s("name") == "新\n值"
+    assert record.get("extra").json() == r#"[1.20,{"ok":true}]"#
+    assert record.get("extra").at(1).flag("ok", false)
+    assert !record.omit(["name"]).has("name")
+    assert parse(record.json()) == record
+}
+
+test "create an array with structured values" {
+    let msg = obj([("role", js("user")), ("content", arr([js("text"), jb(true), jf(0.25)]))])
+    assert msg.get("content").list().len() == 3
+    assert msg.pick(["role"]).s("role") == "user"
+}

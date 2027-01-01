@@ -1,0 +1,113 @@
+namespace bloodhand_desktop
+
+priv fn form_line(mut s: Model, name: str, value: str, op: str) {
+    let parts=name.split("-")
+    if parts.len()!=2 { return }
+    let key=parts[0].clone()
+    let index=std.num.parse_u64(parts[1]) ?? std.u64.MAX
+    let lines=s.form.field(key).split("\n")
+    let output: Vec<str>=[]
+    for i in 0..lines.len() {
+        if i!=index { output.push(lines[i].clone()) }
+        else if op=="edit" { output.push(value.clone()) }
+        else if op=="more-line" { output.push(lines[i].clone());output.push("") }
+    }
+    s.form.edit(key,std.text.join(output,"\n"))
+    if op!="edit" { s.form.revision+=1 }
+}
+
+priv fn form_request(mut s: Model, move req: handui.Request) {
+    if req.op.is_empty() { return }
+    if req.op=="run-script" {
+        let item=Data {raw:req.body}
+        spawn_shell(mut s,item.s("command"),item.s("name"))
+        return
+    }
+    s.form_op=req.op.clone()
+    request(mut s,req.op,Data { raw:req.body })
+}
+
+priv fn form_click(mut s: Model, action: str, value: str) {
+    let op=action[5..].clone()
+    if op=="clear-key" {s.form.edit("key","");return}
+    if op=="paste-key" {s.pick="connection-key";return}
+    if op=="project" { project(mut s,value); return }
+    if op=="copy" || op=="open" { click(mut s,op,value); return }
+    if op=="select" { click(mut s,"connection_id",value); s.panel=""; return }
+    s.error=""
+    let req=s.form.act(op,value)
+    form_request(mut s,move req)
+}
+
+priv fn form_receive(mut s: Model, req: Request, data: Data) -> bool {
+    if req.name!=s.form_op || s.form_op.is_empty() { return false }
+    s.form_op=""
+    if data.raw.is_null() || !data.s("error").is_empty() {
+        s.form.waiting=false
+        s.form.notice=first(data.s("error"),"请求失败")
+        return true
+    }
+    let next=s.form.accept(req.name,data.raw)
+    if req.name=="connection" || req.name=="repair-config" || req.name=="restore" || req.name=="skill" || req.name=="advanced" { refresh(mut s) }
+    form_request(mut s,move next)
+    true
+}
+
+priv fn form_view(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let rows=s.form.display()
+    for i in 0..rows.len() {
+        let row=rows[i]
+        v.col("form-${s.form.revision}-$i",ui.Box { w:.Fill,gap:4.0 }) { mut v =>
+            match row.kind {
+                "actions" => v.row("controls",ui.Box { w:.Fill,align:.Center,gap:5.0 }) { mut v =>
+                    for item in row.items {
+                        let style = if item.style=="primary" { t.primary } else if item.style=="danger" { t.marked } else { t.tab }
+                        pill(mut v,"form-${item.name}",short(item.label,80),item.arg,style)
+                    }
+                }
+                "secret" => {
+                    let staged=!s.form.field("key").is_empty()
+                    v.text("label",if staged {"已填入密钥，保存后生效"} else {row.label.clone()},t.light)
+                    v.row("key",ui.Box {w:.Fill,gap:5.0}) {mut v=>
+                        pill(mut v,"form-paste-key","从剪贴板填入密钥","",t.tab)
+                        if staged {pill(mut v,"form-clear-key","清除输入","",t.tab)}
+                    }
+                }
+                "input" => {
+                    v.text("label",row.label,t.light)
+                    field(mut v,"form-${row.key}",row.label,s.form.field(row.key),t.editor,36.0)
+                }
+                "code" => v.text_box("code",row.label,.Fill,.Hug,t.mono)
+                "multiline" => {
+                    v.text("label",row.label,t.light)
+                    let lines=s.form.field(row.key).split("\n")
+                    for index in 0..lines.len() {
+                        v.row("line$index",ui.Box { w:.Fill,align:.Center,gap:4.0 }) { mut v =>
+                            field(mut v,"many-${row.key}-$index","第 ${index+1} 行",lines[index],t.editor,34.0)
+                            pill(mut v,"more-line","+","${row.key}-$index",t.tab)
+                            pill(mut v,"less-line","−","${row.key}-$index",t.tab)
+                        }
+                    }
+                }
+                "link" => {
+                    v.text_box("url",row.label,.Fill,.Hug,t.body)
+                    act(mut v,"copy","复制链接",row.label,t.tab)
+                }
+                "connection" => {
+                    let item=(s.form.data.get("items") ?? .Null).at(std.num.parse_u64(row.key) ?? 0) ?? .Null
+                    let (glyph,color)=handui.connection_mark(item)
+                    let bytes=std.enc.hex_decode_vec(color[1..]) ?? []
+                    let bg=if bytes.len()==3 {rgb((bytes[0].to_u32()<<16)|(bytes[1].to_u32()<<8)|bytes[2].to_u32())} else {t.red}
+                    let tile=v.style(ui.Style {bg:.Some(bg),color:.Some(rgb(0xffffff)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD),pad:ui.Insets.xy(7.0,6.0),radius:7.0})
+                    v.row("connection",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v=>
+                        v.text("mark",glyph,tile)
+                        v.text_box("name",row.label,.Fill,.Hug,t.heading)
+                    }
+                }
+                "heading" => v.text_box("heading",row.label,.Fill,.Hug,t.heading)
+                "caption" => v.text_box("caption",row.label,.Fill,.Hug,t.light)
+                _ => v.text_box("text",row.label,.Fill,.Hug,t.body)
+            }
+        }
+    }
+}

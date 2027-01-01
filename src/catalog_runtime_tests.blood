@@ -1,0 +1,136 @@
+namespace bloodhand
+
+priv layer CatalogNoRead(path:str): std.sys.Fs needs {std.sys.Fs} {
+    fn read_text(name:str) -> str fails {std.sys.IoError,std.Malformed} {
+        if name==path {fail std.sys.io(.Denied,"unexpected second catalog read")}
+        std.sys.Fs.read_text(name)?
+    }
+    ..
+}
+
+priv fn windows_catalog(window:u64,effort:str) -> J {
+    let models=obj([("new-model",obj([("context_window",jn(window))]))])
+    let efforts=obj([("service.example",obj([("new-model",js(effort))]))])
+    obj([("catalog_synced",jn(2345678901)),("models",models),("efforts",efforts)])
+}
+
+test "catalog runtime reuses the directory and observes same length replacement deletion and repair in one process" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-metadata")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"models.json")
+        app.settings=parse(r#"{"provider":"openai-chat","model":"new-model","api_base":"https://service.example/v1"}"#)
+        save(path,windows_catalog(120000,"low"))?
+        assert refresh_directory(mut app)
+        let cfg=provide {CatalogNoRead(path)} {
+            assert !refresh_directory(mut app)
+            assert !catalog_due(model_directory(app),now())
+            let opened=new_config(app,app.cwd,true,J {})?
+            assert opened.n("context_window")==120000 && model_efforts(app,opened)==["low"]
+            opened
+        }
+        save(path,windows_catalog(240000,"max"))?
+        assert model_info(app,"new-model").n("context_window")==240000
+        assert model_efforts(app,cfg)==["max"]
+        assert refresh_directory(mut app)
+        let other=app.clone()
+        other.home=app.cwd.clone()
+        assert model_directory(other).size()==0
+        erase_file(path)
+        assert model_directory(app).size()==0 && !refresh_directory(mut app)
+        write(path,"{")?
+        assert refresh_directory(mut app) && model_directory(app).size()==0
+        save(path,windows_catalog(360000,"medium"))?
+        assert refresh_directory(mut app) && model_efforts(app,cfg)==["medium"]
+        assert model_capabilities(app,"new-model").n("context_window")==360000
+        assert cfg.n("context_window")==120000
+    }
+}
+
+test "catalog runtime a failed service list rename cannot change cached models prices or timestamps" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-catalog-rename")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"models.json")
+        let first=windows_catalog(120000,"low")
+        first.put("fetched",jn(1234))
+        save(path,first)?
+        assert refresh_directory(mut app)
+        let before=read(path)
+        let records=discovered_records(parse(r#"{"data":[{"id":"not-saved"},{"id":"new-model","context_length":1000}]}"#))
+        let changed=listing_data(model_directory(app),records)
+        assert changed.get("models").has("not-saved")
+        let failed=provide {RefuseProfileRename(path)} {try persist_listing(app,records)}
+        assert failed.is_err() && read(path)==before
+        assert model_directory(app)==first && !refresh_directory(mut app)
+        let newer=windows_catalog(360000,"high")
+        save(path,newer)?
+        let committed=persist_listing(app,records)?
+        assert committed.get("efforts")==newer.get("efforts") && committed.get("models").has("not-saved")
+        assert committed.n("catalog_synced")==first.n("catalog_synced")
+        assert model_directory(app)==load(path) && model_efforts(app,parse(r#"{"model":"new-model","api_base":"https://service.example/v1"}"#))==["high"]
+    }
+}
+
+priv fn catalog_get(app:App,exe:str,worker:bool,body:J) needs {Local} fails {Problem} {
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4}) catch {e=>fail network(e)}
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener) catch {e=>fail network(e)}
+    let url="http://127.0.0.1:$port/api.json"
+    update_settings(app,obj([("model_catalog_url",js(url))]))?
+    let args:Vec<str>=if worker {["catalog-worker"]} else {["models","--sync","--catalog-url",url.clone()]}
+    let cmd=command(exe,args,app.cwd,16)
+    let vars=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),vars))
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) catch {e=>fail problem(e.kind.message())}
+    let incoming=answer_discovery(mut child,J {},listener,"/api.json","200 OK",body) catch {e=>{child.abort();fail e.clone()}}
+    defer std.sys.Net.close_quiet(move incoming)
+    let result=child.close() catch {e=>fail problem(e.kind.message())}
+    if !(result.status is .Code(0)) {fail problem("Catalog subprocess failed")}
+    if !worker {assert result.stdout.contains("Synced 1 model")}
+}
+
+priv fn catalog_test_price(app:App,model:str) -> f64 needs {std.sys.Fs} {
+    let summary=UsageSummary {grouped:false,since:0.0,rates:app.catalog.get("pricing"),cached:model_directory(app).get("models")}
+    let usage=parse(r#"{"input_tokens":1000000,"output_tokens":1000000}"#)
+    if model.starts_with("gw-") {usage.put("output_tokens",jn(0))}
+    usage_add(mut summary,"trial","one",model,usage)
+    summary.groups.get("trial").num("cost_usd")
+}
+
+test "catalog runtime the startup worker prices an unknown model without refreshing the provider list" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-catalog-start")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let data=parse(r#"{"maker":{"models":{"new-model":{"canonical_model_id":"maker/new-model","limit":{"context":400000},"cost":{"input":8,"output":40,"cache_read":0.4,"cache_write":10}}}}}"#)
+        assert catalog_test_price(app,"new-model")==0.0
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {assert persist_catalog(app,catalog_entries(data))?==1}
+        else {catalog_get(app,exe,true,data)?}
+        let cache=model_directory(app)
+        assert cache.num("catalog_synced")>0.0 && !cache.has("fetched") && !catalog_due(cache,now())
+        assert catalog_test_price(app,"new-model")==48.0
+        assert model_info(app,"new-model").n("context_window")==400000
+        let saved=persist_listing(app,discovered_records(parse(r#"{"data":[{"id":"new-model"}]}"#)))?
+        assert saved.num("fetched")>0.0 && saved.num("catalog_synced")==cache.num("catalog_synced")
+        assert model_info(app,"new-model").get("pricing").num("input")==0.000008
+    }
+}
+
+test "catalog runtime CLI sync publishes context and price to stats and honors prefixed builtins" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-catalog-sync")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let data=parse(r#"{"acme":{"models":{"acme-coder-9":{"name":"Acme Coder 9","limit":{"context":512000},"cost":{"input":2,"output":8,"cache_read":0.2,"cache_write":2.5}}}}}"#)
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {assert persist_catalog(app,catalog_entries(data))?==1}
+        else {catalog_get(app,exe,false,data)?}
+        assert model_info(app,"acme-coder-9").n("context_window")==512000
+        assert catalog_test_price(app,"acme-coder-9")==10.0
+        assert catalog_test_price(app,"gw-gpt-6-astra")==10.0
+    }
+}

@@ -1,0 +1,163 @@
+namespace bloodhand
+
+priv fn inbox_file(dir: str) -> str { join(dir, "inbox.json") }
+
+priv fn run_folder(app: App, id: str) -> str { join(app.home, "runs/$id") }
+
+priv fn current_run(app: App, id: str) -> str needs { std.sys.Fs } {
+    if !simple_name(id) { return "" }
+    let root = run_folder(app, id)
+    let name = read(join(root, "current")).trim()
+    if simple_name(name) { join(root, name) } else { "" }
+}
+
+priv fn inbox_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    acquire(join(dir, "inbox.lock"), true)?
+}
+
+priv fn inbox(dir: str) -> Vec<J> needs { std.sys.Fs } { load(inbox_file(dir)).list() }
+
+priv fn image_inputs(data: J) -> Vec<str> {
+    let images: Vec<str> = []
+    for image in data.get("images").list() {
+        if !image.text().is_empty() { images.push(image.text()) }
+    }
+    images
+}
+
+priv fn queue_message(dir: str, message: J) -> J needs { Local } fails { Problem } {
+    if dir.is_empty() { fail problem("No turn is running.") }
+    let lock = inbox_lock(dir)?
+    defer close_file(move lock)
+    if file(join(dir, "complete")) || file(join(dir, "finishing")) || file(join(dir,"interrupt")) { fail invalid("turn_finished", "Turn has ended.") }
+    let body = message.s("text")
+    if body.trim().is_empty() && message.get("images").size()==0 && message.get("pictures").size()==0 {fail problem("Enter a task.")}
+    let queue = inbox(dir)
+    let key = random_id(6)?
+    let session = join(parent(parent(parent(dir))),"sessions/${leaf(parent(dir))}")
+    let saved = prepare_message(session,message)?
+    let item = obj([("id", js(key)), ("text", js(body)), ("images", saved.get("images")),
+        ("queued", jb(message.flag("queued", false)))])
+    item.put("mode",js(if item.flag("queued",false) {"queue"} else {"steer"}))
+    if saved.has("image_labels") {item.put("image_labels",saved.get("image_labels"))}
+    if message.get("draft_text").raw.is_str() && message.get("files").raw.is_array() {
+        item.put("draft_text",message.get("draft_text"))
+        item.put("files",message.get("files"))
+    }
+    queue.push(item.clone())
+    save(inbox_file(dir), arr(queue))?
+    item
+}
+
+priv fn change_queue(dir: str, id: str, action: str, change: J) -> J needs { Local } fails { Problem } {
+    if dir.is_empty() { fail problem("No queue.") }
+    let lock = inbox_lock(dir)?
+    defer close_file(move lock)
+    let queue = inbox(dir)
+    let next: Vec<J> = []
+    let found = false
+    let taken:Vec<J>=[]
+    for item in queue {
+        if item.s("id") != id { next.push(item.clone()); continue }
+        if load(join(dir,"steering.json")).flag(id,false) { fail problem("That message is being delivered.") }
+        found = true
+        if action == "remove" {
+            let group=item.get("reply_group")
+            if !group.s("id").is_empty() {
+                let out=Output {control:dir.clone(),path:join(dir,"events.jsonl")}
+                let active=load(question_state(out))
+                active.put(group.s("id"),group.clone())
+                publish_questions(out,active)?
+            } else if change.flag("restore",false) {taken.push(item.clone())}
+            continue
+        }
+        if item.has("reply_group") {fail problem("Take the answer back before changing it.")}
+        let edited = item.clone()
+        if action == "steer" {edited.put("queued",jb(false));edited.put("mode",js("steer"))}
+        else if action == "edit" && !change.s("text").trim().is_empty() {
+            edited=edited.omit(["draft_text","files"])
+            edited.put("text", change.get("text"))
+        }
+        else { fail problem("Invalid queue operation.") }
+        next.push(move edited)
+    }
+    if !found {fail invalid("conflict","That message has already been delivered.")}
+    save(inbox_file(dir), arr(next))?
+    if action=="remove" && change.flag("restore",false) {
+        return obj([("taken",arr(taken)),("queue",arr(next)),("key",js(id)),
+            ("questions",load(join(dir,"questions.json")))])
+    }
+    arr(next)
+}
+
+priv fn deliver_inbox(mut s: Session) -> bool needs { Local } fails { Problem } {
+    let dir = s.out.control
+    if dir.is_empty() { return false }
+    let lock = inbox_lock(dir)?
+    defer close_file(move lock)
+    let received = false
+    let remaining: Vec<J> = []
+    let delivered:Vec<J>=[]
+    let queue = inbox(dir)
+    for entry in queue {
+        if entry.flag("queued", false) { remaining.push(entry.clone()); continue }
+        let images = image_inputs(entry)
+        let text = entry.s("text")
+        let receipt=entry.clone()
+        if !images.is_empty() {keep_pictures(s.dir,mut receipt)?}
+        delivered.push(move receipt)
+        s.items.push(user_message(s.cfg.s("provider"), text, images))
+        let last = s.items.len() - 1
+        if !images.is_empty() {let _=map_images(s.dir,s.cfg,mut s.items[last],.Capture)}
+        remember_pending_user(mut s)
+        received = true
+    }
+    if received { checkpoint(mut s)? }
+    if remaining.len() != queue.len() { save(inbox_file(dir), arr(remaining))? }
+    for entry in delivered {
+        let info=entry.pick(["id","text","images","image_labels","pictures"])
+        info.put("queued",jb(true))
+        journal(s.dir,s.out.turn,"user",info)?
+        if entry.has("reply_group") {info.put("text",js(delivered_view(entry)))}
+        emit(s.out,"delivered",info)
+    }
+    received
+}
+
+priv fn send_answer(dir: str, field: J) -> J needs {std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio} fails { Problem } {
+    let id = field.s("id")
+    if dir.is_empty() || !simple_name(id) { fail problem("Invalid request.") }
+    let lock = inbox_lock(dir)?
+    defer close_file(move lock)
+    let out = Output { control: dir.clone(),path:join(dir,"events.jsonl") }
+    if stopped(out) {fail invalid("turn_finished","This turn is stopping.")}
+    let active=load(question_state(out))
+    let request = active.get(id)
+    if request.s("id") != id { fail problem("Question is no longer pending.") }
+    let draft = join(dir, "draft-$id")
+    if field.has("draft") {
+        if field.flag("draft", false) { write(draft, "")? } else { erase_file(draft) }
+        return obj([("ok", jb(true))])
+    }
+    let result = reply_question(request, field.get("answers"))?
+    let path = join(dir, "answer-$id.json")
+    if file(path) { fail problem("Already answered.") }
+    let ended=file(join(dir,"complete")) || file(join(dir,"finishing"))
+    if request.flag("wait",false) {
+        if ended {fail invalid("turn_finished","The waiting turn ended.")}
+        save(path,result)?
+    } else if ended {
+        return obj([("followup",js(reply_text(result))),("display",js(late_reply(reply_text(result),active)))])
+    } else {
+        let queued=inbox(dir)
+        let values:Vec<str>=[]
+        for row in result.get("answers").list() {values.push(row.s("answer"))}
+        request.put("draft",if values.is_empty() {J {}} else {strings(values)})
+        queued.push(obj([("id",js(random_id(6)?)),("queued",jb(false)),("text",js(reply_text(result))),("reply_group",request)]))
+        save(inbox_file(dir),arr(queued))?
+    }
+    publish_questions(out,active.omit([id.clone()]))?
+    erase_file(draft)
+    erase_file(join(dir,"expire-$id"))
+    result
+}

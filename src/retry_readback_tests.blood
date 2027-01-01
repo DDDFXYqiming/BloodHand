@@ -1,0 +1,21 @@
+namespace bloodhand
+
+test "retry readback preserves the latest waiting deadline until new output or cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-retry-view")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let out=Output {control:job.clone(),path:join(job,"events.jsonl")}
+        for kind in ["text","reasoning","tool_start","model_call","transport_fallback","stopping","result"] {
+            for n in [1u64,2u64] {
+                emit(out,"retry",obj([("attempt",jn(n)),("reason",js("busy")),("status",jn(429)),("retry_at",jn(1234)),("internal",js("excluded"))]))
+            }
+            let row=ui_session(app,dir)?.get("retry")
+            assert row.n("attempt")==2 && row.n("retry_at")==1234 && row.n("status")==429 && !row.has("internal")
+            emit(out,kind,J {})
+            assert !ui_session(app,dir)?.has("retry")
+        }
+    }
+}

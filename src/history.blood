@@ -1,0 +1,484 @@
+namespace bloodhand
+
+priv fn stats(app:App,days:u64) -> J needs {std.sys.Fs,std.sys.Clock} {
+    let report=obj([("days",jn(days)),("totals",obj([])),("models",obj([]))])
+    let services=obj([])
+    let since=if days==0 {0.0} else {now()-days.to_f64()*86400.0}
+    for id in session_ids(join(app.home,"sessions")) {
+        let dir=join(app.home,"sessions/$id")
+        stats_rows(mut report,mut services,read(join(dir,"log/journal.jsonl")),load(join(dir,"config.json")),since)
+    }
+    report.put("services",move services)
+    report
+}
+
+priv fn relative_file(root: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if name.is_empty() || name.contains("\0") || name.replace("\\", "/").starts_with("//") { fail problem("Invalid file path") }
+    let path = if absolute(name) { name.clone() } else { join(root, name) }
+    let checked = real(path)
+    if checked.is_empty() || !inside(real(root), checked) { fail invalid("outside_root", "Outside the working directory") }
+    checked
+}
+
+priv fn text_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch { _ => fail problem("Cannot read file within $limit bytes") }
+    bytes.into_str() catch { _ => fail problem("This file is not UTF-8 text") }
+}
+
+priv fn remove_tree(root: str, path: str) needs { std.sys.Fs } fails { Problem } {
+    let resolved = real(path)
+    if !directory(path) || !simple_name(leaf(path)) || folded(parent(resolved)) != folded(real(root)) {
+        fail problem("Refusing to remove a directory outside the selected storage area")
+    }
+    std.sys.Fs.remove_tree(path) catch { _ => fail problem("Cannot remove $path") }
+}
+
+priv fn copy_directory(src: str, dest: str, depth: u64) needs { std.sys.Fs } fails { Problem } {
+    if depth > 48 || !directory(src) || inside(real(src), first(real(dest), dest)) { fail problem("Unsafe directory copy") }
+    mkdir(dest)?
+    let children = std.sys.Fs.list(src) catch { _ => fail problem("Cannot read $src") }
+    for entry in children {
+        let name = entry.name
+        if member([".", "..", "session.lock", "checkpoint.lock", ".trashed-at", "interrupt", "pending.json",
+            "auth.json", "mcp-oauth.json", "acp-mcp.json", "web.json", "daemon.json", "tokens.json", "file-reverts.json", "undo-backup.json","snapshot-health.json"], name) { continue }
+        if name.contains("/") || name.contains("\\") { fail problem("Unexpected file name") }
+        let source = join(src, name)
+        let target = join(dest, name)
+        if entry.kind is .Dir {
+            copy_directory(source, target, depth + 1)?
+        } else if entry.kind is .File {
+            let _ = std.sys.Fs.copy_file(source, target) catch { _ => fail problem("Cannot copy $name") }
+        } else { fail invalid("unsupported_file", "Cannot copy a link or special file: $name") }
+    }
+}
+
+priv fn copy_branch(src:str,stage:str) needs {std.sys.Fs} fails {Problem} {
+    mkdir(join(stage,"log"))?
+    for name in ["transcript.json","prompt.md","messages.json","snapshots.json","log/journal.jsonl","images","image-blobs","snapshots.git"] {
+        let from=join(src,name)
+        let to=join(stage,name)
+        let info=std.sys.Fs.lstat(from) catch {err=>{
+            if err.kind is .NotFound {continue}
+            fail problem("Cannot inspect $name")
+        }}
+        if folded(real(from))!=folded(from) {fail invalid("unsupported_file","Cannot fork linked file: $name")}
+        if member(["images","image-blobs","snapshots.git"],name) {
+            if !(info.kind is .Dir) {fail invalid("unsupported_file","Expected a directory: $name")}
+            copy_directory(from,to,1)?
+        } else {
+            if !(info.kind is .File) {fail invalid("unsupported_file","Expected a regular file: $name")}
+            let _=std.sys.Fs.copy_file(from,to) catch {_=>fail problem("Cannot copy $name")}
+        }
+    }
+    seal_branch_journal(stage)?
+}
+
+priv fn transfer_session(app: App, source: str, importing: bool) -> str needs { Local } fails { Problem } {
+    let src = real(source)
+    if !directory(src) || importing && !file(join(src, "transcript.json")) || !file(join(src, "session.json")) {
+        fail problem("Expected a session folder with session.json and transcript.json")
+    }
+    let source_meta = load(join(src, ".state/meta.json"))
+    if importing && source_meta.s("status") == "running" { fail invalid("session_busy", "Cannot copy an active session") }
+    let before = if importing {fingerprint(required(join(src, "transcript.json"))?)} else {""}
+    let info = read_object(join(src, "session.json"))?
+    legacy_project(mut info)
+    let cfg = read_object(join(src, "config.json"))?
+    if importing {
+        if imported_secret(cfg,0) { fail problem("Session contains embedded credentials.") }
+        for key in ["api_key", "token", "access_token", "refresh_token", "password", "hooks", "mcp_servers", "credentials"] {
+            if cfg.has(key) { fail problem("Session config contains $key. Remove sensitive or executable settings from an export first.") }
+        }
+    }
+    let id = session_id()?
+    let root = join(app.home, "sessions")
+    mkdir(root)?
+    let stage = join(root, ".incoming-$id")
+    let dest = join(root, id)
+    if exists(dest) || exists(stage) { fail problem("Session ID collision") }
+    errdefer { std.sys.Fs.remove_tree(stage) ?? () }
+    if importing {copy_directory(src,stage,0)?} else {copy_branch(src,stage)?}
+    if importing && (fingerprint(required(join(src, "transcript.json"))?) != before ||
+        fingerprint(required(join(stage, "transcript.json"))?) != before || load(join(src, ".state/meta.json")).s("status") == "running") {
+        fail invalid("session_busy", "Source changed while being copied. Import stopped.")
+    }
+    if importing {
+        let _ = transcript_data(read(join(stage,"transcript.json")))?
+    } else {
+        let value=load(join(stage,"transcript.json"))
+        let source_items=if value.raw.is_array() { value.list() } else { value.get("items").list() }
+        let items:Vec<J>=[]
+        for item in source_items { if item.raw.is_object() { items.push(item.clone()) } }
+        let raw=frame_json(obj([]),items,false,false)
+        write(join(stage,"transcript.json"),raw)?
+        mkdir(join(stage,".state"))?
+        write(join(stage,".state/transcript.last_good.json"),raw)?
+    }
+    let original = info.s("id")
+    info.put("id", js(id))
+    info.put("created", js(stamp()))
+    info.put("updated", js(stamp()))
+    info.put("source_id", js(original))
+    if importing {
+        info.put("imported", jb(true))
+        cfg.put("project_instructions", jb(false))
+        let prompt = join(stage,"prompt.md")
+        if file(prompt) {
+            let text = required(prompt)?.replace("FreeHand","BloodHand").replace("Freehand","BloodHand").replace("freehand","bloodhand")
+            write(prompt,text)?
+        }
+    } else {
+        let title = first(info.s("title"), first(first_user_text(src),"Untitled"))
+        if !title.ends_with("(branch)") { info.put("title", js("$title (branch)")) }
+    }
+    create_layout(stage)?
+    save(join(stage, "session.json"), info)?
+    save(join(stage, "config.json"), cfg)?
+    let meta = source_meta.omit(["suggestion_turn"])
+    if !importing {
+        meta=meta.omit(["transcript_edit_tail"])
+        meta.put("transcript_sha",js(fingerprint(required(join(stage,"transcript.json"))?)))
+        meta.put("transcript_edit_pending",jb(false))
+    }
+    meta.put("status", js("idle"))
+    meta.put("session_id", js(random_id(16)?))
+    meta.put("finish_summary", J {})
+    save(join(stage, ".state/meta.json"), meta)?
+    erase_file(join(stage,".state/workbench.json"))
+    std.sys.Fs.rename(stage, dest) catch { _ => fail problem("Could not publish the imported session") }
+    dest
+}
+
+priv fn fork_session(app: App, source: str) -> str needs { Local } fails { Problem } {
+    let lock = session_lock(source)?
+    defer close_file(move lock)
+    transfer_session(app, source, false)?
+}
+
+priv fn update_session_info(dir: str, patch: J) needs { std.sys.Fs } fails { Problem } {
+    let guard=acquire(join(dir,".state/info.lock"),true)?
+    defer close_file(move guard)
+    let path = join(dir, "session.json")
+    let current = read_object(path)?
+    current.merge(patch.pick(["title", "pinned", "archived", "project", "worktree"]))
+    if patch.flag("archived",false) || patch.has("pinned") && !patch.flag("pinned",false) {current=current.omit(["pinned"])}
+    if patch.has("archived") && !patch.flag("archived",false) {current=current.omit(["archived"])}
+    save(path, current)?
+}
+
+priv fn move_session(app: App, id: str, restore: bool) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if !simple_name(id) { fail problem("Invalid session ID.") }
+    if !restore && job_busy(shell_path(app,id)) { fail invalid("busy","Stop the shell command before moving this session.") }
+    let root = join(app.home, if restore { "trash" } else { "sessions" })
+    let folder = join(app.home, if restore { "sessions" } else { "trash" })
+    let src = join(root, id)
+    let dest = join(folder, id)
+    if !directory(src) || !file(join(src, "session.json")) || exists(dest) { fail problem("Session is missing or the target exists.") }
+    let lock = session_lock(src)?
+    defer close_file(move lock)
+    let gate=lock_for_removal(app,src,!restore)?
+    defer close_file(move gate)
+    mkdir(folder)?
+    if !restore { write(join(src, ".trashed-at"), stamp())? }
+    std.sys.Fs.rename(src, dest) catch { _ => fail problem("Unable to move $id") }
+    if restore { erase_file(join(dest, ".trashed-at")) }
+}
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn task_text(dir: str) -> str needs { std.sys.Fs } {
+    let task = read(join(dir, "task.md")).replace("\r\n", "\n")
+    if task.starts_with("<context>") && task.contains("</context>\n\n") { return cut(task, "</context>\n\n").1.trim() }
+    task.trim()
+}
+
+priv fn timeline(dir: str) -> Vec<J> needs { std.sys.Fs } {
+    timeline_slice(dir,read(join(dir,"log/journal.jsonl")),0,false)
+}
+
+priv fn timeline_slice(dir:str,journal:str,first_number:u64,sent_only:bool) -> Vec<J> needs {std.sys.Fs} {
+    let result: Vec<J> = []
+    let groups=obj([])
+    let first_task = if first_number==0 {task_text(dir)} else {""}
+    if !first_task.is_empty() { result.push(obj([("kind", js("user")), ("text", js(first_task))])) }
+    let lines=std.text.lines_views(journal)
+    result.reserve(lines.len())
+    for row in lines {
+        let event = parse(row)
+        let kind = event.string_view("kind")
+        if sent_only && kind!="user" && kind!="rewind" {continue}
+        if kind=="assistant" || kind=="reasoning" {result.push(move event);continue}
+        if kind=="finish" || kind=="turn_end" {
+            let cursor=result.len()
+            while cursor>0 {
+                cursor-=1
+                let prev=result[cursor].string_view("kind")
+                if prev=="changes" || prev=="reasoning" || prev=="snapshot_warning" || prev=="transcript_edit" {continue}
+                if prev=="assistant" && !result[cursor].has("finished_at") {
+                    result[cursor].put("finished_at",event.get("ts"))
+                }
+                break
+            }
+        }
+        if kind=="snapshot_warning" {
+            let n=result.len()
+            if n>0 && result[n-1].s("kind")=="tool_call" && !result[n-1].flag("done",false) {
+                let call=std.mem.replace(mut result[n-1],move event)
+                result.push(move call)
+            } else {result.push(move event)}
+            continue
+        }
+        if kind == "user" && event.flag("context_only", false) {
+            event.put("kind", js("shared"))
+            result.push(move event)
+            continue
+        }
+        if kind == "user" && event.n("turn") == 0 && result.len() == 1 && !event.flag("queued", false) &&
+            (event.s("text") == first_task || event.flag("initial",false) && !first_task.is_empty()) {
+            result[0] = event
+            continue
+        }
+        if kind == "rewind" {
+            let count: u64 = first_number
+            let end = result.len()
+            for i in 0..result.len() {
+                if user_turn(result[i]) {
+                    if count == event.n("users") { end = i; break }
+                    count += 1
+                }
+            }
+            result.truncate(end)
+            continue
+        }
+        if kind=="user" {
+            let original=event.string_view("text")
+            if !original.starts_with("<context>") && !original.starts_with("Reply to ") {result.push(move event);continue}
+            let message=original.to_owned()
+            if message.starts_with("<context>") && message.contains("</context>\n\n") {
+                message=cut(message,"</context>\n\n").1
+                event.put("text",js(message))
+            }
+            if message.starts_with("Reply to ") {
+                let display=late_reply(message,groups)
+                if !display.is_empty() {event.put("display",js(display))}
+            }
+            result.push(move event)
+            continue
+        }
+        if kind == "tool_call" {
+            if event.s("tool") == "request_user_input" { continue }
+            let data = parse(event.s("args"))
+            let desc=handui.step_description(data.raw)
+            if !desc.is_empty() {event.put("description",js(desc))}
+            event.put("text", js(first(data.s("command"), data.s("description"))))
+            event.put("done",jb(false))
+        } else if kind == "tool_result" {
+            if !result.is_empty() {
+                let last=result.len()-1
+                if result[last].s("kind")=="tool_call" && result[last].s("call_id")==event.s("call_id") {result[last].put("done",jb(true))}
+            }
+        } else if kind == "question" {
+            let response=parse(event.s("result"))
+            let args=event.get("args")
+            let id=pending_id(response)
+            event.merge(question_receipt(response))
+            if !id.is_empty() {
+                groups.put(id,args.clone())
+            }
+            let group=if args.has("request_id") {groups.get(args.s("request_id"))} else {args.clone()}
+            let display=question_text(group,response)
+            if display.is_empty() {continue}
+            event.put("text",js(display))
+        } else if kind=="interrupt" {
+            event.put("at",event.get("ts"))
+            if !result.is_empty() {
+                let i=result.len()-1
+                if result[i].s("kind")=="tool_call" && !result[i].flag("done",false) {
+                    result[i].put("status",js("stopped"))
+                    result[i].put("done",jb(true))
+                }
+            }
+        } else if kind=="compaction" || kind=="compaction_failed" {
+            let note=compaction_note(event)
+            event=event.pick(["ts","turn"])
+            event.put("kind",js("compaction"))
+            event.put("text",js(note))
+            event.put("note",js(note))
+        } else if kind == "transcript_edit" {
+            event.put("text",js(edit_line(event)))
+        } else if member(["finish","turn_end"],kind) && event.s("status")=="interrupted" {
+            if !result.is_empty() && result[result.len()-1].s("kind")=="interrupt" {continue}
+            event.put("kind",js("interrupt"))
+        } else if member(["finish","turn_end"], kind) && !member(["done", "replied"], event.s("status")) {
+            event.put("kind", js("error"))
+            event.put("text", event.get("summary"))
+        } else if !member(["user", "assistant", "compaction", "question", "reasoning", "changes", "interrupt", "refusal", "turn_resume"], kind) { continue }
+        result.push(move event)
+    }
+    let number=first_number
+    for event in mut result {
+        if user_turn(event) {event.put("n",jn(number));number+=1}
+        if event.string_view("kind")!="tool_result" {continue}
+        let name=leaf(event.s("output"))
+        let path=join(dir,"log/outputs/$name")
+        let text=if simple_name(name) && file(path) {head(tool_log(path) ?? "",40000)} else {""}
+        event.put("text",js("$text\n[exit ${event.n("exit_code")}, ${decimal(event.num("duration_s"),1)}s]"))
+    }
+    result
+}
+
+priv fn export_conversation(dir: str, html: bool) -> str needs { std.sys.Fs } {
+    let info=load(join(dir,"session.json"))
+    let events=timeline(dir)
+    let title=first(info.s("title"),first(info.s("id"),leaf(dir)))
+    let meta=load(join(dir,".state/meta.json"))
+    let config=load(join(dir,"config.json"))
+    if html {return export_html(dir,title,events,meta,info,config)}
+    let summary=if meta.size()==0 {""} else {export_stats(meta)}
+    export_markdown(dir,title,events,summary,info,config)
+}
+
+priv fn clip_title(line: str) -> str {
+    if std.text.char_count(line) <= 80 { return line.clone() }
+    let cut = prefix_chars(line, 79)
+    let space = cut.rfind(" ") ?? 0
+    if space > 0 && std.text.char_count(cut[0..space]) > 40 { cut = cut[0..space].clone() }
+    while !cut.is_empty() {
+        let c = cut.byte(cut.len() - 1)
+        if c != ' ' && c != ',' && c != ';' && c != ':' && c != '-' { break }
+        cut = cut[0..cut.len() - 1].clone()
+    }
+    "$cut…"
+}
+
+priv fn first_user_text(dir: str) -> str needs { std.sys.Fs } {
+    let body = load(join(dir, "transcript.json"))
+    let items = if body.raw.is_array() { body.list() } else { body.get("items").list() }
+    for item in items {
+        if item.s("role") != "user" { continue }
+        let text = item.s("content")
+        for part in item.get("content").list() { text.push(part.s("text")) }
+        if (try text.rfind("</context>")) is .Ok(at) { text = text[at + 10..text.len()].clone() }
+        return clip_title(cut(text.trim(), "\n").0)
+    }
+    clip_title(cut(task_text(dir), "\n").0)
+}
+
+priv fn file_timestamp(path: str) -> f64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) { return st.modified.ns.to_f64() / 1000000000.0 }
+    0.0
+}
+
+priv fn legacy_project(mut info:J) {
+    if !info.has("project") && !info.s("cwd").is_empty() {info.put("project",info.get("cwd"))}
+}
+
+@derive(Copy)
+priv struct MessageTime {
+    priv present:bool=false
+    priv sent:f64=0.0
+}
+
+priv fn last_sent(dir:str) -> MessageTime needs {std.sys.Fs} {
+    let messages=load(join(dir,"messages.json"))
+    let n=messages.size()
+    if !messages.raw.is_array() || n==0 {return MessageTime {}}
+    let sent=if messages.raw.at_view(n-1) is .Some(last) && last.get_view("time") is .Some(t) {t.as_f64() ?? 0.0} else {0.0}
+    MessageTime {present:true,sent}
+}
+
+priv fn summary_entry(dir:str) -> J needs {std.sys.Fs} {
+    summary_details(dir,.None)
+}
+
+priv fn summary_details(dir:str,known:Option<MessageTime>) -> J needs {std.sys.Fs} {
+    let path = join(dir, "session.json")
+    let entry = load(path)
+    if !entry.raw.is_object() { return J {} }
+    legacy_project(mut entry)
+    entry.put("id", js(leaf(dir)))
+    let meta_path = join(dir, ".state/meta.json")
+    let meta = load(meta_path)
+    let timing=known ?? last_sent(dir)
+    let updated = file_timestamp(if meta.raw.is_object() { meta_path.clone() } else { path.clone() })
+    entry.put("asked",jf(if timing.sent>0.0 {timing.sent} else {updated}))
+    entry.put("updated", jf(updated))
+    entry.put("has_messages",jb(timing.present))
+    entry.put("turns", jn(meta.n("turn")))
+    for name in ["status","turn","last_context_tokens","model_calls","input_tokens","tool_calls","cost_usd","cost_known"] {
+        if meta.raw.get_view(name) is .Some(value) { entry.put(name,J {raw:value.to_owned()}) }
+    }
+    entry
+}
+
+priv fn matches_history(dir: str, entry: J, search: str) -> bool needs { std.sys.Fs } {
+    if search.is_empty() || std.text.lower(entry.json()).contains(search) { return true }
+    for event in timeline(dir) {
+        if std.text.lower(event.s("text")).contains(search) { return true }
+    }
+    false
+}
+
+priv fn visible_summary(entry:J,trash:bool) -> bool {
+    entry.raw.is_object() && (trash || entry.n("turns")!=0 || entry.flag("has_messages",false) || entry.s("status")=="running")
+}
+
+priv fn collect_rows(root: str, ids: [str], trash: bool, search: str) -> Vec<J> needs { std.sys.Fs } {
+    let found: Vec<J> = []
+    found.reserve(ids.len)
+    for id in ids {
+        let dir = join(root, id)
+        let entry = summary_entry(dir)
+        if !visible_summary(entry,trash) {continue}
+        if entry.string_view("title").is_empty() { entry.put("title", js(first_user_text(dir))) }
+        if !matches_history(dir, entry, search) { continue }
+        found.push(move entry)
+    }
+    found
+}
+
+priv fn append_rows(mut dest:Vec<J>,move rows:Vec<J>) {
+    for row in mut rows { dest.push(std.mem.replace(mut row,J {})) }
+}
+
+priv fn history_quarters(root: str, ids: [str], trash: bool, search: str) -> Vec<J> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = ids.len / 4
+    let (a, b, c, d) = all {
+        collect_rows(root, ids[0..n], trash, search),
+        collect_rows(root, ids[n..2 * n], trash, search),
+        collect_rows(root, ids[2 * n..3 * n], trash, search),
+        collect_rows(root, ids[3 * n..ids.len], trash, search),
+    }
+    a.reserve(b.len()+c.len()+d.len())
+    append_rows(mut a,move b)
+    append_rows(mut a,move c)
+    append_rows(mut a,move d)
+    a
+}
+
+priv fn history_groups(root: str, ids: [str], trash: bool, search: str) -> Vec<J> needs { std.sys.Fs, std.tasks.Tasks } {
+    if ids.len<96 { return collect_rows(root,ids,trash,search) }
+    if ids.len<512 { return history_quarters(root,ids,trash,search) }
+    let mid=ids.len/2
+    let (left,right)=all {
+        history_quarters(root,ids[0..mid],trash,search),
+        history_quarters(root,ids[mid..ids.len],trash,search),
+    }
+    left.reserve(right.len())
+    append_rows(mut left,move right)
+    left
+}
+
+priv fn overview(app: App, trash: bool, query: str) -> Vec<J> needs { std.sys.Fs, std.tasks.Tasks } {
+    let root = join(app.home, if trash { "trash" } else { "sessions" })
+    let ids=history_ids(root)
+    ordered_rows(history_groups(root, ids, trash, std.text.lower(query)))
+}
+
+priv fn ordered_rows(move found:Vec<J>) -> Vec<J> {
+    found.sort_by_key(|row| -(row.num("asked") * 1000000.0).to_i64())
+    found
+}
+

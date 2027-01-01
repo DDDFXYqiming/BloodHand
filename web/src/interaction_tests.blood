@@ -1,0 +1,169 @@
+namespace bloodhand_web
+
+test "question groups a promoted wait and its delayed acknowledgement preserve other answers and the unsent composer" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    s.client="tab"
+    s.composer="do not send"
+    s.attachments=["untouched"]
+    let first=parse(r#"{"questions":{"one":{"id":"one","questions":[{"title":"format"}]}}}"#)
+    let promoted=parse(r#"{"questions":{"two":{"id":"two","wait":true,"questions":[{"title":"file"}]},"one":{"id":"one","questions":[{"title":"format"}]}}}"#)
+    update_questions(mut s,first)
+    edit_answer(mut s,0,"custom",mut cmds)
+    update_questions(mut s,promoted)
+    assert s.questions[0].s("id")=="two" && s.answers==[""]
+    post_answer(mut s,mut cmds,true)
+    let answer=s.last_answer
+    assert answer!=0 && s.answering=="two"
+    post_answer(mut s,mut cmds,true)
+    assert s.last_answer==answer
+    update_questions(mut s,first)
+    assert s.answers==["custom"]
+    edit_answer(mut s,0,"CSV",mut cmds)
+    accept(mut s,answer,parse(r#"{"request_id":"two","status":"skipped"}"#),mut cmds)
+    assert s.questions.len()==1 && s.answers==["CSV"] && s.last_answer==0
+    post_answer(mut s,mut cmds,false)
+    let followup=s.last_answer
+    accept(mut s,followup,parse(r#"{"id":"a","run":"continued"}"#),mut cmds)
+    assert s.questions.is_empty() && s.run=="continued" && s.busy
+    assert s.composer=="do not send" && s.attachments==["untouched"] && s.last_submit==0
+}
+
+test "question groups failed reply releases only its own request and expired drafts cannot return" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let pending=parse(r#"{"questions":{"one":{"id":"one","questions":[{"title":"format"}]}}}"#)
+    update_questions(mut s,pending)
+    edit_answer(mut s,0,"typed",mut cmds)
+    post_answer(mut s,mut cmds,false)
+    let id=s.last_answer
+    delivery_failed(mut s,id,mut cmds)
+    assert s.last_answer==0 && s.answers==["typed"]
+    update_questions(mut s,Value {})
+    update_questions(mut s,pending)
+    assert s.answers==[""]
+}
+
+test "withdrawal restores the original attachment card once without copying its model markup" {
+    let s=State.open("local")
+    s.chosen="first"
+    s.composer="later"
+    let cmds=web.Cmds.new<u32>()
+    let docs:Vec<str>=[handui.attach_text("doc.txt","Notes")]
+    let item=obj([("draft_text",val("first")),("text",val(handui.with_files("first",docs))),("files",strings(docs)),("images",strings(["pic"]))])
+    let reply=obj([("id",val("first")),("token",val("take-a")),("taken",Value {raw:.List(std.buf.one(item.raw))})])
+    accept(mut s,1,reply,mut cmds)
+    accept(mut s,1,reply,mut cmds)
+    assert s.composer=="first\n\nlater" && s.files.len()==1 && s.attachments==["pic"]
+    assert handui.attachment_name(s.files[0])=="doc.txt"
+    assert handui.with_files(s.composer,s.files)=="first\n\nlater\n\ndoc.txt:\n```txt\nNotes\n```"
+    s.chosen="second"
+    s.composer="separate"
+    accept(mut s,2,parse(r#"{"id":"first","token":"take-b","taken":[{"text":"wrong"}]}"#),mut cmds)
+    assert s.composer=="separate"
+}
+
+test "question interface preserves repeated polls restores withdrawn replies and keeps unfinished drafts" {
+    let s=State.open("local")
+    s.chosen="s"
+    s.composer="unsent"
+    let cmds=web.Cmds.new<u32>()
+    let data=parse(r#"{"questions":{"a":{"id":"a","questions":[{"title":"file"}]}}}"#)
+    update_questions(mut s,data)
+    edit_answer(mut s,0,"a",mut cmds)
+    let first=s.seq
+    edit_answer(mut s,0,"a.csv",mut cmds)
+    update_questions(mut s,data)
+    assert first>0 && s.seq==first && s.answers[0]=="a.csv"
+    update_questions(mut s,Value {})
+    update_questions(mut s,parse(r#"{"questions":{"a":{"id":"a","draft":["b.csv"],"questions":[{"title":"file"}]}}}"#))
+    assert s.answers[0]=="b.csv"
+    process_events(mut s,parse(r#"{"events":[{"type":"returned","messages":[{"text":"next","images":["img"]}]}]}"#),mut cmds)
+    assert s.attachments==["img"] && s.composer=="next\n\nunsent"
+}
+
+test "transport fallback and retry both discard failed text but retain completed tools" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    process_events(mut s,parse(r#"{"events":[{"type":"tool_end","result":"kept"},{"type":"text","delta":"discard"},{"type":"transport_fallback","message":"HTTPS"}]}"#),mut cmds)
+    assert s.live.is_empty() && s.records.len()==1 && s.tool=="HTTPS"
+    process_events(mut s,parse(r#"{"events":[{"type":"reasoning","delta":"old"},{"type":"retry","reason":"lost"},{"type":"text","delta":"accepted"}]}"#),mut cmds)
+    assert s.live=="accepted" && s.thinking.is_empty() && s.tool.is_empty() && s.records.len()==1
+}
+
+test "tool output in the Web client stays separate from Markdown and disappears at completion" {
+    let s=State.open("local")
+    s.busy=true
+    let cmds=web.Cmds.new<u32>()
+    process_events(mut s,parse(r#"{"events":[{"type":"tool_start","args":{"command":"echo"}},{"type":"tool_output","delta":"<b>one</b>"}],"next":20}"#),mut cmds)
+    assert s.tool_output=="<b>one</b>" && s.live.is_empty() && s.records.len()==1
+    process_events(mut s,parse(r#"{"events":[{"type":"tool_end","result":"done"}],"next":50}"#),mut cmds)
+    assert s.tool_output.is_empty() && s.records.len()==2 && s.offset==50
+}
+
+test "browsing project history never shadows folder navigation" {
+    let s=State.open("local")
+    let commands=web.Cmds.new<u32>()
+    click(mut s,"browse","local/path",mut commands)
+    assert s.panel=="browse" && s.browse.group.is_empty()
+    click(mut s,"sidebar-page","projects",mut commands)
+    assert s.panel=="browse" && s.browse.group=="projects"
+}
+
+test "hidden pages retain reminders until visible and activity only reviews the displayed versions" {
+    let s=State.open("local")
+    s.ready=true
+    s.chosen="one"
+    s.state=parse(r#"{"activity":{"unread":1},"sessions":[{"id":"one","unread":true,"updated":10.25}]}"#)
+    let commands=web.Cmds.new<u32>()
+    let _=notify(mut s,.Visibility(false),mut commands)
+    let _=notify(mut s,.Timeout(9),mut commands)
+    assert s.hidden && s.last_state==0
+    let _=notify(mut s,.Visibility(true),mut commands)
+    assert !s.hidden && s.last_state>0
+    click(mut s,"activity","",mut commands)
+    assert s.filter.is_empty() && s.panel=="tasks" && task_tab(s)=="unread"
+    let old=s.last_state
+    click(mut s,"mark","review",mut commands)
+    assert s.last_state>old && s.chosen=="one"
+    click(mut s,"open","one",mut commands)
+    assert s.reopen==s.last_open && s.reopen!=0
+}
+
+test "a slow SQLite draft restore never overwrites a local edit" {
+    let s = State.open("local")
+    let commands = web.Cmds.new<u32>()
+    s.chosen = "session"
+    s.composer = "new"
+    draft_changed(mut s,mut commands,false)
+    let storage = obj([("session",obj([("text",val("stale"))])),("old",obj([("text",val("other"))]))])
+    let response = obj([("client",val("client")),("data",obj([(DRAFTS,val(storage.raw.encode()))]))])
+    ui_loaded(mut s,response,mut commands)
+    assert s.composer == "new" && s.dirty.is_empty() && s.saving_draft.len() == 1
+    assert (s.unsent.get("old") ?? Value {}).s("text") == "other"
+    let seq = s.seq
+    assert draft_error(mut s,seq) && s.dirty == ["session"]
+}
+
+test "terminal writes use a single ordered stream and never mutate the composer" {
+    let s = State.open("local")
+    let commands = web.Cmds.new<u32>()
+    s.chosen = "session"
+    s.composer = "model text"
+    s.term.active = "term"
+    s.term.open = true
+    terminal_write(mut s,mut commands,"echo ")
+    let sent = s.term.writing
+    terminal_write(mut s,mut commands,"one")
+    terminal_write(mut s,mut commands,"\r")
+    assert sent != 0 && s.term.writing == sent && s.term.buffer == "one\r"
+    assert terminal_received(mut s,sent,obj([]),mut commands)
+    assert s.term.writing > sent && s.term.buffer.is_empty() && s.composer == "model text"
+    assert key_bytes(web.KeyEvent.parse("ArrowUp\tArrowUp\t0\t0\t0")) == "\x1b[A"
+    assert key_bytes(web.KeyEvent.parse("c\tKeyC\t2\t0\t0")) == "\x03"
+    assert key_bytes(web.KeyEvent.parse("中\tKeyZ\t0\t0\t0")) == "中"
+    assert key_bytes(web.KeyEvent.parse("Enter\tEnter\t0\t0\t0")) == "\r"
+    select_session(mut s,mut commands,"other")
+    assert !s.term.open && s.term.active.is_empty()
+}

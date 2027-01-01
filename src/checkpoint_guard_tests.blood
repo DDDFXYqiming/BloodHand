@@ -1,0 +1,151 @@
+namespace bloodhand
+
+priv fn finish_test_checkpoint(dir:str,ready_path:str) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let guard=guard_session(dir,true,false)?
+    defer close_file(move guard)
+    write(ready_path,"writing")?
+    let deadline=ticks()+2500
+    while ticks()<deadline {
+        match try session_lock(dir) {
+            .Ok(fd)=>close_file(move fd)
+            .Err(_)=>{write(join(dir,"checkpoint-evidence"),"written")?;return}
+        }
+        pause(5)
+    }
+    fail problem("No simultaneous deletion attempted.")
+}
+
+test "checkpoint lifecycle web trash waits for its controller to finish and includes the final write" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-checkpoint-trash")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.owner=random_id(16)?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let id=leaf(dir)
+        let marker=join(dir,".state/latest-checkpoint.json")
+        save(marker,obj([("controller",js(app.owner)),("job",js(random_id(12)?))]))?
+        let signal=join(tmp.path(),"ready")
+        let (moved,finished)=scope {
+            let writer=fork {try finish_test_checkpoint(dir,signal)}
+            let deadline=ticks()+2000
+            while !file(signal) && ticks()<deadline {pause(5)}
+            let result=try move_session(app,id,false)
+            (result,writer.join_ok())
+        }
+        moved?
+        finished?
+        assert !directory(dir) && read(join(app.home,"trash/$id/checkpoint-evidence"))=="written"
+    }
+}
+
+test "checkpoint lifecycle separate guards prevent deletion and trash while a background writer owns a session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-guards")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let id=leaf(dir)
+        let trace=join(app.home,"trace/$id")
+        mkdir(trace)?
+        write(join(trace,"keep"),"original")?
+        for checkpoint in [false,true] {
+            let guard=guard_path(dir,checkpoint)
+            assert inside(dir,guard)==!windows()
+            let first=guard_session(dir,checkpoint,false)?
+            defer close_file(move first)
+            match try guard_session(dir,checkpoint,false) {
+                .Ok(fd)=>{close_file(move fd);assert false}
+                .Err(e)=>assert e.code=="session_busy"
+            }
+            let second=guard_session(dir,!checkpoint,false)?
+            close_file(move second)
+            let .Err(blocked)=try delete_session(app,dir,true) else {assert false;return}
+            assert blocked.code=="session_busy"
+            if checkpoint {assert blocked.message.contains("checkpoint")}
+            let .Err(failure)=try api(app,obj([("op",js("trash")),("id",js(id))])) else {assert false;return}
+            assert request_status(failure.code)=="409 Conflict"
+            assert read(join(trace,"keep"))=="original" && !file(join(dir,".trashed-at"))
+            assert ui_session(app,dir)?.get("info").s("id")==id
+        }
+        move_session(app,id,false)?
+        move_session(app,id,true)?
+        delete_session(app,dir,true)?
+        assert !exists(dir) && !exists(trace)
+    }
+}
+
+test "checkpoint lifecycle queued writer before lock acquisition blocks deletion and retains ordered empty checkpoints" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-guard-late")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let s=open_session(dir,true,Output {})?
+        let ids:Vec<str>=[]
+        let root=safe_folder(join(dir,".state"),"checkpoints")?
+        for title in ["one","two"] {
+            let job=random_id(12)?
+            let folder=safe_folder(root,job)?
+            submit(app,mut s,title,[])?
+            let index=ids.len()
+            let entry=load(join(dir,"messages.json")).at(index)
+            assert entry.get("commit").raw.is_null()
+            let spec=obj([("id",js(leaf(dir))),("created",jf(now())),("label",js(title)),("index",jn(index)),("time",entry.get("time"))])
+            if index>0 {spec.put("previous",js(ids[0]))}
+            save(join(folder,"request.json"),spec)?
+            save(join(dir,".state/latest-checkpoint.json"),obj([("job",js(job)),("controller",js("other"))]))?
+            write(join(folder,"no-tools"),"")?
+            assert checkpoint_queued(dir,job)
+            assert (try delete_session(app,dir,true)).is_err()
+            assert (try move_session(app,leaf(dir),false)).is_err()
+            ids.push(job)
+        }
+        for id in ids {snapshot_worker(app,leaf(dir),id)?}
+        let messages=load(join(dir,"messages.json"))
+        let snapshots=load(join(dir,"snapshots.json"))
+        assert snapshots.size()==2
+        for i in 0..2u64 {
+            assert snapshots.at(i).s("label")==messages.at(i).s("text")
+            assert snapshots.at(i).s("commit")==messages.at(i).s("commit") && snapshots.at(i).s("end")==messages.at(i).s("commit")
+        }
+        move_session(app,leaf(dir),false)?
+    }
+}
+
+test "checkpoint lifecycle stop is independent of checkpointing and final receipt waits until idle" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-guard-stop")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let job=boundary_job(app,dir)?
+        let held=guard_session(dir,true,false)?
+        defer close_file(move held)
+        cancel_job(job)?
+        cancel_job(job)?
+        assert ui_session(app,dir)?.flag("stopping",false)
+        let out=Output {control:job.clone(),path:join(job,"events.jsonl")}
+        emit(out,"result",obj([("status",js("interrupted"))]))
+        let before=event_batch(job,0)
+        let events=before.get("events")
+        assert events.at(0).s("type")=="stopping" && events.json().split("stopping").len()==2
+        assert !events.json().contains("interrupted") && !before.flag("done",false)
+        write(join(job,"complete"),"130")?
+        let after=event_batch(job,before.n("next"))
+        assert after.get("events").at(0).s("status")=="interrupted" && after.flag("done",false)
+        let state=ui_session(app,dir)?
+        assert !state.flag("busy",true) && !state.flag("stopping",true)
+    }
+}
+
+test "checkpoint lifecycle interrupted timeline marks unfinished tool stopped and keeps only one ending" {
+    provide {std.sys.Host} {
+        let events=timeline_slice("",r#"{"kind":"tool_call","tool":"bash","args":"{}","call_id":"cmd"}
+{"kind":"interrupt","ts":140.0}
+{"kind":"finish","status":"interrupted","ts":142.0}
+"#,1,false)
+        assert events.len()==2 && events[0].s("status")=="stopped" && events[0].flag("done",false)
+        assert events[1].s("kind")=="interrupt" && events[1].num("at")==140.0
+    }
+}

@@ -1,0 +1,218 @@
+namespace trials
+
+priv const SURFACE_TASK: str = "读取 input.csv，合计 amount 列，最后只回复总和。"
+
+priv fn surface_fixture(root: str) -> Sandbox needs { Host } fails { Fault } {
+    let box = launch_trial(root)?
+    write(join(box.work, "input.csv"), "area,amount\neast,17\nwest,23\neast,31\nwest,4\n")?
+    box
+}
+
+priv fn final_answer(home: str, id: str) -> Option<str> needs { std.sys.Fs } fails { Fault } {
+    let root = join(home, "sessions/$id")
+    let meta = parse(read(join(root, ".state/meta.json")))
+    let status = field(meta, "status")
+    if status.is_empty() || status == "running" || num(meta, "model_calls") == 0 { return .None }
+    if status != "idle" { fail bad("Turn ended early: $status") }
+    let result = ""
+    for row in read(join(root, "log/journal.jsonl")).lines() {
+        let entry = parse(row)
+        if field(entry, "kind") == "assistant" { result = field(entry, "text").trim() }
+    }
+    if result.is_empty() { .None } else { .Some(result) }
+}
+
+priv fn await_result(box: Sandbox, mut child: std.sys.IoChild) -> str needs { Host } fails { Fault } {
+    let start = std.sys.Clock.now()
+    let id = ""
+    while std.sys.Clock.now() - start < 180000000000 {
+        if (child.try_wait() ?? .None).is_some() { fail bad("Application exited before answering.") }
+        if id.is_empty() { id = only_session(box.home) ?? "" }
+        if !id.is_empty() {
+            if final_answer(box.home, id)? is .Some(answer) { return answer.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(140))
+    }
+    fail bad("Timed out waiting for an interactive reply.")
+}
+
+priv fn watch_terminal(box: Sandbox, mut p: pty.Pty, mut log: std.bytes.Bytes) -> str needs { Host, pty.PtySys, std.os.Libc } fails { Fault } {
+    let opened = std.sys.Clock.now()
+    let requested:u64=0
+    let sent: u64 = 0
+    let id = ""
+    let answer = ""
+    while std.sys.Clock.now() - opened < 180000000000 {
+        let n = p.read_within(mut log, std.time.millis(120)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 1
+            e => fail bad(e.kind.message())
+        }
+        if p.try_wait() is .Some(status) {
+            if sent > 0 && status.is_success() {
+                let shown=std.text.from_utf8_lossy(log.view_of())
+                if !shown.contains("Session saved") || !shown.contains("--resume") {fail bad("Terminal did not leave a resume instruction.")}
+                return answer
+            }
+            fail bad("Terminal ended before clean exit.")
+        }
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(60)) }
+        if sent > 0 {
+            if std.sys.Clock.now() - sent > 10000000000 { fail bad("Terminal failed to exit.") }
+            continue
+        }
+        if requested>0 {
+            let shown=std.text.from_utf8_lossy(log.view_of())
+            if shown.contains("model calls") && shown.contains("tool calls") {
+                p.write_all("/quit\r") catch {e=>fail bad(e.kind.message())}
+                sent=std.sys.Clock.now()
+            } else if std.sys.Clock.now()-requested>10000000000 {fail bad("Missing call counters after /status.")}
+            continue
+        }
+        if id.is_empty() { id = only_session(box.home) ?? "" }
+        if id.is_empty() { continue }
+        if final_answer(box.home, id)? is .Some(result) {
+            answer = result.clone()
+            std.sys.Clock.sleep(std.time.millis(360))
+            p.write_all("/status\r") catch { e => fail bad(e.kind.message()) }
+            requested = std.sys.Clock.now()
+        }
+    }
+    fail bad("Terminal did not finish the turn.")
+}
+
+priv fn drive_terminal(box: Sandbox, reference: bool) -> str needs { Host, pty.PtySys, std.os.Libc } fails { Fault } {
+    let cmd = process(reference, box.home, box.work, [SURFACE_TASK])?
+    let environment: Vec<(str, str)> = []
+    for row in cmd.env ?? [] {
+        let key = before(row, "=")
+        if !key.is_empty() { environment.push((key, after(row, "="))) }
+    }
+    let options = pty.SpawnOptions { cwd: box.work.clone(), env: .Clear(environment), size: pty.WinSize.new(32, 110) }
+    {
+        let channel = pty.Pty.spawn(cmd.program, cmd.args, options) catch { e => fail bad(e.kind.message()) }
+        let log = std.bytes.Bytes.new()
+        let answer = try watch_terminal(box, mut channel, mut log)
+        if answer.is_ok() { let _ = pty.Pty.close(move channel) }
+        else { let _ = pty.Pty.kill_and_close(move channel) }
+        write(join(box.home, "terminal.txt"), log.into_str_lossy())?
+        (move answer)?
+    }
+}
+
+priv fn local_post(url: str, path: str, data: str) -> std.json.Value needs { Host } fails { Fault } {
+    let exe = std.sys.which("curl", .BinaryOnly) ?? ""
+    let token = after(url, "/?token=")
+    let base = before(url, "/?token=")
+    let port = std.num.parse_u64(after(base, "http://127.0.0.1:")) ?? 0
+    if port == 0 || port > 65535 || !base.starts_with("http://127.0.0.1:") || token.is_empty() ||
+        token.contains("\r") || token.contains("\n") || token.contains("\"") { fail bad("Invalid local address.") }
+    let endpoint=if path.is_empty() { "$base/api" } else { "$base/api/$path" }
+    let cmd = program(exe, ["-q","-sS","--noproxy","*","--max-time","30","-H","Content-Type: application/json",
+        "--config","-",endpoint], "", 40)
+    cmd.env = .Some(shell_env())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail bad(e.kind.message()) }
+    let encoded = data.replace("\\", "\\\\").replace("\"", "\\\"")
+    if (try child.write_all("header = \"Authorization: Bearer $token\"\ndata-binary = \"$encoded\"\n")).is_err() { child.abort(); fail bad("Cannot send local request.") }
+    let result = child.close() catch { _ => fail bad("Local endpoint failed.") }
+    let response = parse(result.stdout.trim())
+    if !response.is_object() || response.get_view("error").is_some() { fail bad("Local server: ${field(response, "error")}") }
+    response
+}
+
+priv fn begin_web(box:Sandbox,reference:bool) -> std.sys.IoChild needs {Host} fails {Fault} {
+    let args: Vec<str>=if reference { ["web","--json","--no-open"] } else { ["web","--no-open","--idle","240"] }
+    let cmd = process(reference, box.home, box.work, args)?
+    let options = std.sys.SpawnOptions.piped()
+    options.detached=std.os.target() is .Windows
+    options.stderr = .File { path: join(box.home, "web.stderr"), append: false }
+    std.sys.spawn_io(cmd, options) catch { e => fail bad(e.kind.message()) }
+}
+
+priv fn open_web_session(box:Sandbox,reference:bool,mut child:std.sys.IoChild) -> (str,str) needs {Host} fails {Fault} {
+    let bytes = std.bytes.Bytes.new()
+    let _ = child.read_stdout_within(mut bytes, 25000000000) catch { e => fail bad("Local startup: ${e.kind}") }
+    if !reference {
+        let status=parse(read(join(box.home,"web.json")))
+        let url="http://127.0.0.1:${num(status,"port")}/?token=${field(status,"token")}"
+        let health=local_post(url,"",r#"{"op":"health"}"#)?
+        if num(health,"pid")==0 { fail bad("No local controller PID.") }
+        let created=local_post(url,"","{\"op\":\"new\",\"cwd\":${std.json.encode(box.work)}}")?
+        let id=field(created.get("info") ?? .Null,"id")
+        if id.is_empty() || id.contains("/") || id.contains("\\") { fail bad("No session from the candidate.") }
+        return (url,id)
+    }
+    let url = field(parse(bytes.into_str_lossy().trim()), "url")
+    let created = local_post(url, "sessions", "{}")?
+    let id = field(created, "id")
+    if id.is_empty() || id.contains("/") || id.contains("\\") { fail bad("No session from the reference.") }
+    (url,id)
+}
+
+priv fn web_submit(reference:bool,url:str,id:str,task:str) needs {Host} fails {Fault} {
+    if reference {
+        let _=local_post(url,"sessions/$id/message","{\"text\":${std.json.encode(task)}}")?
+    } else {
+        let target="\"id\":${std.json.encode(id)}"
+        let job=local_post(url,"","{\"op\":\"send\",$target,\"text\":${std.json.encode(task)}}")?
+        if field(job,"run").is_empty() { fail bad("No active interactive request.") }
+    }
+}
+
+priv fn drive_web(box: Sandbox, reference: bool) -> str needs { Host } fails { Fault } {
+    let child=begin_web(box,reference)?
+    defer { child.abort() }
+    let (url,id)=open_web_session(box,reference,mut child)?
+    web_submit(reference,url,id,SURFACE_TASK)?
+    let answer=await_result(box,mut child)?
+    if !reference {
+        let target="\"id\":${std.json.encode(id)}"
+        let open=local_post(url,"","{\"op\":\"open\",$target}")?
+        let rows=open.get("messages") ?? .Null
+        let reply=""
+        for i in 0..rows.len() {
+            let msg=rows.at(i) ?? .Null
+            if field(msg,"kind")=="assistant" { reply=field(msg,"text").trim() }
+        }
+        if answer!=reply { fail bad("Web reply differs from the saved conversation.") }
+        let _=local_post(url,"",r#"{"op":"shutdown"}"#)?
+        return reply
+    }
+    std.sys.Clock.sleep(std.time.millis(500))
+    answer
+}
+
+@derive(std.Json)
+priv struct SurfaceResult {
+    priv harness: str
+    priv surface: str
+    priv contract: str
+    priv requests: u64
+    priv answer: str
+    priv passed: bool
+}
+
+priv fn surfaces(root: str, name: str, path: str) needs { Host, pty.PtySys, std.os.Libc } fails { Fault } {
+    let results: Vec<SurfaceResult> = []
+    let success = true
+    if name != "all" && name != "web" && name != "terminal" { fail bad("Unknown surface") }
+    print_line("Surface audit $root")
+    for surface in ["terminal", "web"] {
+        if name != "all" && name != surface { continue }
+        let previous = ""
+        for reference in [true,false] {
+            let label = if reference { "FreeHand" } else { "BloodHand" }
+            let box = surface_fixture(join(root, "$surface/$label"))?
+            let answer = if surface == "terminal" { drive_terminal(box, reference)? } else { drive_web(box, reference)? }
+            let id = only_session(box.home)?
+            let (hash, requests) = first_request(box.home, id, surface)?
+            let matched = reference || hash == previous
+            let passed = answer == "75" && matched
+            success = success && passed
+            print_line("$surface $label  match=$matched  answer=$answer  requests=$requests")
+            results.push(SurfaceResult { harness: label.clone(), surface: surface.clone(), contract: hash.clone(), requests, answer, passed })
+            previous = hash
+        }
+    }
+    write(path, std.json.format_pretty(std.json.encode(results)) ?? "")?
+    if !success { fail bad("Interactive request or result mismatch.") }
+}

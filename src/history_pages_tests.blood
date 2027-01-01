@@ -1,0 +1,105 @@
+namespace bloodhand
+
+test "history pages reconstruct all 75 turns including queued inputs and only extend a complete index" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-history-page")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let d=s.dir.clone()
+        let data=""
+        for i in 0..75 {
+            data.push("${obj([("kind",js("user")),("text",js("Question $i")),("ts",jn(i))]).json()}\n")
+            if i==5 {data.push("{\"kind\":\"user\",\"queued\":true,\"text\":\"queued\"}\n")}
+            data.push("{\"kind\":\"assistant\",\"text\":\"answer $i\"}\n")
+        }
+        let path=join(d,"log/journal.jsonl")
+        write(path,data)?
+        let page=ui_session_window(app,d,obj([("history",js("recent"))]))?
+        assert page.n("first")==43 && page.get("previews").size()==43 && page.get("previews").at(0).s("text")=="Question 0"
+        let seen=page.get("messages").list()
+        assert seen.len()==64 && seen[62].n("n")==74
+        let cursor=page.s("older")
+        assert !cursor.is_empty() && (try history_page(d,"",true)).is_err()
+        let old=cursor.clone()
+        while !cursor.is_empty() {
+            let prev=history_page(d,cursor,false)?
+            let sent=history_page(d,cursor,true)?
+            assert !sent.has("history") && prev.get("older")==sent.get("older")
+            let merged=prev.get("history").list()
+            assert merged[0].s("kind")=="user" && sent.get("sent").at(0).text()==merged[0].s("text")
+            for row in move seen {merged.push(move row)}
+            seen=merged
+            cursor=prev.s("older")
+        }
+        assert arr(seen)==arr(timeline(d))
+        assert (try history_page(d,"invalid",false)).is_err()
+        let cache=join(d,".state/history-index.json")
+        assert history_index(data,cache).scanned==0
+        export_trace(d,"assistant","Newest reply",100)?
+        assert history_index(read(path),cache).scanned==1
+        assert history_page(d,old,false)?.get("history").size()>0
+        journal(d,1,"rewind",obj([("users",jn(1))]))?
+        export_trace(d,"user","Replacement",101)?
+        for sent_only in [true,false] {
+            let gone=try history_page(d,old,sent_only)
+            assert gone.is_err()
+            if gone is .Err(e) {assert e.code=="history_changed"}
+        }
+        assert history_page(d,"",false)?.get("history")==arr(timeline(d))
+        write(path,"{\"kind\":\"user\",\"text\":\"new file\"}\n")?
+        assert history_page(d,"",false)?.get("history").at(0).s("text")=="new file"
+    }
+}
+
+test "history pages oversized turns stay whole and retry a partial tool result without reading hidden output" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-history-edge")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log/outputs"))?
+        mkdir(join(d,".state"))?
+        export_trace(d,"user","First",1)?
+        export_command(d,"pwd","",2)?
+        journal(d,1,"tool_result",obj([("output",js("earlier")),("exit_code",jn(0))]))?
+        write(join(d,"log/outputs/earlier"),"not on this page")?
+        export_trace(d,"user","Second",3)?
+        export_trace(d,"assistant","x".repeat(530000),4)?
+        export_command(d,"echo latest","",5)?
+        let path=join(d,"log/journal.jsonl")
+        append(path,"{\"kind\":\"tool_result\",")?
+        let page=history_page(d,"",false)?
+        assert page.get("history").size()==3 && page.n("first")==1
+        assert !page.get("history").at(2).flag("done",true) && !page.json().contains("not on this page")
+        let sent=history_page(d,page.s("older"),true)?
+        assert sent.get("sent")==strings(["First"]) && !sent.has("history") && !sent.json().contains("not on this page")
+        append(path,"\"output\":\"latest\",\"exit_code\":0}\n")?
+        let completed=history_page(d,"",false)?
+        assert completed.get("history").at(2).flag("done",false) && completed.get("history").size()==4
+        let prior=history_page(d,completed.s("older"),false)?
+        assert prior.get("history").at(2).s("text").contains("not on this page")
+    }
+}
+
+test "history pages retain the correct image references and keep rewound tools out of their replacement" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-history-images")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        for i in 0..3 {
+            journal(d,i,"user",obj([("text",js("Question $i")),("images",strings(["image-$i"])),("ts",jn(1))]))?
+        }
+        journal(d,1,"rewind",obj([("users",jn(1))]))?
+        journal(d,1,"user",obj([("text",js("Replacement")),("images",strings(["image-4"])),("ts",jn(1))]))?
+        let output="{\"kind\":\"assistant\",\"text\":\"a\"}\n".repeat(425)
+        append(join(d,"log/journal.jsonl"),output)?
+        let page=history_page(d,"",false)?
+        assert page.n("first")==1 && page.get("history").size()==426
+        let prev=history_page(d,page.s("older"),false)?
+        assert prev.get("history").size()==1 && prev.get("older").raw.is_null()
+        assert prev.get("history").at(0).get("images")==strings(["image-0"])
+        assert page.get("history").at(0).get("images")==strings(["image-4"])
+        assert !page.json().contains("image-1") && !prev.json().contains("image-2")
+    }
+}

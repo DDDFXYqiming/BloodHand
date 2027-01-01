@@ -1,0 +1,153 @@
+namespace bloodhand
+
+priv fn branch_action(info: J) -> J {
+    let (name,title,why) = branch_choice(info)
+    obj([("label",js(title)),("action",if name.is_empty() { J {} } else { js(name) }),("hint",js(why))])
+}
+
+priv fn branch_choice(info: J) -> (str,str,str) {
+    if !info.flag("repo",false) { return ("","Commit","This folder is not a Git repository.") }
+    if info.s("branch").is_empty() { return ("","Commit","Switch to a branch first (the repository is on a detached HEAD).") }
+    let opened = std.text.upper(info.get("pr").s("state")) == "OPEN"
+    let main = info.s("branch") == info.s("default")
+    let remote = !info.s("remote").is_empty()
+    let behind = info.n("behind") > 0
+    let ahead = info.n("ahead") > 0
+    if info.n("changes") > 0 {
+        if !remote || behind { return ("commit","Commit","") }
+        if main || opened { return ("commit-push","Commit & push","") }
+        return ("commit-push-pr","Commit, push & PR","")
+    }
+    if !remote { return ("","Commit","Nothing to commit, and no remote to push to.") }
+    if behind && ahead { return ("","Sync","The branch and its upstream have diverged: pull or rebase in the terminal.") }
+    if behind { return ("pull","Pull","") }
+    if ahead {
+        if main || opened { return ("push","Push","") }
+        return ("push-pr","Push & create PR","")
+    }
+    if opened { return ("view-pr","View PR","") }
+    if !main && !info.s("upstream").is_empty() { return ("pr","Create PR","") }
+    ("","Up to date","Nothing to commit or push.")
+}
+
+priv fn git_word(name: str, path: bool) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '.' || b == '-' || b == '_' || path && b == '/' { continue }
+        return false
+    }
+    true
+}
+
+priv fn repo_web(remote: str) -> str {
+    let raw = untrail(remote.trim(),"/")
+    let host = ""
+    let path = ""
+    if raw.starts_with("https://") || raw.starts_with("ssh://") {
+        let (authority,rest) = cut(cut(raw,"://").1,"/")
+        let domain = if authority.contains("@") { cut(authority,"@").1 } else { authority.clone() }
+        host = cut(domain,":").0
+        if domain.contains(":") && (std.num.parse_u64(cut(domain,":").1) ?? 0) == 0 { return "" }
+        path = rest
+    } else {
+        let (login,rest) = cut(raw,"@")
+        if !git_word(login,false) { return "" }
+        host = cut(rest,":").0
+        path = cut(rest,":").1
+    }
+    path = untrail(path,".git")
+    if !git_word(host,false) || !git_word(path,true) || path.starts_with("/") || path.contains("..") { return "" }
+    "https://$host/$path"
+}
+
+priv fn nonempty_lines(raw: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    for line in raw.lines() { if !line.is_empty() { rows.push(line.clone()) } }
+    rows
+}
+
+priv fn remote_for(remotes: [str]) -> str {
+    if member(remotes,"origin") { "origin" } else if !remotes.is_empty() { remotes[0].clone() } else { "" }
+}
+
+priv fn push_target(repo: Repo, branch: str) -> (str,str) needs { Local } {
+    if branch.is_empty() || branch.starts_with("-") { return ("","") }
+    let upstream = repo_try(repo,["config","--get","branch.$branch.remote"])
+    if upstream.is_empty() || upstream == "." { return ("","") }
+    let remote = repo_try(repo,["config","--get","branch.$branch.pushRemote"])
+    if remote.is_empty() { remote = first(repo_try(repo,["config","--get","remote.pushDefault"]),upstream) }
+    let target = repo_try(repo,["config","--get","branch.$branch.merge"])
+    let mode=if remote==upstream && target!="refs/heads/$branch" {repo_try(repo,["config","--get","push.default"])} else {""}
+    let name = if remote == upstream && target.starts_with("refs/heads/") && member(["upstream","tracking"],mode) { without(target,"refs/heads/") } else { branch.clone() }
+    (remote,name)
+}
+
+priv fn gh_run(repo: Repo, args: [str], timeout: u64) -> str needs { Local } fails { Problem } {
+    let path = std.sys.which("gh",.BinaryOnly) ?? ""
+    if path.is_empty() { fail problem("The GitHub CLI is unavailable.") }
+    let cmd = command(path,args,repo.root,timeout)
+    cmd.env = .Some(git_env())
+    repo_output(cmd,false)?
+}
+
+priv fn pr_cache(app: App, repo: Repo, branch: str) -> str {
+    join(app.home,"cache/pr-${fingerprint("${repo.root}\n$branch")}.json")
+}
+
+priv fn pull_request(app: App, repo: Repo, branch: str) -> J needs { Local } {
+    if branch.is_empty() || branch.starts_with("-") { return J {} }
+    let path = pr_cache(app,repo,branch)
+    if now()-file_timestamp(path) < 60.0 { return load(path).get("pr") }
+    let data = parse(gh_run(repo,["pr","view",branch.clone(),"--json","number,url,state,title"],8) ?? "")
+    let pr = if data.s("url").starts_with("https://") { data.pick(["number","url","state","title"]) } else { J {} }
+    if (try safe_folder(app.home,"cache")) is .Ok(_) { save(path,obj([("pr",pr.clone())])) ?? () }
+    pr
+}
+
+priv fn git_overview(app: App, repo: Repo, detail: bool, pr: bool) -> J needs { Local } fails { Problem } {
+    let status = repo_rows(repo)?
+    let changed: Vec<str> = []
+    for row in status { if changed.len() < 20 { changed.push(row.s("path")) } }
+    let branch = repo_read(repo,["branch","--show-current"])?.trim()
+    let branches = if detail { nonempty_lines(repo_read(repo,["for-each-ref","--format=%(refname:short)","refs/heads"])?) }
+        else { nonempty_lines(repo_read(repo,["for-each-ref","--sort=-committerdate","--format=%(refname:short)","refs/heads"])?) }
+    let remotes = nonempty_lines(repo_read(repo,["remote"])?)
+    let upstream = repo_try(repo,["rev-parse","--abbrev-ref","@{upstream}"])
+    let mut_remote = if upstream.is_empty() { remote_for(remotes) } else { cut(upstream,"/").0 }
+    let remote = if member(remotes,mut_remote) && !mut_remote.starts_with("-") { mut_remote.clone() } else { "" }
+    let web = if remote.is_empty() { "" } else { repo_web(repo_try(repo,["remote","get-url",remote.clone()])) }
+    let gh = !(std.sys.which("gh",.BinaryOnly) ?? "").is_empty()
+    let default_name = if remote.is_empty() { "" } else { without(repo_try(repo,["symbolic-ref","--quiet","--short","refs/remotes/$remote/HEAD"]),"$remote/") }
+    if default_name.is_empty() { for name in ["main","master","trunk"] { if branches.contains(name) { default_name = name.clone(); break } } }
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    let push_to = ""
+    if !upstream.is_empty() {
+        let counts = repo_try(repo,["rev-list","--left-right","--count","HEAD...@{upstream}"])
+        let (x,y) = cut(counts,"\t")
+        ahead = std.num.parse_u64(x) ?? 0
+        behind = std.num.parse_u64(y) ?? 0
+        let (to,name) = push_target(repo,branch)
+        if !to.is_empty() && !name.is_empty() { push_to = "$to/$name" }
+    } else if !branch.is_empty() && !detail {
+        ahead = std.num.parse_u64(repo_try(repo,["rev-list","--count","HEAD"])) ?? 0
+        if !remote.is_empty() { push_to = "$remote/$branch" }
+    }
+    let trees = repo_trees(repo)?
+    let main = if trees.is_empty() { repo.root.clone() } else { real(trees[0].s("worktree")) }
+    let pull = if pr && gh && !remote.is_empty() && branch != default_name { pull_request(app,repo,branch) } else { J {} }
+    let data = obj([("repo",jb(true)),("repository",jb(true)),("root",js(repo.root)),("branch",js(branch)),("changes",jn(status.len())),
+        ("branches",strings(branches)),("changed",strings(changed)),("remotes",strings(remotes)),("remote",js(remote)),("upstream",js(upstream)),
+        ("ahead",jn(ahead)),("behind",jn(behind)),("push_to",js(push_to)),("default",js(default_name)),("web",js(web)),
+        ("gh",jb(gh)),("pr",pull),("worktree",jb(!same_directory(main,repo.root))),("main",js(main))])
+    if detail {
+        let log = if branches.is_empty() { "" } else { repo_read(repo,["log","-30","--format=%h%x09%an%x09%ar%x09%s"])? }
+        data.put("files",arr(status))
+        data.put("log",js(log))
+        data.put("worktrees",arr(trees))
+        data.put("stashes",strings(nonempty_lines(repo_read(repo,["stash","list"])?)))
+    }
+    data.put("quick",branch_action(data))
+    data
+}

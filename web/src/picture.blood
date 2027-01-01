@@ -1,0 +1,202 @@
+namespace bloodhand_web
+
+@derive(Copy)
+priv struct TouchPoint {
+    priv id:u32=0
+    priv x:f64=0.0
+    priv y:f64=0.0
+    priv active:bool=false
+}
+
+priv struct Lens {
+    priv scale:f64=1.0
+    priv actual:bool=false
+    priv x:f64=0.0
+    priv y:f64=0.0
+    priv width:f64=0.0
+    priv height:f64=0.0
+    priv cursor_x:f64=0.0
+    priv cursor_y:f64=0.0
+    priv start_x:f64=0.0
+    priv start_y:f64=0.0
+    priv a:TouchPoint=TouchPoint {}
+    priv b:TouchPoint=TouchPoint {}
+    priv pinched:bool=false
+}
+
+priv struct Picture {
+    priv file:str=""
+    priv paths:Vec<str>=[]
+    priv area:str=""
+    priv labels:Vec<str>=[]
+    priv return_to:str=""
+    priv sources:Vec<str>=[]
+    priv index:u64=0
+    priv url:str=""
+    priv request:u32=0
+    priv lens:Lens=Lens {}
+}
+
+priv fn show_picture(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.pic.index>=s.pic.sources.len() {return}
+    leave_picture_menu(mut s,mut cmds)
+    if s.pic.index<s.pic.paths.len() {s.pic.file=s.pic.paths[s.pic.index].clone()}
+    let path=s.pic.sources[s.pic.index].clone()
+    s.pic.lens=Lens {}
+    s.pic.url=""
+    if s.pic.request!=0 {let _=s.old_reads.insert(s.pic.request);s.pic.request=0}
+    if path.starts_with("data:image/") || path.starts_with("/resource/") {s.pic.url=path}
+    else if !path.is_empty() && path!="unavailable" {
+        let data=obj([("path",val(path)),("cwd",val(s.cwd)),("area",val(s.pic.area))])
+        s.pic.request=send(mut s,mut cmds,"image",data)
+    }
+    cmds.focus_sel("#picture")
+}
+
+priv fn picture_loaded(mut s:State,id:u32,data:Value) -> bool {
+    if id==0 || id!=s.pic.request {return false}
+    s.pic.request=0
+    let url=data.s("url")
+    if url.starts_with("/resource/") {
+        s.pic.sources[s.pic.index]=url.clone()
+        s.pic.url=url
+    } else {s.pic.sources[s.pic.index]="unavailable"}
+    true
+}
+
+priv fn reply_group(s:State,key:str) -> Picture {
+    let gallery=Picture {}
+    if key.starts_with("${s.chosen}/session/") {gallery.area="session"}
+    for i in 0..s.records.len()+1 {
+        let text=s.live.clone()
+        let turn=s.turn
+        if i<s.records.len() {
+            if s.records[i].s("kind")!="assistant" {continue}
+            text=s.records[i].s("text")
+            turn=s.records[i].n("turn")
+        }
+        if !key.starts_with("${s.chosen}/$turn/") {continue}
+        let group=Picture {}
+        let found=false
+        let fence=""
+        for row in text.lines() {
+            if !fence.is_empty() {
+                if row.trim().starts_with(fence) {fence=""}
+                continue
+            }
+            fence=fence_marker(row.trim())
+            if !fence.is_empty() {continue}
+            for item in pieces(row) {
+                if item.kind!="image" {continue}
+                let token=media_key(s.chosen,turn,item.path)
+                let url=s.media.get(token) ?? ""
+                if token==key {found=true;group.index=group.sources.len()}
+                group.labels.push(first(item.label,basename(item.path)))
+                group.paths.push(item.path.clone())
+                group.sources.push(if url.starts_with("/resource/") {url.clone()} else {"unavailable"})
+            }
+        }
+        if found {return group}
+    }
+    let src=s.media.get(key) ?? ""
+    if src.starts_with("/resource/") {
+        gallery.sources.push(src)
+        if key.starts_with("${s.chosen}/") && (try key.find_from("/",s.chosen.len()+1)) is .Ok(split) {
+            let path=key[split+1..].clone()
+            gallery.labels.push(basename(path))
+            gallery.paths.push(path)
+        }
+    }
+    gallery
+}
+
+priv fn offset_limit(value:f64,size:f64,scale:f64) -> f64 {
+    let edge=std.f64.max(0.0,size*(std.f64.max(scale,1.0)+1.0)*0.5-40.0)
+    std.f64.max(-edge,std.f64.min(value,edge))
+}
+
+priv fn pan(mut lens:Lens,dx:f64,dy:f64) {
+    lens.x=offset_limit(lens.x+dx,lens.width,lens.scale)
+    lens.y=offset_limit(lens.y+dy,lens.height,lens.scale)
+}
+
+priv fn magnify(mut lens:Lens,factor:f64,x:f64,y:f64) {
+    let n=std.f64.min(8.0,std.f64.max(0.05,lens.scale*factor))
+    let change=n/lens.scale
+    lens.scale=n
+    let dx=(x-lens.x)*(1.0-change)
+    let dy=(y-lens.y)*(1.0-change)
+    pan(mut lens,dx,dy)
+}
+
+priv fn picture_input(mut s:State,action:str,mut cmds:web.Cmds<u32>) -> bool {
+    if s.pic.sources.is_empty() {return false}
+    let zoomed=s.pic.lens.actual || s.pic.lens.scale>1.0001
+    if action=="Escape" {
+        leave_picture_menu(mut s,mut cmds)
+        if s.pic.request!=0 {let _=s.old_reads.insert(s.pic.request)}
+        if !s.pic.return_to.is_empty() {cmds.focus_sel(s.pic.return_to)}
+        s.pic=Picture {}
+    } else if action=="fit" || action=="0" {s.pic.lens=Lens {}}
+    else if action=="actual" || action=="1" {s.pic.lens=Lens {actual:true}}
+    else if action=="+" || action=="=" {magnify(mut s.pic.lens,1.25,0.0,0.0)}
+    else if action=="-" {magnify(mut s.pic.lens,0.8,0.0,0.0)}
+    else if action=="next" || action=="ArrowRight" && !zoomed {
+        if s.pic.index+1<s.pic.sources.len() {s.pic.index+=1;show_picture(mut s,mut cmds)}
+    } else if action=="prev" || action=="ArrowLeft" && !zoomed {
+        if s.pic.index>0 {s.pic.index-=1;show_picture(mut s,mut cmds)}
+    } else if action=="ArrowRight" {pan(mut s.pic.lens,-40.0,0.0)}
+    else if action=="ArrowLeft" {pan(mut s.pic.lens,40.0,0.0)}
+    else if action=="ArrowDown" {pan(mut s.pic.lens,0.0,-40.0)}
+    else if action=="ArrowUp" {pan(mut s.pic.lens,0.0,40.0)}
+    else {return false}
+    true
+}
+
+priv fn separation(a:TouchPoint,b:TouchPoint) -> f64 {
+    let x=a.x-b.x
+    let y=a.y-b.y
+    std.f64.max(1.0,(x*x+y*y).sqrt())
+}
+
+priv fn gesture(mut lens:Lens,mode:str,point:web.PointerEvent) -> str {
+    lens.width=point.width
+    lens.height=point.height
+    lens.cursor_x=point.x-point.width/2.0
+    lens.cursor_y=point.y-point.height/2.0
+    let t=TouchPoint {active:true,x:lens.cursor_x,y:lens.cursor_y,id:point.pointer_id}
+    if mode=="start" {
+        if !lens.a.active {
+            lens.a=t
+            lens.start_x=t.x
+            lens.start_y=t.y
+            lens.pinched=false
+        } else if lens.a.id!=t.id && !lens.b.active {lens.b=t;lens.pinched=true}
+        return ""
+    }
+    if !lens.a.active || t.id!=lens.a.id && (!lens.b.active || t.id!=lens.b.id) {return ""}
+    if mode=="move" {
+        let a=lens.a
+        let b=lens.b
+        if t.id==lens.a.id {lens.a=t} else {lens.b=t}
+        if b.active {
+            let ratio=separation(lens.a,lens.b)/separation(a,b)
+            let x=(a.x+b.x)/2.0
+            let y=(a.y+b.y)/2.0
+            let dx=(lens.a.x+lens.b.x)/2.0-x
+            let dy=(lens.a.y+lens.b.y)/2.0-y
+            magnify(mut lens,ratio,x,y)
+            pan(mut lens,dx,dy)
+        } else if lens.scale>1.0 || lens.actual {pan(mut lens,t.x-a.x,t.y-a.y)}
+        return ""
+    }
+    if t.id==lens.a.id {lens.a=lens.b}
+    lens.b=TouchPoint {}
+    if mode=="cancel" {lens.pinched=true}
+    let dx=t.x-lens.start_x
+    let dy=t.y-lens.start_y
+    if !lens.a.active && !lens.pinched && !lens.actual && lens.scale<=1.0 && dx*dx>2500.0 && dx*dx>dy*dy*2.25 {
+        return if dx<0.0 {"next"} else {"prev"}
+    }
+    ""
+}

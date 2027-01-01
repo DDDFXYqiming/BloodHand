@@ -1,0 +1,93 @@
+namespace bloodhand
+
+priv fn quota_windows(snapshot: J) -> J {
+    let windows: Vec<J>=[]
+    for key in ["primary","secondary"] {
+        let data=snapshot.get(key)
+        if !data.get("usedPercent").raw.is_number() { continue }
+        let percent=std.num.max<f64>(0.0,std.num.min<f64>(100.0,data.num("usedPercent")))
+        let row=obj([("id",js(key)),("used_percent",jf(percent)),("minutes",J {}),("resets_at",J {})])
+        if data.num("windowDurationMins")>0.0 { row.put("minutes",jn(data.num("windowDurationMins").to_u64())) }
+        if data.num("resetsAt")>0.0 { row.put("resets_at",data.get("resetsAt")) }
+        windows.push(row)
+    }
+    arr(windows)
+}
+
+priv fn quota_reply(data: J) -> J {
+    if data.has("error") {
+        let message=std.text.lower(data.get("error").s("message"))
+        let signed_out=message.contains("401") || message.contains("auth") || message.contains("not logged in")
+        return obj([("state",js(if signed_out { "signed_out" } else { "error" }))])
+    }
+    let result=data.get("result")
+    let current=result.get("rateLimitsByLimitId").get("codex")
+    let snapshot=if current.size()>0 { current.clone() } else { result.get("rateLimits") }
+    let windows=quota_windows(snapshot)
+    if windows.size()==0 { return obj([("state",js("error"))]) }
+    obj([("state",js("ok")),("plan",js(snapshot.s("planType"))),("windows",windows)])
+}
+
+priv fn quota_rpc(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, data: J, start: u64) -> J needs { Local } fails { Problem } {
+    child.write_all("${data.json()}\n") catch { _ => fail problem("Could not contact the local account service.") }
+    if !data.has("id") { return J {} }
+    while ticks()-start<15000 {
+        let n=child.read_stdout_within(mut buf,50000000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => continue
+            e => fail problem(e.kind.message())
+        }
+        if n==0 { break }
+        for raw in rpc_frames(mut buf,16777216)? {
+            let item=parse(raw)
+            if item.get("id")==data.get("id") { return item }
+        }
+    }
+    fail problem("Account service did not reply in time.")
+}
+
+priv fn quota_query(app: App) -> J needs { Local } fails { Problem } {
+    let exe=account_program("codex")
+    if exe.is_empty() { return obj([("state",js("missing"))]) }
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stderr=.Null
+    opts.detached=windows()
+    let cmd=account_command(exe,app.home,false)?
+    let child=std.sys.spawn_io(cmd,opts) catch { e => fail problem(e.kind.message()) }
+    defer child.abort()
+    let buffer=std.bytes.Bytes.new()
+    let start=ticks()
+    let info=obj([("name",js("bloodhand")),("title",js("BloodHand")),("version",js(VERSION))])
+    let hello=obj([("id",jn(0)),("method",js("initialize")),("params",obj([("clientInfo",info)]))])
+    let _=quota_rpc(mut child,mut buffer,hello,start)?
+    let _=quota_rpc(mut child,mut buffer,obj([("method",js("initialized"))]),start)?
+    let account=obj([("id",jn(1)),("method",js("account/read")),("params",obj([("refreshToken",jb(true))]))])
+    let _=quota_rpc(mut child,mut buffer,account,start)?
+    let request=obj([("id",jn(2)),("method",js("account/rateLimits/read"))])
+    quota_reply(quota_rpc(mut child,mut buffer,request,start)?)
+}
+
+priv fn service_limits(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let account=active_account(auth_store(app)?)
+    if !account.flag("plan_usage",false) || account.s("refresh_token").is_empty() { return obj([("items",arr([]))]) }
+    let path=join(app.home,"limits.json")
+    let saved=load(path)
+    let stamp=fingerprint(account.s("refresh_token"))
+    let age=now()-saved.num("time")
+    let raw=if !body.flag("fresh",false) && saved.s("owner")==stamp && age>=0.0 && age<60.0 { saved.get("data") } else {
+        let data=quota_query(app) ?? obj([("state",js("error"))])
+        private_write(path,obj([("owner",js(stamp)),("time",jf(now())),("data",data.clone())]).json()) ?? ()
+        data
+    }
+    let item=quota_item(raw,raw.s("state")=="missing" && !account_program("npm").is_empty())
+    obj([("items",arr([item]))])
+}
+
+test "subscription windows honor the service-specific snapshot and never invent quota" {
+    let data=parse(r#"{"result":{"rateLimitsByLimitId":{"codex":{"planType":"pro","primary":{"usedPercent":121,"windowDurationMins":300,"resetsAt":345},"secondary":{"usedPercent":-3}}},"rateLimits":{"primary":{"usedPercent":19}}}}"#)
+    let got=quota_reply(data)
+    assert got.s("plan")=="pro" && got.get("windows").size()==2
+    assert got.get("windows").at(0).num("used_percent")==100.0 && got.get("windows").at(1).num("used_percent")==0.0
+    assert got.get("windows").at(0).n("minutes")==300 && got.get("windows").at(1).get("minutes").raw.is_null()
+    assert quota_reply(parse(r#"{"error":{"message":"401 unauthorized"}}"#)).s("state")=="signed_out"
+    assert quota_reply(parse(r#"{"result":{"rateLimits":{"primary":{"usedPercent":"bad"}}}}"#)).s("state")=="error"
+}

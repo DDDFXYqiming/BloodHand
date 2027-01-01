@@ -1,0 +1,77 @@
+namespace bloodhand
+
+priv fn attachment_turn(app:App,provider:str,parts:J,edited:bool) -> str needs {Local} fails {Problem} {
+    let s=tool_session(app)?
+    s.cfg.put("provider",js(provider))
+    s.cfg.put("model",js(if provider==CHAT {"deepseek-v4-pro"} else {"claude-opus-5-5"}))
+    save(join(s.dir,"config.json"),s.cfg)?
+    s.items=[]
+    checkpoint(mut s)?
+    let user=message("user",parts)
+    if edited {
+        write(join(s.dir,"transcript.json"),frame_json(s.other,[user.clone()],false,false))?
+        reload_context(mut s,"mid-turn")?
+        if !s.pending {fail problem("The transcript edit was not loaded.")}
+    } else {s.items.push(user)}
+    let _=freeze_history(s.dir,s.cfg,mut s.items)
+    checkpoint(mut s)?
+    s.dir.clone()
+}
+
+test "attachment turn Claude nested and direct edits reopen with matching snapshots and no binary data in history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-snapshot")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.cwd,"photo.png")
+        for nested in [true,false] {
+            for edited in [true,false] {
+                for available in [true,false] {
+                    if available {std.sys.Fs.write_atomic(path,std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?)?}
+                    let image=obj([("type",js("image")),("path",js(path))])
+                    let row=arr([text_part("text","visible"),image])
+                    let parts=if nested {arr([obj([("type",js("tool_result")),("tool_use_id",js("t1")),("content",row)])])} else {row.clone()}
+                    let dir=attachment_turn(app,CLAUDE,parts,edited)?
+                    if available {erase_file(path)}
+                    let before=read(join(dir,"transcript.json"))
+                    assert !before.contains(PHOTO_PNG)
+                    let s=open_session(dir,true,Output {})?
+                    let wire=parse(request_with_images(dir,s.cfg,"",s.items,arr([]),"",false))
+                    let blocks=wire.get("messages").at(0).get("content")
+                    if nested {assert blocks.at(0).s("tool_use_id")=="t1";blocks=blocks.at(0).get("content")}
+                    assert blocks.at(0).s("text")=="visible" && blocks.size()==2
+                    let block=blocks.at(1)
+                    if available {assert block==image_part(CLAUDE,"data:image/png;base64,$PHOTO_PNG")}
+                    else {assert block.s("type")=="text" && !block.s("text").is_empty()}
+                    assert read(join(dir,"transcript.json"))==before
+                }
+            }
+        }
+    }
+}
+
+test "attachment turn Chat repairs edited image shapes only on the wire and repeats after reopening" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-turn-chat")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let url="https://images.example.invalid/test.png"
+        let image=image_part(CHAT,url)
+        for edited in [false,true] {
+            for block in [image.clone(),image_part(RESPONSES,url),image_part(CLAUDE,url),
+                obj([("type",js("image_url")),("image_url",js(url))]),obj([("type",js("image_url")),("image_url",image.clone())])] {
+                let dir=attachment_turn(app,CHAT,arr([text_part("text","look"),block.clone()]),edited)?
+                for i in 0..3 {
+                    let s=open_session(dir,true,Output {})?
+                    let before=arr(s.items).json()
+                    let wire=parse(request_with_images(dir,s.cfg,"system",s.items,arr([]),"",false))
+                    let parts=wire.get("messages").at(1).get("content")
+                    assert parts.at(0)==text_part("text","look") && parts.at(1)==image
+                    assert arr(s.items).json()==before
+                    s.items.push(user_message(CHAT,"continue $i",[]))
+                    checkpoint(mut s)?
+                }
+            }
+        }
+    }
+}

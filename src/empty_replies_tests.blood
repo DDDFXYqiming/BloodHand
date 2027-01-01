@@ -1,0 +1,77 @@
+namespace bloodhand
+
+test "empty replies count every charge but preserve exactly the tool context through two retries" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-empty-limit")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        s.items=parse(r#"[{"role":"user","content":"read"},{"type":"function_call","call_id":"x","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"x","output":"42"}]"#).list()
+        checkpoint(mut s)?
+        let original=read(join(s.dir,"transcript.json"))
+        let count=0u64
+        let reply=Answer {text:" \n",items:[message("assistant",js(" "))],usage:parse(r#"{"input_tokens":18,"output_tokens":1}"#)}
+        for i in 1..4 {
+            account(mut s,reply,0.1)?
+            let decision=try retry_empty(mut s,reply,false,mut count)
+            if i<3 {assert decision is .Ok(true)}
+            else {
+                assert decision.is_err()
+                if decision is .Err(e) {assert e.code=="empty_response"}
+            }
+            assert count==i && read(join(s.dir,"transcript.json"))==original
+            let saved=load(join(s.dir,".state/meta.json"))
+            assert saved.n("model_calls")==i && saved.n("input_tokens")==i*18 && saved.n("output_tokens")==i
+        }
+        let events=read(s.out.path).lines()
+        assert events.len()==2 && parse(events[0]).n("attempt")==1 && parse(events[1]).n("attempt")==2
+        assert parse(events[1]).s("layer")=="empty" && parse(events[1]).n("max_retries")==2
+    }
+}
+
+test "empty replies reset on another tool visible text or incomplete output" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-empty-reset")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let count=0u64
+        for reply in [Answer {calls:[tool_input("bash","{}")]},Answer {text:"42"},Answer {incomplete:true}] {
+            assert retry_empty(mut s,Answer {},false,mut count)?
+            assert retry_empty(mut s,Answer {},false,mut count)?
+            assert !retry_empty(mut s,reply,false,mut count)? && count==0
+        }
+    }
+}
+
+test "empty replies keep delivered user input and persistent reasoning without resurrecting pruned blocks" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-empty-items")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let changes=parse(r#"[{"type":"reasoning","action":"removed","id":"old"},{"type":"reasoning","action":"removed","id":"fresh"}]"#)
+        let entries=parse(r#"[{"type":"reasoning","id":"fresh"},{"type":"message","role":"user","content":"another fact"}]"#)
+        for persistent in [false,true] {
+            s.items=[parse(r#"{"type":"reasoning","id":"old"}"#)]
+            let count=0u64
+            let reply=Answer {items:entries.list(),transformations:changes.clone()}
+            assert retry_empty(mut s,reply,persistent,mut count)?
+            if persistent {assert s.items.len()==2 && s.items[0].s("id")=="fresh"}
+            else {assert s.items.len()==1}
+            assert s.items[s.items.len()-1].s("content")=="another fact"
+            let resumed=open_session(s.dir,true,s.out)?
+            assert resumed.items==s.items
+        }
+    }
+}
+
+test "empty replies explicit refusal stops before a retry or a tool can start" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-empty-refusal")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let answer=digest(RESPONSES,parse(r#"{"output":[{"type":"function_call","call_id":"x","name":"bash","arguments":"{}"},{"type":"message","content":[{"type":"refusal"}]}]}"#),true)?
+        let result=try refuse_turn(s,answer)
+        assert result.is_err()
+        if result is .Err(e) {assert e.code=="stopped_refusal"}
+        assert answer.calls.is_empty() && s.items.is_empty() && read(s.out.path).is_empty()
+    }
+}

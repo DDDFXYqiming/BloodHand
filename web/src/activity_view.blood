@@ -1,0 +1,98 @@
+namespace bloodhand_web
+
+priv fn task_card(s:State,row:Value,answers:bool,mut v:web.View<Msg>) {
+    let id=row.s("id")
+    let busy=task_busy(s,row)
+    let failed=!busy && (row.s("status")=="error" || row.s("status")=="failed" || row.s("status")=="interrupted")
+    let kind=if answers {"answers"} else if busy {"working"} else if failed {"failed"} else if row.yes("unread") {"unread"} else {"idle"}
+    let title=first(row.s("title"),page_label(s,"（无标题）","(no title)"))
+    let subtitle=task_subtitle(s,row,busy && !answers)
+    let count=task_questions(s,row)
+    let status=task_status(s,row)
+    let side=if answers {page_label(s,"$count 个问题",if count==1 {"1 question"} else {"$count questions"})}
+        else if busy {task_clock(row.n("elapsed")+s.activity.clock)} else {side_age(s,row.s("age"))}
+    v.div {v=>
+        v.key("activity-$id")
+        v.class("act-card")
+        v.attr("data-kind",kind)
+        v.button {v=>
+            v.class("act-open")
+            v.type_attr("button")
+            v.on_click(.Click("open-task",id.clone()))
+            v.span {v=>v.class("act-dot $kind");v.aria_hidden();if answers {icon(mut v,"question")}}
+            v.span {v=>
+                v.class("act-main")
+                v.span {v=>v.class("act-title ellipsis");v.attr("title",title);v.text(title)}
+                v.span {v=>v.class("act-sub ellipsis");v.attr("title",subtitle);v.text(subtitle)}
+                if !answers {v.span {v=>v.class(if failed {"act-now bad"} else {"act-now ellipsis"});v.attr("title",status);v.text(status)}}
+            }
+            v.span {v=>v.class("act-side");v.text(side);if answers {icon(mut v,"down")}}
+        }
+        if !answers && (busy || row.yes("unread")) {
+            let stopping=busy && (s.activity.stopping.contains(id) || id==s.chosen && s.input_flow.stopping)
+            let label=if stopping {page_label(s,"正在停止…","Stopping…")} else if busy {page_label(s,"停止","Stop")} else {page_label(s,"标记已查看","Mark reviewed")}
+            v.button {v=>
+                v.type_attr("button")
+                v.class(if busy {"iconbtn act-stop"} else {"iconbtn act-review"})
+                v.attr("aria-label",label)
+                v.attr("title",label)
+                v.disabled(stopping)
+                v.on_click(.Click(if busy {"stop-task"} else {"review-task"},id.clone()))
+                icon(mut v,if busy {"stop"} else {"check"})
+            }
+        }
+    }
+}
+
+priv fn activity_empty(s:State,tab:str,mut v:web.View<Msg>) {
+    let title=match tab {
+        "running"=>page_label(s,"没有运行中的会话","Nothing running")
+        "unread"=>page_label(s,"都看过了","All caught up")
+        "failed"=>page_label(s,"没有失败的会话","Nothing failed")
+        _=>page_label(s,"没有会话","No conversations")
+    }
+    let note=match tab {
+        "running"=>page_label(s,"正在运行的会话会显示在这里，以及它们此刻在做什么。","Conversations that are working appear here, with what they are doing.")
+        "all"=>""
+        _=>page_label(s,"标为已查看后会离开这个列表，“全部”里仍然能找到。","Reviewed ones leave this list; All still has them.")
+    }
+    v.div {v=>v.class("panel-empty act-empty");empty_panel_text(mut v,"activity",title,note)}
+}
+
+priv fn activity_view(s:State,mut v:web.View<Msg>) {
+    let tab=task_tab(s)
+    v.div {v=>
+        v.class("act-bar")
+        v.nav {v=>
+            v.id("activity-tabs")
+            v.class("drawer-tabs act-tabs")
+            v.attr("aria-label",page_label(s,"活动","Activity"))
+            for (key,label) in [("answers","To answer"),("running","Running"),("failed","Failed"),("unread","Needs review"),("all","All")] {
+                let count=if key=="all" {0u64} else {task_count(s,key)}
+                if key=="answers" && count==0 {continue}
+                v.button {v=>
+                    v.key("activity-filter-$key")
+                    v.type_attr("button")
+                    v.attr("data-filter",key)
+                    v.attr("aria-current",if tab==key {"true"} else {"false"})
+                    v.on_click(.Click("activity-tab",key.clone()))
+                    v.text(page_label(s,handui.activity_name(key),label))
+                    if count>0 {v.span {v=>v.class("count");v.text("$count")}}
+                }
+            }
+        }
+        if (tab=="unread" || tab=="failed") && task_count(s,tab)>0 {
+            button(mut v,"soft act-all",binding("mark","review"),"",page_label(s,"全部标为已查看","Mark all reviewed"))
+        }
+    }
+    v.div {v=>
+        v.class("act-list")
+        let shown=false
+        for row in s.sessions {
+            if !task_matches(s,row,tab) {continue}
+            task_card(s,row,tab=="answers",mut v)
+            shown=true
+        }
+        if !shown {activity_empty(s,tab,mut v)}
+    }
+}

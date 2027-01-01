@@ -1,0 +1,34 @@
+namespace bloodhand
+
+test "draft sync interleaved text and attachment writes merge by edited field between two windows" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-edits")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        save_draft_patch(app,"initial",1,parse(r#"{"chat":{"text":"old","images":["old.png"],"image_labels":["old"],"files":["document"]}}"#))?
+        let change=parse(r#"{"chat":{"changed_parts":2,"replacement":{"images":["new.png"],"image_labels":["new"],"text":"old"}}}"#)
+        save_draft_patch(app,"A",2,change)?
+        save_draft_patch(app,"B",3,parse(r#"{"chat":{"changed_parts":1,"replacement":{"text":"edited","images":["old.png"]}}}"#))?
+        save_draft_patch(app,"A",1,parse(r#"{"chat":{"changed_parts":2,"replacement":null}}"#))?
+        let stored=stored_drafts(app)?.get("chat")
+        assert stored.s("text")=="edited" && stored.get("images")==strings(["new.png"]) && stored.get("image_labels")==strings(["new"])
+        assert stored.get("files")==strings(["document"])
+        save_draft_patch(app,"A",4,parse(r#"{"chat":{"changed_parts":2,"replacement":null}}"#))?
+        let after=stored_drafts(app)?.get("chat")
+        assert after.s("text")=="edited" && after.get("images").size()==0 && after.get("files")==strings(["document"])
+    }
+}
+
+test "draft sync a late ordinary save preserves the unseen returned prefix and acknowledgement consumes it once" {
+    let before=parse(r#"{"text":"follow up","images":["earlier"],"files":["ordinary"]}"#)
+    let batch=parse(r#"[{"text":"follow up","images":["return"],"image_labels":["shot"],"files":["queued"]}]"#)
+    let saved=returned_draft(before,batch.list(),"run")
+    let pending=parse(r#"{"changed_parts":7,"replacement":{"text":"edited","images":["last"],"image_labels":["now"],"files":["note"]}}"#)
+    let retained=after_delivery(saved,pending)
+    assert retained.s("text")=="follow up\n\nedited" && retained.s("returned_run")=="run"
+    assert retained.get("images")==strings(["return","last"]) && retained.get("files")==strings(["queued","note"])
+    let accepted=after_delivery(retained,parse(r#"{"changed_parts":1,"replacement":{"text":"confirmed"},"observed_return":"run"}"#))
+    assert accepted.s("text")=="confirmed" && !accepted.has("returned_run") && accepted.s("consumed_return")=="run"
+    let clear=after_delivery(accepted,parse(r#"{"changed_parts":15,"replacement":null,"observed_return":"run"}"#))
+    assert clear.raw.is_null()
+}

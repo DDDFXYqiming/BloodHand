@@ -1,0 +1,643 @@
+namespace bloodhand_desktop
+
+priv enum Msg {
+    Tick
+    Click(str, str)
+    Type(str, str)
+    Submit
+    Stop
+    Queue
+    Dismiss
+    New
+}
+
+priv struct Model {
+    priv web_host:bool=false
+    priv service_stale:bool=false
+    priv tray_ready:bool=false
+    priv hide_requested:bool=false
+    priv show_requested:bool=false
+    priv quitting:QuitPhase=.Open
+    priv focused:bool=true
+    priv notices:Vec<Notice>=[]
+    priv notice_screen:NoticeScreen=NoticeScreen {}
+    priv notice_target:str=""
+    priv notice_hover:bool=false
+    priv notice_images:[NoticeImage;3]=[NoticeImage {};3]
+    priv reader: Reader = Reader {}
+    priv find: Find = Find {}
+    priv bindings:Data=Data {}
+    priv record_key:str=""
+    priv shell: ConsoleTab = ConsoleTab {}
+    priv client: str = ""
+    priv pictures: Vec<Picture> = []
+    priv logo: ui.ImageId = ui.ImageId.none()
+    priv brand_bytes: str = ""
+    priv badge:Badge=Badge {}
+    priv restart_target:str=""
+    priv restart_requested:bool=false
+    priv disconnected:bool=false
+    priv reconnecting:bool=false
+    priv maintenance_pending:bool=false
+    priv updates:Data=Data {}
+    priv media_release: Vec<ui.ImageId> = []
+    priv photo: str = ""
+    priv draft_seq: u64 = 0
+    priv requests: Vec<Request> = []
+    priv pending: Option<Request> = .None
+    priv generation: u64 = 1
+    priv ready: bool = false
+    priv first_frame:bool=false
+    priv interactions: u64 = 0
+    priv dark: bool = false
+    priv busy: bool = false
+    priv sending: bool = false
+    priv standalone: bool = true
+    priv manual: bool = false
+    priv home: str = ""
+    priv cwd: str = ""
+    priv chosen: str = ""
+    priv hint: handui.Suggestion = handui.Suggestion {}
+    priv shell_job: str = ""
+    priv matches: Vec<str> = []
+    priv mention: str = ""
+    priv searching: bool = false
+    priv selected_file: u64 = 0
+    priv area: str = ""
+    priv export_type: str = ""
+    priv export_source: str = ""
+    priv model: str = ""
+    priv effort: str = ""
+    priv levels: Vec<str> = ["low","medium","high","xhigh","max"]
+    priv run: str = ""
+    priv offset: u64 = 0
+    priv draft: str = ""
+    priv outgoing: str = ""
+    priv input: str = ""
+    priv live: str = ""
+    priv tool_output:str=""
+    priv thinking: str = ""
+    priv status: str = ""
+    priv last_result: str = ""
+    priv error: str = ""
+    priv filter: str = ""
+    priv info: str = ""
+    priv display: str = ""
+    priv menu: str = ""
+    priv panel: str = ""
+    priv title: str = ""
+    priv turn: u64 = 0
+    priv view_offset: u64 = 0
+    priv first_turn:u64=0
+    priv older:str=""
+    priv fetching_history:bool=false
+    priv active: Data = Data {}
+    priv state: Data = Data {}
+    priv work: Data = Data {}
+    priv questions: Vec<Data> = []
+    priv answer_cache:handui.AnswerDrafts=handui.AnswerDrafts.new()
+    priv answers: Vec<str> = []
+    priv drafted_answer:bool=false
+    priv returned:Set<str>=Set.new()
+    priv deferred:Data=Data {}
+    priv queue: Vec<Data> = []
+    priv timeline: Vec<Data> = []
+    priv sessions: Vec<Data> = []
+    priv images: Vec<str> = []
+    priv files: Vec<str> = []
+    priv outgoing_files: Vec<str> = []
+    priv models: Vec<str> = []
+    priv drafts: Map<str,Data> = Map.new()
+    priv outgoing_images: Vec<str> = []
+    priv key: str = ""
+    priv connection: str = ""
+    priv next_route:handui.NextRoute=handui.NextRoute {}
+    priv compact: bool = false
+    priv target: str = ""
+    priv strategy: str = "both"
+    priv review: Data = Data {}
+    priv receipts: Data = Data {}
+    priv browse: handui.Browse = handui.Browse.new()
+    priv reopen: bool = false
+    priv submitting: bool = false
+    priv pick: str = ""
+    priv file_names: Map<str,str> = Map.new()
+    priv lines: Vec<str> = []
+    priv original: str = ""
+    priv digest: str = ""
+    priv modified: bool = false
+    priv version: u64 = 0
+    priv line_start: u64 = 0
+    priv clipboard: str = ""
+    priv form: handui.Form = handui.Form {}
+    priv form_op: str = ""
+    priv paused: Option<Request> = .None
+    priv tree_name: str = ""
+    priv tree_base: str = ""
+}
+
+priv fn request(mut s: Model, name: str, values: Data) {
+    if name=="open" && values.raw.get_view("history").is_none() && !s.find.open {
+        s.requests.push(encode_request(name,s.chosen,object([("history",text("recent"))]),s.generation))
+        return
+    }
+    s.requests.push(encode_request(name, s.chosen, values, s.generation))
+}
+
+priv fn refresh(mut s: Model) {
+    activity_request(mut s,"","")
+}
+
+priv fn activity_request(mut s: Model, action: str, selected: str) {
+    let targets=if action=="undo" { s.receipts.clone() }
+        else if action=="review" || action=="unread" { Data { raw:handui.review_targets(s.state.raw,s.filter,selected) } } else { Data {} }
+    let data = object([("check_service",flag(s.service_stale)),("cwd", text(s.cwd)), ("query", text(if s.filter == "search" { s.input.clone() } else { "" })),
+        ("track",flag(true)),("browse",Data {raw:s.browse.request(s.filter)}),("reading",flag(s.focused && (action=="open" || action=="complete"))),("review_action",text(action)),("review_targets",targets),
+        ("trash", flag(s.filter == "trash")),("standalone",flag(s.standalone))])
+    request(mut s, "state", data)
+}
+
+priv fn added(mut s: Model, kind: str, value: str) {
+    if value.is_empty() { return }
+    s.timeline.push(object([("kind", text(kind)), ("text", text(value)),("turn",num(s.turn))]))
+    s.view_offset = 0
+}
+
+priv fn draft_name(s: Model) -> str {
+    if !s.chosen.is_empty() { return s.chosen.clone() }
+    if s.standalone { "@standalone" } else { "new/${s.cwd}" }
+}
+
+priv fn keep(mut s: Model) {
+    let name = draft_name(s)
+    let _ = s.drafts.put(name, object([("text", text(s.draft)), ("images", strings(s.images)),("files",strings(s.files))]))
+}
+
+priv fn restore_draft(mut s: Model) {
+    let draft = s.drafts.get(draft_name(s)) ?? Data {}
+    s.draft = draft.s("text")
+    s.images.clear()
+    s.files.clear()
+    for doc in draft.get("files").entries() { s.files.push(doc.text()) }
+    for image in draft.get("images").entries() { s.images.push(image.text()) }
+}
+
+priv fn switch_to(mut s: Model, id: str) {
+    forget_notice(mut s,id)
+    s.find=Find {}
+    s.record_key=""
+    s.shell_job=""
+    clear_candidates(mut s)
+    s.area=""
+    let cancel=s.hint.status=="pending"
+    let previous=s.chosen.clone()
+    let turn=s.hint.turn.clone()
+    s.hint=handui.Suggestion {}
+    keep(mut s)
+    s.generation += 1
+    s.paused=.None
+    s.tree_name=""
+    s.tree_base=""
+    discard_navigation(mut s)
+    if cancel { s.requests.push(encode_request("suggestion",previous,object([("turn",text(turn)),("cancel",flag(true))]),s.generation)) }
+    s.shell = ConsoleTab {}
+    s.form = handui.Form {}
+    s.form_op = ""
+    release_pictures(mut s)
+    s.active = Data {}
+    s.live = ""
+    s.thinking = ""
+    s.tool_output=""
+    s.title = ""
+    s.busy = false
+    s.sending = false
+    s.display = ""
+    s.input = ""
+    s.panel = ""
+    s.menu = ""
+    s.error = ""
+    s.info = ""
+    s.status = ""
+    s.run = ""
+    s.chosen = id.clone()
+    s.first_turn=0
+    s.older=""
+    s.fetching_history=false
+    s.timeline.clear()
+    restore_draft(mut s)
+    s.queue.clear()
+    s.questions.clear()
+    s.answer_cache=handui.AnswerDrafts.new()
+    s.view_offset = 0
+    if !id.is_empty() { request(mut s, "open", Data {}) }
+    else {
+        if !previous.is_empty() || s.state.get("config").raw.is_object() {
+            s.connection=s.next_route.connection.clone()
+            s.model=first(s.next_route.model,s.state.get("config").s("model"))
+            s.effort=first(s.next_route.effort,s.state.get("config").s("reasoning_effort"))
+            s.levels=s.next_route.levels.clone()
+            if s.levels.is_empty() {set_levels(mut s,s.state.get("config"))}
+        }
+        s.turn = 0
+        if s.standalone { s.cwd = s.home.clone() }
+        refresh(mut s)
+    }
+}
+
+priv fn poll(mut s: Model) {
+    if s.chosen.is_empty() || s.pending.is_some() || !s.requests.is_empty() { return }
+    if !s.shell_job.is_empty() { poll_command(mut s,false) }
+    if s.hint.watching() {
+        let action=s.hint.next(hint_allowed(s))
+        if !action.is_empty() { request(mut s,"suggestion",object([("turn",text(s.hint.turn)),("cancel",flag(action=="cancel")),("poll",flag(action=="poll"))])) }
+    }
+    if s.panel == "terminal" && !s.shell.id.is_empty() && s.shell.frame.get("exit").raw.is_null() { shell_operation(mut s,"read","") }
+    if !s.busy { return }
+    let body = object([("run", text(s.run)), ("offset", num(s.offset))])
+    request(mut s, "poll", body)
+}
+
+priv fn set_groups(mut s:Model,move next:Vec<Data>) {
+    let old = if s.questions.is_empty() { "" } else { s.questions[0].s("id") }
+    let ids:Vec<str>=[]
+    for group in next {ids.push(group.s("id"))}
+    let active=if next.is_empty() {Data {}} else {next[0].clone()}
+    let initial:Vec<str>=[]
+    let draft=active.get("draft")
+    for i in 0..draft.raw.len() {initial.push(draft.at(i).text())}
+    s.answers=s.answer_cache.update(old,s.answers,ids,initial,active.get("questions").raw.len())
+    s.drafted_answer=handui.question_changed(s.answers)
+    s.questions=move next
+}
+
+priv fn questions(mut s: Model, data: Data) {
+    s.deferred=data.get("pending")
+    set_groups(mut s,data.get("questions").entries())
+    s.queue = data.get("queue").entries()
+}
+
+priv fn opened(mut s: Model, data: Data) {
+    if s.shell_job.is_empty() { s.shell_job=data.s("shell_job") }
+    s.hint.start(data.s("suggestion_turn"))
+    let info = data.get("info")
+    let config = data.get("config")
+    if s.chosen != info.s("id") {
+        keep(mut s)
+        s.chosen = info.s("id")
+        restore_draft(mut s)
+    }
+    s.title = info.s("title")
+    s.cwd = info.s("cwd")
+    s.standalone = info.get("project").raw.is_null()
+    s.model = config.s("model")
+    s.effort = config.s("reasoning_effort")
+    set_levels(mut s,config)
+    s.connection = config.s("connection_id")
+    s.turn = data.get("usage").n("turn")
+    s.active = data.clone()
+    s.timeline = data.get("messages").entries()
+    s.first_turn=data.n("first")
+    s.older=data.s("older")
+    s.fetching_history=false
+    s.view_offset=0
+    if s.find.open { let query=s.find.term.clone(); find_query(mut s,query) }
+    s.run = data.s("run")
+    s.live = data.s("live")
+    s.tool_output=data.s("tool_output")
+    if data.n("said_turn") > 0 { s.turn = data.n("said_turn") }
+    load_pictures(mut s)
+    s.status = data.s("tool")
+    s.thinking = ""
+    s.offset = data.n("cursor")
+    s.busy = data.yes("busy")
+    s.sending = false
+    questions(mut s, data)
+}
+
+priv fn stream(mut s: Model, batch: Data) {
+    s.offset = batch.n("next")
+    questions(mut s, batch)
+    for event in batch.get("events").entries() {
+        let kind = event.s("type")
+        if kind=="model_call" || kind=="result" || kind=="tool_start" || kind=="tool_end" { s.tool_output="" }
+        if kind=="tool_output" { s.tool_output.push(event.s("delta")); continue }
+        if kind == "model_call" {
+            s.turn = event.n("turn")
+            s.status = "正在思考"
+            s.thinking = ""
+        } else if kind == "text" {
+            s.live.push(event.s("delta"))
+            if event.s("delta").contains(")") { let live = s.live.clone(); let turn = s.turn; load_reply_pictures(mut s,live,turn) }
+            s.status = "正在回复"
+        } else if kind == "reasoning" { s.thinking.push(event.s("delta")) }
+        else if kind == "tool_start" {
+            let last = std.mem.replace(mut s.live, "")
+            added(mut s, "assistant", last)
+            let cmd = event.get("args").s("command")
+            s.status = first(handui.step_title(event.get("args").raw), "等待回答")
+            added(mut s, "tool_call", cmd)
+        } else if kind == "tool_end" {
+            if event.s("name")=="request_user_input" {
+                if !event.s("question_text").is_empty() {
+                    s.timeline.push(object([("kind",text("question")),("turn",num(s.turn)),("text",event.get("question_text")),
+                        ("status",event.get("status")),("answers",event.get("answers")),("asked_at",event.get("asked_at")),("request",event.get("request"))]))
+                    s.view_offset=0
+                }
+            }
+            else {added(mut s,"tool_result",event.s("result"))}
+            s.status="正在处理工具结果"
+        }
+        else if kind=="retry" || kind=="transport_fallback" {
+            s.live=""
+            s.thinking=""
+            s.status=if kind=="retry" {"重试 ${event.n("attempt")} · ${event.s("reason")}"} else {event.s("message")}
+        }
+        else if kind=="returned" {
+            let token=event.s("run")
+            if !token.is_empty() && s.returned.contains(token) {continue}
+            if !token.is_empty() {let _=s.returned.insert(token)}
+            handui.restore_returned(mut s.draft,mut s.images,mut s.files,event.get("messages").raw)
+            s.info="未送达的消息已放回输入框。"
+            persist_draft(mut s,"")
+        }
+        else if kind == "delivered" {
+            if event.yes("new_turn") {
+                let previous=std.mem.replace(mut s.live,"")
+                added(mut s,"assistant",previous)
+                s.thinking=""
+            }
+            s.timeline.push(object([("kind",text("user")),("text",event.get("text")),("images",event.get("images")),
+                ("turn",num(s.turn)),("n",event.get("n")),("queued",flag(!event.yes("new_turn")))]))
+            s.view_offset=0
+        }
+        else if kind == "context_edit" { added(mut s, "meta", "上下文已编辑") }
+        else if kind=="compaction_start" {s.status="正在压缩上下文"}
+        else if kind=="compaction" {added(mut s,"meta",event.s("note"));s.status="正在思考"}
+        else if kind == "result" {
+            s.last_result = event.s("status")
+            if s.last_result == "error" { s.error = event.s("summary") }
+        }
+    }
+    if batch.yes("done") {
+        if s.busy && !s.focused {
+            let id=s.chosen.clone()
+            let title=s.title.clone()
+            let status=s.last_result.clone()
+            completed_notice(mut s,id,title,status)
+        }
+        s.busy = false
+        s.status = ""
+        if batch.s("exit") == "crashed" { s.error = "任务进程意外停止，已保留会话" }
+        request(mut s, "open", Data {})
+        refresh(mut s)
+    }
+}
+
+priv fn accepted(mut s: Model, data: Data) {
+    s.sending = false
+    if s.draft == s.outgoing { s.draft = "" }
+    if s.outgoing_images == s.images { s.images.clear() }
+    if s.outgoing_files==s.files { s.files.clear() }
+    s.outgoing_files.clear()
+    s.outgoing_images.clear()
+    let old_draft = draft_name(s)
+    if s.chosen.is_empty() && !data.s("id").is_empty() {s.next_route=handui.NextRoute {}}
+    let _ = s.drafts.remove(old_draft)
+    s.outgoing = ""
+    if !data.s("job").is_empty() {
+        s.shell_job=data.s("job")
+        let fresh=s.chosen.is_empty()
+        s.chosen=data.s("id")
+        s.tree_name=""
+        s.tree_base=""
+        s.hint=handui.Suggestion {}
+        persist_draft(mut s,old_draft)
+        if fresh { request(mut s,"open",Data {}) }
+        refresh(mut s)
+        return
+    }
+    if data.s("run").is_empty() {
+        s.queue.push(data.clone())
+        persist_draft(mut s,old_draft)
+        return
+    }
+    s.run = data.s("run")
+    s.chosen = data.s("id")
+    if !s.tree_name.is_empty() { s.tree_name=""; s.tree_base=""; request(mut s,"open",Data {}) }
+    persist_draft(mut s,old_draft)
+    s.last_result = ""
+    s.live = ""
+    s.thinking = ""
+    s.busy = true
+    s.status = "正在连接"
+    s.tool_output=""
+    s.offset = 0
+    s.view_offset = 0
+    added(mut s, "user", data.s("text"))
+    refresh(mut s)
+}
+
+priv fn receive(mut s: Model, req: Request, data: Data) {
+    if quit_reply(mut s,req,data) {return}
+    if req.name=="desktop-maintenance" { s.maintenance_pending=false }
+    if req.generation != s.generation { return }
+    if req.name=="desktop-maintenance" && (!data.s("error").is_empty() || data.raw.is_null()) {
+        s.error=first(data.s("error"),"未能完成维护操作，原设置仍保留。")
+        return
+    }
+    if req.name=="open" && !decode(req.body).s("before").is_empty() {receive_history(mut s,req,data);return}
+    if req.name=="desktop-document" { receive_page(mut s,req,data); return }
+    if req.name=="mentions" {
+        let source=decode(req.body)
+        if source.s("id")==s.chosen && "@${source.s("q")}"==s.mention && handui.mention(s.draft)==s.mention {
+            s.searching=false
+            s.matches.clear()
+            for row in data.get("files").entries() { s.matches.push(row.text()) }
+        }
+        return
+    }
+    if req.name=="save-as" || req.name=="promote" { s.submitting=false }
+    if req.name=="suggestion" {
+        let source=decode(req.body)
+        if source.s("id")==s.chosen && !source.yes("cancel") {
+            s.hint.received(source.s("turn"),first(data.s("status"),"failed"),data.s("text"))
+        }
+        return
+    }
+    if req.name=="shell-poll" { command_reply(mut s,req,data); return }
+    if data.s("code")=="needs_trust" && s.chosen.is_empty() && (req.name=="send" || req.name=="terminal" || req.name=="shell-start") {
+        s.paused=.Some(req.clone())
+        s.sending=false
+        s.menu="trust-choice"
+        return
+    }
+    if form_receive(mut s,req,data) { return }
+    if req.name == "desktop_image" { image_ready(mut s,decode(req.body),data); return }
+    if is_review(req.name) || req.name == "write" || req.name == "save_context" { s.submitting = false }
+    if !data.s("error").is_empty() || data.raw.is_null() {
+        s.error = first(data.s("error"), "本地接口没有返回有效数据")
+        s.sending = false
+        if req.name == "poll" { s.busy = false; request(mut s, "open", Data {}) }
+        return
+    }
+    match req.name {
+        "desktop-maintenance" => {
+            if data.yes("restart") { s.restart_requested=true }
+            else {
+                s.updates=data.clone()
+                if data.yes("relaunch") { s.info="更新已安装，请重新打开应用。" }
+                else if decode(req.body).s("action")=="check" && !data.yes("available") { s.info="当前已经是最新版本。" }
+            }
+        }
+        "desktop-preview" => {
+            if decode(req.body).yes("open") { s.info="已用默认浏览器打开本机预览" }
+            else { s.clipboard=data.s("url") }
+        }
+        "model-metadata" => {
+            let body=decode(req.body)
+            if data.s("model")==s.model && body.s("connection_id")==s.connection && body.s("reasoning_effort")==s.effort {
+                set_levels(mut s,data)
+                s.effort=data.s("reasoning_effort")
+                if s.chosen.is_empty() {s.next_route.levels=s.levels.clone();s.next_route.effort=s.effort.clone()}
+            }
+        }
+        "state" => {
+            s.reconnecting=false
+            observe_sessions(mut s,data)
+            s.home=first(data.s("launch_cwd"),data.s("cwd"))
+            if data.get("brand").raw.is_str() { s.brand_bytes=data.s("brand"); s.badge.art=s.brand_bytes.clone() }
+            if data.get("updates").raw.is_object() {
+                s.updates=data.get("updates")
+                if !s.updates.s("notice").is_empty() { s.info=s.updates.s("notice") }
+            }
+            if s.cwd.is_empty() { s.cwd = s.home.clone() }
+            s.sessions = data.get("sessions").entries()
+            s.dark = data.get("settings").s("theme") == "dark"
+            let changed=handui.route_changed(s.state.raw,data.raw)
+            if changed {s.next_route.invalidate()}
+            if s.chosen.is_empty() && changed {
+                s.connection=""
+                s.model=data.get("config").s("model")
+                s.models.clear()
+                set_levels(mut s,data.get("config"))
+            }
+            if s.model.is_empty() {
+                s.model = data.get("config").s("model")
+                s.effort = data.get("config").s("reasoning_effort")
+                set_levels(mut s,data.get("config"))
+            }
+            s.state = data.clone()
+            if data.get("activity").get("undo").raw.is_object() { s.receipts=data.get("activity").get("undo") }
+            if !s.ready {
+                s.ready = true
+                if s.web_host {s.client=data.get("saved").s("client");return}
+                let previous = data.get("desktop")
+                s.compact = previous.yes("compact")
+                if previous.yes("standalone") {s.cwd=s.home.clone();s.standalone=true}
+                else if !previous.s("cwd").is_empty() {s.cwd=previous.s("cwd");s.standalone=false}
+                saved_drafts(mut s,data.get("saved"))
+                let last = previous.s("session")
+                for item in s.sessions {
+                    if item.s("id") == last { switch_to(mut s, last); break }
+                }
+            }
+        }
+        "ui_state" | "desktop_save" => ()
+        "project" => {
+            if data.s("action")=="hide" && s.cwd==data.s("path") { project(mut s,"@") }
+            else { if data.s("action")=="rename" { s.menu="project" }; refresh(mut s) }
+        }
+        "terminals" | "terminal" => terminal_response(mut s,req,data)
+        "send" | "retry" | "queue" | "shell-start" => accepted(mut s, data)
+        "poll" => stream(mut s, data)
+        "open" | "update" | "fork" | "branch" => {
+            if req.name=="update" && data.get("pending").raw.len()>0 {
+                s.deferred=data.get("pending")
+                s.info="更改将在当前轮结束后应用"
+                return
+            }
+            opened(mut s, data)
+            if req.name=="open" {
+                let explicit=std.mem.replace(mut s.reopen,false)
+                activity_request(mut s,if explicit { "open" } else { "complete" },"")
+            } else { refresh(mut s) }
+        }
+        "answer" => {
+            let answered=decode(req.body).get("response").s("id")
+            let remaining:Vec<Data>=[]
+            for group in s.questions {if group.s("id")!=answered {remaining.push(group.clone())}}
+            set_groups(mut s,move remaining)
+            if !data.s("run").is_empty() {
+                s.busy = true
+                s.run = data.s("run")
+                s.offset = 0
+            }
+        }
+        "stop" => s.status = "正在停止"
+        "models" => {
+            s.models.clear()
+            for model in data.get("models").entries() { s.models.push(model.text()) }
+        }
+        "trust" | "preferences" => {
+            if req.name=="trust" && s.menu=="trust-choice" {
+                s.menu=""
+                if std.mem.replace(mut s.paused,.None) is .Some(task) {
+                    if task.generation==s.generation && s.chosen.is_empty() && decode(task.body).s("cwd")==s.cwd {
+                        s.sending=task.name=="send" || task.name=="shell-start"
+                        s.requests.push(task)
+                    }
+                }
+            }
+            refresh(mut s)
+        }
+        "meta" => { request(mut s, "open", Data {}); refresh(mut s) }
+        "trash" | "restore" => { s.filter = ""; switch_to(mut s, "") }
+        "change_queue" => {
+            if data.raw.get_view("taken").is_none() {s.queue=data.entries();return}
+            let token=data.s("token")
+            if data.s("id")!=s.chosen || !token.is_empty() && s.returned.contains(token) {return}
+            s.queue=data.get("queue").entries()
+            questions(mut s,data)
+            if !token.is_empty() {
+                let _=s.returned.insert(token)
+                handui.restore_returned(mut s.draft,mut s.images,mut s.files,data.get("taken").raw)
+                persist_draft(mut s,"")
+            }
+        }
+        _ => panel_response(mut s, req, data)
+    }
+}
+
+priv fn submit(mut s: Model, queued: bool) {
+    if !s.ready || s.submitting || s.sending || s.draft.trim().is_empty() && s.images.is_empty() && s.files.is_empty() { return }
+    s.error = ""
+    s.info = ""
+    s.menu = ""
+    clear_candidates(mut s)
+    let intent=handui.intent(s.draft,s.state.get("commands").raw)
+    if !intent.name.is_empty() { run_local(mut s,intent); return }
+    s.sending = true
+    s.outgoing = s.draft.clone()
+    s.outgoing_images = s.images.clone()
+    s.outgoing_files=s.files.clone()
+    let prefs = if s.connection.is_empty() { object([("model", text(s.model)), ("reasoning_effort", text(s.effort))]) }
+        else { object([("connection_id", text(s.connection)), ("model", text(s.model)), ("reasoning_effort", text(s.effort))]) }
+    let body = object([("text", text(handui.with_files(s.draft,s.files))), ("cwd", text(s.cwd)), ("standalone", flag(s.standalone)),("worktree",next_tree(s)),
+        ("expected_default",text(first(s.state.get("settings").s("active_connection"),"current"))),
+        ("expected_scope",text(s.state.s("models_scope"))),
+        ("mode",text(if queued {"queue"} else {"steer"})),("draft_text",text(s.draft)),("files",strings(s.files)),
+        ("images", strings(s.images)), ("queued", flag(queued)), ("overrides", prefs)])
+    let op = if s.busy { "queue" } else { "send" }
+    request(mut s, op, body)
+}
+
+priv fn set_levels(mut s: Model, data: Data) {
+    if !data.get("efforts").raw.is_array() { return }
+    s.levels.clear()
+    for item in data.get("efforts").entries() { s.levels.push(item.text()) }
+}
+
+priv fn next_tree(s: Model) -> Data {
+    if !s.chosen.is_empty() || s.standalone || s.tree_name.is_empty() { return Data {} }
+    object([("branch",text(s.tree_name)),("base",text(s.tree_base))])
+}

@@ -1,0 +1,129 @@
+namespace bloodhand_web
+
+test "conversation search spans formatting but not lines and includes work without changing the query" {
+    let s=State.open("local")
+    s.chosen="project"
+    s.records=[parse(r#"{"kind":"assistant","finished_at":10,"text":"Build **release** `package`\nBuild release\npackage"}"#),
+        parse(r#"{"kind":"tool_call","text":"build release package"}"#),parse(r#"{"kind":"thinking","text":"build release package"}"#)]
+    let cmds=web.Cmds.new<u32>()
+    search_log(mut s,"build release package",mut cmds)
+    assert s.reading.hits.len()==1 && s.reading.hits[0].row==0 && !s.reading.follow
+    click(mut s,"log-work","",mut cmds)
+    assert s.reading.query=="build release package" && s.reading.hits.len()==2
+    click(mut s,"log-prev","",mut cmds)
+    assert s.reading.index==1
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("2 / 2") && html.contains("<mark>build release package</mark>")
+    click(mut s,"log-close","",mut cmds)
+    assert s.reading.hits.is_empty() && !s.reading.open
+}
+
+test "conversation search keeps original UTF8 offsets through lowercasing and append" {
+    let s=State.open("local")
+    s.records=[parse(r#"{"kind":"assistant","text":"İstanbul 中文 Find 1 and Find 2"}"#)]
+    let cmds=web.Cmds.new<u32>()
+    search_log(mut s,"find",mut cmds)
+    click(mut s,"log-next","",mut cmds)
+    let found=s.reading.hits[1]
+    assert found.line[found.start..found.end]=="Find"
+    s.records.push(parse(r#"{"kind":"assistant","text":"find 3"}"#))
+    refresh_matches(mut s,0)
+    assert s.reading.index==1 && s.reading.hits.len()==3
+    let v=web.View.new<Msg>()
+    reading_controls(s,mut v)
+    assert v.render_html(.Static).contains("<mark>Find</mark>")
+}
+
+test "conversation search fetches a single earlier page and ignores its response in another session" {
+    let s=State.open("local")
+    s.chosen="chat"
+    s.first_turn=1
+    s.older="cursor"
+    let cmds=web.Cmds.new<u32>()
+    search_log(mut s,"old",mut cmds)
+    let request=s.earlier_request
+    search_log(mut s,"old text",mut cmds)
+    assert request!=0 && request==s.earlier_request
+    let page=parse(r#"{"info":{"id":"chat"},"first":0,"messages":[{"kind":"user","text":"old text"}]}"#)
+    accept(mut s,request,page,mut cmds)
+    assert s.reading.hits.len()==1 && s.records.len()==1
+    select_session(mut s,mut cmds,"new")
+    search_log(mut s,"other",mut cmds)
+    accept_earlier(mut s,page,mut cmds)
+    assert s.reading.hits.is_empty() && s.reading.query=="other" && s.records.is_empty()
+}
+
+test "conversation navigation follows the bottom until a reader scrolls away and hides the single turn menu" {
+    let s=State.open("local")
+    s.chosen="chat"
+    s.records=[parse(r#"{"kind":"user","text":"first"}"#)]
+    let v=web.View.new<Msg>()
+    reading_controls(s,mut v)
+    assert !v.render_html(.Static).contains("消息导航")
+    s.records.push(parse(r#"{"kind":"user","text":"second"}"#))
+    assert track_reading(mut s.reading,web.ScrollEvent.parse("50,0,850,200"))
+    assert !s.reading.follow
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"log-turns","",mut cmds)
+    let menu=web.View.new<Msg>()
+    reading_controls(s,mut menu)
+    composer(s,mut menu)
+    let rendered=menu.render_html(.Static)
+    assert rendered.contains("first") && rendered.contains("second") && rendered.contains("回到最新")
+    click(mut s,"log-jump","0",mut cmds)
+    assert !s.reading.list && !s.reading.follow
+    click(mut s,"log-bottom","",mut cmds)
+    assert s.reading.follow
+    assert !track_reading(mut s.reading,web.ScrollEvent.parse("649,0,850,200"))
+}
+
+test "reader scrolling up cancels pending image recentering while live text and frame updates continue" {
+    let s=State.open("local")
+    s.chosen="one"
+    s.busy=true
+    let cmds=web.Cmds.new<u32>()
+    s.reading.timeline.jump="#end"
+    assert scrolled_log(mut s,web.ScrollEvent.parse("60,0,800,300"),mut cmds)
+    assert !s.reading.follow && s.reading.timeline.jump.is_empty()
+    feed_reply(mut s,"New reply",mut cmds)
+    let frame=web.Cmds.new<u32>()
+    let _=reply_frame(mut s,s.frame_id,web.FrameEvent.parse("320,18"),mut frame)
+    let _=reply_frame(mut s,s.frame_id,web.FrameEvent.parse("480,18"),mut frame)
+    assert !s.reading.follow && !visible_reply(s).is_empty()
+    assert scrolled_log(mut s,web.ScrollEvent.parse("500,0,800,300"),mut cmds)
+    assert s.reading.follow
+}
+
+test "find separates completed replies from work, keeps emphasis and highlights only the selected occurrence" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="thread"
+    s.records=parse(r#"[{"kind":"user","text":"question"},{"kind":"assistant","text":"Inspect the project"},{"kind":"tool_call","text":"ls"},{"kind":"tool_result","text":"ok"},{"kind":"assistant","text":"**检查**完成\n**检查**完成","finished_at":10}]"#).entries()
+    search_log(mut s,"Inspect",mut cmds)
+    assert s.reading.hits.is_empty() && message_screen(s).contains("find-work")
+    click(mut s,"log-scope","work",mut cmds)
+    assert message_screen(s).contains("class=\"find-here\">Inspect")
+    click(mut s,"log-scope","messages",mut cmds)
+    search_log(mut s,"检查完成",mut cmds)
+    assert s.reading.hits.len()==2 && s.reading.hits[1].ordinal==1
+    assert global_key(mut s,web.KeyEvent.parse("g\tKeyG\t2\t0\t0"),mut cmds)
+    assert s.reading.index==1
+    let html=message_screen(s)
+    assert html.contains("<strong>检查</strong>完成") && html.contains("<strong><mark class=\"find-here\">检查</mark></strong><mark class=\"find-here\">完成</mark>")
+    click(mut s,"log-close","",mut cmds)
+    assert !message_screen(s).contains("find-here")
+}
+
+test "resizing a window scrolls only the reader following the end" {
+    let s=State.open("local")
+    s.chosen="thread"
+    let cmds=web.Cmds.new<u32>()
+    follow_resize(s,mut cmds)
+    let before=cmds.host.len()
+    assert before>0
+    s.reading.follow=false
+    follow_resize(s,mut cmds)
+    assert cmds.host.len()==before
+}

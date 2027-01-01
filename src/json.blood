@@ -1,0 +1,178 @@
+namespace bloodhand
+
+@derive(Eq)
+pub struct J {
+    priv raw: std.json.Value = .Null
+}
+
+priv fn member(set: [str], val: str) -> bool {
+    for item in set { if item == val { return true } }
+    false
+}
+
+priv fn js(value: str) -> J { J { raw: .Str(value.clone()) } }
+priv fn jn(value: u64) -> J { J { raw: std.json.Value.from_u64(value) } }
+priv fn jf(value: f64) -> J { J { raw: std.json.Value.from_f64(value) } }
+priv fn jb(value: bool) -> J { J { raw: .Bool(value) } }
+priv fn parse(text: str) -> J { J { raw: std.json.Value.parse(text) ?? .Null } }
+
+priv fn obj(pairs: [(str, J)]) -> J {
+    let fields = std.json.object()
+    for pair in pairs { fields.push(pair.0, pair.1.raw) }
+    J { raw: fields.finish() }
+}
+
+priv fn arr(values: [J]) -> J {
+    let items = std.buf.new<std.json.Value>()
+    items.reserve(values.len)
+    for value in values { items.push(value.raw.clone()) }
+    J { raw: .List(items) }
+}
+
+priv fn take_rows(move values:Vec<J>) -> J {
+    let items=std.buf.new<std.json.Value>()
+    items.reserve(values.len())
+    for value in mut values { items.push(std.mem.replace(mut value.raw,.Null)) }
+    J {raw:.List(items)}
+}
+
+priv fn strings(values: [str]) -> J {
+    let items = std.buf.new<std.json.Value>()
+    items.reserve(values.len)
+    for value in values { items.push(.Str(value.clone())) }
+    J { raw: .List(items) }
+}
+
+pub fn J.json(j: J) -> str { j.raw.encode() }
+pub fn J.pretty(j: J) -> str { std.json.format_pretty(j.json()) ?? j.json() }
+pub fn J.text(j: J) -> str { j.raw.as_str() ?? "" }
+pub fn J.get(j: J, name: str) -> J { J { raw: j.raw.get(name) ?? .Null } }
+pub fn J.at(j: J, i: u64) -> J { J { raw: j.raw.at(i) ?? .Null } }
+pub fn J.has(j: J, name: str) -> bool { j.raw.get_view(name).is_some() }
+pub fn J.size(j: J) -> u64 { j.raw.len() }
+
+pub fn J.string_view(j:J,name:str) -> view str from {j} {
+    if j.raw.get_view(name) is .Some(v) {
+        if v.as_str_view() is .Some(text) {return text}
+    }
+    ""
+}
+
+pub fn J.is_object_field(j:J,name:str) -> bool {
+    if j.raw.get_view(name) is .Some(v) {v.is_object()} else {false}
+}
+
+pub fn J.array_field(j:J,name:str) -> bool {
+    if j.raw.get_view(name) is .Some(v) {v.is_array()} else {false}
+}
+
+pub fn J.s(j: J, name: str) -> str {
+    let .Some(v) = j.raw.get_view(name) else { return "" }
+    v.as_str() ?? ""
+}
+
+pub fn J.n(j: J, name: str) -> u64 {
+    let .Some(v) = j.raw.get_view(name) else { return 0 }
+    v.as_u64() ?? 0
+}
+
+pub fn J.num(j: J, name: str) -> f64 {
+    let .Some(v) = j.raw.get_view(name) else { return 0.0 }
+    v.as_f64() ?? 0.0
+}
+
+pub fn J.flag(j: J, name: str, fallback: bool) -> bool {
+    let .Some(v) = j.raw.get_view(name) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+pub fn J.keys(j: J) -> Vec<str> {
+    if j.raw is .Object { keys, .. } { return Vec { items: keys.clone() } }
+    []
+}
+
+pub fn J.take_field(mut j:J,name:str) -> J {
+    if !j.raw.is_object() {return J {}}
+    let raw=std.mem.replace(mut j.raw,.Null)
+    let .Object {keys,values}=raw else {return J {}}
+    let i=keys.len()
+    let output=J {}
+    while i>0 {
+        i-=1
+        if keys.get(i)==name {
+            let slot=values.slice_mut(i,i+1)
+            output.raw=std.mem.replace(mut slot[0],.Null)
+            break
+        }
+    }
+    j.raw=.Object {keys,values}
+    output
+}
+
+priv fn into_rows(move array:J) -> Vec<J> {
+    let rows:Vec<J>=[]
+    if array.raw is .List(items) {
+        rows.reserve(items.len())
+        let values:Vec<std.json.Value>=Vec {items}
+        for item in move values {rows.push(J {raw:move item})}
+    }
+    rows
+}
+
+pub fn J.list(j: J) -> Vec<J> {
+    let values: Vec<J> = []
+    if j.raw is .List(items) {
+        values.reserve(items.len())
+        for i in 0..items.len() { values.push(J { raw: items.get(i).clone() }) }
+    }
+    values
+}
+
+pub fn J.put(mut j: J, name: str, move v: J) {
+    let old = std.mem.replace(mut j.raw, .Null)
+    if old is .Object { keys, values } {
+        let i = keys.len()
+        while i > 0 {
+            i -= 1
+            if keys.get(i) == name {
+                values.set(i, v.raw)
+                j.raw = .Object { keys, values }
+                return
+            }
+        }
+        keys.push(name.clone())
+        values.push(v.raw)
+        j.raw = .Object { keys, values }
+    } else {
+        j.raw = .Object { keys: std.buf.one(name.clone()), values: std.buf.one(v.raw) }
+    }
+}
+
+pub fn J.merge(mut j: J, other: J) {
+    if other.raw is .Object {keys,values} {
+        for i in 0..keys.len() {j.put(keys.get(i),J {raw:values.get(i).clone()})}
+    }
+}
+
+pub fn J.omit(j: J, names: [str]) -> J {
+    let fields = std.json.object()
+    for key in j.keys() {
+        if !member(names, key) {
+            if j.raw.get_view(key) is .Some(v) { fields.push(key, v) }
+        }
+    }
+    J { raw: fields.finish() }
+}
+
+pub fn J.pick(j: J, names: [str]) -> J {
+    let fields = std.json.object()
+    for key in names {
+        if j.raw.get_view(key) is .Some(v) { fields.push(key, v) }
+    }
+    J { raw: fields.finish() }
+}
+
+pub fn J.bump(mut j: J, name: str, n: u64) {
+    let value = j.n(name) + n
+    j.put(name, jn(value))
+}

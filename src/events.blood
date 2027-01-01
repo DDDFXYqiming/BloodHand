@@ -1,0 +1,82 @@
+namespace bloodhand
+
+priv struct Output {
+    priv resolved_input:bool=false
+    priv page_input:bool=false
+    priv steerable:bool=false
+    priv diagnostic:bool=false
+    priv watch_stream:bool=false
+    priv deadline: u64 = 0
+    priv mode: str = "silent"
+    priv path: str = ""
+    priv control: str = ""
+    priv session: str = ""
+    priv turn: u64 = 0
+    priv refresh: str = ""
+    priv mcp_id: u64 = 0
+    priv binding: McpRequest = McpRequest {}
+}
+
+priv fn stopped(out: Output) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if out.deadline>0 && ticks()>=out.deadline { return true }
+    if binding_changed(out.binding) {return true}
+    !out.control.is_empty() && exists(join(out.control, "interrupt"))
+}
+
+priv fn interrupted() -> Problem { Problem { message: "Interrupted", status: 130, code: "interrupted" } }
+
+priv fn emit(out: Output, kind: str, fields: J) needs { std.sys.Fs, std.sys.Stdio } {
+    if out.mode == "silent" && out.path.is_empty() { return }
+    let event = obj([("type", js(kind))])
+    event.merge(fields)
+    if !out.path.is_empty() {
+        if !event.has("turn") { event.put("turn", jn(out.turn)) }
+        append(out.path, "${event.json()}\n") ?? ()
+    }
+    if out.mode == "json" {
+        line(event.json())
+    } else if out.mode == "plain" {
+        if kind=="result" && !event.s("session").is_empty() {warn(terminal_result_line(event))}
+        if kind == "tool_start" { warn("$ ${safe_terminal_text(event.get("args").s("command"))}") }
+        if kind == "tool_end" { warn(safe_terminal_text(head(event.s("result"), 600))) }
+        if kind == "retry" { warn("Retry ${event.n("attempt")}: ${safe_terminal_text(event.s("reason"))}") }
+        if kind=="compaction" {warn(safe_terminal_text(event.s("note")))}
+        if kind == "context_edit" { warn(edit_line(event).replace("↺ "," ◆ ")) }
+    } else if out.mode == "interactive" {
+        if kind == "text" { say(safe_terminal_text(event.s("delta"))) }
+        if kind == "reasoning" { say("\x1b[2m${safe_terminal_text(event.s("delta"))}\x1b[0m") }
+        if kind == "tool_start" { line("\n\x1b[36m$ ${safe_terminal_text(event.get("args").s("command"))}\x1b[0m") }
+        if kind == "tool_end" { line("\x1b[2m${safe_terminal_text(head(event.s("result"), 1200))}\x1b[0m") }
+        if kind == "retry" { line("Retry ${event.n("attempt")}: ${safe_terminal_text(event.s("reason"))}") }
+        if kind=="compaction" {line(safe_terminal_text(event.s("note")))}
+        if kind == "context_edit" { line("Context edited · ${event.n("before")} → ${event.n("after")}") }
+    }
+}
+
+priv fn decimal(value: f64, digits: u64) -> str {
+    let unit: u64 = 1
+    for i in 0..digits { unit *= 10 }
+    let sign = if value < 0.0 { "-" } else { "" }
+    let abs = if value < 0.0 { -value } else { value }
+    let n = (abs * unit.to_f64() + 0.5).to_u64()
+    if digits == 0 { return "$sign$n" }
+    let rest = "${n % unit}"
+    while rest.len() < digits { rest = "0$rest" }
+    "$sign${n / unit}.$rest"
+}
+
+priv fn commas(n: u64) -> str {
+    let s = "$n"
+    let result = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { result.push(",") }
+        result.push(s[i..i + 1])
+    }
+    result
+}
+
+priv fn journal(path: str, turn: u64, kind: str, fields: J) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let entry = obj([("ts", jf(now())), ("turn", jn(turn)), ("kind", js(kind))])
+    entry.merge(fields)
+    append(join(path, "log/journal.jsonl"), "${entry.json()}\n")?
+}

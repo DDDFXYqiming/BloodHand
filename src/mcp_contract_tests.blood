@@ -1,0 +1,137 @@
+namespace bloodhand
+
+priv fn counter_server(mode:str) -> J needs {std.sys.Env} {
+    obj([("command",js(env("BLOODHAND_TEST_MCP"))),("args",strings(["serve-counter",mode.clone()]))])
+}
+
+priv fn counter_list(app:App,mode:str) -> J needs {Local} fails {Problem} {
+    mcp_local(app,"counter",counter_server(mode),parse(r#"{"op":"tools","timeout_ms":3500}"#))?
+}
+
+test "MCP stdio list accepts 50 complete pages and excludes invalid tool records" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_MCP").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-pages")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let tools=counter_list(app,"fifty")?.get("tools")
+        assert tools.size()==50
+        for n in 0..50u64 {assert tools.at(n).s("name")=="counter-${n+1}"}
+        assert counter_list(app,"empty")?.get("tools").size()==1
+    }
+}
+
+test "MCP stdio list rejects a repeat or malformed cursor without duplicating tools" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_MCP").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-repeat")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for mode in ["duplicate","invalid"] {
+            let .Err(err)=try counter_list(app,mode) else {fail problem("Expected cursor error.")}
+            assert err.message.contains("cursor")
+        }
+    }
+}
+
+test "MCP stdio list reports incomplete pagination instead of yielding a partial list" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_MCP").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-limit")?
+        defer tmp.close_quiet()
+        let .Err(err)=try counter_list(temporary_app(tmp.path())?,"endless") else {fail problem("Expected page error.")}
+        assert err.message.contains("50 pages") && err.message.contains("incomplete")
+    }
+}
+
+test "MCP stdio ignores JSON scalars arrays and diagnostic lines before valid replies" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if env("BLOODHAND_TEST_MCP").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-noise")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let tools=counter_list(app,"diagnostics")?.get("tools")
+        assert tools.size()==1 && tools.at(0).s("name")=="counter-1"
+        assert tools.at(0).get("inputSchema").s("type")=="object"
+        let reply=mcp_local(app,"counter",counter_server("diagnostics"),parse(r#"{"op":"call","tool":"counter","arguments":{}}"#))?
+        assert mcp_text(app,reply.get("result")).ends_with("/1")
+    }
+}
+
+test "MCP stdio distinguishes a missing executable from early exit with stderr" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-early")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let missing=obj([("command",js(join(app.cwd,"missing-app")))])
+        let .Err(gone)=try mcp_local(app,"gone",missing,parse(r#"{"op":"tools"}"#)) else {fail problem("Missing command appeared available.")}
+        assert gone.message.contains("could not start")
+        if env("BLOODHAND_TEST_MCP").is_empty() {return}
+        let .Err(dead)=try counter_list(app,"die") else {fail problem("Expected early exit.")}
+        if !dead.message.contains("server stopped") || !dead.message.contains("missing service setting") {fail problem(dead.message)}
+        assert dead.message.contains("exit status 3")
+    }
+}
+
+test "MCP stdio closes stdout without exiting and reports repeated reads immediately" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-close")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        if env("BLOODHAND_TEST_MCP").is_empty() {return}
+        let spec=counter_server("close")
+        let client=Mcp {name:"close",spec,timeout:2500}
+        let io=mcp_transport(app,client)?
+        defer mcp_close(move io)
+        let .Err(err)=try mcp_take(mut client,mut io) else {fail problem("Expected stdout EOF.")}
+        if !err.message.contains("closed its output") {line(err.message);fail problem(err.message)}
+        assert channel_alive(mut io)
+        let started=ticks()
+        let .Err(again)=try mcp_take(mut client,mut io) else {fail problem("Missing repeat EOF.")}
+        assert again.message==err.message && ticks()-started<1000
+        let .Err(send)=try mcp_send(app,mut client,mut io,J {}) else {fail problem("Write to broken transport.")}
+        assert send.message.contains("stopped")
+    }
+}
+
+test "MCP configuration add list and removal also drop the server login without changing unrelated settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-config")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        assert !context_block(app,app.cwd,true).contains("<mcp_servers>")
+        assert mcp_cli(app,["add","files","--env",r#"MCP_VALUE=${VALUE}"#,"--","files-cli","start"])?==0
+        load_preferences(mut app)
+        assert mcp_cli(app,["add","docs","--url","https://example.invalid/a"])?==0
+        load_preferences(mut app)
+        assert mcp_cli(app,["list"])?==0
+        let files=configured_servers(app).get("files")
+        assert files.s("command")=="files-cli" && files.get("args")==strings(["start"])
+        assert files.get("env").s("MCP_VALUE")==r#"${VALUE}"#
+        assert mcp_description(files)=="files-cli start"
+        assert (try mcp_cli(app,["add","bad name","--","cmd"])).is_err()
+        assert (try mcp_cli(app,["add","both","--url","https://example.invalid","--","cmd"])).is_err()
+        let _=mcp_save_token(app,"docs",parse(r#"{"url":"https://example.invalid/a"}"#),parse(r#"{"access_token":"service-only"}"#))?
+        assert mcp_cli(app,["remove","docs"])?==0
+        load_preferences(mut app)
+        assert !load(mcp_tokens(app)).has("docs") && configured_servers(app).get("files")==files
+        assert (try mcp_cli(app,["tools","docs"])).is_err()
+    }
+}
+
+test "MCP configuration exposes only usable names and Bash instructions in both trusted and untrusted projects" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-mcp-context")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings=parse(r#"{"mcp_servers":{"files":{"command":"files-cli"},"docs":{"url":"https://example.invalid/a"},"broken":{}}}"#)
+        for trusted in [true,false] {
+            let block=context_block(app,app.cwd,trusted)
+            assert block.contains("<mcp_servers>") && block.contains("\n- files\n- docs\n</mcp_servers>")
+            assert block.contains("mcp call <server> <tool> '<JSON arguments>'`")
+            assert !block.contains("broken") && !block.contains("files-cli") && !block.contains("example.invalid")
+        }
+        let tools=model_tools(app,RESPONSES,false,false)
+        assert tools.size()==1 && tools.at(0).s("name")=="bash"
+    }
+}

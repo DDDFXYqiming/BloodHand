@@ -1,0 +1,77 @@
+namespace bloodhand_web
+
+test "stream pacing fast frames large bursts slow paints and the final frame" {
+    let raw="word ".repeat(600)
+    let fast=Pacing {}
+    feed_frame(mut fast,raw,false,raw.len())
+    let slow=Pacing {}
+    feed_frame(mut slow,raw,false,raw.len())
+    let count=0u64
+    let last=0u64
+    for n in 1u64..121u64 {
+        let now=n.to_f64()*1000.0/60.0
+        if n<=60 {assert pace_frame(mut fast,raw,now,0.5)}
+        if pace_frame(mut slow,raw,now,12.0) {
+            assert slow.drawn>last
+            last=slow.drawn
+            count+=1
+        }
+    }
+    assert count>=30 && count*12<=520
+    let burst="word ".repeat(12000)
+    let p=Pacing {}
+    feed_frame(mut p,burst,false,burst.len())
+    assert pace_frame(mut p,burst,16.67,0.5)
+    assert p.shown>0 && p.shown<burst.len()
+    for n in 2u64..121u64 {
+        if !p.waiting {break}
+        let _=pace_frame(mut p,burst,n.to_f64()*1000.0/60.0,0.5)
+    }
+    assert !p.waiting && p.drawn==burst.len()
+    burst.push("more text")
+    feed_frame(mut p,"more text",false,burst.len())
+    let _=pace_frame(mut p,burst,p.previous+16.67,0.5)
+    assert p.shown<burst.len()
+    let short="word ".repeat(40)
+    let end=Pacing {}
+    feed_frame(mut end,short,false,short.len())
+    for n in 1u64..400u64 {
+        let _=pace_frame(mut end,short,n.to_f64()*1000.0/60.0,12.0)
+        if !end.waiting {break}
+    }
+    assert !end.waiting && end.drawn==short.len() && !end.ended
+    end.closed=true
+    assert pace_frame(mut end,short,7000.0,12.0)
+    assert end.ended && !pace_frame(mut end,short,7020.0,12.0)
+}
+
+test "stream pacing preserves emoji and buffered text and never revives a cancelled generation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    feed_reply(mut s,"先🙂继续",mut cmds)
+    let old=s.frame_id
+    for i in 1u64..10u64 {
+        let _=reply_frame(mut s,old,web.FrameEvent.parse("${i*17},17"),mut cmds)
+        assert "先🙂继续".starts_with(visible_reply(s))
+    }
+    assert visible_reply(s)=="先🙂继续"
+    feed_reply(mut s,"more text",mut cmds)
+    process_events(mut s,parse(r#"{"events":[{"type":"tool_start","name":"bash","args":{"command":"pwd"}},{"type":"text","delta":"discard"},{"type":"retry"},{"type":"text","delta":"new"}]}"#),mut cmds)
+    assert s.records[0].s("text")=="先🙂继续more text" && s.live=="new" && visible_reply(s).is_empty()
+    assert !reply_frame(mut s,old,web.FrameEvent.parse("480,320"),mut cmds)
+    assert visible_reply(s).is_empty()
+    s.hidden=true
+    feed_reply(mut s,"追加",mut cmds)
+    assert visible_reply(s)=="new追加"
+}
+
+test "general settings keep suggestions and progress and hide legacy reasoning controls" {
+    let s=State.open("local")
+    s.state=parse(r#"{"config":{"show_thinking":true,"thinking_display":"title"}}"#)
+    let v=web.View.new<Msg>()
+    settings(s,mut v)
+    let text=""
+    for node in v.nodes {text.push(node.value)}
+    assert text.contains("进度汇报") && text.contains("下一问建议")
+    assert !text.contains("思考") && !text.contains("推理") && !text.contains("thinking") && !text.contains("reasoning")
+}

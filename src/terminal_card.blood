@@ -1,0 +1,90 @@
+namespace bloodhand
+
+priv fn default_answer_key() -> u32 {terminal.KEY_F1+1}
+
+priv struct ReplyKey {
+    priv code:u32=default_answer_key()
+    priv ctrl:bool=false
+    priv label:str="F2"
+    priv valid:bool=true
+}
+
+priv fn answer_shortcut(value:J) -> ReplyKey {
+    if value.raw.is_null() {return ReplyKey {}}
+    let name=std.text.lower(value.text().trim()).replace("+","-")
+    if name.starts_with("f") && name.len()<=3 {
+        let n=std.num.parse_u64(without(name,"f")) ?? 0
+        if n>0 && n<=24 && n!=3 {return ReplyKey {code:terminal.KEY_F1+n.to_u32()-1,label:"F$n"}}
+    }
+    let (prefix,letter)=cut(name,"-")
+    if member(["ctrl","control","c"],prefix) && letter.len()==1 && letter.byte(0)>='a' && letter.byte(0)<='z' && !"mijhcd".contains(letter) {
+        return ReplyKey {code:letter.byte(0).to_u32(),ctrl:true,label:"Ctrl-${std.text.upper(letter)}"}
+    }
+    ReplyKey {valid:false}
+}
+
+priv fn open_waiting_question(mut c:Console,stamp:u64) -> bool {
+    if !c.terminal || c.question.s("id").is_empty() || c.held_question==c.question.s("id") || !c.mode.is_empty() || c.replies.is_empty() ||
+        c.last_edit!=0 && stamp<c.last_edit+1000 {return false}
+    let index=c.answer_at
+    focus_reply(mut c,index)
+    true
+}
+
+priv fn card_rows(c:Console,width:u64,available:u64) -> Vec<TextRow> {
+    let rows:Vec<TextRow>=[]
+    if available==0 || c.replies.is_empty() || width<6 {return rows}
+    let review=c.answer_at>=c.replies.len()
+    let options=if review {2u64} else {c.values.len()+1}
+    let picked=std.num.min<u64>(c.selected,options-1)
+    let from=if picked>=available {picked+1-available} else {0u64}
+    let limit=std.num.min<u64>(options,from+available)
+    if review && available>options {
+        for i in 0..std.num.min<u64>(available-options,c.replies.len()) {
+            let title=c.question.get("questions").at(i).s("title")
+            let answer=first(c.replies[i].trim(),"not answered yet")
+            rows.push(TextRow {text:ui.tokens.fit(safe_terminal_text("  ${i+1}. $title · $answer"),width,.Right),style:style_for("text",c.light),page:.Some(i)})
+        }
+    }
+    for i in from..limit {
+        let label=if review {if i==0 {"Submit answers"} else {"Cancel"}}
+            else if i<c.values.len() {c.values[i].clone()}
+            else if c.values.is_empty() {"Type your answer"} else {"Type something else"}
+        let lead=if picked==i {"› "} else {"  "}
+        let title=if review || options==1 {label.clone()} else {"${i+1}. $label"}
+        let text=ui.tokens.fit(safe_terminal_text("$lead$title"),width,.Right)
+        rows.push(TextRow {text,style:style_for(if picked==i {"accent"} else {"text"},c.light),choice:.Some(i)})
+    }
+    rows
+}
+
+priv fn confirm_row(mut c:Console) needs {Local} fails {Problem} {
+    if c.answer_at>=c.replies.len() {submit_reply(mut c,c.selected==1)?;return}
+    if c.selected<c.values.len() {
+        let answer=c.values[c.selected].clone()
+        fill_draft(mut c,answer)
+    }
+    if c.draft.trim().is_empty() {c.info="Choose or type an answer, or press Esc to cancel";return}
+    if c.replies.len()==1 {submit_reply(mut c,false)?;return}
+    let next=c.answer_at+1
+    focus_reply(mut c,next)
+}
+
+priv fn question_mouse(mut c:Console,screen:terminal.Screen,kind:u8,button:u8,row:u64) -> bool needs {Local} fails {Problem} {
+    if c.mode!="answer" {return false}
+    if kind!=terminal.MOUSE_PRESS || button!=0 {return true}
+    let w=screen.cols.to_u64()
+    let h=screen.rows.to_u64()
+    if h<7 || w<19 {return true}
+    let bar=h-2-editor_height(console_editor(c,w).len(),h)-footer_extra(c,h)
+    let rows=card_rows(c,w-2,if bar>3 {bar-3} else {0})
+    if row>bar && row+1<h && c.answer_at<c.replies.len() {c.selected=c.values.len()}
+    if row>=bar || row+rows.len()<bar {return true}
+    let entry=rows[row+rows.len()-bar]
+    if entry.page is .Some(i) {focus_reply(mut c,i)}
+    if entry.choice is .Some(i) {
+        c.selected=i
+        if i<c.values.len() || c.answer_at==c.replies.len() {confirm_row(mut c)?}
+    }
+    true
+}

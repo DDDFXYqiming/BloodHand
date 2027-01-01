@@ -1,0 +1,42 @@
+namespace bloodhand_desktop
+
+test "message path desktop rewind preserves current images after selected message and sends explicit intent" {
+    let s=Model {ready:true,chosen:"session",draft:"later",images:["fresh"]}
+    let req=encode_request("rewind","session",Data {},s.generation)
+    receive(mut s,req,decode(r#"{"conversation":true,"files":0,"text":"selected","images":["prior"]}"#))
+    assert s.draft=="selected\n\nlater" && s.images==["prior","fresh"]
+    s.busy=true
+    submit(mut s,true)
+    let sent=decode(s.requests[s.requests.len()-1].body)
+    assert sent.s("mode")=="queue" && sent.yes("queued")
+}
+
+test "rewind defaults to conversation without preview and restores withdrawn text alongside the current draft" {
+    let s=Model {ready:true,chosen:"session",first_turn:18,draft:"new"}
+    s.timeline=[decode(r#"{"kind":"user","text":"selected"}"#)]
+    click(mut s,"rewind","18")
+    assert !s.submitting && s.strategy=="conversation" && s.menu=="rewind" && s.requests.is_empty()
+    click(mut s,"apply","")
+    assert s.submitting && s.requests.len()==1
+    let req=s.requests[0].clone()
+    let data=decode(req.body)
+    assert data.s("what")=="conversation" && data.s("expected_text")=="selected" && data.get("hash").raw.is_null()
+    receive(mut s,req,decode(r#"{"text":"selected","conversation":true,"files":0}"#))
+    assert s.draft=="selected\n\nnew" && s.menu.is_empty() && !s.submitting
+}
+
+test "rewind uses one explicit file preview and excludes the digest when returning to conversation" {
+    let s=Model {ready:true,chosen:"session"}
+    click(mut s,"rewind","0")
+    click(mut s,"strategy","both")
+    assert s.submitting && s.requests.len()==1
+    let req=s.requests[0].clone()
+    assert decode(req.body).yes("preview")
+    receive(mut s,req,decode(r#"{"hash":"fresh","files":[{"path":"my.txt"}]}"#))
+    click(mut s,"strategy","code")
+    click(mut s,"strategy","conversation")
+    assert !s.submitting && s.requests.len()==1
+    click(mut s,"apply","force")
+    let data=decode(s.requests[1].body)
+    assert data.get("hash").raw.is_null() && !data.yes("force") && data.s("what")=="conversation"
+}

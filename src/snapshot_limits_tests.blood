@@ -1,0 +1,219 @@
+namespace bloodhand
+
+test "snapshot limits omit growth from the file list patch and forced undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-grow")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        store.max_file=10
+        let path=join(store.cwd,"video.bin")
+        let note=join(store.cwd,"note")
+        write(path,"")?
+        write(note,"before")?
+        let start=snapshot_begin(store,"download","")?
+        write(path,"x".repeat(11))?
+        write(note,"after")?
+        let end=snapshot_finish(store,start,true)?
+        let diff=snapshot_diff(store,start,end)?
+        assert diff.get("files").size()==1 && diff.get("files").at(0).s("path")=="note"
+        assert !diff.s("patch").contains("video.bin") && diff.s("patch").contains("after")
+        assert at_version(tree_at(store,end)?,"video.bin").mode.is_empty()
+        write(path,"y".repeat(20))?
+        let selected=restore_selection(store,obj([("paths",strings(["video.bin"]))]))?
+        assert selected.get("files").size()==0
+        let undo=undo_files(store,obj([("force",jb(true))]))?
+        assert undo.get("files").size()==1 && undo.get("files").at(0).s("path")=="note"
+        assert read(path)=="y".repeat(20) && read(note)=="before"
+    }
+}
+
+test "snapshot limits never replace a file that grew after the turn ended" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-grow-after")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        store.max_file=12
+        let path=join(store.cwd,"notes.txt")
+        write(path,"original")?
+        let start=snapshot_begin(store,"edit","")?
+        write(path,"new")?
+        let _=snapshot_finish(store,start,true)?
+        write(path,"later changes".repeat(10))?
+        let selected=restore_selection(store,obj([("paths",strings(["notes.txt"]))]))?
+        assert selected.get("files").size()==0
+        assert undo_files(store,obj([("force",jb(true))]))?.get("files").size()==0
+        assert read(path)=="later changes".repeat(10)
+    }
+}
+
+test "snapshot limits share one byte budget across boundaries and discard an incomplete turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-shared-budget")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        store.max_turn=10
+        let path=join(store.cwd,"note")
+        write(path,"before")?
+        let start=snapshot_begin(store,"edit","")?
+        write(path,"after")?
+        let .Err(err)=try snapshot_finish(store,start,true) else {assert false;return}
+        assert err.code=="snapshot_limit" && err.message.contains("budget")
+        assert snapshot_entries(store)?.is_empty()
+        assert (try undo_files(store,obj([("force",jb(true))]))).is_err()
+        assert read(path)=="after"
+        assert valid_oid(snapshot_begin(store,"recovered","")?)
+    }
+}
+
+test "snapshot limits refuse a partial start and debit only files that actually changed" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-over-budget")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        store.max_turn=10
+        write(join(store.cwd,"a"),"123456")?
+        write(join(store.cwd,"b"),"123456")?
+        let .Err(err)=try snapshot_begin(store,"large","") else {assert false;return}
+        assert err.message.contains("budget") && snapshot_entries(store)?.is_empty()
+        erase_file(join(store.cwd,"b"))
+        let _=snapshot_begin(store,"small","")?
+        write(join(store.cwd,"b"),"654321")?
+        let next=snapshot_begin(store,"incremental","")?
+        assert snapshot_entries(store)?[1].n("bytes")==6 && tree_at(store,next)?.len()==2
+    }
+}
+
+test "snapshot limits leave no new history when the storage volume is full" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-disk")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        store.min_available=1000000000000000000
+        let .Err(err)=try snapshot_begin(store,"low space","") else {assert false;return}
+        assert err.message.contains("disk") && snapshot_entries(store)?.is_empty()
+        store.min_available=0
+        assert valid_oid(snapshot_begin(store,"ok","")?)
+    }
+}
+
+test "snapshot limits skip partial downloads and store regular documents up to ten MiB" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-downloads")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        assert store.max_file==10485760 && store.max_turn==104857600
+        for name in ["video.part","file.crdownload","file.download","test.PART"] {write(join(store.cwd,name),"")?}
+        write(join(store.cwd,"data.csv"),"a".repeat(1500000))?
+        let start=snapshot_begin(store,"initial","")?
+        assert snapshot_git(store,["ls-tree","--name-only",start])?.trim()=="data.csv"
+    }
+}
+
+test "snapshot limits read each file once before git add and reject changed lengths" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-read-once")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        store.max_file=10
+        snapshot_setup(store)?
+        let stage=safe_folder(store.repo,"stage-test")?
+        let source=join(store.cwd,"new")
+        write(source,"")?
+        assert stage_regular(store,stage,"new",0,10,0)?
+        write(source,"x".repeat(500))?
+        assert !stage_regular(store,stage,"new",0,10,0)?
+        stage_input(store,stage,["add","-f","--pathspec-from-file=-","--pathspec-file-nul"],"new\0")?
+        assert snapshot_git(store,["cat-file","-s",":new"])?.trim()=="0"
+        assert snapshot_git(store,["cat-file","--batch-all-objects","--batch-check=%(objecttype) %(objectsize)"])?.trim()=="blob 0"
+        assert read(source)=="x".repeat(500)
+    }
+}
+
+test "snapshot limits borrow committed files without charging the turn or touching the project index" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-borrow")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=sample_app()
+        app.cwd=store.cwd.clone()
+        app.home=parent(parent(store.repo))
+        let repo=git_fixture(app)?
+        write(join(store.cwd,"project"),"committed".repeat(10))?
+        write(join(store.cwd,"video.part"),"partial")?
+        write(join(store.cwd,"big"),"big".repeat(100))?
+        write(join(store.cwd,"dirty"),"before")?
+        write(join(store.cwd,"local"),"not tracked here")?
+        let _=repo_write(repo,["add","."])?
+        let _=repo_write(repo,["commit","-qm","base"])?
+        write(join(store.cwd,"dirty"),"a")?
+        write(join(store.cwd,".gitignore"),"local\n")?
+        store.max_file=100
+        store.max_turn=12
+        let index=join(store.cwd,".git/index")
+        let before=std.sys.Fs.read(index)?
+        let start=snapshot_begin(store,"baseline","")?
+        assert snapshot_git(store,["ls-tree","--name-only",start.clone()])?.trim()==".gitignore\ndirty\nproject"
+        assert snapshot_git(store,["show","$start:dirty"])?=="a"
+        assert std.sys.Fs.read(index)?.view_of().eq(before.view_of())
+    }
+}
+
+test "snapshot limits upgrade legacy exclusions keeping template and current ignore rules" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-exclude")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        write(join(store.cwd,"data.csv"),"v".repeat(1500000))?
+        write(join(store.cwd,"secret.csv"),"ignored")?
+        write(join(store.cwd,".gitignore"),"secret.csv\n")?
+        let _=snapshot_begin(store,"initial","")?
+        let exclude=join(store.repo,"info/exclude")
+        write(exclude,"# git template\n${read(exclude)}/data.csv\n/secret.csv\n")?
+        let _=snapshot_git(store,["update-index","--force-remove","data.csv"])?
+        erase_file(join(store.repo,"bounded-index"))
+        let current=snapshot_begin(store,"upgraded","")?
+        assert read(exclude).starts_with("# git template\n")
+        assert snapshot_git(store,["ls-tree","--name-only",current])?.trim()==".gitignore\ndata.csv"
+    }
+}
+
+test "snapshot limits remove already indexed private state from a nested profile" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-private")?
+        defer tmp.close_quiet()
+        let base=example_store(tmp.path())?
+        let app=sample_app()
+        app.home=parent(parent(base.repo))
+        let store=snapshot_store(app,base.dir,tmp.path())?
+        let private=join(app.home,"internal.txt")
+        write(private,"before")?
+        let _=snapshot_git(store,["init","-q"])?
+        let _=snapshot_git(store,["add","--","home/internal.txt"])?
+        let start=snapshot_begin(store,"make a file","")?
+        assert tree_at(store,start)?.is_empty()
+        write(private,"after")?
+        let made=join(store.cwd,"made.txt")
+        write(made,"hi")?
+        let end=snapshot_finish(store,start,true)?
+        let delta=snapshot_diff(store,start,end)?
+        assert delta.get("files").size()==1 && delta.get("files").at(0).s("path")=="made.txt"
+        assert undo_files(store,J {})?.get("files").size()==1
+        assert read(private)=="after" && !exists(made)
+    }
+}
+
+test "snapshot limits block restoring a file over a directory with an omitted download" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-directory")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.cwd,"note")
+        write(path,"old")?
+        let _=snapshot_begin(store,"folder replacement","")?
+        erase_file(path)
+        mkdir(path)?
+        write(join(path,"video.part"),"not in snapshots")?
+        let .Err(err)=try restore_selection(store,obj([("paths",strings(["note"]))])) else {assert false;return}
+        assert err.code=="blocked" && read(join(path,"video.part"))=="not in snapshots"
+    }
+}

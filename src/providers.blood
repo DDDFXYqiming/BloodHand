@@ -1,0 +1,295 @@
+namespace bloodhand
+
+priv fn provider_domain(host:str,domain:str) -> bool {
+    host==domain || host.ends_with(".$domain")
+}
+
+priv fn as_uuid(id: str) -> str {
+    if id.len() != 32 || !std.enc.is_lower_hex(id) { return id.clone() }
+    "${id[0..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
+}
+
+priv fn model_tools(app: App, provider: str, interactive: bool, questions: bool) -> J needs { std.sys.Fs, std.sys.Env } {
+    let tool = app.catalog.get("tool")
+    let user = first(env("LOGNAME"), first(env("USER"), first(env("LNAME"), first(env("USERNAME"), "the current user"))))
+    let description = tool.s("description").replace("{user}", user)
+    tool.put("description", js(description))
+    if interactive {
+        let schema = tool.get("parameters")
+        let props = schema.get("properties")
+        props.put("description", app.catalog.get("description"))
+        schema.put("properties", move props)
+        schema.put("required", strings(["command", "description"]))
+        tool.put("parameters", move schema)
+    }
+    let specs: Vec<J> = [tool]
+    if interactive && questions {
+        let q = load(join(app.assets, "questions.json"))
+        if q.s("name") == "request_user_input" { specs.push(move q) }
+    }
+    let result: Vec<J> = []
+    for spec in specs {
+        if provider == CHAT {
+            result.push(obj([("type", js("function")), ("function", spec.omit(["type","strict"]))]))
+        } else if provider == CLAUDE {
+            result.push(obj([("name", spec.get("name")), ("description", spec.get("description")),
+                ("input_schema", spec.get("parameters")),("eager_input_streaming",jb(true))]))
+        } else {
+            result.push(spec.clone())
+        }
+    }
+    arr(result)
+}
+
+priv fn model_prompt(app: App, dir: str, cfg: J, questions: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = join(dir, "transcript.json")
+    let source=join(dir,"prompt.md")
+    if !exists(source) {write(source,"You are a coding agent.\n")?}
+    let text = required(source)?.replace("{transcript_path}", path)
+    text = text.replace("{image_part}", image_type(cfg.s("provider")))
+    if questions && text.contains("Tool: bash.") {
+        let (before,after)=cut(text,"Tool: bash.")
+        text="${before}Tools: bash, request_user_input.$after"
+    }
+    if cfg.flag("progress_updates", false) { text.push("\n${required(join(app.assets, "progress.md"))?}") }
+    text
+}
+
+priv fn request_url(cfg: J) -> str {
+    let url = untrail(cfg.s("api_base"), "/")
+    let provider = cfg.s("provider")
+    if provider == CHAT { return "$url/chat/completions" }
+    if provider == CLAUDE {
+        if url.contains("aiplatform.googleapis.com/") {
+            return "$url/publishers/anthropic/models/${percent(cfg.s("model"))}:streamRawPredict"
+        }
+        if url.ends_with("/v1") { return "$url/messages" }
+        return "$url/v1/messages"
+    }
+    "$url/responses"
+}
+
+priv fn chat_slug(cfg:J) -> str {
+    let raw=std.text.lower(cfg.s("model"))
+    let parts=raw.split("/")
+    if parts.is_empty() {return ""}
+    cut(parts[parts.len()-1],"@").0
+}
+
+priv fn chat_effort(cfg: J) -> J {
+    chat_level(cfg.s("reasoning_effort"),service_host(cfg),chat_slug(cfg))
+}
+
+priv fn chat_level(eff:str,host:str,slug:str) -> J {
+    if eff.is_empty() {return obj([])}
+    let off=member(["none","off"],eff)
+    let level=if off {"none"} else {eff.clone()}
+    let enabled=if off {"disabled"} else {"enabled"}
+    let result=obj([])
+    if host.contains("openrouter.ai") {
+        result.put("reasoning",obj([("effort",js(level))]))
+    } else if host.ends_with(".mistral.ai") && slug.starts_with("deepseek-v4") {
+        result.put("reasoning_effort",js(level))
+    } else if provider_domain(host,"deepseek.com") || starts(slug,["deepseek-reasoner","deepseek-v3.2","deepseek-v4"]) {
+        result.put("thinking",obj([("type",js(enabled))]))
+        if !off && starts(slug,["deepseek-v4","deepseek-flash"]) {result.put("reasoning_effort",js(eff))}
+    } else if starts(slug,["kimi-k2","kimi-k3"]) || host.ends_with("moonshot.ai") || host.ends_with("moonshot.cn") ||
+        host.ends_with("kimi.ai") || host.ends_with("kimi.com") {
+        if slug.starts_with("kimi-k3") {
+            if !off {result.put("reasoning_effort",js(eff))}
+        } else if starts(slug,["kimi-k2.5","kimi-k2.6","kimi-k2.7"]) {
+            result.put("thinking",obj([("type",js(if slug.starts_with("kimi-k2.7") {"enabled"} else {enabled}))]))
+        }
+    } else if host.ends_with("bigmodel.cn") || host.ends_with("z.ai") || starts(slug,["glm-4.5","glm-4.6","glm-4.7","glm-5"]) {
+        let always=numbered_model(slug,"glm-5.",'3') || numbered_model(slug,"glm-",'6')
+        result.put("thinking",obj([("type",js(if always {"enabled"} else {enabled}))]))
+        if !off && (always || slug.starts_with("glm-5.2")) {result.put("reasoning_effort",js(eff))}
+    } else if slug=="minimax-m4" && member(["api.minimax.io","api.minimax.cn","api.minimaxi.com"],host) {
+        if member(["low","medium","high","xhigh","max"],eff) {result.put("reasoning_effort",js(eff))}
+    } else if host.ends_with("minimax.io") || host.ends_with("minimax.cn") || host.ends_with("minimaxi.com") ||
+        starts(slug,["minimax-m2","minimax-m3"]) {
+        if slug.starts_with("minimax-m3.1") {
+            if !off {result.put("reasoning_effort",js(eff))}
+        } else if slug.starts_with("minimax-m3") {
+            result.put("thinking",obj([("type",js(if off {"disabled"} else {"adaptive"}))]))
+        }
+    } else if host.ends_with("aliyuncs.com") || host.ends_with("qwencloud.com") {
+        result.put("enable_thinking",jb(!off))
+        if !off && starts(slug,["qwen3.8","qwen4"]) {result.put("reasoning_effort",js(eff))}
+    } else if host.ends_with("mistral.ai") || starts(slug,["mistral-large-4","mistral-medium-26","mistral-medium-3"]) {
+        if slug.starts_with("mistral-large-4") && !off || starts(slug,["mistral-medium-26","mistral-medium-3"]) {
+            result.put("reasoning_effort",js(level))
+        }
+    } else if provider_domain(host,"groq.com") && starts(slug,["gpt-oss","qwen3"]) {
+        if !off || slug.starts_with("qwen3") {result.put("reasoning_effort",js(level))}
+    } else if provider_domain(host,"generativelanguage.googleapis.com") {
+        if !off {result.put("reasoning_effort",js(eff))}
+    } else if starts(slug,["gpt-5","gpt-6","o1","o3","o4","gemini-2.5","gemini-3","gemini-4","grok-3-mini","grok-4","qwen3","qwen4"]) {
+        result.put("reasoning_effort",js(eff))
+    }
+    result
+}
+priv fn chat_request(cfg: J, prompt: str, items: [J], tools: J) -> J {
+    let messages: Vec<J> = [message("system", js(prompt))]
+    let slug=chat_slug(cfg)
+    let host=service_host(cfg)
+    let (send,multiple)=chat_reasoning(cfg,host,slug,items)
+    let mistral=host.ends_with("mistral.ai") || starts(slug,["mistral","codestral","devstral","ministral","pixtral"])
+    let names=CallNames {}
+    for item in items {
+        let msg = item.clone()
+        if msg.s("role") == "assistant" {
+            if !send { msg = item.omit(["reasoning", "reasoning_content", "reasoning_details"]) }
+            let thinking=!msg.s("reasoning_content").is_empty() || !msg.s("reasoning").is_empty() || msg.get("reasoning_details").size()>0
+            let content=msg.get("content")
+            if content.text().is_empty() && content.size()==0 && msg.get("tool_calls").size()==0 && !thinking {continue}
+            if msg.get("content").raw.is_null() { msg.put("content", js("")) }
+            if multiple && msg.get("tool_calls").size()>0 && !msg.has("reasoning_content") {
+                msg.put("reasoning_content", js(item.s("reasoning")))
+            }
+            if mistral && msg.get("tool_calls").size()>0 {
+                let calls=msg.get("tool_calls").list()
+                for call in mut calls {call.put("id",js(mapped_id(mut names,call.s("id"),true)))}
+                msg.put("tool_calls",arr(calls))
+            }
+        } else if msg.s("role") == "tool" {
+            if mistral {msg.put("tool_call_id",js(mapped_id(mut names,item.s("tool_call_id"),true)))}
+            else {msg.put("content", js(content_text(item.get("content"))))}
+        } else if mistral && msg.s("role")=="user" && messages[messages.len()-1].s("role")=="tool" {
+            messages.push(message("assistant",js("Done.")))
+        }
+        chat_parts(mut msg)
+        messages.push(move msg)
+    }
+    if host.contains("openrouter.ai") && (std.text.lower(cfg.s("model")).contains("anthropic/") || slug.starts_with("claude-")) {
+        mark_chat_cache(mut messages[0])
+        let last=messages.len()-1
+        if last>0 {mark_chat_cache(mut messages[last])}
+    }
+    let stream = cfg.flag("stream", true)
+    let body = obj([("model", js(deployment(cfg))), ("messages", arr(messages)), ("tools", tools.clone()), ("stream", jb(stream))])
+    if stream && !cfg.flag("no_stream_options", false) { body.put("stream_options", obj([("include_usage", jb(true))])) }
+    if cfg.n("max_output_tokens") > 0 {
+        let field = if starts(slug, ["o1", "o3", "o4", "gpt-5", "gpt-6"]) { "max_completion_tokens" } else { "max_tokens" }
+        body.put(field, cfg.get("max_output_tokens"))
+    }
+    body.merge(chat_level(cfg.s("reasoning_effort"),host,slug))
+    body.merge(cfg.get("request_extra"))
+    body
+}
+
+priv fn claude_sendable(items:[J]) -> Vec<J> {
+    let out:Vec<J>=[]
+    for item in items {
+        let content=item.get("content")
+        if !content.raw.is_array() {
+            if !content.text().is_empty() {out.push(item.clone())}
+            continue
+        }
+        let parts:Vec<J>=[]
+        for part in content.list() {
+            let kind=part.s("type")
+            if kind=="thinking" && part.s("signature").is_empty() || kind=="redacted_thinking" && part.s("data").is_empty() ||
+                kind=="text" && part.s("text").is_empty() {continue}
+            parts.push(part.clone())
+        }
+        if parts.is_empty() {continue}
+        let row=item.clone()
+        if parts.len()!=content.size() {row.put("content",arr(parts))}
+        out.push(row)
+    }
+    out
+}
+
+priv fn claude_request(cfg: J, prompt: str, items: [J], tools: J) -> J {
+    let messages: Vec<J> = []
+    let valid=claude_sendable(items)
+    let system=claude_system(cfg.s("model"))
+    for i in 0..valid.len() {
+        let row = valid[i].clone()
+        if row.s("role") == "system" && (!system || i+1<valid.len() && valid[i+1].s("role")!="assistant") {
+            row.put("role", js("user"))
+        }
+        if !messages.is_empty() && only_results(row) && only_results(messages[messages.len()-1]) {
+            let last = messages.len() - 1
+            let parts = messages[last].get("content").list()
+            for part in row.get("content").list() { parts.push(part.clone()) }
+            messages[last].put("content", arr(parts))
+        } else { messages.push(move row) }
+    }
+    let old = starts(base_model(cfg.s("model")), ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5",
+        "claude-opus-4-1", "claude-opus-4-0", "claude-sonnet-4-0", "claude-3"])
+    let limit = or_num(cfg.n("max_output_tokens"), if old { 64000 } else { 128000 })
+    let body = obj([("model", js(deployment(cfg))), ("system", js(prompt)), ("max_tokens", jn(limit)),
+        ("messages", arr(messages)), ("tools", tools.clone()), ("stream", jb(cfg.flag("stream", true))),
+        ("cache_control", obj([("type", js("ephemeral"))]))])
+    let effort = first(cfg.s("reasoning_effort"), "medium")
+    if !old {
+        if member(["none", "off"], effort) { body.put("thinking", obj([("type", js("disabled"))])) }
+        else {
+            let mode = obj([("type", js("adaptive"))])
+            if !cfg.s("reasoning_summary").is_empty() { mode.put("display", js("summarized")) }
+            body.put("thinking", move mode)
+            body.put("output_config", obj([("effort", js(effort))]))
+        }
+    }
+    if !cfg.flag("parallel_tool_calls", true) {
+        body.put("tool_choice", obj([("type", js("auto")), ("disable_parallel_tool_use", jb(true))]))
+    }
+    if cfg.s("api_base").contains("aiplatform.googleapis.com/") {
+        body = body.omit(["model"])
+        body.put("anthropic_version", js("vertex-2023-10-16"))
+    }
+    body
+}
+
+priv fn responses_request(cfg: J, prompt: str, items: [J], tools: J, sid: str, plan: bool) -> str {
+    let persistent = cfg.s("reasoning_effort") == "persistent"
+    let body = obj([("model", js(deployment(cfg))), ("instructions", js(prompt)),
+        ("tools", tools.clone()), ("parallel_tool_calls", jb(cfg.flag("parallel_tool_calls", true))),
+        ("store", jb(false)), ("include", strings(["reasoning.encrypted_content"])), ("stream", jb(plan || cfg.flag("stream", true)))])
+    let reasoning = obj([("effort", js(first(cfg.s("reasoning_effort"), "medium")))])
+    let summary = persistent && cfg.flag("_compacting", false)
+    if persistent && !summary {
+        reasoning = obj([("experimental", obj([("persistent", obj([("deadline", js("24h"))]))]))])
+        let all = tools.list()
+        all.push(obj([("type", js("clock"))]))
+        body.put("tools", arr(all))
+    }
+    if !cfg.s("reasoning_summary").is_empty() { reasoning.put("summary", cfg.get("reasoning_summary")) }
+    if !summary { body.put("reasoning", move reasoning) }
+    if !cfg.s("service_tier").is_empty() { body.put("service_tier", cfg.get("service_tier")) }
+    if cfg.flag("prompt_cache_key", true) { body.put("prompt_cache_key", js(sid)) }
+    if cfg.n("max_output_tokens") > 0 && !plan { body.put("max_output_tokens", cfg.get("max_output_tokens")) }
+    let base=if cfg.has("api_base") {cfg.s("api_base")} else {OPENAI_URL}
+    while base.ends_with("/") {base=untrail(base,"/")}
+    if body.s("model")=="gpt-6.3-astra" && !prompt.is_empty() && cfg.get("gateway").size()==0 &&
+        base == OPENAI_URL && !persistent && !cfg.flag("_compacting",false) {
+        body.put("instructions",js(""))
+        return frame_prefix(body,items,true,false,note(RESPONSES,prompt))
+    }
+    frame_json(body, items, true, persistent)
+}
+
+priv fn request_body(cfg: J, prompt: str, items: [J], tools: J, sid: str, plan: bool) -> str {
+    let provider = cfg.s("provider")
+    if provider == COPILOT {
+        return obj([("model",cfg.get("model")),("prompt",js(prompt)),("items",arr(items)),("tools",tools.clone()),
+            ("effort",cfg.get("reasoning_effort"))]).json()
+    }
+    if provider == CHAT { return chat_request(cfg, prompt, items, tools).json() }
+    if provider == CLAUDE { return claude_request(cfg, prompt, items, tools).json() }
+    responses_request(cfg, prompt, items, tools, sid, plan)
+}
+
+priv fn model_headers(cfg: J, token: str, sid: str) -> J {
+    let headers = obj([("Content-Type", js("application/json"))])
+    let provider = cfg.s("provider")
+    if provider == RESPONSES && cfg.flag("prompt_cache_key", true) { headers.put("session_id", js(as_uuid(sid))) }
+    if provider==CHAT && service_host(cfg).contains("openrouter.ai") {headers.put("x-session-id",js(as_uuid(sid)))}
+    if provider == CLAUDE && cfg.s("auth") != "google" {
+        headers.put("anthropic-version", js("2023-06-01"))
+        if !token.is_empty() {headers.put("x-api-key",js(token))}
+    } else if !token.is_empty() { headers.put("Authorization", js("Bearer $token")) }
+    headers
+}

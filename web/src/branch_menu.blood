@@ -1,0 +1,67 @@
+namespace bloodhand_web
+
+priv fn branch_menu(s:State,mut v:web.View<Msg>) {
+    let names=handui.branch_matches(s.branches.data.raw,s.branches.query)
+    let current=s.branches.data.s("branch")
+    let fresh=s.chosen.is_empty()
+    v.div {v=>
+        v.class("popup pick branches-menu")
+        popup_attrs(s,mut v,page_label(s,"选择分支","Choose a branch"))
+        if fresh {
+            v.div {v=>
+                v.class("branch-before")
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class("choice")
+                    v.attr("aria-current",if s.tree_name.is_empty() {"true"} else {"false"})
+                    v.on_click(.Click("branch-local",""))
+                    let local=page_label(s,"本地","Local")
+                    v.text(if current.is_empty() {local.clone()} else {"$local · $current"})
+                    if s.tree_name.is_empty() {v.span {v=>v.class("menu-tick");icon(mut v,"check")}}
+                }
+            }
+            let from=if current.is_empty() {"HEAD"} else {current.clone()}
+            button(mut v,"choice",binding("branch-new",""),"plus",page_label(s,"从 $from 新建工作树…","New worktree from $from…"))
+            small_text(mut v,"branch-section",page_label(s,"从其他分支新建工作树","New worktree from another branch"))
+        }
+        v.input {v=>
+            v.id("branch-query")
+            let hint=page_label(s,"搜索分支","Search branches")
+            v.attr("placeholder",hint)
+            v.attr("aria-label",hint)
+            v.value_prop(s.branches.query)
+            v.on_input(.Input("branch-query"))
+            v.on_keydown(.BranchKey(std.u64.MAX))
+        }
+        v.div {v=>
+            v.class("branch-list")
+            if !s.branches.error.is_empty() {small_text(mut v,"muted",s.branches.error)}
+            else if s.branches.request!=0 && s.branches.data.raw.is_null() {small_text(mut v,"muted","正在读取分支…")}
+            else if names.is_empty() {
+                let empty=if s.branches.query.trim().is_empty() {page_label(s,"没有其他分支","No other branches")} else {page_label(s,"没有匹配的分支","No branches match")}
+                small_text(mut v,"muted",empty)
+            }
+            for i in 0..names.len() {
+                let name=names[i]
+                v.button {v=>
+                    v.type_attr("button")
+                    v.id("branch-$i")
+                    v.class("choice")
+                    v.attr("title",name)
+                    v.disabled(!fresh && (s.busy || s.sending))
+                    v.on_click(.Click("pick-branch",name.clone()))
+                    v.on_keydown(.BranchKey(i))
+                    icon(mut v,"branch")
+                    v.span {v=>v.text(name)}
+                }
+            }
+        }
+        if !fresh {
+            v.div {v=>
+                v.class("branch-after")
+                button(mut v,"choice",binding("branch-new",""),"plus",page_label(s,"新建分支…","New branch…"))
+                button(mut v,"choice",binding("panel","status"),"branch",page_label(s,"打开 Git 面板","Open Git panel"))
+            }
+        }
+    }
+}

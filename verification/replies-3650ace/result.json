@@ -1,0 +1,100 @@
+{
+  "baseline": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "compiler": "Blood 0.0.26",
+  "platform": "Windows 11 x64",
+  "version": "bloodhand 0.1.0",
+  "check": "ok: check",
+  "lint": "ok: 0 lint findings",
+  "verdict_cache": false,
+  "tests": {
+    "core": {
+      "picked": 1059,
+      "executed": 1059,
+      "passed": 1059,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "desktop": {
+      "picked": 73,
+      "executed": 73,
+      "passed": 73,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "web": {
+      "picked": 393,
+      "executed": 393,
+      "passed": 393,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    }
+  },
+  "passed": 1525,
+  "isolated_windows": {
+    "front": {
+      "copy": 1,
+      "branch": 1,
+      "clock": 1
+    },
+    "after_restore": {
+      "copy": 2,
+      "branch": 2,
+      "clock": 2
+    },
+    "branch_at_first": {
+      "copy": 1,
+      "branch": 1,
+      "clock": 1
+    },
+    "returned_after_third": {
+      "copy": 3,
+      "branch": 3,
+      "clock": 3
+    },
+    "shortcut_front": {
+      "copy": 1,
+      "branch": 1,
+      "clock": 1,
+      "notification_samples": 0,
+      "main_icon_changed": false
+    },
+    "shortcut_restore": {
+      "copy": 2,
+      "branch": 2,
+      "clock": 2
+    },
+    "notification": {
+      "right_gap_dip": 16.0,
+      "top_gap_dip": 14.4,
+      "dpi": 120,
+      "nonactivating": true,
+      "badge_on": true,
+      "returned_to_front": true,
+      "badge_restored": true,
+      "card_dismissed": true
+    },
+    "shortcut_binaries_match": true
+  },
+  "web": {
+    "widths": [
+      1524,
+      1024,
+      390,
+      320
+    ],
+    "overflow": false,
+    "clipboard": "intercepted in browser test",
+    "source": "isolated chat history and synthetic two-turn tool fixture"
+  },
+  "raw_log_sha256": "c4882aef751281c2abf8519173f11c3ac20b840648dfeab5eb2f3c094f60bb37",
+  "sha256": {
+    "dist/BloodHand-Windows-x64-3650ace-replies.zip": "191dccfc5b1a1728bebdf0f90f9cea5e564b0c5b048a49791a2b3f4fec8a2907",
+    "dist/BloodHand-Windows-x64-3650ace-replies/bloodhand.exe": "83132c72eb09850e14d10b86aa649e4eb3c201d4f90da2c9823b4ef1be2fc7d8",
+    "dist/BloodHand-Windows-x64-3650ace-replies/bloodhand-desktop.exe": "c26bff0d0b6fef464701dd4fa1e28ac922138ac611937ea5f4faa431fc3f362f",
+    "assets/app.wasm": "7441aba7dfa2bc6c5f6ca1df4f3f57b2d9c4640236e9230c14005db573658332",
+    "assets/style.css": "4956eb3d2dc5ffa8982b6e88431bd722d413bd5cf8bfb92ac08f129057af028b"
+  }
+}

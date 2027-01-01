@@ -1,0 +1,252 @@
+namespace bloodhand
+
+priv fn insert_input(mut c: Console, text: str) {
+    if text.is_empty() { return }
+    if c.mode.is_empty() {save_input(mut c)}
+    let (a,b)=token_bounds(c.draft,c.pos)
+    let cursor=if a<c.pos {b} else {c.pos}
+    if cursor == c.draft.len() { c.draft.push(text) }
+    else { c.draft = "${c.draft[0..cursor]}$text${c.draft[cursor..c.draft.len()]}" }
+    c.pos = cursor + text.len()
+    c.page = 0
+}
+
+priv fn erase_input(mut c: Console, start: u64, end: u64) {
+    if start >= end || end > c.draft.len() { return }
+    let a=token_bounds(c.draft,start).0
+    let b=std.num.max<u64>(end,token_bounds(c.draft,end-1).1)
+    if c.mode.is_empty() {save_input(mut c); c.yank=c.draft[a..b].clone()}
+    c.draft = "${c.draft[0..a]}${c.draft[b..c.draft.len()]}"
+    c.pos = a
+}
+
+priv fn history_input(mut c: Console, back: bool) {
+    if c.history_at==c.history.len() {c.history_draft=c.draft.clone()}
+    if back && c.history_at > 0 { c.history_at -= 1 }
+    if !back && c.history_at < c.history.len() { c.history_at += 1 }
+    let text = if c.history_at < c.history.len() { c.history[c.history_at].clone() } else { c.history_draft.clone() }
+    fill_draft(mut c, text)
+}
+
+priv fn complete_input(mut c: Console) needs { Local } {
+    let before = c.draft[0..c.pos].clone()
+    let offset=completion_start(before,before.len())
+    let word = before[offset..before.len()].clone()
+    let choices: Vec<str> = []
+    if word.starts_with("/") {
+        choices=slash_choices(before,offset,composer_commands(c))
+    } else if word.starts_with("@") {
+        let req=obj([("id",js(leaf(c.dir))),("cwd",js(c.app.cwd)),("q",js(without(word,"@")))])
+        let matches=search_names(c.app,req,true) ?? []
+        for path in matches { choices.push("@$path") }
+    }
+    if !word.starts_with("@") { choices.sort() }
+    if choices.is_empty() { return }
+    let selected = choices[0].clone()
+    if choices.len() > 1 {
+        let hints: Vec<str> = []
+        for i in 0..std.num.min<u64>(6, choices.len()) { hints.push(choices[i].clone()) }
+        c.info = std.text.join(hints, "   ")
+        for option in choices {
+            while !selected.is_empty() && !option.starts_with(selected) {
+                selected = selected[0..selected.floor_char_boundary(selected.len() - 1)].clone()
+            }
+        }
+    } else if !selected.ends_with("/") { selected.push(" ") }
+    if selected.len() <= word.len() { return }
+    erase_input(mut c, offset, before.len())
+    insert_input(mut c, selected)
+}
+
+priv fn stop_console_job(mut c:Console,code:u32,mods:u8) -> bool needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem} {
+    if !c.mode.is_empty() || c.job.is_empty() {return false}
+    if code!=terminal.KEY_ESCAPE && (code!=99 || (mods & terminal.MOD_CTRL)==0) {return false}
+    cancel_job(c.job)?
+    c.status="正在停止"
+    true
+}
+
+priv fn cancel_input(mut c: Console, ctrl: bool) needs { Local } fails { Problem } {
+    if c.mode=="resume-rename" || c.mode=="resume-delete" {return_to_sessions(mut c);return}
+    if c.mode=="recall" {finish_recall(mut c,.None);return}
+    if c.mode=="signin-default" {select_new_default(mut c,false)?;return}
+    if terminal_auth_mode(c.mode) {
+        let notice=if c.auth_logout {"已取消退出。"} else if !terminal_credentials(c)?.is_empty() {"尚未登录，使用 /login 重新选择。"} else {"已取消登录。"}
+        back_to_composer(mut c,notice)
+        return
+    }
+    if c.mode == "answer" { console_answer(mut c, "", true)?; return }
+    if c.mode == "trust" { c.done = true; return }
+    if !c.mode.is_empty() {
+        if c.mode=="model" {stop_listing(c.picker);fill_draft(mut c,"")}
+        console_menu(mut c, ""); c.info = ""; return
+    }
+    if stop_console_job(mut c,terminal.KEY_ESCAPE,0)? {return}
+    if !ctrl && c.vim && !c.normal { c.normal = true; return }
+    if !ctrl {
+        let stamp=ticks()
+        let empty=c.draft.is_empty() && c.images.is_empty()
+        if c.last_esc==0 || stamp<c.last_esc || stamp-c.last_esc>=1000 {
+            c.last_esc=stamp
+            c.info=if empty {"再按一次 Esc 回退"} else {"再按一次 Esc 清空输入"}
+            return
+        }
+        c.last_esc=0
+        if empty {menu_rewind(mut c);return}
+    }
+    if !c.draft.is_empty() {
+        let saved=expand_pastes(c,c.draft,true)
+        remember_input(mut c,saved)
+    }
+    c.last_esc=0
+    fill_draft(mut c, "")
+    c.images.clear()
+    clear_pastes(mut c)
+    c.info = ""
+}
+
+priv fn console_key(mut c: Console, code: u32, mods: u8) needs { Local } fails { Problem } {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    if console_navigation(mut c,code,mods) {return}
+    if c.mode.is_empty() && code==112 && (mods & terminal.MOD_ALT)!=0 {
+        if !c.job.is_empty() {c.info="/model runs once the model is done.";return}
+        c.picker_draft=.Some(std.mem.take(mut c.draft))
+        c.picker_cursor=c.pos
+        c.pos=0
+        console_menu(mut c,"model")
+        offer_models(mut c) catch {e=>{console_menu(mut c,"");fail e.clone()}}
+        return
+    }
+    if c.mode=="resume" && ctrl && (code==114 || code==100) {
+        start_session_edit(mut c,code==100)?
+        return
+    }
+    if ctrl && code==100 && c.mode.is_empty() {
+        if !c.draft.is_empty() {
+            if c.pos<c.draft.len() {
+                let p=c.pos
+                let end=std.text.next_grapheme_bytes(c.draft,p)
+                erase_input(mut c,p,end)
+            }
+            return
+        }
+        if !c.job.is_empty() {
+            let at=ticks()
+            if c.last_ctrl_d==0 || at<c.last_ctrl_d || at-c.last_ctrl_d>3000 {
+                c.last_ctrl_d=at
+                c.info="模型正在工作。Esc 停止本轮，再按 Ctrl+D 停止并退出"
+                return
+            }
+        }
+        c.done=true
+        return
+    }
+    if code!=terminal.KEY_ESCAPE && c.last_esc!=0 {c.last_esc=0;c.info=""}
+    if reply_key(mut c,code,shift,ctrl)? {return}
+    if stop_console_job(mut c,code,mods)? {return}
+    if code == terminal.KEY_ESCAPE || ctrl && code == 99 { cancel_input(mut c, ctrl)?; return }
+    if c.mode.is_empty() && ctrl {
+        if code==118 {
+            let bytes=clipboard_png(c.app.cwd) catch {e=>{c.info=e.message.clone();return}}
+            paste_clipboard_png(mut c,bytes.view_of(),std.os.target() is .MacOs)
+            return
+        }
+        if code==103 {editor_draft(mut c)?; return}
+        if code==95 || code==122 {undo_input(mut c,shift); return}
+        if code==121 {let text=c.yank.clone();insert_input(mut c,text); return}
+    }
+    if ctrl && code == 100 {
+        if c.job.is_empty() && c.draft.is_empty() { c.done = true } else { cancel_input(mut c, true)? }
+        return
+    }
+    if c.mode=="model" && (code==terminal.KEY_LEFT || code==terminal.KEY_RIGHT || code==terminal.KEY_TAB) {
+        advance_models(mut c,code==terminal.KEY_LEFT || code==terminal.KEY_TAB && shift)
+        return
+    }
+    if ctrl && code==114 && c.mode.is_empty() {start_recall(mut c);return}
+    if ctrl && code == 97 && c.mode == "resume" { let all=!c.all_sessions;menu_sessions(mut c,all); return }
+    if ctrl && code == 111 { c.verbose = !c.verbose; return }
+    if ctrl && code == 108 { c.page = 0; return }
+    if !c.mode.is_empty() && !c.choices.is_empty() && (code==terminal.KEY_PAGE_UP || code==terminal.KEY_PAGE_DOWN) {
+        let amount=std.num.min<u64>(10,if c.viewport_h>6 {c.viewport_h-6} else {1u64})
+        if code==terminal.KEY_PAGE_UP {c.selected=if c.selected>=amount {c.selected-amount} else {0}}
+        else {c.selected=std.num.min<u64>(c.choices.len()-1,c.selected+amount)}
+        return
+    }
+    if code == terminal.KEY_PAGE_UP { c.page = std.num.min<u64>(c.page + 10, 10000000); return }
+    if code == terminal.KEY_PAGE_DOWN { c.page = if c.page >= 10 { c.page - 10 } else { 0 }; return }
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        let up = code == terminal.KEY_UP
+        if c.mode.is_empty() { history_input(mut c, up) }
+        else if !c.choices.is_empty() {
+            c.selected = (c.selected + if up { c.choices.len() - 1 } else { 1 }) % c.choices.len()
+        }
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        if shift || ctrl || (mods & terminal.MOD_ALT) != 0 { insert_input(mut c, "\n"); return }
+        if c.mode.is_empty() && c.pos>0 && c.draft.byte(c.pos-1)=='\\' {
+            let cursor=c.pos
+            save_input(mut c)
+            c.draft="${c.draft[0..cursor-1]}\n${c.draft[cursor..]}"
+            return
+        }
+        let input = std.mem.replace(mut c.draft, "")
+        c.pos = 0
+        run_input(mut c, input, ctrl) catch { e => { fill_draft(mut c, input); fail e.clone() } }
+        return
+    }
+    if code == terminal.KEY_TAB { complete_input(mut c); return }
+    let left = if c.pos > 0 { std.text.prev_grapheme_bytes(c.draft, c.pos) } else { 0 }
+    let right = if c.pos < c.draft.len() { std.text.next_grapheme_bytes(c.draft, c.pos) } else { c.draft.len() }
+    if code == terminal.KEY_LEFT || c.normal && code == 104 { c.pos = left; return }
+    if code == terminal.KEY_RIGHT || c.normal && code == 108 { c.pos = right; return }
+    if code == terminal.KEY_HOME || ctrl && code == 97 || c.normal && code == 48 { c.pos = 0; return }
+    if code == terminal.KEY_END || ctrl && code == 101 || c.normal && code == 36 { c.pos = c.draft.len(); return }
+    if code == terminal.KEY_BACKSPACE { let n = c.pos; erase_input(mut c, left, n); return }
+    if code == terminal.KEY_DELETE || c.normal && code == 120 { let n = c.pos; erase_input(mut c, n, right); return }
+    if ctrl && code == 117 { let n = c.pos; erase_input(mut c, 0, n); return }
+    if ctrl && code == 107 { let p = c.pos; let n = c.draft.len(); erase_input(mut c, p, n); return }
+    if ctrl && code == 119 {
+        let end = c.pos
+        let at = end
+        while at > 0 && c.draft.byte(at - 1) == ' ' { at -= 1 }
+        while at > 0 && c.draft.byte(at - 1) != ' ' { at -= 1 }
+        erase_input(mut c, at, end)
+        return
+    }
+    if c.normal {
+        if c.vi_op=="register" {c.vi_op="";return}
+        if code==34 {c.vi_op="register";return}
+        if c.vi_op=="d" {
+            c.vi_op=""
+            if code==119 {
+                let at=c.pos
+                let end=token_bounds(c.draft,at).1
+                if end==at {
+                    while end<c.draft.len() && c.draft.byte(end)>32 {end=std.text.next_grapheme_bytes(c.draft,end)}
+                    while end<c.draft.len() && c.draft.byte(end)<=32 {end+=1}
+                }
+                erase_input(mut c,at,end)
+                return
+            }
+            if code==100 {let end=c.draft.len();erase_input(mut c,0,end);return}
+        }
+        if code==100 {c.vi_op="d"; return}
+        if code==117 {undo_input(mut c,false);return}
+        if code==112 || code==80 {
+            let text=c.yank.clone()
+            if code==112 {c.pos=right}
+            insert_input(mut c,text)
+            return
+        }
+        if code == 105 { c.normal = false }
+        if code == 97 { c.normal = false; c.pos = right }
+        if code == 65 { c.normal = false; c.pos = c.draft.len() }
+        if code == 73 { c.normal = false; c.pos = 0 }
+        if code == 107 || code == 106 { history_input(mut c, code == 107) }
+        return
+    }
+    if !ctrl && code >= 32 && code <= 1114111 && code != 127 { insert_input(mut c, std.text.from_scalar(code)) }
+}

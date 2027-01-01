@@ -1,0 +1,170 @@
+namespace bloodhand
+
+priv fn service_place(key:str,value:str) -> bool {handui.valid_place(key,value)}
+priv fn place_info(key:str,value:str) -> J {
+    let (pattern,what)=match key {
+        "region"=>(r#"[a-z]{2}(?:-[a-z]+)+-\d{1,2}"#,"a region name like us-east-1")
+        "resource"=>("[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?","a resource name like my-resource")
+        _=>("[a-z][a-z0-9-]{4,28}[a-z0-9]","a Google Cloud project ID like my-project")
+    }
+    obj([("value",js(value)),("pattern",js(pattern)),("what",js(what))])
+}
+
+priv fn service_address(spec:J,url:str) -> bool {
+    let template=untrail(first(spec.s("api_base"),endpoint(spec.s("provider"))),"/")
+    let base=untrail(url,"/")
+    if !template.contains("{") {return template==base}
+    let (before,rest)=cut(template,"{")
+    let (key,after)=cut(rest,"}")
+    if base.len()<=before.len()+after.len() || !base.starts_with(before) || !base.ends_with(after) {return false}
+    service_place(key,base[before.len()..base.len()-after.len()])
+}
+
+priv fn service_of(app:App,cfg:J) -> str {
+    let provider=first(cfg.s("provider"),RESPONSES)
+    let base=first(cfg.s("api_base"),endpoint(provider))
+    let services=app.catalog.get("services")
+    for id in services.keys() {
+        let spec=services.get(id)
+        if spec.s("provider")==provider && service_address(spec,base) {return id.clone()}
+    }
+    ""
+}
+
+priv fn offered_place(key: str, spec: J) -> str needs { std.sys.Env } {
+    let names: Vec<str> = match key {
+        "region" => ["AWS_REGION","AWS_DEFAULT_REGION"]
+        "project" => ["GOOGLE_CLOUD_PROJECT","CLOUDSDK_CORE_PROJECT","GCLOUD_PROJECT"]
+        _ => []
+    }
+    for name in names {
+        let val = env(name).trim()
+        if service_place(key,val) { return val }
+    }
+    spec.s(key)
+}
+
+priv fn service_fields(spec: J, args: [str]) -> J needs { std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let base = spec.s("api_base")
+    if base.is_empty() { return obj([]) }
+    let label = spec.s("label")
+    let data = spec.pick(["api_key_env","model","auth"])
+    for part in ["region","project","resource"] {
+        let needle = "{$part}"
+        if !base.contains(needle) { continue }
+        let value = flag_value(args,"--$part").trim()
+        if value.is_empty() {
+            let offer = offered_place(part,spec)
+            if std.sys.Stdio.is_tty(0) { value = first(input_line("$label $part [$offer]: ")?.trim(),offer) }
+            else { value = offer }
+        }
+        if !service_place(part,value) {
+            let what=place_info(part,value).s("what")
+            if value.is_empty() {fail problem("Enter $what with --$part.")}
+            fail problem("'${safe_terminal_text(value)}' is not $what.")
+        }
+        base = base.replace(needle,value)
+    }
+    data.put("api_base",js(base))
+    if spec.flag("deployment",false) {
+        let value = flag_value(args,"--deployment").trim()
+        if value.is_empty() && std.sys.Stdio.is_tty(0) { value = input_line("$label deployment [${spec.s("model")}]: ")?.trim() }
+        data.put("model",js(first(value,spec.s("model"))))
+    }
+    data
+}
+
+priv fn secret_line(label: str) -> str needs { Interactive } fails { Problem } {
+    if !std.sys.Stdio.is_tty(0) { return input_line("")?.trim() }
+    if std.sys.Stdio.is_tty(1) {return masked_terminal_input(label)?}
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    say("$label API key (not shown): ")
+    let mode = std.sys.Tty.raw_mode(fd) catch { _ => fail problem("Hidden input is unavailable. Provide a key on stdin.") }
+    defer { std.sys.Tty.restore(fd,mode) ?? (); line("") }
+    let bytes = std.bytes.Bytes.new()
+    let key = ""
+    loop {
+        bytes.clear()
+        let got = std.sys.Stdio.read_in_max(mut bytes,1) catch { _ => fail problem("Could not read a key.") }
+        if got == 0 { break }
+        let c = bytes.view_of()[0]
+        if c == 3 || c == 4 || c == 27 { fail interrupted() }
+        if c == '\n' || c == '\r' { break }
+        if c == 8 || c == 127 { if !key.is_empty() { key = key[0..key.len()-1].clone() }; continue }
+        if c >= 32 && c <= 126 { key.push_char(std.text.Char(c.to_u32())) }
+        if key.len() > 20000 { fail problem("API key is too long.") }
+    }
+    key.trim()
+}
+
+priv fn has_signin(app: App, data: J) -> bool needs { std.sys.Env } {
+    if !active_account(data).s("refresh_token").is_empty() { return true }
+    if sdk_signed_in(data) {return true}
+    let services = app.catalog.get("services")
+    for id in services.keys() {
+        let key = services.get(id).s("api_key_env")
+        if !key.is_empty() && (!env(key).is_empty() || !data.get("api_keys").s(key).is_empty()) { return true }
+    }
+    false
+}
+
+priv fn login_key(app: App, args: [str], spec: J, variable: str, logout: bool) -> u8 needs { Interactive } fails { Problem } {
+    if !valid_env(variable) { fail problem("Specify a valid key variable name.") }
+    let label = first(spec.s("label"),variable)
+    let data = auth_store(app)?
+    if logout {
+        let found = data.get("api_keys").has(variable)
+        if found { set_key(app,variable,"")? }
+        line(if found { "Removed the saved $label API key." } else { "No $label API key is saved." })
+        return 0
+    }
+    let fields = service_fields(spec,args)?
+    let key = secret_line(label)?
+    if key.is_empty() { warn("No key given; nothing was saved."); return 1 }
+    let other = has_signin(app,data)
+    set_key(app,variable,key)?
+    line("Saved in ${join(app.home,"auth.json")}. $variable in the environment takes precedence.")
+    if spec.s("provider").is_empty() { line("Set \"api_key_env\": \"$variable\" in the connection that uses it."); return 0 }
+    let provider = spec.s("provider")
+    let same = first(app.settings.s("provider"),RESPONSES) == provider
+    for field in fields.keys() { if field != "model" && fields.get(field) != app.settings.get(field) { same = false } }
+    if member(args,"--default") || !same && !other {
+        default_connection(app,provider,fields,label)?
+        line("New sessions use $label.")
+    } else if !same { line("Use `bloodhand login ${args[0]} --default` to switch new sessions to $label.") }
+    0
+}
+
+priv fn authentication_cli(app: App, verb: str, args: [str]) -> u8 needs { Interactive } fails { Problem } {
+    let logout = verb == "logout"
+    let service = if arg_at(args,0).starts_with("-") { "" } else { arg_at(args,0) }
+    let key = flag_value(args,"--key-env")
+    if member(args,"--key-env") && key.is_empty() { fail problem("Give a key variable name.") }
+    if !key.is_empty() { return login_key(app,args,J {},key,logout)? }
+    if service == "copilot" { return copilot_login(app,args,logout)? }
+    let spec = app.catalog.get("services").get(service)
+    if spec.s("auth") == "google" {
+        if logout { fail problem("Google Cloud manages this sign-in.") }
+        let data = service_fields(spec,args)?
+        default_connection(app,spec.s("provider"),data,spec.s("label"))?
+        let project=cut(cut(data.s("api_base"),"/projects/").1,"/").0
+        line("New sessions use ${spec.s("label")} in the project $project.")
+        let hint=google_problem()
+        if !hint.is_empty() {warn(hint)}
+        return 0
+    }
+    if spec.has("api_key_env") { return login_key(app,args,spec,spec.s("api_key_env"),logout)? }
+    if !member(["","chatgpt"],service) { fail problem("Unknown sign-in service: $service") }
+    if logout {
+        if active_account(auth_store(app)?).s("refresh_token").is_empty() { line("Not signed in."); return 0 }
+        line(if plan_logout(app)? { "Signed out; the refresh token was revoked." } else { "Signed out locally. Could not confirm revocation in ChatGPT." })
+        return 0
+    }
+    let account = plan_login(app,args)?
+    line("Signed in with ChatGPT as ${first(account.s("email"),account.s("subject"))}.")
+    if !account.flag("plan_usage",false) { warn("Plan usage was not granted. Sign in again or use `bloodhand login openai`."); return 1 }
+    if account.flag("first",false) { line("BloodHand requests count toward your ChatGPT plan. See https://chatgpt.com/settings/usage") }
+    if member(args,"--default") { default_connection(app,RESPONSES,obj([]),"OpenAI")? }
+    0
+}

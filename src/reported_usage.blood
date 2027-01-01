@@ -1,0 +1,20 @@
+namespace bloodhand
+
+priv fn byok_fallback(catalog:J,model:str) -> J {
+    let base=base_model(model)
+    if !base.starts_with("claude-") || !base.contains(".") {return J {}}
+    catalog.get("pricing").get(base.replace(".","-"))
+}
+
+priv fn usage_cost(cfg:J,u:J,fallback:J) -> (bool,f64) {
+    let byok=u.has("byok_cost_usd")
+    let field=if byok {"byok_cost_usd"} else {"cost_usd"}
+    let reported=u.get(field).raw.is_number()
+    let rate=cache_price(cfg,u.n("input_tokens"))
+    if byok && reported && cfg.flag("catalog_pricing",false) {return (true,u.num(field))}
+    if byok && !reported && rate.size()==0 && fallback.raw.is_object() {
+        rate=cache_price(obj([("pricing_per_token",fallback.clone())]),u.n("input_tokens"))
+    }
+    if rate.raw.is_object() && rate.size()>0 {return (true,cache_charge(u,rate))}
+    (reported,u.num(field))
+}

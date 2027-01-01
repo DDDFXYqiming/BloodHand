@@ -1,0 +1,29 @@
+namespace bloodhand
+
+priv fn supported_languages() -> Vec<str> {
+    ["zh-CN","en","zh-TW","de","es","fr","id","it","ja","ko","pl","pt-BR","ru","tr","uk","vi"]
+}
+
+priv fn translations(app:App,code:str) -> J needs {std.sys.Fs} fails {Problem} {
+    let lang=if code=="zh" {"zh-CN"} else {code.clone()}
+    if !member(supported_languages(),lang) {fail invalid("locale","Unknown interface language.")}
+    let table=read_object(join(app.assets,"locale-$lang.json"))?
+    if table.size()==0 {fail invalid("locale","No translations installed for $lang.")}
+    obj([("language",js(lang)),("translations",table)])
+}
+
+priv fn preferred_language(raw:str) -> str {
+    for part in raw.split(",") {
+        let (tag,quality)=cut(part,";")
+        if quality.trim().starts_with("q=") && (std.num.parse_f64(without(quality.trim(),"q=")) ?? 0.0)<=0.0 {continue}
+        let lower=std.text.lower(tag.trim().replace("_","-"))
+        let base=cut(lower,"-").0
+        if base=="zh" {
+            if lower.contains("-hant") || member(["zh-tw","zh-hk","zh-mo"],lower) {return "zh-TW"}
+            return "zh-CN"
+        }
+        if base=="pt" {return "pt-BR"}
+        if member(supported_languages(),base) {return base}
+    }
+    "en"
+}

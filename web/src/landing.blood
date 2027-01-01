@@ -1,0 +1,139 @@
+namespace bloodhand_web
+
+priv fn page_label(s:State,zh:str,en:str) -> str {
+    let code=locale_code(s)
+    if code=="zh-CN" {return zh.clone()}
+    if code=="en" && en!=zh {return en.clone()}
+    if (try s.locale.words.get(en)) is .Ok(direct) {return direct.clone()}
+    if (try s.locale.words.get(zh)) is .Ok(translated) {return translated.clone()}
+    if code=="zh-TW" {zh.clone()} else {en.clone()}
+}
+
+priv fn project_caption(s:State) -> str {
+    if s.standalone {return page_label(s,"无项目","No project")}
+    let project=project_current(s)
+    for item in s.state.get("projects").entries() {
+        if item.s("path")==project {return first(item.s("name"),basename(project))}
+    }
+    let name=if s.state.s("cwd")==project {s.state.s("project_name")} else {""}
+    first(name,first(basename(project),page_label(s,"选择项目","Choose project")))
+}
+
+priv fn landing(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("landing")
+        v.div {v=>
+            v.class("landing-brand")
+            mark(mut v)
+            v.strong {v=>v.text("BloodHand")}
+        }
+        if s.state.has("ready") && !s.state.yes("ready") {
+            model_setup(s,mut v)
+        } else {
+            v.h2 {v=>
+                v.class("landing-tagline")
+                v.text("Give the model a BloodHand!")
+            }
+            v.button {v=>
+                v.class("where")
+                v.type_attr("button")
+                v.attr("title",if s.standalone {page_label(s,"每个会话都有独立的本地目录","Each conversation has its own local folder")} else {s.cwd.clone()})
+                v.id("project-chip")
+                popup_trigger(mut v,s.menu=="project")
+                if s.navigation.folder!=0 {v.attr("aria-busy","true")}
+                v.on_click(.Click("menu","project"))
+                icon(mut v,"folder")
+                if !s.standalone {v.span {v=>v.text(page_label(s,"工作于","Work in"))}}
+                v.strong {v=>v.text(if s.standalone {page_label(s,"对话","Conversation")} else {project_caption(s)})}
+                icon(mut v,"down")
+            }
+        }
+    }
+}
+
+priv fn dock_hint(s:State,mut v:web.View<Msg>) {
+    let normal=page_label(s,"Enter 发送 · Shift+Enter 换行","Enter sends · Shift+Enter new line")
+    let next=page_label(s,"Enter 下一步读入 · Esc 停止","Enter sends for the next step · Esc stops")
+    if s.state.get("message_modes").texts().contains("queue") {
+        normal=page_label(s,"Enter 发送 · Ctrl+Enter 排队 · Shift+Enter 换行","Enter sends · Ctrl+Enter queues · Shift+Enter new line")
+        next=page_label(s,"Enter 下一步读入 · Ctrl+Enter 排队 · Esc 停止","Enter sends for the next step · Ctrl+Enter queues · Esc stops")
+    }
+    if s.input_flow.stopping {next=page_label(s,"正在停止…","Stopping…")}
+    v.div {v=>
+        v.class("meter")
+        small_text(mut v,"keys",if s.busy {next} else {normal})
+    }
+}
+
+priv struct ModelMark {
+    priv model:str=""
+    priv icon:str=""
+    priv request:u32=0
+}
+
+priv fn sync_model_mark(mut s:State,mut cmds:web.Cmds<u32>) {
+    if !s.ready || s.auth {return}
+    let model=picker_model(s)
+    if s.model_mark.model==model {return}
+    if s.model_mark.request!=0 {
+        let _=s.old_reads.insert(s.model_mark.request)
+        cmds.fetch_abort(s.model_mark.request)
+    }
+    s.model_mark=ModelMark {model:model.clone(),icon:s.model_icons.s(model)}
+    if !model.is_empty() && s.model_mark.icon.is_empty() {
+        s.model_mark.request=send_to(mut s,mut cmds,"model-icons",obj([("models",strings([model]))]),"")
+    }
+}
+
+priv fn model_mark_result(mut s:State,id:u32,data:Value) -> bool {
+    if id==0 || id!=s.model_mark.request {return false}
+    s.model_mark.request=0
+    s.model_mark.icon=data.get("icons").s(s.model_mark.model)
+    true
+}
+
+priv fn model_control(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("model-control")
+        let levels= !offered_levels(s).is_empty()
+        v.button {v=>
+            v.class("toolbtn modelbtn")
+            v.type_attr("button")
+            v.attr("title",page_label(s,"模型和思考等级","Model and reasoning effort"))
+            v.id("model-chip")
+            popup_trigger(mut v,s.menu=="model" || s.menu=="level")
+            v.on_click(.Click("menu","model"))
+            let model=picker_model(s)
+            let key=if s.model_mark.model==model && !s.model_mark.icon.is_empty() {s.model_mark.icon.clone()} else {s.model_icons.s(model)}
+            if !key.is_empty() {
+                v.img("/api/model-icons/$key.svg","") {v=>v.class("model-symbol")}
+            }
+            let current=composer_model(s)
+            let base=pretty_model(model)
+            let prefix="$base · "
+            let route=if current.starts_with(prefix) {current[prefix.len()..].clone()} else {model_route(model)}
+            small_text(mut v,"model-name",base)
+            if !route.is_empty() {small_text(mut v,"model-hint model-source","· $route")}
+            if levels {small_text(mut v,"model-hint model-effort","· ${effort_caption(s)}")}
+            icon(mut v,"down")
+        }
+    }
+}
+
+priv fn branch_control(s:State,mut v:web.View<Msg>) {
+    if s.standalone {return}
+    let current=first(s.branches.data.s("branch"),s.active.get("info").get("worktree").s("branch"))
+    if current.is_empty() && !s.state.yes("git") && s.tree_name.is_empty() {return}
+    let label=first(s.tree_name,first(current,"Git"))
+    v.button {v=>
+        v.class("toolbtn desk-branch")
+        v.id("branch-chip")
+        v.type_attr("button")
+        v.attr("title",label)
+        popup_trigger(mut v,s.menu=="branches")
+        v.disabled(s.branches.action!=0)
+        v.on_click(.Click("branch-menu",""))
+        icon(mut v,"branch")
+        v.span {v=>v.text(label)}
+    }
+}

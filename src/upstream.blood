@@ -1,0 +1,144 @@
+namespace bloodhand
+
+priv const UPSTREAM_REPO: str = "https://github.com/microsoft/FreeHand"
+priv const PROJECT_ID: str = "io.github.dddfxyqiming.bloodhand"
+
+priv fn sha1_id(text: str) -> bool { text.len() == 40 && std.enc.is_lower_hex(text) }
+
+priv fn sync_git(dir: str, args: [str]) -> str needs { Local } fails { Problem } {
+    let git = std.sys.which("git",.BinaryOnly) ?? ""
+    if git.is_empty() { fail problem("Git is required for source comparison.") }
+    let cmd = command(git,["--no-pager","-c","core.fsmonitor=false","-c","core.autocrlf=false","-c","core.quotePath=false",
+        "-c","core.hooksPath=disabled-upstream-hooks","-c","credential.interactive=false"],dir,55)
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    cmd.env = .Some(child_env(obj([("exclude",strings(["GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_CONFIG_COUNT","GIT_TEMPLATE_DIR"]))]),obj([("GIT_TERMINAL_PROMPT",js("0")),
+        ("GIT_OPTIONAL_LOCKS",js("0")),("GIT_PAGER",js("cat"))])))
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail problem("Cannot start Git.") }
+    if !(out.status is .Code(0)) { fail problem("Could not read the reference repository. ${head(out.stderr,320)}") }
+    out.stdout.trim()
+}
+
+priv fn upstream_latest(project: str) -> str needs { Local } fails { Problem } {
+    let line = sync_git(project,["ls-remote","--exit-code","$UPSTREAM_REPO.git","refs/heads/main"])?
+    let (head,branch) = cut(line,"\t")
+    if branch != "refs/heads/main" || !sha1_id(head) { fail problem("Invalid upstream main branch response.") }
+    head
+}
+
+priv fn fetch_reference(project: str) -> str needs { Local } fails { Problem } {
+    let root = safe_folder(safe_folder(project,".local")?,"ref")?
+    let hash = upstream_latest(project)?
+    let path = join(root,"FreeHand-$hash")
+    if exists(path) { return path }
+    let tmp = safe_folder(root,"incoming-${random_id(12)?}")?
+    errdefer { remove_tree(root,tmp) ?? () }
+    let _ = sync_git(tmp,["clone","--single-branch","--branch","main","--depth=1","--no-tags","$UPSTREAM_REPO.git","."])?
+    if sync_git(tmp,["rev-parse","HEAD"])? != hash { fail problem("The reference changed during download. Check the new commit before comparing.") }
+    std.sys.Fs.rename(tmp,path) catch { _ => fail problem("Could not publish the reference snapshot.") }
+    path
+}
+
+priv fn reference_files(tree: str) -> J fails { Problem } {
+    let files = obj([])
+    for row in tree.lines() {
+        let (details,path) = cut(row,"\t")
+        let words = details.split(" ")
+        if words.len() != 3 || !sha1_id(words[2]) || path.is_empty() { fail problem("Malformed reference tree.") }
+        if words[1] == "blob" { files.put(path,js(words[2])) }
+    }
+    files
+}
+
+priv fn reference_changes(before: J, next: J) -> J {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
+    for name in next.keys() {
+        if !before.has(name) { added.push(name.clone()) }
+        else if before.s(name) != next.s(name) { changed.push(name.clone()) }
+    }
+    for name in before.keys() { if !next.has(name) { removed.push(name.clone()) } }
+    obj([("added",strings(added)),("removed",strings(removed)),("changed",strings(changed))])
+}
+
+priv fn reference_metadata(dir: str) -> J needs { Local } fails { Problem } {
+    let root = real(dir)
+    if !directory(join(root,".git")) && !file(join(root,".git")) { fail problem("Pass a separate FreeHand checkout using --source.") }
+    let origin = untrail(sync_git(root,["remote","get-url","origin"])?,".git")
+    if std.text.lower(origin) != std.text.lower(UPSTREAM_REPO) { fail problem("Choose a checkout of the official reference repository.") }
+    let head = sync_git(root,["rev-parse","HEAD"])?
+    if !sha1_id(head) || !sync_git(root,["status","--porcelain","--untracked-files=no"])?.is_empty() { fail problem("Reference sources have uncommitted changes.") }
+    let files = reference_files(sync_git(root,["ls-tree","-r","HEAD"])?)?
+    let version = cut(cut(required(join(root,"src/freehand/__init__.py"))?,"__version__ = \"").1,"\"").0
+    if release_parts(version).is_empty() { fail problem("Cannot read the reference version.") }
+    let counts = obj([])
+    for path in files.keys() {
+        if path.starts_with("tests/") {
+            if path.ends_with(".py") { counts.bump("python_test_files",1) }
+            if path.ends_with(".js") { counts.bump("javascript_test_files",1) }
+        } else if path.starts_with("src/freehand/") {
+            if path.ends_with(".py") { counts.bump("python_source_files",1) }
+            if path.ends_with(".js") { counts.bump("javascript_source_files",1) }
+        }
+    }
+    let prompt = fingerprint(required(join(root,"src/freehand/prompt.md"))?)
+    obj([("repository",js(UPSTREAM_REPO)),("version",js(version)),("commit",js(head)),("counts",counts),
+        ("prompt_sha256",js(prompt)),("files",files)])
+}
+
+priv fn dependency_check(project: str, lock: J) -> J needs { std.sys.Fs } fails { Problem } {
+    let hashes = lock.get("desktop").get("sha256")
+    hashes.put(lock.get("web").s("bridge"),lock.get("web").get("sha256"))
+    let checked: Vec<str> = []
+    for path in hashes.keys() {
+        let resolved = relative_file(project,path)?
+        if fingerprint(release_read(resolved)?.view_of()) != hashes.s(path) { fail problem("Official bridge changed: $path") }
+        checked.push(path.clone())
+    }
+    strings(checked)
+}
+
+priv fn upstream_cli(app: App, args: [str]) needs { Local } fails { Problem } {
+    let project = real(parent(app.assets))
+    let lock = read_object(join(project,"upstream.lock.json"))?
+    let reference = lock.get("reference")
+    if reference.s("repository") != UPSTREAM_REPO || !sha1_id(reference.s("checked")) {
+        fail problem("Run the source comparison from the BloodHand development checkout.")
+    }
+    let op = first(arg_at(args,0),"check")
+    if op=="icons" { refresh_icon(app)?; return }
+    if !member(["check","fetch","inventory","status"],op) { fail problem("Usage: bloodhand upstream [check|fetch|inventory|status] [--source PATH] [--remote]") }
+    let report = obj([("reference",reference.clone()),("bridges",dependency_check(project,lock)?)])
+    if member(args,"--remote") { report.put("latest",js(upstream_latest(project)?)) }
+    if op == "status" { line(report.pretty()); return }
+    let supplied = flag_value(args,"--source")
+    let checked = join(project,".local/ref/FreeHand-${reference.s("checked")}")
+    let dir = if op == "fetch" { fetch_reference(project)? }
+        else if supplied.is_empty() && directory(checked) { checked.clone() }
+        else if supplied.is_empty() { join(project,".local/ref/FreeHand") } else { real(absolute_input(app,supplied)) }
+    if inside(dir,project) || inside(dir,app.home) || inside(app.home,dir) { fail problem("Choose an independent reference checkout.") }
+    let current = reference_metadata(dir)?
+    let current_head = current.s("commit")
+    let pinned = current_head == reference.s("checked") && current.s("version") == reference.s("version")
+    let baseline = join(project,"verification/reference.json")
+    if op == "inventory" {
+        if !pinned { fail problem("Inventory recording requires the checked commit and version.") }
+        mkdir(parent(baseline))?
+        save(baseline,current)?
+    }
+    let known = read_object(baseline)?
+    let diff = reference_changes(known.get("files"),current.get("files"))
+    let prompt = required(join(dir,"src/freehand/prompt.md"))?.replace("FreeHand","BloodHand").replace("Freehand","BloodHand").replace("freehand","bloodhand")
+    let equal = prompt == required(join(project,"assets/prompt.md"))?
+    report.merge(current.omit(["files","repository"]))
+    report.put("matches_lock",jb(pinned))
+    report.put("prompt_matches",jb(equal))
+    report.put("changes",diff)
+    report.put("source",js(dir))
+    report.put("inventory_matches",jb(known.s("commit") == current_head && known.get("files") == current.get("files")))
+    line(report.pretty())
+    if op == "check" && (!pinned || !equal || !report.flag("inventory_matches",false) || report.has("latest") && report.s("latest") != current_head) {
+        fail invalid("upstream_changed","Review the changed source, tests and assets before updating the lock.")
+    }
+}

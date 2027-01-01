@@ -1,0 +1,62 @@
+namespace bloodhand_desktop
+
+priv fn probe_visible(hwnd:u64) needs {TraySys,std.sys.Stdio} fails {Failure} {
+    let cloak=0u32
+    if hwnd==0 || TraySys.attribute(hwnd,14,mut cloak,4)<0 {fail failed("Cannot query DWM window visibility.")}
+    let shown=TraySys.visible(hwnd)!=0
+    let minimized=TraySys.minimized(hwnd)!=0
+    let on_screen=TraySys.monitor(hwnd,0)!=0
+    std.sys.Stdio.write_out("Window shown=$shown cloaked=$cloak minimized=$minimized on_screen=$on_screen\n") ?? ()
+    if !shown || cloak!=0 || minimized || !on_screen {fail failed("BloodHand has a window but it is not visible on a monitor.")}
+}
+
+priv fn hide_tray_window(mut tray:Tray,explain:bool) -> bool needs {TraySys} {
+    if tray.hwnd==0 {return false}
+    if TraySys.notify(1,notification(tray,1,explain && !tray.explained))==0 {return false}
+    let _=TraySys.show(tray.hwnd,0)
+    tray.explained=true
+    TraySys.visible(tray.hwnd)==0
+}
+
+priv fn handle_tray(mut s:Model,mut tray:Tray) -> bool needs {TraySys,Attention} {
+    if tray.hwnd==0 {return false}
+    let action=TraySys.take(tray.hwnd,tray_key())
+    if action==TRAY_RELOAD && TraySys.notify(0,notification(tray,0,false))==0 {
+        show_tray_window(tray.hwnd)
+        drop_tray(tray)
+        tray=Tray {}
+        s.tray_ready=false
+        return true
+    }
+    if action==TRAY_MENU {
+        let choice=tray_menu(tray.hwnd)
+        if choice==1 {s.show_requested=true}
+        if choice==2 {begin_quit(mut s)}
+    }
+    if action==TRAY_OPEN || s.show_requested {
+        s.show_requested=false
+        s.hide_requested=false
+        show_tray_window(tray.hwnd)
+        return true
+    }
+    if s.hide_requested {
+        s.hide_requested=false
+        if !hide_tray_window(mut tray,true) {
+            show_tray_window(tray.hwnd)
+            drop_tray(tray)
+            tray=Tray {}
+            s.tray_ready=false
+            s.error="系统托盘不可用，窗口仍然打开。"
+        }
+        return true
+    }
+    action!=0
+}
+
+priv fn probe_tray(mut s:Model,mut tray:Tray) -> bool needs {TraySys,Attention} {
+    if tray.hwnd==0 || TraySys.visible(tray.hwnd)==0 || !hide_tray_window(mut tray,false) {return false}
+    let _=Attention.send(tray.hwnd,TRAY_EVENT,TRAY_ID,514)
+    if !handle_tray(mut s,mut tray) || TraySys.visible(tray.hwnd)==0 {return false}
+    let _=Attention.send(tray.hwnd,TRAY_EVENT,TRAY_ID,517)
+    TraySys.take(tray.hwnd,tray_key())==TRAY_MENU
+}

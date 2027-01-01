@@ -1,0 +1,140 @@
+namespace bloodhand_web
+
+@derive(Copy)
+priv struct BadMath {}
+
+priv struct Tex {
+    priv tokens:Vec<str>=[]
+    priv i:u64=0
+}
+
+priv fn math_escape(s:str) -> str {
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
+}
+
+priv fn math_letter(c:u8) -> bool {
+    (c>='a' && c<='z') || (c>='A' && c<='Z')
+}
+
+priv fn tokenize_tex(s:str) -> Tex fails {BadMath} {
+    if s.len()>12000 {fail BadMath {}}
+    let p=Tex {}
+    let i=0u64
+    while i<s.len() {
+        let start=i
+        let c=s.byte(i)
+        i+=1
+        if c=='%' {
+            while i<s.len() && s.byte(i)!=10 {i+=1}
+            continue
+        }
+        if c=='\\' && i<s.len() {
+            if math_letter(s.byte(i)) {
+                while i<s.len() && math_letter(s.byte(i)) {i+=1}
+            } else {i+=1}
+        }
+        while i<s.len() && (s.byte(i)&192)==128 {i+=1}
+        p.tokens.push(s[start..i].clone())
+    }
+    p
+}
+
+priv fn peek_tex(mut p:Tex) -> str {
+    while p.i<p.tokens.len() && p.tokens[p.i].trim().is_empty() {p.i+=1}
+    if p.i<p.tokens.len() {p.tokens[p.i].clone()} else {""}
+}
+
+priv fn take_tex(mut p:Tex) -> str fails {BadMath} {
+    let value=peek_tex(mut p)
+    if value.is_empty() {fail BadMath {}}
+    p.i+=1
+    value
+}
+
+priv fn need_tex(mut p:Tex,word:str) fails {BadMath} {
+    let token=take_tex(mut p)?
+    if token!=word {fail BadMath {}}
+}
+
+priv fn body_tex(mut p:Tex,left:str,right:str) -> str fails {BadMath} {
+    need_tex(mut p,left)?
+    let level=1u64
+    let result=""
+    while p.i<p.tokens.len() {
+        let token=p.tokens[p.i]
+        p.i+=1
+        if token==left {level+=1}
+        if token==right {level-=1}
+        if level==0 {return result}
+        result.push(token)
+    }
+    fail BadMath {}
+}
+
+priv fn tex_plain(text:str) -> str {
+    math_escape(text.replace("\\,"," ").replace("\\%","%").replace("\\&","&").replace("\\$$","$$")
+        .replace("\\_","_").replace("\\{","{").replace("\\}","}").replace("~"," "))
+}
+
+priv fn tex_text(mut p:Tex,depth:u64) -> str fails {BadMath} {
+    need_tex(mut p,"{")?
+    let result=""
+    let text=""
+    while p.i<p.tokens.len() {
+        let t=p.tokens[p.i].clone()
+        p.i+=1
+        if t=="$$" || t=="}" {
+            if !text.is_empty() {result.push("<mtext>${tex_plain(text)}</mtext>");text=""}
+            if t=="}" {return result}
+            let part=tex_seq(mut p,false,depth+1,"$$")?
+            need_tex(mut p,"$$")?
+            result.push("<mrow>$part</mrow>")
+        } else {text.push(t)}
+    }
+    fail BadMath {}
+}
+
+priv fn tex_symbol(op:str) -> str {
+    match op {
+        "\\alpha"=>"α", "\\beta"=>"β", "\\gamma"=>"γ", "\\delta"=>"δ", "\\epsilon"=>"ϵ", "\\varepsilon"=>"ε", "\\zeta"=>"ζ"
+        "\\theta"=>"θ", "\\lambda"=>"λ", "\\mu"=>"μ", "\\nu"=>"ν", "\\rho"=>"ρ", "\\sigma"=>"σ", "\\phi"=>"ϕ", "\\varphi"=>"φ"
+        "\\pi"=>"π", "\\eta"=>"η", "\\omega"=>"ω", "\\tau"=>"τ", "\\Delta"=>"Δ", "\\Sigma"=>"Σ", "\\Omega"=>"Ω", "\\Gamma"=>"Γ"
+        "\\chi"=>"χ", "\\xi"=>"ξ", "\\kappa"=>"κ", "\\psi"=>"ψ", "\\Psi"=>"Ψ", "\\Theta"=>"Θ", "\\Lambda"=>"Λ", "\\Phi"=>"Φ"
+        "\\infty"=>"∞", "\\sum"=>"∑", "\\prod"=>"∏", "\\int"=>"∫", "\\iint"=>"∬", "\\partial"=>"∂", "\\nabla"=>"∇"
+        "\\in"=>"∈", "\\notin"=>"∉", "\\forall"=>"∀", "\\exists"=>"∃", "\\cup"=>"∪", "\\cap"=>"∩", "\\emptyset"=>"∅"
+        "\\cdot"=>"⋅", "\\times"=>"×", "\\pm"=>"±", "\\div"=>"÷", "\\approx"=>"≈", "\\le"|"\\leq"=>"≤", "\\ge"|"\\geq"=>"≥"
+        "\\neq"|"\\ne"=>"≠", "\\equiv"=>"≡", "\\to"|"\\rightarrow"=>"→", "\\leftarrow"=>"←", "\\Rightarrow"=>"⇒", "\\iff"=>"⇔"
+        "\\quad"=>" ", "\\qquad"=>"  ", "\\,"=>" ", "\\;"=>" ", "\\!"=>"", "\\ldots"=>"…", "\\cdots"=>"⋯"
+        "\\nexists"=>"∄", "\\nmid"=>"∤", "\\preceq"=>"⪯", "\\triangleq"=>"≜", "\\coloneqq"=>"≔", "\\ll"=>"≪", "\\subset"=>"⊂"
+        "\\longrightarrow"=>"⟶", "\\hookrightarrow"=>"↪", "\\impliedby"=>"⟸", "\\dagger"=>"†", "\\odot"=>"⊙", "\\vdash"=>"⊢"
+        "\\langle"=>"⟨", "\\rangle"=>"⟩", "\\|"=>"‖", "\\{"=>"{", "\\}"=>"}", "\\%"=>"%", "\\&"=>"&", "\\_"=>"_", "-"=>"−"
+        _=>if op.starts_with("\\") {""} else {op.clone()}
+    }
+}
+
+priv fn tex_font(op:str,text:str) -> str fails {BadMath} {
+    let letters=match op {
+        "\\mathbb"=>"𝔸𝔹ℂ𝔻𝔼𝔽𝔾ℍ𝕀𝕁𝕂𝕃𝕄ℕ𝕆ℙℚℝ𝕊𝕋𝕌𝕍𝕎𝕏𝕐ℤ𝕒𝕓𝕔𝕕𝕖𝕗𝕘𝕙𝕚𝕛𝕜𝕝𝕞𝕟𝕠𝕡𝕢𝕣𝕤𝕥𝕦𝕧𝕨𝕩𝕪𝕫𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡"
+        "\\mathfrak"=>"𝔄𝔅ℭ𝔇𝔈𝔉𝔊ℌℑ𝔍𝔎𝔏𝔐𝔑𝔒𝔓𝔔ℜ𝔖𝔗𝔘𝔙𝔚𝔛𝔜ℨ𝔞𝔟𝔠𝔡𝔢𝔣𝔤𝔥𝔦𝔧𝔨𝔩𝔪𝔫𝔬𝔭𝔮𝔯𝔰𝔱𝔲𝔳𝔴𝔵𝔶𝔷"
+        _=>"𝒜ℬ𝒞𝒟ℰℱ𝒢ℋℐ𝒥𝒦ℒℳ𝒩𝒪𝒫𝒬ℛ𝒮𝒯𝒰𝒱𝒲𝒳𝒴𝒵𝒶𝒷𝒸𝒹ℯ𝒻ℊ𝒽𝒾𝒿𝓀𝓁𝓂𝓃ℴ𝓅𝓆𝓇𝓈𝓉𝓊𝓋𝓌𝓍𝓎𝓏"
+    }
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let result="<mrow>"
+    for i in 0..text.len() {
+        let b=text.byte(i)
+        if !math_letter(b) && (b<'0' || b>'9') {fail BadMath {}}
+        let n=alphabet.find(text[i..i+1].clone()) ?? 62u64
+        let j=0u64
+        for k in 0..n {
+            if j>=letters.len() {fail BadMath {}}
+            j+=if letters.byte(j)>=240 {4u64} else {3u64}
+        }
+        if j>=letters.len() {fail BadMath {}}
+        let last=j+if letters.byte(j)>=240 {4u64} else {3u64}
+        let c=letters[j..last].clone()
+        if n>=52 {result.push("<mn>$c</mn>")}
+        else {result.push("<mi mathvariant=\"normal\">$c</mi>")}
+    }
+    result.push("</mrow>")
+    result
+}

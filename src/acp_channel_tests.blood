@@ -1,0 +1,198 @@
+namespace bloodhand
+
+priv fn editor_channel(app:App,exe:str,dir:str,spec:J,addr:J) -> std.sys.IoChild needs {Local} fails {Problem} {
+    let cmd=command(exe,["mcp-channel"],app.cwd,18)
+    let envs=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),envs))
+    let cfg=obj([("name",js("host")),("spec",spec.clone()),("marker",js(acp_marker(dir))),
+        ("nonce",addr.get("token")),("token",js(random_id(32)?))])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) catch {e=>fail problem(e.kind.message())}
+    child.write_all(cfg.json()) catch {_=>{child.abort();fail problem("Could not start the channel.")}}
+    child.close_stdin()
+    move child
+}
+
+priv fn editor_channel_request(app:App,addr:J,spec:J,action:str) -> std.os.Fd needs {Local} fails {Problem} {
+    let key=channel_id("host",spec,addr.s("token"))
+    let path=join(app.home,"mcp-channels/$key.json")
+    let until=ticks()+5000
+    while !file(path) && ticks()<until {pause(10)}
+    let live=read_object(path)?
+    if live.n("port")==0 {fail problem("No private channel opened.")}
+    let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(live.n("port").to_u16()),.Some(std.os.Timespec {sec:3,nsec:0})) catch {e=>fail network(e)}
+    errdefer std.sys.Net.close_quiet(move fd)
+    nonblock(fd)?
+    let body=obj([("op",js(action)),("tool",js("echo")),("arguments",obj([])),("epoch",jn(addr.n("epoch"))),("timeout_ms",jn(9000))]).json()
+    let head="POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:${live.n("port")}\r\nAuthorization: Bearer ${live.s("token")}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    transmit(fd,head,body,Output {},3000)?
+    move fd
+}
+
+priv fn editor_accept(socket:std.os.Fd) -> std.os.Fd needs {Local} fails {Problem} {
+    let poll=watch(socket,false)?
+    defer {std.sys.Poll.close(mut poll) ?? ()}
+    if !ready(mut poll,4000)? {fail problem("Server did not receive the expected request.")}
+    std.sys.Net.accept(socket) catch {e=>fail network(e)}
+}
+
+priv fn editor_http_spec(port:u16,secret:str) -> J {
+    obj([("url",js("http://127.0.0.1:$port/mcp")),("_literal",jb(true)),("headers",obj([("Authorization",js("Bearer $secret"))]))])
+}
+
+priv fn editor_http_step(listener:std.os.Fd,label:str,secret:str,method:str) needs {Local} fails {Problem} {
+    let incoming=editor_accept(listener)?
+    defer std.sys.Net.close_quiet(move incoming)
+    let event=read_request(incoming)?
+    let msg=parse(event.body)
+    let auth=event.headers.s("authorization")
+    if auth!="Bearer $secret" || msg.s("method")!=method {fail problem("Wrong MCP service or method.")}
+    if method=="initialize" {
+        if event.headers.has("mcp-session-id") {fail problem("Reused another session.")}
+    } else if event.headers.s("mcp-session-id")!=label || event.headers.s("mcp-protocol-version")!="2025-03-26" {
+        fail problem("Lost negotiated MCP session or version.")
+    }
+    if method=="notifications/initialized" {raw_response(incoming,"202 Accepted","application/json","","")?;return}
+    let result=match method {
+        "initialize"=>parse(r#"{"protocolVersion":"2025-03-26","capabilities":{}}"#)
+        "tools/list"=>parse(r#"{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}"#)
+        _=>obj([("content",arr([obj([("type",js("text")),("text",js(label))])]))])
+    }
+    let frame=rpc_reply(msg.get("id"),result).json()
+    let stream=method=="tools/call"
+    raw_response(incoming,"200 OK",if stream {"text/event-stream"} else {"application/json"},
+        if stream {"data: $frame\n\n"} else {frame},"Mcp-Session-Id: $label\r\n")?
+}
+
+priv fn editor_http_failure(stall:bool) needs {Local} fails {Problem} {
+    let tmp=std.r#test.TempDir.with_prefix("bh-acp-http") catch {_=>fail problem("Missing temporary folder.")}
+    defer tmp.close_quiet()
+    let app=temporary_app(tmp.path())?
+    let dir=new_session(app,app.cwd,true,false,J {})?
+    let addr=editor_address()?
+    let held=acquire(join(safe_folder(app.home,"locks")?,"${addr.s("lease")}.acp"),false)?
+    defer close_file(move held)
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4}) catch {e=>fail network(e)}
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener) catch {e=>fail network(e)}
+    let spec=editor_http_spec(port,"private-test-value")
+    let specs=obj([("host",spec.clone())])
+    save_acp_binding(dir,specs,addr)?
+    let active=McpRequest {path:acp_marker(dir),token:addr.s("token")}
+    if binding_changed(active) {fail problem("Fresh connection lost.")}
+    let exe=env("BLOODHAND_TEST_ENGINE")
+    if exe.is_empty() {return}
+    let child=editor_channel(app,exe,dir,spec,addr)?
+    defer child.abort()
+    let fd=editor_channel_request(app,addr,spec,"call")?
+    defer std.sys.Net.close_quiet(move fd)
+    editor_http_step(listener,"private","private-test-value","initialize")?
+    editor_http_step(listener,"private","private-test-value","notifications/initialized")?
+    let incoming=editor_accept(listener)?
+    defer std.sys.Net.close_quiet(move incoming)
+    let event=read_request(incoming)?
+    if event.headers.s("authorization")!="Bearer private-test-value" || parse(event.body).s("method")!="tools/call" {
+        fail problem("Unexpected request metadata.")
+    }
+    if stall {
+        let start=ticks()
+        let c=Conversation {id:leaf(dir),dir:dir.clone(),servers:specs,address:addr,running:join(dir,"run")}
+        acp_cancel(mut c)
+        let buffer=std.bytes.Bytes.new()
+        let n=std.sys.Net.recv_upto(incoming,mut buffer,256) catch {
+            std.sys.IoError {kind:.WouldBlock,..}=>fail problem("Connection still open after cancellation.")
+            std.sys.IoError {kind:.BrokenPipe,..}=>0
+            e=>fail network(e)
+        }
+        if n!=0 || !binding_changed(active) || ticks()-start>2000 {fail problem("Cancellation did not stop the active request.")}
+    } else {
+        let body=rpc_failed(parse(event.body).get("id"),rpc_error(-32603,"private-test-value"))
+        raw_response(incoming,"200 OK","text/event-stream","data: ${body.json()}\n\n","")?
+    }
+    let reply=receive_packet(fd,Output {},3000)?
+    if parse(reply.body).s("error")!="Session MCP request failed." || reply.body.contains("private-test-value") {fail problem("Service diagnostics leaked.")}
+    if !stall {erase_file(acp_marker(dir))}
+    let result=child.wait_within(2000000000) catch {e=>fail problem(e.kind.message())}
+    if !(result is .Some(.Code(0))) {fail problem("Channel did not shut down after failure.")}
+}
+
+test "ACP HTTP cancels a blocked connection before cancellation returns and retires the channel" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {editor_http_failure(true)?}
+}
+
+test "ACP HTTP server JSON RPC errors never echo private service metadata" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {editor_http_failure(false)?}
+}
+
+priv fn editor_roundtrip(app:App,listener:std.os.Fd,addr:J,spec:J,label:str,first:bool) needs {Local} fails {Problem} {
+    let op=if first {"tools"} else {"call"}
+    let secret=without(spec.get("headers").s("Authorization"),"Bearer ")
+    let fd=editor_channel_request(app,addr,spec,op)?
+    defer std.sys.Net.close_quiet(move fd)
+    if first {
+        editor_http_step(listener,label,secret,"initialize")?
+        editor_http_step(listener,label,secret,"notifications/initialized")?
+    }
+    editor_http_step(listener,label,secret,if first {"tools/list"} else {"tools/call"})?
+    let reply=parse(receive_packet(fd,Output {},3000)?.body)
+    if first {
+        if reply.get("tools").at(0).s("name")!="echo" {fail problem("Missing tool.")}
+    } else if reply.get("result").get("content").at(0).s("text")!=label {fail problem("Cross-session tool result.")}
+}
+
+test "ACP HTTP same server name keeps endpoints auth and session ids separate and can be rebound" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-pair")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let one=new_session(app,app.cwd,true,false,J {})?
+        let two=new_session(app,app.cwd,true,false,J {})?
+        let left=editor_address()?
+        let right=editor_address()?
+        let first=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move first)
+        let second=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move second)
+        let a=editor_http_spec(std.sys.Net.local_port(first)?,r#"one-${LITERAL}"#)
+        let b=editor_http_spec(std.sys.Net.local_port(second)?,r#"two-${LITERAL}"#)
+        let locks=safe_folder(app.home,"locks")?
+        let lock1=acquire(join(locks,"${left.s("lease")}.acp"),false)?
+        defer close_file(move lock1)
+        let lock2=acquire(join(locks,"${right.s("lease")}.acp"),false)?
+        defer close_file(move lock2)
+        save_acp_binding(one,obj([("host",a.clone())]),left)?
+        save_acp_binding(two,obj([("host",b.clone())]),right)?
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if !exe.is_empty() {
+            let p1=editor_channel(app,exe,one,a,left)?
+            defer p1.abort()
+            let p2=editor_channel(app,exe,two,b,right)?
+            defer p2.abort()
+            for first_call in [true,false] {
+                editor_roundtrip(app,first,left,a,"one",first_call)?
+                editor_roundtrip(app,second,right,b,"two",first_call)?
+            }
+            editor_roundtrip(app,first,left,a,"one",false)?
+            let swapped=left.clone()
+            swapped.put("token",js(random_id(32)?))
+            save_acp_binding(one,obj([("host",b.clone())]),swapped)?
+            assert p1.wait_within(2000000000)? is .Some(.Code(0))
+            let p3=editor_channel(app,exe,one,b,swapped)?
+            defer p3.abort()
+            editor_roundtrip(app,second,swapped,b,"rebound",true)?
+            editor_roundtrip(app,second,swapped,b,"rebound",false)?
+            editor_roundtrip(app,second,right,b,"two",false)?
+            save_acp_binding(one,obj([]),editor_address()?)?
+            assert p3.wait_within(2000000000)? is .Some(.Code(0))
+            app.settings.put("mcp_servers",obj([("host",b.clone())]))
+            let removed=session_servers(app,one)?.get("host")
+            assert removed.flag("_acp_removed",false) && !removed.has("url")
+        }
+        for dir in [one,two] {
+            for name in ["session.json","config.json","transcript.json",".state/acp-mcp.json"] {
+                let content=read(join(dir,name))
+                assert !content.contains("LITERAL") && !content.contains("Authorization")
+            }
+        }
+        assert !file(join(app.home,"config.json"))
+    }
+}

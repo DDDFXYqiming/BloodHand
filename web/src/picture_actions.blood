@@ -1,0 +1,101 @@
+namespace bloodhand_web
+
+priv fn picture_entries(s:State) -> Vec<MenuEntry> {
+    let rows:Vec<MenuEntry>=[]
+    if s.pic.url.is_empty() && !s.file_info.data.has("image") {return rows}
+    if s.window_bridge.enabled {
+        rows.push(menu_entry(page_label(s,"复制图片","Copy image"),binding("picture-copy",""),"copy"))
+    }
+    rows.push(menu_entry(page_label(s,"图片另存为…","Save image as…"),binding("picture-save",""),"down"))
+    let info=s.file_info.data
+    if info.s("path").is_empty() || info.yes("external") {return rows}
+    let path=s.file_info.path
+    let preview=info.yes("can_preview")
+    if preview || info.yes("can_open") {
+        let label=if preview {page_label(s,"用预览打开","Open in Preview")} else {page_label(s,"用默认应用打开","Open with default app")}
+        rows.push(MenuEntry {section:true,..menu_entry(label,binding(if preview {"file-preview"} else {"file-open"},path),"image")})
+    }
+    let reveal=page_label(s,"显示所在位置",first(info.s("reveal_label"),"Show in folder"))
+    rows.push(MenuEntry {section:!preview && !info.yes("can_open"),..menu_entry(reveal,binding("file-reveal",path),"folder")})
+    rows.push(menu_entry(page_label(s,"复制路径","Copy path"),binding("copy",info.s("path")),"copy"))
+    rows
+}
+
+priv fn leave_picture_menu(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.menu!="file" || s.file_info.source!="picture-context" && s.file_info.source!="picture-more" {return}
+    if s.file_info.pending!=0 {
+        let _=s.old_reads.insert(s.file_info.pending)
+        cmds.fetch_abort(s.file_info.pending)
+        s.file_info.pending=0
+    }
+    let _=close_popup(mut s,false,mut cmds)
+}
+
+priv fn picture_name(pic:Picture) -> str {
+    let raw=if !pic.file.is_empty() {basename(pic.file)}
+        else if pic.index<pic.labels.len() {basename(pic.labels[pic.index])} else {""}
+    let parts=raw.split(" · ")
+    if parts.len()>1 {
+        let size=parts[parts.len()-1]
+        if size.ends_with(" KB") || size.ends_with(" B") {raw=raw[0..raw.len()-size.len()-" · ".len()].clone()}
+    }
+    let name=std.text.lower(raw)
+    for suffix in [".png",".jpeg",".jpg",".gif",".webp"] {
+        if name.ends_with(suffix) {return raw.clone()}
+    }
+    "image"
+}
+
+priv fn picture_action(mut s:State,name:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name!="picture-copy" && name!="picture-save" {return false}
+    let current=s.menu!="file" || file_target_current(s)
+    if s.menu=="file" && s.file_info.data.has("image") {
+        let data=std.mem.replace(mut s.file_info.data,Value {})
+        let _=close_popup(mut s,true,mut cmds)
+        if current && name=="picture-save" {download_picture(mut s,mut cmds,data.s("image"),data.s("name"))}
+        if current && name=="picture-copy" {copy_picture(mut s,mut cmds,data.s("image"))}
+        return true
+    }
+    if s.menu=="file" {leave_picture_menu(mut s,mut cmds);cmds.focus_sel("#picture")}
+    if !current || s.pic.sources.is_empty() || s.pic.url.is_empty() {return true}
+    let url=s.pic.url.clone()
+    if name=="picture-save" {
+        let filename=picture_name(s.pic)
+        download_picture(mut s,mut cmds,url,filename)
+    } else if s.window_bridge.enabled {copy_picture(mut s,mut cmds,url)}
+    true
+}
+
+priv fn picture_shortcut(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || key.mods & (web.MOD_CTRL | web.MOD_META)==0 || key.mods & (web.MOD_SHIFT | web.MOD_ALT)!=0 {return false}
+    let letter=std.text.lower(key.key)
+    if letter!="s" && (letter!="c" || !s.window_bridge.enabled) {return false}
+    cmds.prevent_default()
+    cmds.stop_propagation()
+    if !key.repeat {let _=picture_action(mut s,if letter=="c" {"picture-copy"} else {"picture-save"},mut cmds)}
+    true
+}
+
+priv fn thumbnail_source(s:State,item:FileInfo) -> str {
+    if item.source=="draft-context" {
+        let n=std.num.parse_u64(item.target) ?? s.attachments.len()
+        return if n<s.attachments.len() {s.attachments[n].clone()} else {""}
+    }
+    if item.source=="sent-context" {
+        let pair=parse(item.target)
+        let index=pair.n("i")
+        if index<s.records.len() {
+            let images=s.records[index].get("images").texts()
+            if pair.n("j")<images.len() {return images[pair.n("j")].clone()}
+        }
+    }
+    ""
+}
+
+priv fn thumbnail_name(s:State,item:FileInfo) -> str {
+    if item.source=="draft-context" {
+        let index=std.num.parse_u64(item.target) ?? s.image_labels.len()
+        if index<s.image_labels.len() {return picture_name(Picture {labels:[s.image_labels[index].clone()]})}
+    }
+    "image"
+}

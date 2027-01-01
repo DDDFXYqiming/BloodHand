@@ -1,0 +1,145 @@
+namespace bloodhand
+
+@derive(Copy)
+priv struct LogPoint {
+    priv row:u64=0
+    priv at:u64=0
+    priv end:u64=0
+}
+
+priv struct LogSelection {
+    priv anchor:LogPoint=LogPoint {}
+    priv focus:LogPoint=LogPoint {}
+    priv link:str=""
+    priv held:bool=false
+    priv active:bool=false
+    priv word:bool=false
+    priv clicked:u64=0
+    priv width:u64=0
+}
+
+priv fn log_point(row:TextRow,index:u64,col:u64) -> LogPoint {
+    let x=0u64
+    let i=0u64
+    while i<row.text.len() {
+        let end=std.text.next_grapheme_bytes(row.text,i)
+        let cells=ui.tokens.cluster_width_with(row.text,i,end,.Unicode)
+        if x+cells>col && i>=row.skip {return LogPoint {row:index,at:i,end}}
+        x+=cells
+        i=end
+    }
+    if col<ui.tokens.str_width_range_with(row.text,0,row.skip,.Unicode,0) && row.skip<i {
+        return LogPoint {row:index,at:row.skip,end:std.text.next_grapheme_bytes(row.text,row.skip)}
+    }
+    LogPoint {row:index,at:i,end:i}
+}
+
+priv fn ordered_selection(mark:LogSelection) -> (LogPoint,LogPoint) {
+    let a=mark.anchor
+    let b=mark.focus
+    if a.row>b.row || (a.row==b.row && a.at>b.at) {(b,a)} else {(a,b)}
+}
+
+priv fn selection_range(row:TextRow,index:u64,mark:LogSelection) -> (u64,u64) {
+    if !mark.active {return (0,0)}
+    let (a,b)=ordered_selection(mark)
+    if index<a.row || index>b.row {return (0,0)}
+    let start=if index==a.row {a.at} else {row.skip}
+    let end=if index==b.row {b.end} else {row.text.len()}
+    if start>=end || end>row.text.len() || (row.text.byte(start)&192)==128 || (end<row.text.len() && (row.text.byte(end)&192)==128) {return (0,0)}
+    (start,end)
+}
+
+priv fn select_text(rows:[TextRow],mark:LogSelection) -> str {
+    if !mark.active {return ""}
+    let (a,b)=ordered_selection(mark)
+    if b.row>=rows.len {return ""}
+    let output=""
+    for i in a.row..(b.row+1) {
+        let (start,end)=selection_range(rows[i],i,mark)
+        if start<end {output.push(rows[i].text[start..end])}
+        if i<b.row {output.push(rows[i].after)}
+    }
+    output
+}
+
+priv fn select_word(mut mark:LogSelection,row:TextRow) {
+    let start=mark.anchor.at
+    let end=mark.anchor.end
+    if start>=end {return}
+    if diagnostic_word(row.text.byte(start)) {
+        while start>row.skip {
+            let p=std.text.prev_grapheme_bytes(row.text,start)
+            if !diagnostic_word(row.text.byte(p)) {break}
+            start=p
+        }
+        while end<row.text.len() && diagnostic_word(row.text.byte(end)) {end=std.text.next_grapheme_bytes(row.text,end)}
+    }
+    mark.anchor.at=start
+    mark.focus.end=end
+    mark.word=true
+    mark.active=true
+}
+
+priv fn select_log(mut mark:LogSelection,rows:[TextRow],point:LogPoint,kind:u8,button:u8,stamp:u64) -> str {
+    if point.row>=rows.len || (button!=0 && !(kind==terminal.MOUSE_RELEASE && button==3 && mark.held)) {return ""}
+    if kind==terminal.MOUSE_PRESS {
+        let twice=mark.clicked!=0 && stamp>=mark.clicked && stamp-mark.clicked<400 && point.row==mark.anchor.row && point.at==mark.anchor.at && !mark.active
+        mark=LogSelection {anchor:point,focus:point,held:true,clicked:stamp,width:mark.width}
+        if twice {select_word(mut mark,rows[point.row])}
+        return ""
+    }
+    if !mark.held {return ""}
+    if !mark.word {
+        mark.focus=point
+        mark.active=point.row!=mark.anchor.row || point.at!=mark.anchor.at
+    }
+    if kind!=terminal.MOUSE_RELEASE {return ""}
+    mark.held=false
+    if mark.active {mark.clicked=0}
+    else if point.at<point.end {
+        for span in rows[point.row].links {
+            if point.at>=span.start && point.at<span.end {mark.link=span.url.clone();mark.clicked=0;break}
+        }
+    }
+    select_text(rows,mark)
+}
+
+priv fn log_mouse(mut c:Console,screen:terminal.Screen,kind:u8,button:u8,col:u64,row:u64,stamp:u64) -> str {
+    let w=screen.cols.to_u64()
+    let h=screen.rows.to_u64()
+    if h<7 || w<19 || !c.mode.is_empty() {return ""}
+    if c.selection.width!=w {c.selection=LogSelection {width:w}}
+    if kind!=terminal.MOUSE_PRESS && !c.selection.held {return ""}
+    let bar=h-2-editor_height(console_editor(c,w).len(),h)-footer_extra(c,h)
+    if completion_visible(c) && bar>3 {bar-=1+std.num.min<u64>(c.completion.items.len(),std.num.min<u64>(8,bar-3))}
+    else if c.meter.active && w>=72 && bar>=6 {bar-=3}
+    if bar<=2 || (kind==terminal.MOUSE_PRESS && (row<2 || row>=bar)) {return ""}
+    let rows=console_rows(c,w-2)
+    if rows.is_empty() {return ""}
+    let visible=bar-2
+    let max=if rows.len()>visible {rows.len()-visible} else {0u64}
+    if c.page>max {c.page=max}
+    if kind==terminal.MOUSE_DRAG && button==0 {
+        if row<=2 && c.page<max {c.page+=1}
+        if row>=bar-1 && c.page>0 {c.page-=1}
+    }
+    let offset=if row>2 {std.num.min<u64>(row-2,visible-1)} else {0u64}
+    let n=max-c.page+offset
+    if n>=rows.len() && kind==terminal.MOUSE_PRESS {return ""}
+    let index=std.num.min<u64>(n,rows.len()-1)
+    let point=log_point(rows[index],index,if col>0 {col-1} else {0})
+    select_log(mut c.selection,rows,point,kind,button,stamp)
+}
+
+priv fn draw_selection(mut screen:terminal.Screen,at:u64,row:TextRow,index:u64,mark:LogSelection) {
+    draw_row(mut screen,at,row.text,row.style)
+    if !mark.active || mark.width!=screen.cols.to_u64() {return}
+    let (start,end)=selection_range(row,index,mark)
+    if start>=end {return}
+    let x=1+ui.tokens.str_width_range_with(row.text,0,start,screen.grid.width_method,0)
+    if x>=mark.width-1 {return}
+    let style=row.style
+    style.attr.bits=style.attr.bits | terminal.ATTR_REVERSE.bits
+    let _=terminal.put_str_range(mut screen.grid,x,at,mark.width-1-x,row.text,start,end,style)
+}

@@ -1,0 +1,92 @@
+namespace bloodhand
+
+test "connection picker check only follows endpoint authentication gateway or credential changes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-check-details")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=parse(r#"{"provider":"openai-chat","api_base":"https://work.example/v1","auth":"api_key","api_key_env":"BH_DISCOVERY_CHECK1","model":"custom"}"#)
+        let made=modify_connection(app,obj([("name",js("Work")),("config",cfg.clone())]))?
+        assert made.flag("check_required",false)
+        let id=made.s("id")
+        let request=obj([("id",js(id)),("name",js("Renamed"))])
+        for changes in [r#"{}"#,r#"{"model":"other"}"#,r#"{"reasoning_effort":"low"}"#,r#"{"max_output_tokens":500}"#,r#"{"api_base":"https://work.example/v1/"}"#] {
+            cfg.merge(parse(changes))
+            request.put("config",cfg.clone())
+            assert !modify_connection(app,request)?.flag("check_required",true)
+        }
+        for changes in [r#"{"api_base":"https://other.example/v1"}"#,r#"{"auth":"none"}"#,r#"{"api_key_env":"BH_DISCOVERY_CHECK2"}"#,
+            r#"{"provider":"openai-responses"}"#,r#"{"gateway":{"api_base":"https://gateway.example/v1","api_key_env":"BH_DISCOVERY_GW"}}"#] {
+            cfg.merge(parse(changes))
+            request.put("config",cfg.clone())
+            assert modify_connection(app,request)?.flag("check_required",false)
+        }
+        for extra in [r#"{"key":"isolated-test"}"#,r#"{"remove_key":true}"#] {
+            let next=request.clone()
+            next.merge(parse(extra))
+            assert modify_connection(app,next)?.flag("check_required",false)
+        }
+        for (verb,cid) in [("activate",id.clone()),("activate","current"),("delete",id)] {
+            let action=obj([("operation",js(verb)),("id",js(cid)),("confirm",jb(true))])
+            assert !modify_connection(app,action)?.flag("check_required",true)
+        }
+    }
+}
+
+test "connection picker activating with a model keeps newer edits to the saved address name and tier" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-edit")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let first=parse(r#"{"provider":"openai-chat","api_base":"https://service.example/v1","auth":"none"}"#)
+        let id=named_profile(mut app,"Initial",first,"",false)?
+        assert (try select_profile(mut app,id)).is_err()
+        let cfg=parse(r#"{"provider":"openai-chat","api_base":"https://moved.example/v1","auth":"none","service_tier":"flex"}"#)
+        let _=change_profile(mut app,obj([("id",js(id)),("name",js("Moved")),("config",cfg.clone())]))?
+        let edit=app.settings.get("connections").get(id).get("config")
+        for model in ["two","three"] {
+            let _=change_profile(mut app,obj([("id",js(id)),("operation",js("activate")),("model",js(model))]))?
+            let row=app.settings.get("connections").get(id)
+            edit.put("model",js(model))
+            assert row.s("name")=="Moved" && app.settings.s("active_connection")==id
+            let actual=row.get("config")
+            assert actual.size()==edit.size()
+            for key in edit.keys() {assert actual.has(key) && actual.get(key)==edit.get(key)}
+            assert row.get("config").s("service_tier")=="flex" && !new_config(app,app.cwd,true,J {})?.has("service_tier")
+            assert app.settings.s("model")==model && new_config(app,app.cwd,true,J {})?.s("model")==model
+            assert app.settings.s("service_tier")=="flex" && app.settings.s("api_base")==cfg.s("api_base")
+        }
+        for value in [js(" "),js("new\nline"),js("x".repeat(1001)),jn(9)] {
+            let action=obj([("id",js(id)),("operation",js("activate")),("model",value.clone())])
+            assert (try modify_connection(app,action)).is_err()
+            assert read_object(join(app.home,"config.json"))?.s("model")=="three"
+        }
+    }
+}
+
+test "connection picker provider defaults and the selected model scope agree before and after activation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-default")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for raw in [r#"{"provider":"copilot"}"#,r#"{"provider":"openai-responses","auth":"chatgpt"}"#,
+            r#"{"provider":"anthropic","api_base":"https://api.anthropic.com"}"#,
+            r#"{"provider":"openai-chat","model":"local","auth":"none","api_base":"http://localhost:9000/v1"}"#] {
+            let cid=named_profile(mut app,"Others",parse(raw),"",false)?
+            let _=change_profile(mut app,model_op(cid,strings(["alt","shared"])))?
+            let query=obj([("op",js("models")),("connection_id",js(cid))])
+            let offered=api(app,query)?
+            assert offered.get("models")==strings(["alt","shared"]) && !offered.s("current").is_empty()
+            let selected=connection_picker(app,cid,"")?
+            assert offered.s("models_scope")==models_scope(selected)
+            select_profile(mut app,cid)?
+            let fresh=new_config(app,app.cwd,true,J {})?
+            assert fresh.s("model")==offered.s("current") && fresh.s("connection_id")==cid
+            assert api(app,parse(r#"{"op":"models"}"#))?==offered && models_scope(fresh)==models_scope(selected)
+            let dir=new_session(app,app.cwd,true,true,J {})?
+            let stored=api(app,obj([("op",js("models")),("id",js(leaf(dir)))]))?
+            assert stored==offered
+            select_profile(mut app,"current")?
+        }
+    }
+}

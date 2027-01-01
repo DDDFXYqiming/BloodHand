@@ -1,0 +1,112 @@
+namespace bloodhand_web
+
+test "development preview only accepts explicit local HTTP ports apart from the BloodHand service" {
+    assert development_url(" localhost:3000 ",4000)=="http://localhost:3000/"
+    assert development_url("HTTP://127.0.0.1:8111/site?a=b#fragment",4000)=="http://localhost:8111/site?a=b#fragment"
+    assert development_url("https://LOCALHOST:8443?query=on",4000)=="https://localhost:8443/?query=on"
+    assert development_url("localhost:3000",0).is_empty()
+    for bad in ["127.0.0.1","localhost","http://localhost","//localhost:8080","localhost:","localhost:0","localhost:65536",
+        "localhost:4000","https://127.0.0.1:04000/","localhost:80","https://localhost:443","ftp://localhost:9900","file:///localhost:5010",
+        "http://bad@localhost:8888/","http://user:password@127.0.0.1:9999","http://localhost:9999@example.com","http://[::1]:9090/",
+        "https://example.com:4001","localhost.example:4001","127.0.0.2:4001","127.1:4001","localhost:4001\\@host:3000",
+        "localhost:4001\nX-Header","localhost:4001a","localhost:+4001","localhost:4001:3000"] {
+        assert development_url(bad,4000).is_empty()
+    }
+}
+
+test "development preview stays unloaded until requested and reloads the sandbox without changing a live draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.state=obj([("service_port",num(8100))])
+    s.composer="still typing"
+    click(mut s,"files","/tmp",mut cmds)
+    let listing=s.last_work
+    click(mut s,"dev-preview","",mut cmds)
+    assert s.panel=="dev-preview" && s.last_work==0 && s.old_reads.contains(listing)
+    let address="http://127.0.0.1:5000/index.html"
+    let _=on(mut s,.Input("dev-address"),web.Event.text(web.EVENT_INPUT,address),mut cmds)
+    let before=web.View.new<Msg>()
+    workspace(s,mut before)
+    let html=before.render_html(.Static)
+    assert !html.contains("<iframe") && html.contains("预览本地网站") && html.contains("localhost:5000/index.html")
+    click(mut s,"dev-connect","",mut cmds)
+    let version=s.development.revision
+    assert version!=0 && s.development.active=="http://localhost:5000/index.html"
+    click(mut s,"dev-size","phone",mut cmds)
+    let staged=web.View.new<Msg>()
+    workspace(s,mut staged)
+    let page=staged.render_html(.Static)
+    assert page.contains("dev-stage phone") && page.contains("src=\"http://localhost:5000/index.html\"")
+    assert !page.contains("src=\"http://127.0.0.1") && page.contains("referrerpolicy=\"no-referrer\"")
+    assert page.contains("sandbox=\"allow-scripts allow-forms allow-same-origin allow-modals allow-downloads\"")
+    assert !page.contains("allow-top-navigation")
+    click(mut s,"dev-connect","",mut cmds)
+    assert s.development.revision>version && s.development.phone
+    click(mut s,"close","",mut cmds)
+    assert s.panel.is_empty() && s.development.active.is_empty() && s.composer=="still typing" && s.last_submit==0
+    click(mut s,"panel","dev-preview",mut cmds)
+    assert s.development.address==address && s.development.active=="http://localhost:5000/index.html"
+    select_session(mut s,mut cmds,"two")
+    assert s.development.address.is_empty() && s.development.active.is_empty()
+    click(mut s,"dev-preview","",mut cmds)
+    assert s.development.address.is_empty() && s.development.phone
+}
+
+test "development preview never links to the BloodHand service and rechecks the port when state changes" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.state=obj([("service_port",num(3000))])
+    click(mut s,"dev-preview","",mut cmds)
+    click(mut s,"dev-connect","",mut cmds)
+    assert s.development.issue && s.development.active.is_empty()
+    let blocked=web.View.new<Msg>()
+    development_view(s,mut blocked)
+    let html=blocked.render_html(.Static)
+    assert !html.contains("<iframe") && !html.contains("href=")
+    s.state=obj([("service_port",num(5000))])
+    click(mut s,"dev-connect","",mut cmds)
+    assert !s.development.issue && s.development.active=="http://localhost:3000/"
+    s.state=obj([("service_port",num(3000))])
+    let changed=web.View.new<Msg>()
+    development_view(s,mut changed)
+    assert !changed.render_html(.Static).contains("<iframe")
+}
+
+test "development preview reconnects to a saved local destination without secrets" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.state=obj([("service_port",num(7001))])
+    click(mut s,"dev-preview","",mut cmds)
+    let saved=r#"{"port":7001,"urls":{"one":"localhost:5000/docs?q=secret#key","two":"http://user@localhost:8000","three":"localhost:7001","four":"https://example.org:8000"}}"#
+    let _=notify(mut s,.Storage(47,saved.clone()),mut cmds)
+    assert s.development.saved.raw.len()==1
+    assert s.development.address=="localhost:5000/docs" && s.development.active=="http://localhost:5000/docs"
+    let _=on(mut s,.Input("dev-address"),web.Event.text(web.EVENT_INPUT,"127.0.0.1:8888/new#secret"),mut cmds)
+    click(mut s,"dev-connect","",mut cmds)
+    assert s.development.active=="http://localhost:8888/new#secret"
+    assert s.development.saved.s("one")=="127.0.0.1:8888/new"
+    assert !s.development.saved.raw.encode().contains("secret")
+    click(mut s,"close","",mut cmds)
+    s.state=obj([("service_port",num(8888))])
+    click(mut s,"dev-preview","",mut cmds)
+    let _=notify(mut s,.Storage(47,saved),mut cmds)
+    assert s.development.address.is_empty() && s.development.active.is_empty()
+    assert s.development.saved.raw.len()==0
+}
+
+test "development preview ignores delayed restores after typing and evicts old destinations" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.state=obj([("service_port",num(7001))])
+    click(mut s,"dev-preview","",mut cmds)
+    let _=on(mut s,.Input("dev-address"),web.Event.text(web.EVENT_INPUT,"localhost:6000"),mut cmds)
+    let _=notify(mut s,.Storage(47,r#"{"port":7001,"urls":{"one":"localhost:5000"}}"#),mut cmds)
+    assert s.development.address=="localhost:6000" && s.development.active.is_empty()
+    let history=Value {}
+    for i in 0..30u64 {history=development_history(history,7001,"session-$i","localhost:5000/$i")}
+    assert history.raw.len()==24 && !history.has("session-0") && history.s("session-29")=="localhost:5000/29"
+}

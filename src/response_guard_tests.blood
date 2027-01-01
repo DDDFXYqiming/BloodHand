@@ -1,0 +1,90 @@
+namespace bloodhand
+
+test "response guard incomplete Responses and Chat HTTP bodies go to stream retry before digest" {
+    for provider in [RESPONSES,CHAT,CLAUDE] {
+        let cfg=obj([("provider",js(provider))])
+        for content in [r#"{"status":"in_progress","output":[]}"#,r#"{"error":"upstream timed out"}"#,
+            r#"{"choices":[{"finish_reason":null,"message":{"role":"assistant","content":"partial"}}]}"#,
+            r#"{"choices":[]}"#,r#"{"content":[],"stop_reason":null}"#,r#"["partial"]"#] {
+            let result=try read_response(cfg,content,false)
+            assert result.is_err()
+            if result is .Err(e) {
+                let state=RetryState {}
+                assert next_retry(mut state,cfg,e,1.0).is_some()
+            }
+        }
+    }
+    let chat=obj([("provider",js(CHAT))])
+    assert read_response(chat,r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"#,false)?.text=="ok"
+    let responses=obj([("provider",js(RESPONSES))])
+    assert read_response(responses,r#"{"status":"incomplete","output":[]}"#,false)?.incomplete
+    assert !read_response(responses,r#"{"status":"completed","output":[]}"#,false)?.incomplete
+}
+
+test "response guard Claude discards a cut stream and sends signed blocks without changing saved history" {
+    let frames=parse(r#"[{"type":"message_start","message":{}},{"type":"message_stop"}]"#).list()
+    assert (try assemble_claude(frames)).is_err()
+    let items=parse(r#"[{"role":"user","content":"start"},{"role":"assistant","content":[{"type":"thinking","thinking":"keep","signature":"ok"}]},{"role":"system","content":"note"},{"role":"assistant","content":[{"type":"thinking","thinking":"cut","signature":""}]},{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"next"}]},{"role":"assistant","content":[{"type":"redacted_thinking","data":""}]},{"role":"user","content":[]}]"#).list()
+    let before=arr(items)
+    let sent=claude_request(obj([]),"fixed",items,arr([])).get("messages")
+    assert sent.size()==4 && sent.at(1).get("content").at(0).s("signature")=="ok"
+    assert sent.at(2).s("role")=="user" && sent.at(2).s("content")=="note"
+    assert sent.at(3).get("content").size()==1 && !sent.json().contains("cut") && arr(items)==before
+}
+
+test "response guard indexed content diagnostics revert edits while unrelated 422 and image field names do not" {
+    for message in ["messages[11].content: invalid type","MESSAGES.1: missing field","input[2] unknown variant",
+        "decode error: INPUT.137.content: unknown field"] {assert rejects_edit(invalid("http_422",message))}
+    for message in ["messages[0].content: exceeds limit","messages[1].other: invalid type","tools[4]: unknown field",
+        "notmessages[1]: invalid type","model: missing field","input.items missing field","invalid type"] {
+        assert !rejects_edit(invalid("http_422",message))
+    }
+    let err=invalid("http_422","messages[3]: unknown variant input_text expected text, image_url or file")
+    assert rejects_edit(err) && !rejects_images(err)
+    assert rejects_edit(invalid("validation_error","No tool call found for function call output"))
+    assert !rejects_edit(invalid("validation_error","Unsupported service tier"))
+}
+
+test "response guard transient image services retry but explicit invalid input does not" {
+    for text in ["image service temporarily unavailable","Could not process image","unsupported service tier"] {
+        let failure=stream_error(obj([("code",js("unknown_error")),("message",js(text))]))
+        let state=RetryState {}
+        assert !rejects_images(failure) && next_retry(mut state,obj([]),failure,1.0).is_some()
+    }
+    for text in ["input_image image_url normalization error: must be a base64 data URL",
+        "The image data you provided does not represent a valid image.","invalid_image_url","Invalid image"] {
+        let failure=stream_error(obj([("code",js("unknown_error")),("message",js(text))]))
+        let state=RetryState {}
+        assert rejects_images(failure) && next_retry(mut state,obj([]),failure,1.0).is_none()
+    }
+    assert rejects_images(invalid("invalid_request_error","Could not process the image!"))
+    assert !rejects_images(invalid("http_503","invalid image"))
+}
+
+test "response guard invalid image strips attachments only once and unrelated errors keep them" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-image-recovery")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        s.items.push(user_message(RESPONSES,"read",["data:image/png;base64,$TINY_PNG"]))
+        let before=arr(s.items)
+        assert !recover_rejection(mut s,invalid("http_422","messages[3]: unknown variant image_url"))? && arr(s.items)==before
+        let problem=stream_error(parse(r#"{"code":"unknown_error","message":"invalid_image_url"}"#))
+        assert recover_rejection(mut s,problem)? && !recover_rejection(mut s,problem)?
+        assert !arr(s.items).json().contains(TINY_PNG) && s.items.len()==1
+    }
+}
+
+test "auth challenges select the real Bearer scheme across headers and quoted commas" {
+    let headers=http_headers([r#"WWW-Authenticate: Basic realm="tools, Bearer hidden""#,
+        r#"WWW-Authenticate: Basic realm="users", bEaReR realm="a,b", SCOPE = "read write", Digest realm="other", scope="ignored""#])
+    let auth=headers.s("www-authenticate")
+    assert bearer_challenge(auth)==r#"bEaReR realm="a,b", SCOPE = "read write""#
+    assert challenge_value(auth,"scope")=="read write"
+    assert challenge_value(auth,"realm")=="a,b"
+    assert bearer_challenge("Bearer")=="Bearer"
+    for header in [r#"BearerExtra realm="tools, Bearer hidden""#,r#"Basic realm="Bearer files""#,
+        r#"Basic realm="tools,\"users\", Bearer hidden""#,r#"Bearer realm="unclosed"#,"Digest realm=x",""] {
+        assert bearer_challenge(header).is_empty() && challenge_value(header,"scope").is_empty()
+    }
+}

@@ -1,0 +1,88 @@
+namespace handui
+
+pub struct Action {
+    name: str
+    label: str
+    arg: str = ""
+    style: str = ""
+}
+
+pub struct Row {
+    kind: str = "text"
+    label: str = ""
+    key: str = ""
+    items: Vec<Action> = []
+}
+
+pub struct Form {
+    screen: str = ""
+    tab: str = ""
+    mode: str = ""
+    target: str = ""
+    notice: str = ""
+    link: str = ""
+    title: str = ""
+    revision: u64 = 0
+    waiting: bool = false
+    fields: Map<str,str> = Map.new()
+    data: std.json.Value = .Null
+    detail: std.json.Value = .Null
+}
+
+pub struct Request {
+    op: str = ""
+    body: std.json.Value = .Null
+}
+
+pub fn Form.field(form: handui.Form, name: str) -> str { form.fields.get(name) ?? "" }
+
+pub fn Form.edit(mut form: handui.Form, name: str, value: str) {
+    let _ = form.fields.put(name.clone(),value.clone())
+}
+
+priv fn label(title: str) -> Row { Row { label:title.clone() } }
+priv fn heading(title: str) -> Row { Row { kind:"heading",label:title.clone() } }
+priv fn caption(title: str) -> Row { Row { kind:"caption",label:title.clone() } }
+priv fn field(key: str, title: str) -> Row { Row { kind:"input",key:key.clone(),label:title.clone() } }
+priv fn buttons(move items: Vec<Action>) -> Row { Row { kind:"actions",items } }
+priv fn action(name: str, text: str, arg: str) -> Action { Action { name:name.clone(),label:text.clone(),arg:arg.clone() } }
+priv fn primary(name: str, text: str, arg: str) -> Action { Action { name:name.clone(),label:text.clone(),arg:arg.clone(),style:"primary" } }
+priv fn danger(name: str, text: str, arg: str) -> Action { Action { name:name.clone(),label:text.clone(),arg:arg.clone(),style:"danger" } }
+priv fn prop(data: std.json.Value, name: str) -> std.json.Value { data.get(name) ?? .Null }
+priv fn string(v:std.json.Value,key:str) -> str {
+    if v.get_view(key) is .Some(value) {return value.as_str() ?? ""}
+    ""
+}
+priv fn count(v:std.json.Value,key:str) -> u64 {
+    if v.get_view(key) is .Some(value) {return value.as_u64() ?? 0}
+    0
+}
+priv fn yes(v:std.json.Value,key:str) -> bool {
+    if v.get_view(key) is .Some(value) {return value.as_bool() ?? false}
+    false
+}
+pub fn json_rows(data:std.json.Value,name:str) -> Option<[std.json.Value]> from {data} {
+    let .Some(list)=data.get_view(name) else {return .None}
+    if list is .List(items) {return .Some(items.slice(0,items.len()))}
+    .None
+}
+priv fn rows(data: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    let .Some(values)=json_rows(data,name) else {return items}
+    items.reserve(values.len)
+    for value in values {items.push(value.clone())}
+    items
+}
+
+priv fn text(value: str) -> std.json.Value { .Str(value.clone()) }
+priv fn object(fields: [(str,std.json.Value)]) -> std.json.Value {
+    let result = std.json.object()
+    for (name,value) in fields { result.push(name,value) }
+    result.finish()
+}
+priv fn strings(items: [str]) -> std.json.Value {
+    let values = std.buf.new<std.json.Value>()
+    for item in items { values.push(text(item)) }
+    .List(values)
+}
+priv fn first(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }

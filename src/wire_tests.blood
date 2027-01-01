@@ -1,0 +1,32 @@
+namespace bloodhand
+
+test "HTTP body can span chunks, splitting UTF-8 and decimal headers" {
+    let wire = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;name=test\r\n中\r\n4\r\n文!\r\n0\r\n\r\n"
+    let data: [u8] = wire
+    let packet = Packet {}
+    for i in 0..data.len {
+        if packet_read(mut packet, data[0..i + 1], false)? { break }
+    }
+    assert packet.status == 200 && packet.bytes.to_str()? == "中文!"
+}
+
+test "short framed responses cannot become a successful turn" {
+    let packet = Packet {}
+    assert (try packet_read(mut packet, b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\nhello", true)).is_err()
+    assert (try chunk_size("ffffffffffffffffffffffff")).is_err()
+    assert (try chunk_size("g")).is_err()
+    let empty = Packet {}
+    assert packet_read(mut empty, b"HTTP/1.1 204 Done\r\n\r\n", false)?
+}
+
+test "context encoder leaves arbitrary ids and future fields unchanged in storage" {
+    let values = parse(r#"[{"type":"message","id":"a","content":[{"text":"Hello\n世界\u0000\"","id":2,"details":[true,null,-1.23e5,false]}]},{"type":"future_kind","id":"keep"}]"#).list()
+    let extra = obj([("future", js("a\"b"))])
+    let saved = parse(frame_json(extra, values, false, false))
+    assert saved.get("items") == arr(values)
+    assert saved.s("future") == "a\"b"
+    let sent = parse(frame_json(extra, values, true, false)).get("input")
+    assert !sent.at(0).has("id")
+    assert sent.at(0).get("content") == values[0].get("content")
+    assert sent.at(1).s("id") == "keep"
+}

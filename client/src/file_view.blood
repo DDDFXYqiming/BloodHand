@@ -1,0 +1,11 @@
+namespace handui
+
+pub fn file_view(path: str) -> str {
+    let lower=std.text.lower(path)
+    for ext in [".png",".jpg",".jpeg",".gif",".webp",".svg"] { if lower.ends_with(ext) { return "image" } }
+    if lower.ends_with(".csv") || lower.ends_with(".tsv") { return "csv" }
+    if lower.ends_with(".htm") || lower.ends_with(".html") { return "preview" }
+    if lower.ends_with(".md") || lower.ends_with(".markdown") { return "markdown" }
+    if lower.ends_with(".pdf") { return "pdf" }
+    "file"
+}

@@ -1,0 +1,48 @@
+namespace bloodhand
+
+priv fn script_project(app: App, body: J) -> str needs { std.sys.Fs } fails { Problem } {
+    if !body.s("id").is_empty() {
+        let info=load(join(session_dir(app,body.s("id"))?,"session.json"))
+        legacy_project(mut info)
+        return info.s("project")
+    }
+    if body.flag("standalone",false) { return "" }
+    let folder = real(first(body.s("cwd"),app.cwd))
+    if !directory(folder) { fail problem("Choose a project first.") }
+    folder
+}
+
+priv fn script_list(raw: J) -> J fails { Problem } {
+    if !raw.raw.is_array() || raw.size()>30 { fail problem("Save up to 30 scripts.") }
+    let result: Vec<J>=[]
+    for script in raw.list() {
+        let name=script.s("name").trim()
+        let line=script.s("command").trim()
+        if name.is_empty() || line.is_empty() || std.text.char_count(name)>60 || std.text.char_count(line)>4000 ||
+            line.contains("\n") || line.contains("\r") || line.contains("\0") {
+            fail problem("Each script needs a name (up to 60 characters) and one command line.")
+        }
+        result.push(obj([("name",js(name)),("command",js(line)),("setup",jb(script.flag("setup",false)))]))
+    }
+    arr(result)
+}
+
+priv fn project_scripts(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let folder=script_project(app,body)?
+    let lock=acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let path=join(app.home,"config.json")
+    let cfg=read_object(path)?
+    let scripts=cfg.get("project_scripts")
+    let items=scripts.get(folder)
+    if !items.raw.is_array() || folder.is_empty() { items=arr([]) }
+    if body.has("items") {
+        if folder.is_empty() { fail problem("Project scripts belong to a project; this conversation has none.") }
+        if body.has("hash") && body.s("hash")!=fingerprint(items.json()) { fail invalid("conflict","The scripts have changed. Refresh before editing.") }
+        items=script_list(body.get("items"))?
+        if items.size()==0 { scripts=scripts.omit([folder.clone()]) } else { scripts.put(folder,items.clone()) }
+        cfg.put("project_scripts",move scripts)
+        save(path,cfg)?
+    }
+    obj([("project",js(folder)),("hash",js(fingerprint(items.json()))),("items",items)])
+}

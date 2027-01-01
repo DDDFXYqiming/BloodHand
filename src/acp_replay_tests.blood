@@ -1,0 +1,162 @@
+namespace bloodhand
+
+priv fn editor_test_command(app:App,exe:str) -> std.sys.Command needs {std.sys.Env} {
+    let cmd=command(exe,["acp"],app.cwd,20)
+    let policy=parse(r#"{"inherit":"core","ignore_default_excludes":false}"#)
+    cmd.env=.Some(child_env(policy,obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])))
+    cmd
+}
+
+priv fn editor_load_request(app:App,dir:str) -> str {
+    let params=editor_params(app,arr([]))
+    params.put("sessionId",js(leaf(dir)))
+    let init=rpc_message(jn(1),"initialize",obj([("protocolVersion",jn(1))]))
+    "${init.json()}\n${rpc_message(jn(2),"session/load",params).json()}\n"
+}
+
+priv fn editor_history(dir:str,count:u64,width:u64) needs {std.sys.Fs} fails {Problem} {
+    let log=""
+    let suffix="a".repeat(width)
+    for n in 0..count {
+        log.push("{\"kind\":\"user\",\"text\":\"question $n$suffix\"}\n")
+        log.push("{\"kind\":\"assistant\",\"text\":\"answer $n\"}\n")
+    }
+    write(join(dir,"log/journal.jsonl"),log)?
+}
+
+test "ACP replay delivers 300 ordered messages before the load reply over a bounded output queue" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-long")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        editor_history(dir,150,0)?
+        assert timeline(dir).len()==300
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if !exe.is_empty() {
+            let child=std.sys.spawn_io(editor_test_command(app,exe),std.sys.SpawnOptions.piped())?
+            child.write_all(editor_load_request(app,dir)) catch {_=>{child.abort();fail problem("Could not load the session.")}}
+            child.close_stdin()
+            let result=child.close()?
+            assert result.status is .Code(0) && result.stderr.is_empty()
+            let messages=result.stdout.trim().lines()
+            assert messages.len()==302
+            assert parse(messages[0]).n("id")==1
+            for n in 0..150u64 {
+                let asked=parse(messages[2*n+1]).get("params").get("update")
+                let answered=parse(messages[2*n+2]).get("params").get("update")
+                assert asked.s("sessionUpdate")=="user_message_chunk" && asked.get("content").s("text")=="question $n"
+                assert answered.s("sessionUpdate")=="agent_message_chunk" && answered.get("content").s("text")=="answer $n"
+            }
+            assert parse(messages[301])==rpc_reply(jn(2),obj([]))
+        }
+    }
+}
+
+test "ACP unread stdout cannot hold the sender open during a large session load" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let lines=std.sync.Channel.new<str>(1)
+        defer lines.release()
+        let sent=scope {
+            let _=lines.send("first")
+            let producer=fork {lines.send("second").is_err()}
+            pause(30)
+            lines.close()
+            producer.join_ok()
+        }
+        assert sent
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if !exe.is_empty() {
+            let tmp=std.r#test.TempDir.with_prefix("bh-acp-stalled")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let dir=new_session(app,app.cwd,true,false,J {})?
+            editor_history(dir,512,4096)?
+            let child=std.sys.spawn_io(editor_test_command(app,exe),std.sys.SpawnOptions.piped())?
+            defer child.abort()
+            let start=ticks()
+            child.write_all(editor_load_request(app,dir))?
+            while ticks()-start<8000 && child.try_wait()?.is_none() {pause(25)}
+            assert child.try_wait()? is .Some(.Code(0))
+            assert ticks()-start>=4900 && ticks()-start<8000
+            assert !file(acp_marker(dir))
+        }
+    }
+}
+
+priv fn editor_update(lines:std.sync.Channel<str>) -> J fails {Problem} {
+    let .Ok(payload)=lines.try_recv() else {fail problem("Missing ACP update.")}
+    parse(payload).get("params").get("update")
+}
+
+test "ACP images and embedded resources keep the original bytes and message order after a rewind" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-pictures")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let lines=std.sync.Channel.new<str>(12)
+        defer lines.release()
+        let blocks=arr([obj([("type",js("image")),("mimeType",js("image/png")),("data",js(TINY_PNG))]),
+            parse(r#"{"type":"resource","resource":{"uri":"file:///demo.txt","text":"example"}}"#),
+            parse(r#"{"type":"resource_link","uri":"file:///reference.md","name":"reference"}"#)])
+        let task=prepare_message(s.dir,acp_content(blocks)?)?
+        s.out.mode="acp-worker"
+        submit(app,mut s,task.s("text"),image_inputs(task))?
+        let parts=s.items[0].get("content")
+        assert parts.at(0).s("text").ends_with("file:///demo.txt:\nexample\n\nreference: file:///reference.md")
+        assert parts.at(1).s("type")=="input_image"
+        let original=image_url(parts.at(1))
+        let missing="$BLOB${"a".repeat(64)}"
+        journal(s.dir,1,"user",obj([("text",js("discarded")),("images",strings([original.clone()]))]))?
+        journal(s.dir,1,"rewind",obj([("users",jn(1))]))?
+        journal(s.dir,1,"user",obj([("text",js("replacement")),("images",strings([missing,original]))]))?
+        let c=Conversation {id:leaf(s.dir),dir:s.dir,servers:J {},address:J {}}
+        provide {EditorQueue(lines)} {acp_replay(mut c)?}
+        for expected in [task.s("text"),"replacement"] {
+            let first=editor_update(lines)?
+            let second=editor_update(lines)?
+            assert first.s("sessionUpdate")=="user_message_chunk" && first.get("content").s("text")==expected
+            assert second.s("sessionUpdate")=="user_message_chunk" && second.get("content").s("data")==TINY_PNG
+        }
+        assert lines.try_recv().is_err()
+    }
+}
+
+test "ACP reload prefixes only the next user message with the current servers without editing the transcript history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-acp-refresh")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let lines=std.sync.Channel.new<str>(32)
+        defer lines.release()
+        let state=EditorSession {initialized:true,lease:random_id(16)?,port:1}
+        defer acp_shutdown(mut state)
+        let cfg=read(join(app.home,"config.json"))
+        let params=editor_params(app,arr([editor_spec("old")]))
+        let made=provide {EditorQueue(lines)} {acp_open(app,mut state,params,false)?}
+        let id=made.s("sessionId")
+        let dir=session_dir(app,id)?
+        let s=open_session(dir,true,Output {mode:"acp-worker"})?
+        s.cfg.put("provider",js(RESPONSES))
+        submit(app,mut s,"one",[])?
+        assert s.items.len()==1 && s.items[0].get("content").at(0).s("text").contains("\n- old\n")
+        let initial=s.items[0].clone()
+        params.put("sessionId",js(id))
+        for (turn,servers,task) in [(1u64,arr([editor_spec("new")]),"two"),(2u64,arr([]),"three")] {
+            params.put("mcpServers",servers.clone())
+            let _=provide {EditorQueue(lines)} {acp_open(app,mut state,params,true)?}
+            s.out.refresh=state.clients[0].refresh.clone()
+            s.meta.put("turn",jn(turn))
+            submit(app,mut s,task,[])?
+            assert s.items.len()==turn+1 && s.items[0]==initial && s.out.refresh.is_empty()
+            let text=s.items[turn].get("content").at(0).s("text")
+            assert s.items[turn].s("role")=="user" && text.ends_with("</context>\n\n$task")
+            assert !text.contains("\n- old\n")
+            if turn==1 {assert text.contains("\n- new\n")}
+            else {assert text.contains("No MCP servers.") && !text.contains("\n- new\n")}
+        }
+        assert read(join(app.home,"config.json"))==cfg
+        assert timeline(dir)[2].s("text")=="three"
+    }
+}

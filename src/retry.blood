@@ -1,0 +1,119 @@
+namespace bloodhand
+
+@derive(Copy)
+priv struct RetryState {
+    priv pending_edit:bool=false
+    priv requests: u64 = 0
+    priv streams: u64 = 0
+    priv connections: u64 = 0
+    priv unreadable: u64 = 0
+    priv waited: u64 = 0
+}
+
+priv struct RetryStep {
+    priv layer: str
+    priv attempt: u64
+    priv limit: u64
+    priv delay: u64
+}
+
+priv fn milliseconds(value: f64) -> Option<u64> {
+    if !value.is_finite() || value >= 9223372036854775000.0 { return .None }
+    if value <= 0.0 { .Some(0) } else { .Some((value + 0.5).to_u64()) }
+}
+
+priv fn retry_after(header: str, time: f64) -> Option<u64> {
+    let text = header.trim()
+    if text.is_empty() { return .None }
+    if (try std.num.parse_f64(text)) is .Ok(sec) { return milliseconds(sec * 1000.0) }
+    let fields = text.split(" ")
+    if fields.len() != 6 || !fields[0].ends_with(",") || fields[5] != "GMT" { return .None }
+    let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let month = for i in 0..12u64 { if months[i] == fields[2] { break i + 1 } } else { 0 }
+    if month == 0 { return .None }
+    let mm = if month < 10 { "0$month" } else { "$month" }
+    let rfc = "${fields[3]}-$mm-${fields[1]}T${fields[4]}Z"
+    if (try std.time.parse_rfc3339(rfc)) is .Ok(at) {
+        return milliseconds(at.ns.to_f64() / 1000000.0 - time * 1000.0)
+    }
+    .None
+}
+
+priv fn fatal_code(code: str) -> bool {
+    member(["subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
+        "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
+        "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context",
+        "insufficient_quota","credit_balance_exhausted","quota_exceeded","usage_limit_reached","billing_hard_limit_reached","invalid_api_key",
+        "authentication_error","permission_error","invalid_request_error","context_length_exceeded","model_not_found",
+        "content_policy_violation","invalid_prompt","reasoning_deadline_exceeded"], code)
+}
+
+priv fn retry_limit(cfg: J, key: str, fallback: u64) -> u64 {
+    if cfg.get(key).raw.is_null() { return fallback }
+    std.num.min<u64>(100, cfg.n(key))
+}
+
+priv fn jitter() -> f64 needs { std.sys.Random } {
+    if (try std.sys.Random.bytes(1)) is .Ok(input) { return 0.9 + 0.2 * input[0].to_f64() / 255.0 }
+    1.0
+}
+
+priv fn retry_step(mut state: RetryState, cfg: J, error: Problem, layer: str, max: u64, scale: f64) -> Option<RetryStep> {
+    let attempt = match layer { "stream" => state.streams, "connection" => state.connections, _ => state.requests }
+    if layer != "connection" && attempt >= max { return .None }
+    let shift = std.num.min<u64>(attempt, 32)
+    let delay = if layer == "connection" { std.num.min<u64>(60000, 5000u64 << std.num.min<u64>(attempt, 4)) }
+        else { error.advice ?? ((200u64 << shift).to_f64() * scale + 0.5).to_u64() }
+    if state.waited > std.u64.MAX - delay { return .None }
+    let total = state.waited + delay
+    if !cfg.get("retry_budget_s").raw.is_null() && total.to_f64() > cfg.num("retry_budget_s") * 1000.0 { return .None }
+    state.waited = total
+    if layer == "request" { state.requests += 1 }
+    else {
+        state.requests = 0
+        if layer == "stream" { state.streams += 1 }
+        else { state.connections += 1 }
+    }
+    .Some(RetryStep { layer: layer.clone(), attempt: attempt + 1, limit: max, delay })
+}
+
+priv fn next_retry(mut state: RetryState, cfg: J, error: Problem, scale: f64) -> Option<RetryStep> {
+    let code = error.code
+    let remote = first(error.remote, code)
+    if error.status == 130 || fatal_code(remote) || overflow_error(error) { return .None }
+    let request_limit = retry_limit(cfg, "request_max_retries", 4)
+    let stream_limit = retry_limit(cfg, "stream_max_retries", 5)
+    if code.starts_with("http_5") && state.requests < request_limit {
+        return retry_step(mut state, cfg, error, "request", request_limit, scale)
+    }
+    if code == "network" || code == "connect" {
+        let local = local_service(cfg)
+        let refused_here = local && (code == "connect" || std.text.lower(error.message).contains("refused"))
+        let limit = if refused_here { std.num.min<u64>(request_limit, 2) } else { request_limit }
+        if state.requests < limit { return retry_step(mut state, cfg, error, "request", limit, scale) }
+        if refused_here { return .None }
+        if !local && code == "connect" && cfg.flag("unbounded_connection_retries", true) {
+            return retry_step(mut state, cfg, error, "connection", 0, scale)
+        }
+    } else if code.starts_with("http_") {
+        let advised = error.advice.is_some() && (code.starts_with("http_5") || code == "http_429")
+        let throttled = code == "http_429" && member(["rate_limit_exceeded","rate_limit_error"], remote)
+        if !advised && !throttled && !member(["http_408","http_409"], code) { return .None }
+    } else if code == "invalid_json" {
+        if state.unreadable > 0 { return .None }
+        state.unreadable += 1
+    } else if code == "stream_failure" || !error.remote.is_empty() {
+        if image_input_error(error) || state.pending_edit && rejects_edit(error) ||
+            (member(["server_overloaded","policy_capacity_unavailable"], remote) && error.advice.is_none()) { return .None }
+    } else if !member(["stream_timeout","stream_interrupted"], code) { return .None }
+    retry_step(mut state, cfg, error, "stream", stream_limit, scale)
+}
+
+priv fn emit_retry(out: Output, step: RetryStep, error: Problem) needs { Local } {
+    let seconds = step.delay.to_f64() / 1000.0
+    let status = if error.code.starts_with("http_") { jn(std.num.parse_u64(without(error.code, "http_")) ?? 0) } else { J {} }
+    let limit = if step.layer == "connection" { J {} } else { jn(step.limit) }
+    emit(out, "retry", obj([("reason", js(error.message)), ("attempt", jn(step.attempt)), ("max_retries", limit),
+        ("wait_s", jf(seconds)), ("status", status), ("layer", js(step.layer)), ("retry_at", jf(now() + seconds)),
+        ("waiting_for_network", jb(step.layer == "connection"))]))
+}

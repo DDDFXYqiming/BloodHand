@@ -1,0 +1,221 @@
+namespace bloodhand
+
+priv fn overflow_error(err: Problem) -> bool {
+    let detail = std.text.lower("${err.message}\n${err.detail}")
+    for skip in ["rate limit", "too many requests", "throttl"] { if detail.contains(skip) { return false } }
+    for reason in ["context_length_exceeded","context_window_exceeded","model_context_window_exceeded"] {if err.code==reason || err.remote==reason {return true}}
+    for text in ["context_length_exceeded", "maximum context", "prompt is too long", "prompt too long","prompt token limit exceeded",
+        "maximum prompt length", "exceeded model token limit", "reduce the length of the messages",
+        "exceeds the available context size", "exceeded the model's context size"] {
+        if detail.contains(text) { return true }
+    }
+    for line in detail.lines() {
+        for marker in ["context length","context window","context_length","context_window"] {
+            let at=line.find(marker) ?? line.len()
+            if at==line.len() {continue}
+            let tail=line[at..]
+            if tail.contains("exceed") || tail.contains("limit") || line[0..at].contains("exceeds") {return true}
+        }
+        if (try line.find("input token count")) is .Ok(at) && line[at..].contains("exceeds") {return true}
+    }
+    false
+}
+
+priv fn summary_cfg(cfg: J, available: u64) -> J fails { Problem } {
+    let result = cfg.clone()
+    let cap = std.num.min<u64>(or_num(cfg.n("max_output_tokens"), 16384), available)
+    if cap < 256 { fail problem("not enough context space to generate a summary") }
+    let extra = cfg.get("request_extra").omit(["tools", "tool_choice", "parallel_tool_calls", "messages", "input",
+        "system", "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens", "response_format", "text"])
+    result.put("request_extra", move extra)
+    result.put("max_output_tokens", jn(cap))
+    result.put("mid_turn_steering", js("off"))
+    result.put("_compacting", jb(true))
+    result.put("parallel_tool_calls", jb(true))
+    result
+}
+
+priv struct SummaryPart {
+    priv cfg:J
+    priv prompt:str
+    priv input:Vec<J>
+    priv out:Output
+}
+
+priv fn summary_part(s:Session,prompts:J,split:Split,current:bool) -> Option<SummaryPart> fails {Problem} {
+    let from=if current {split.middle} else {split.from}
+    let to=if current {split.cut} else {split.middle}
+    if to<=from && (current || split.prior.is_empty()) {return .None}
+    check_budget(s,0)?
+    let provider=s.cfg.s("provider")
+    let text=serial_context(s.items[from..to],provider)
+    let prompt="<conversation>\n$text\n</conversation>\n\n"
+    if !current && !split.prior.is_empty() {prompt.push("<previous-summary>\n${split.prior}\n</previous-summary>\n\n")}
+    prompt.push(prompts.s(if current {"split"} else {"format"}))
+    let input:Vec<J>=[user_message(provider,prompt,[])]
+    let cost=token_guess(input)+(characters(prompts.s("system"))+3)/4+1024
+    let window=s.cfg.n("context_window")
+    let cfg=summary_cfg(s.cfg,if window==0 {9007199254740991} else if window>cost {window-cost} else {0})?
+    let out=Output {session:s.out.session.clone(),control:s.out.control.clone(),turn:s.out.turn,deadline:s.out.deadline}
+    .Some(SummaryPart {cfg,prompt:prompts.s("system"),input,out})
+}
+
+priv fn summary_text(answer:Answer) -> str fails {Problem} {
+    if answer.incomplete || !answer.calls.is_empty() || answer.reason=="refusal" || !answer.refusal.raw.is_null() || answer.text.trim().is_empty() {
+        fail problem("the summary was empty, incomplete, refused, or contained tool calls")
+    }
+    for item in answer.items {
+        for block in item.get("content").list() {
+            if block.s("type")=="refusal" {fail problem("the summary was empty, incomplete, refused, or contained tool calls")}
+        }
+    }
+    answer.text.trim()
+}
+
+priv fn summarize(app:App,mut s:Session,split:Split) -> str needs {Local} fails {Problem} {
+    let prompts=app.catalog.get("summary")
+    let parts:Vec<str>=[]
+    for current in [false,true] {
+        let .Some(part)=summary_part(s,prompts,split,current)? else {continue}
+        if stopped(part.out) {fail interrupted()}
+        let start=ticks()
+        let answer=call_model(app,part.cfg,part.prompt,part.input,arr([]),s.meta.s("session_id"),part.out,mut s.trace,mut s.cloud,false)?
+        account_request(mut s,answer,(ticks()-start).to_f64()/1000.0,true)?
+        let value=summary_text(answer)?
+        if current {parts.push("## Current Task (Early Messages)\n$value")}
+        else {parts.push(value)}
+    }
+    std.text.join(parts,"\n\n")
+}
+
+priv fn context_size(s: Session, prompt: str, tools: J) -> u64 {
+    let before = s.meta.get("compaction_usage")
+    let n = before.n("count")
+    if before.n("tokens") > 0 && n <= s.items.len() && before.s("request") == request_fingerprint(s.cfg, prompt, tools) &&
+        before.s("prefix") == fingerprint(frame_json(J {}, s.items[0..n], false, false)) {
+        return before.n("tokens") + token_guess(s.items[n..s.items.len()])
+    }
+    token_guess(s.items) + (json_chars(tools.raw) + 3) / 4 + (characters(prompt) + 3) / 4
+}
+
+priv fn request_fingerprint(cfg: J, prompt: str, tools: J) -> str {
+    fingerprint(arr([cfg.get("model"), cfg.get("provider"), js(prompt), tools.clone()]).json())
+}
+
+priv fn compaction_note(event:J) -> str {
+    if !event.s("error").is_empty() {return "Context compaction skipped: ${event.s("error")}"}
+    let title=if event.flag("fallback",false) {"Context nearly full, compacted as a fallback"} else {"Context compacted"}
+    "$title: ${commas(event.n("tokens_before"))} → ~${commas(event.n("estimated_tokens_after"))} tokens; original transcript archived"
+}
+
+priv fn compaction_log(s: Session, kind: str, event: J) needs { Local } fails { Problem } {
+    journal(s.dir, s.out.turn, kind, event)?
+    if s.out.mode=="json" {emit(s.out,kind,event)}
+    else {emit(s.out,"compaction",obj([("note",js(compaction_note(event)))]))}
+}
+
+priv struct CompactionPlan {
+    priv split:Split
+    priv key:str
+    priv before:u64
+    priv original_sha:str
+    priv reason:str
+    priv fallback:bool
+}
+
+priv fn compaction_plan(s:Session,prompt:str,tools:J,force:bool) -> Option<CompactionPlan> needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    if s.meta.has("summary_archive") { return .None }
+    let opts = compaction_settings(s.cfg)?
+    let limit = compact_threshold(s.cfg, opts)
+    if !force && limit == 0 { return .None }
+    let before = context_size(s, prompt, tools)
+    if !force && before <= limit { return .None }
+    let .Some(split) = compact_split(s.items, opts.n("keep_recent_tokens")) else { return .None }
+    if stopped(s.out) {fail interrupted()}
+    let key = fingerprint(frame_json(s.cfg.pick(["provider", "model", "api_base"]), s.items[0..split.cut], false, false))
+    if s.meta.s("rejected_compaction") == key { return .None }
+    let reason = if force { "overflow" } else if opts.flag("enabled", false) { "threshold" } else { "fallback" }
+    .Some(CompactionPlan {split:split.clone(),key,before,original_sha:s.saved_hash.clone(),reason,fallback:!opts.flag("enabled",false)})
+}
+
+priv fn compact_context(app: App, mut s: Session, prompt: str, tools: J, force: bool) -> bool needs { Local } fails { Problem } {
+    let .Some(plan)=compaction_plan(s,prompt,tools,force)? else {return false}
+    emit(s.out, "compaction_start", obj([("tokens_before", jn(plan.before)), ("reason", js(plan.reason))]))
+    let summary = summarize(app, mut s, plan.split) catch { e => {
+        if e.status == 130 { fail e.clone() }
+        compaction_log(s, "compaction_failed", obj([("error", js(display_problem(s.cfg,e,s.interactive).message))]))?
+        return false
+    } }
+    apply_summary(mut s,plan,prompt,tools,summary)?
+}
+
+priv fn apply_summary(mut s:Session,plan:CompactionPlan,prompt:str,tools:J,summary:str) -> bool needs {Local} fails {Problem} {
+    if stopped(s.out) { fail interrupted() }
+    let provider = s.cfg.s("provider")
+    let next=continuation_items(s.items,plan.split.cut,provider,s.cfg.s("reasoning_effort")=="persistent",summary)
+    let after = token_guess(next)
+    if summary.is_empty() || after >= token_guess(s.items) {
+        compaction_log(s, "compaction_failed", obj([("error", js("the summary would not reduce the context"))]))?
+        return false
+    }
+    reload_context(mut s, "during compaction")?
+    flush_notes(mut s)
+    if s.saved_hash != plan.original_sha {
+        compaction_log(s, "compaction_failed", obj([("error", js("the transcript changed while summarizing; kept the edit"))]))?
+        return false
+    }
+    let number="${s.out.turn}"
+    while number.len()<4 {number="0$number"}
+    let file_name = "compaction-$number-${random_id(4)?}.json"
+    let path = join(s.dir, "log/outputs/$file_name")
+    write(path, frame_json(s.other, s.items, false, false))?
+    trace_edit(mut s.trace, s.out.turn, "compaction", s.items, next)?
+    let log = obj([("tokens_before", jn(plan.before)), ("reason", js(plan.reason)),
+        ("old_items", jn(s.items.len())), ("new_items", jn(next.len())), ("archive", js(path)),
+        ("fallback", jb(plan.fallback))])
+    s.meta = s.meta.omit(["compaction_usage"])
+    s.meta.put("summary_archive", js(file_name))
+    s.meta.put("summary_key", js(plan.key))
+    s.meta.put("summary_pending", jb(s.pending))
+    s.meta.put("summary_tail_count",jn(s.tail.len()))
+    s.items = next
+    s.trace.request_ends.clear()
+    s.context_estimate=context_size(s,prompt,tools)
+    log.put("estimated_tokens_after",jn(s.context_estimate))
+    s.pending = true
+    checkpoint(mut s)?
+    compaction_log(s, "compaction", log)?
+    true
+}
+
+priv fn continuation_items(items:[J],cut_at:u64,provider:str,persistent:bool,summary:str) -> Vec<J> {
+    let kept:Vec<J>=[]
+    for item in items[cut_at..] {kept.push(item.clone())}
+    if provider==RESPONSES || provider==CLAUDE {let _=remove_reasoning(mut kept)}
+    let next:Vec<J>=[user_message(provider,"$SUMMARY_START$summary$SUMMARY_END",[])]
+    if persistent {
+        let deadline=last_clock(items)
+        if deadline.raw.is_object() && !kept.contains(deadline) {next.push(deadline)}
+    }
+    for item in move kept {next.push(move item)}
+    next
+}
+
+priv fn restore_summary(mut s: Session) -> bool needs { Local } fails { Problem } {
+    let name = s.meta.s("summary_archive")
+    if !simple_name(name) || !name.starts_with("compaction-") { return false }
+    let (original, other) = transcript_data(required(join(s.dir, "log/outputs/$name"))?)?
+    s.pending = s.meta.flag("summary_pending", false)
+    s.items = original
+    let stored=if s.meta.has("summary_tail_count") {s.meta.n("summary_tail_count")} else if s.pending {s.tail.len()} else {0u64}
+    if stored<s.tail.len() {
+        for i in stored..s.tail.len() { s.items.push(s.tail[i].clone()) }
+    }
+    if !s.pending { s.tail.clear() }
+    s.other = other
+    let key = s.meta.get("summary_key")
+    s.meta = s.meta.omit(["summary_key", "summary_archive", "summary_pending", "summary_tail_count"])
+    s.meta.put("rejected_compaction", move key)
+    checkpoint(mut s)?
+    true
+}

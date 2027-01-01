@@ -1,0 +1,2602 @@
+{
+  "commit": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "groups": [
+    {
+      "source": "src/branding.blood",
+      "symbol": "windows_icon",
+      "finding": "使用独立品牌光栅。需按本项目图标源和目标尺寸核验打包结果，不能比较两产品的像素哈希。",
+      "cases": [
+        "tests/test_brand_assets.py::test_desktop_packages_use_the_current_icons",
+        "tests/test_brand_assets.py::test_desktop_rasters_are_current_and_have_the_expected_canvas"
+      ]
+    },
+    {
+      "source": "src/server.blood",
+      "symbol": "web_request",
+      "finding": "核对静态资源响应与本地文件的一致性，仍需逐资源校验。",
+      "cases": [
+        "tests/test_brand_assets.py::test_web_serves_the_same_brand_assets_that_ship_on_disk"
+      ]
+    },
+    {
+      "source": "src/copilot_transport.blood",
+      "symbol": "sdk_close",
+      "finding": "有取消和清理分支。需实测 SDK 的取消中途退出、超时、删会话和错误输出隔离。",
+      "cases": [
+        "tests/test_copilot.py::test_adapter_cancellation_kills_child",
+        "tests/test_copilot.py::test_adapter_timeout_cancels_child_and_does_not_log_stderr",
+        "tests/test_copilot.py::test_cancellation_during_abort_cleanup_still_deletes_session"
+      ]
+    },
+    {
+      "source": "src/copilot.blood",
+      "symbol": "copilot_call",
+      "finding": "明确差异。每次调用打开进程并在退出时回收，未实现跨调用复用、空闲释放和登录变化重建。",
+      "cases": [
+        "tests/test_copilot.py::test_adapter_protocol_reuses_process_and_scrubs_byok_environment",
+        "tests/test_copilot.py::test_authentication_change_restarts_existing_sdk_process",
+        "tests/test_copilot.py::test_idle_adapter_releases_native_runtime_memory"
+      ]
+    },
+    {
+      "source": "src/copilot_auth.blood",
+      "symbol": "copilot_models",
+      "finding": "走 SDK 探测。桌面重复探测的总预算和缺依赖提示需补用例。",
+      "cases": [
+        "tests/test_copilot.py::test_desktop_shares_one_probe_budget_and_does_not_restart_for_hint",
+        "tests/test_copilot.py::test_missing_sdk_or_auth_has_actionable_error"
+      ]
+    },
+    {
+      "source": "src/models.blood",
+      "symbol": "discover",
+      "finding": "已有 Copilot 专用分支，需检查模型选择器和连接检查都不发 HTTP 请求。",
+      "cases": [
+        "tests/test_copilot.py::test_connection_and_model_discovery_use_copilot_not_http"
+      ]
+    },
+    {
+      "source": "src/copilot_auth.blood",
+      "symbol": "copilot_login",
+      "finding": "需覆盖取消、失败时保留当前默认连接。",
+      "cases": [
+        "tests/test_copilot.py::test_failed_login_does_not_change_default"
+      ]
+    },
+    {
+      "source": "src/copilot_history.blood",
+      "symbol": "sdk_history",
+      "finding": "对照历史格式。跨供应商转换仍需逐字段核对工具和思考记录。",
+      "cases": [
+        "tests/test_copilot.py::test_copilot_transcripts_convert_to_other_providers"
+      ]
+    },
+    {
+      "source": "src/copilot.blood",
+      "symbol": "copilot_call",
+      "finding": "已接共用工具循环，未用真实 SDK 验证修改记录后第二次调用。",
+      "cases": [
+        "tests/test_copilot.py::test_provider_real_freehand_loop_executes_bash_and_sees_edited_transcript"
+      ]
+    },
+    {
+      "source": "desktop/src/pictures.blood",
+      "symbol": "draw_images",
+      "finding": "原生图片渲染与缩略图回收需验收实际窗口。",
+      "cases": [
+        "tests/test_desktop_attachments.py::test_desktop_attachment_thumbnails"
+      ]
+    },
+    {
+      "source": "desktop/src/work.blood",
+      "symbol": "work_action",
+      "finding": "走原生目录动作，空项目时的选择和取消仍待实机验证。",
+      "cases": [
+        "tests/test_desktop_no_project.py::test_desktop_folder_bridge"
+      ]
+    },
+    {
+      "source": "desktop/src/notices.blood",
+      "symbol": "deliver_notices",
+      "finding": "通知由原生窗口处理，尚未复核长标题、命中区域和最多三张卡片的全部交互。",
+      "cases": [
+        "tests/test_desktop_notice_page.py::test_a_long_title_is_cut_short_and_the_card_stays_inside_the_window",
+        "tests/test_desktop_notice_page.py::test_the_cards_never_scroll_sideways",
+        "tests/test_desktop_notice_page.py::test_the_window_hears_whether_cards_are_there_and_where_the_pointer_is",
+        "tests/test_desktop_notice_page.py::test_three_cards_at_most_and_clearing_removes_them"
+      ]
+    },
+    {
+      "source": "desktop/src/maintenance.blood",
+      "symbol": "service_panel",
+      "finding": "桌面设置和待重启提示需和本机服务版本联合验证。",
+      "cases": [
+        "tests/test_desktop_service_ui.py::test_desktop_automatic_update_setting",
+        "tests/test_desktop_service_ui.py::test_pending_desktop_update_notice_in_the_real_page"
+      ]
+    },
+    {
+      "source": "src/updates.blood",
+      "symbol": "update_cli",
+      "finding": "使用独立安装目录和更新清单。未安装上游包，待隔离更新链验证。",
+      "cases": [
+        "tests/test_desktop_updates.py::test_desktop_update_chain"
+      ]
+    },
+    {
+      "source": "desktop/src/maintenance.blood",
+      "symbol": "reconnected",
+      "finding": "断线恢复不应重放已提交消息，服务重启后的窗口状态待验证。",
+      "cases": [
+        "tests/test_desktop_workbench.py::test_desktop_service_recovery"
+      ]
+    },
+    {
+      "source": "desktop/src/main.blood",
+      "symbol": "main",
+      "finding": "原生窗口生命周期与上游桌面壳不同，首帧和命令行选择需实测。",
+      "cases": [
+        "tests/test_desktop_workbench.py::test_desktop_source_ui_and_cli_selection",
+        "tests/test_desktop_workbench.py::test_the_window_appears_with_its_first_frame_not_as_an_empty_window_before_it"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "terminal_session",
+      "finding": "有作用域退出清理，异常退出和终端原始模式恢复需伪终端验证。",
+      "cases": [
+        "tests/test_fullscreen.py::test_quitting_gives_the_terminal_back_as_it_was"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_view",
+      "finding": "小窗口需要检查列表滚动、分页和取消提示是否始终可见。",
+      "cases": [
+        "tests/test_fullscreen.py::test_shortcuts_can_be_paged_in_a_small_terminal",
+        "tests/test_fullscreen.py::test_small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel"
+      ]
+    },
+    {
+      "source": "src/session.blood",
+      "symbol": "checkpoint",
+      "finding": "单文件分别写入，需在多个状态文件之间注入中断验证恢复点。",
+      "cases": [
+        "tests/test_hardening.py::test_an_interrupted_save_leaves_the_previous_session_files"
+      ]
+    },
+    {
+      "source": "src/undo.blood",
+      "symbol": "apply_plan",
+      "finding": "有恢复前预检和回滚，批量检出失败及嵌套链接还需专测。",
+      "cases": [
+        "tests/test_hardening.py::test_snapshots_batch_restore_and_md_js_nested_links"
+      ]
+    },
+    {
+      "source": "web/src/inline.blood",
+      "symbol": "parse_inline",
+      "finding": "直接用 Blood 渲染 Markdown，逐片流入时的分段结果未全验。",
+      "cases": [
+        "tests/test_hardening.py::test_the_pages_markdown_reads_as_the_model_writes_it"
+      ]
+    },
+    {
+      "source": "src/ws_transport.blood",
+      "symbol": "exchange_transport",
+      "finding": "有网络失败后的 HTTP 回退。代理连接和隧道行为不能从回退测试推断。",
+      "cases": [
+        "tests/test_hardening.py::test_wsclient_connect_proxy_and_responses_fallback_on_network_error"
+      ]
+    },
+    {
+      "source": "src/html_preview.blood",
+      "symbol": "preview_request",
+      "finding": "已有预览授权路径。相对资源、源隔离以及服务启停仍需浏览器验收。",
+      "cases": [
+        "tests/test_html_preview.py::test_assets_are_relative_bounded_and_do_not_serve_other_files",
+        "tests/test_html_preview.py::test_html_gets_an_isolated_origin_but_source_and_download_stay_data",
+        "tests/test_html_preview.py::test_preview_service_starts_lazily_and_closes_with_app"
+      ]
+    },
+    {
+      "source": "src/editors.blood",
+      "symbol": "external_open",
+      "finding": "浏览器与编辑器走显式打开动作，需核对类型白名单与取消操作。",
+      "cases": [
+        "tests/test_html_preview.py::test_native_browser_and_editor_actions_are_explicit_and_type_checked"
+      ]
+    },
+    {
+      "source": "src/attachments.blood",
+      "symbol": "prepare_attachment",
+      "finding": "先按模型字节上限处理。仍需在切换会话时核对真实上传和重编码字节数。",
+      "cases": [
+        "tests/test_large_attachments.py::test_browser_large_image"
+      ]
+    },
+    {
+      "source": "web/src/upload.blood",
+      "symbol": "upload_reply",
+      "finding": "读取结果与草稿绑定。需用大文件交错验证移除、排序和失败后的输入保留。",
+      "cases": [
+        "tests/test_large_attachments.py::test_large_image_errors_and_cancellation",
+        "tests/test_large_attachments.py::test_small_attachment_does_not_overtake_large_one"
+      ]
+    },
+    {
+      "source": "src/terminal_attachments.blood",
+      "symbol": "composer_file",
+      "finding": "终端先检查读取上限和格式，再按模型预算缩放。需核对粘贴、路径、错误提示及源文件不变。",
+      "cases": [
+        "tests/test_large_attachments.py::test_large_corrupt_and_oversize_terminal_images_are_not_attached",
+        "tests/test_large_attachments.py::test_terminal_large_image"
+      ]
+    },
+    {
+      "source": "src/terminal_attachments.blood",
+      "symbol": "attachment_space",
+      "finding": "粘贴和按名识别共享八张上限。需覆盖已有六张再添加三张的顺序。",
+      "cases": [
+        "tests/test_large_attachments.py::test_multiple_named_images_respect_the_space_left_by_pastes"
+      ]
+    },
+    {
+      "source": "src/bash.blood",
+      "symbol": "child_env",
+      "finding": "运行环境由原生子进程构造。没有 Python 辅助模块导入流程，仍需验证相对搜索路径的环境继承。",
+      "cases": [
+        "tests/test_local_action_boundaries.py::test_child_env_drops_relative_pythonpath_entries",
+        "tests/test_local_action_boundaries.py::test_helper_command_does_not_import_a_project_module_of_the_same_name"
+      ]
+    },
+    {
+      "source": "src/history.blood",
+      "symbol": "remove_tree",
+      "finding": "在临时目录中检查回收清理和目录删除，都拒绝越过外部目录链接，并确认目标内容保留。直接删除指向外部的链接时采用拒绝操作。",
+      "cases": [
+        "tests/test_local_action_boundaries.py::test_gc_does_not_follow_a_link_out_of_the_home",
+        "tests/test_local_action_boundaries.py::test_safepath_remove_never_follows_a_link"
+      ]
+    },
+    {
+      "source": "src/undo.blood",
+      "symbol": "path_for_restore",
+      "finding": "检查点按 Git 120000 模式保存链接文字。叶节点可替换，父目录链接会拦截强制还原。仍需验证 Windows 目录联接点。",
+      "cases": [
+        "tests/test_local_action_boundaries.py::test_junctions_behave_like_directory_links_during_undo_and_cleanup",
+        "tests/test_local_action_boundaries.py::test_restore_writes_a_file_in_place_of_a_link_never_through_it",
+        "tests/test_local_action_boundaries.py::test_undo_refuses_when_a_folder_became_a_link_out_of_the_work_tree"
+      ]
+    },
+    {
+      "source": "src/git_actions.blood",
+      "symbol": "git_action",
+      "finding": "需以项目级 Git 配置和外部辅助程序的实际副作用作对照。",
+      "cases": [
+        "tests/test_local_action_boundaries.py::test_plain_git_would_have_run_them"
+      ]
+    },
+    {
+      "source": "src/updates.blood",
+      "symbol": "update_cli",
+      "finding": "检查与安装分开控制，后台任务使用每日标记和安装锁，需验证手动触发、默认值与过期结果。",
+      "cases": [
+        "tests/test_managed_updates.py::test_background_install_requires_a_fresh_result_and_a_managed_install",
+        "tests/test_managed_updates.py::test_disabled_installation_still_notifies",
+        "tests/test_managed_updates.py::test_explicit_update_still_works_when_automatic_updates_are_off",
+        "tests/test_managed_updates.py::test_installer_defaults_to_managed_updates"
+      ]
+    },
+    {
+      "source": "src/updates.blood",
+      "symbol": "update_cli",
+      "finding": "切换前会重查当前安装目录，未在真实的非托管启动器上执行替换。",
+      "cases": [
+        "tests/test_managed_updates.py::test_never_replace_a_working_or_unowned_launcher"
+      ]
+    },
+    {
+      "source": "src/catalog.blood",
+      "symbol": "read_directory_data",
+      "finding": "需要对发布包内全量模型元数据执行字段校验。",
+      "cases": [
+        "tests/test_model_metadata.py::test_bundle_is_shipped_as_package_data_and_contains_only_valid_metadata"
+      ]
+    },
+    {
+      "source": "src/catalog.blood",
+      "symbol": "persist_catalog",
+      "finding": "需验证离线生成可复现及空结果保留上一份快照。",
+      "cases": [
+        "tests/test_model_metadata.py::test_generator_is_reproducible_offline_and_does_not_replace_snapshot_with_empty_catalog"
+      ]
+    },
+    {
+      "source": "src/bash.blood",
+      "symbol": "wait_bash",
+      "finding": "需实测后台进程存活和取消时整棵进程树退出，两种情况分开判断。",
+      "cases": [
+        "tests/test_osutil.py::test_a_background_command_outlives_the_command_that_started_it",
+        "tests/test_osutil.py::test_a_command_starts_in_the_directory_it_was_given_and_kill_tree_ends_what_it_started"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "edit_transcript",
+      "finding": "编辑器通过参数数组启动，需在 Windows 验证路径反斜线和特殊字符保真。",
+      "cases": [
+        "tests/test_osutil.py::test_a_command_line_keeps_the_backslashes_of_a_windows_path",
+        "tests/test_osutil.py::test_editor_command_on_windows_cannot_be_turned_into_a_shell_command"
+      ]
+    },
+    {
+      "source": "src/bash.blood",
+      "symbol": "find_bash",
+      "finding": "查找 Git Bash，排除 System32 的 WSL 启动器。缺少 Bash 的启动提示与空闲状态需实测。",
+      "cases": [
+        "tests/test_osutil.py::test_no_git_bash_cannot_fall_back_to_cmd",
+        "tests/test_osutil.py::test_windows_finds_git_bash_and_never_the_wsl_launcher",
+        "tests/test_osutil.py::test_without_git_bash_on_windows_the_tool_says_what_to_install",
+        "tests/test_ux_matrix.py::test_windows_without_git_bash_says_what_to_install_instead_of_starting",
+        "tests/test_workbench.py::test_missing_git_bash_leaves_conversation_idle"
+      ]
+    },
+    {
+      "source": "src/bash.blood",
+      "symbol": "child_env",
+      "finding": "子进程环境单独构造，需按 Windows 启动依赖逐项核对。",
+      "cases": [
+        "tests/test_osutil.py::test_the_core_environment_on_windows_keeps_what_programs_need_to_start"
+      ]
+    },
+    {
+      "source": "src/status_command.blood",
+      "symbol": "footer_start",
+      "finding": "需要验证个人状态命令的工作目录、解释器和无控制台启动。",
+      "cases": [
+        "tests/test_osutil.py::test_windows_personal_status_uses_git_bash_and_no_console"
+      ]
+    },
+    {
+      "source": "src/state_recovery.blood",
+      "symbol": "state_text",
+      "finding": "需区分缺失文件和并发替换时的瞬时错误。",
+      "cases": [
+        "tests/test_osutil.py::test_a_file_that_is_not_there_is_said_at_once",
+        "tests/test_osutil.py::test_a_state_file_is_read_while_another_thread_keeps_replacing_it"
+      ]
+    },
+    {
+      "source": "src/platform.blood",
+      "symbol": "acquire",
+      "finding": "锁的同进程双句柄与跨进程阻塞语义需分别测。",
+      "cases": [
+        "tests/test_osutil.py::test_a_lock_held_by_another_process_is_seen_and_waited_for",
+        "tests/test_osutil.py::test_a_lock_is_held_between_handles_and_released"
+      ]
+    },
+    {
+      "source": "src/platform.blood",
+      "symbol": "write",
+      "finding": "需比较实际写出字节和 Windows 目标文件暂时占用时的重试行为。",
+      "cases": [
+        "tests/test_osutil.py::test_files_read_as_bytes_keep_unix_line_endings",
+        "tests/test_osutil.py::test_replace_retries_while_windows_holds_the_destination"
+      ]
+    },
+    {
+      "source": "src/session.blood",
+      "symbol": "session_lock",
+      "finding": "实现差异。会话锁路径在各平台均置于会话外，需核对删除和迁移行为。",
+      "cases": [
+        "tests/test_osutil.py::test_the_session_lock_is_outside_the_session_on_windows_only"
+      ]
+    },
+    {
+      "source": "src/history.blood",
+      "symbol": "move_session",
+      "finding": "需验证读者并存时检查点和回合锁拒绝删除。",
+      "cases": [
+        "tests/test_osutil.py::test_windows_checkpoint_and_turn_locks_allow_readers_but_block_removal"
+      ]
+    },
+    {
+      "source": "src/platform.blood",
+      "symbol": "command",
+      "finding": "程序查找依赖系统和 Blood 运行库，需核实 Windows 命令脚本解析。",
+      "cases": [
+        "tests/test_osutil.py::test_programs_installed_as_cmd_files_are_found_on_windows"
+      ]
+    },
+    {
+      "source": "src/cli.blood",
+      "symbol": "entry",
+      "finding": "独立版本号应在本项目清单、核心、桌面之间一致，不能直接比较上游包号。",
+      "cases": [
+        "tests/test_packaging.py::test_runtime_and_desktop_versions_match_the_package",
+        "tests/test_runtime.py::test_versions_match"
+      ]
+    },
+    {
+      "source": "src/agent.blood",
+      "symbol": "execute",
+      "finding": "直接执行并按状态返回。上游替换 Python 运行脚本的注入方式不适用，需原生进程次数验证。",
+      "cases": [
+        "tests/test_runtime.py::test_runner_propagates_failure_without_restart"
+      ]
+    },
+    {
+      "source": "src/models.blood",
+      "symbol": "picker_models",
+      "finding": "区分未保存列表和主动选择的列表，核对各入口发现路径。",
+      "cases": [
+        "tests/test_saved_model_lists.py::test_picker_routes_discover_as_before_without_a_saved_list"
+      ]
+    },
+    {
+      "source": "src/api.blood",
+      "symbol": "ui_session_window",
+      "finding": "同时读取消息与思考记录，缺少图片重开与思考合并的跨入口用例。",
+      "cases": [
+        "tests/test_server.py::test_a_message_carries_images_and_thinking_comes_back_with_the_history"
+      ]
+    },
+    {
+      "source": "src/history.blood",
+      "symbol": "export_conversation",
+      "finding": "需将文件补全、导出和删除按同一会话顺序验证。",
+      "cases": [
+        "tests/test_server.py::test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention"
+      ]
+    },
+    {
+      "source": "src/history.blood",
+      "symbol": "first_user_text",
+      "finding": "需检查标题尚未生成、首轮仍忙时的第一行回退。",
+      "cases": [
+        "tests/test_server.py::test_a_session_is_listed_under_its_first_line_while_its_first_turn_runs"
+      ]
+    },
+    {
+      "source": "src/agent.blood",
+      "symbol": "finish",
+      "finding": "会话写入结束状态和结果，取消收据时间、立即回退仍需端到端验证。",
+      "cases": [
+        "tests/test_server.py::test_a_stopped_turn_read_back_ends_when_it_was_stopped",
+        "tests/test_server.py::test_stopped_receipt_is_already_idle_and_can_rewind"
+      ]
+    },
+    {
+      "source": "src/snapshot_jobs.blood",
+      "symbol": "await_snapshot",
+      "finding": "快照等到首条命令才阻塞，需慢仓库下的发布、停止与撤销顺序对照。",
+      "cases": [
+        "tests/test_server.py::test_a_new_session_is_listed_at_once_even_while_its_first_snapshot_is_slow",
+        "tests/test_server.py::test_interrupt_does_not_wait_for_slow_snapshot_and_emits_stopping",
+        "tests/test_server.py::test_text_turns_finish_before_slow_checkpoint_and_preserve_undo_order"
+      ]
+    },
+    {
+      "source": "src/api.blood",
+      "symbol": "ui_state",
+      "finding": "返回当前连接与可用状态，需核对激活后新建及既有会话。",
+      "cases": [
+        "tests/test_server.py::test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_moves_it"
+      ]
+    },
+    {
+      "source": "src/server.blood",
+      "symbol": "serve",
+      "finding": "需从实际进程读取启动 JSON 并向前台服务发中断。",
+      "cases": [
+        "tests/test_server.py::test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt"
+      ]
+    },
+    {
+      "source": "src/images.blood",
+      "symbol": "reply_image",
+      "finding": "本地图片经路径检查和快照读取，需核实工作目录、临时目录、越界链接。",
+      "cases": [
+        "tests/test_server.py::test_an_image_the_model_shows_is_read_only_from_the_work_or_temp_folders"
+      ]
+    },
+    {
+      "source": "src/history.blood",
+      "symbol": "move_session",
+      "finding": "删除时检查会话所有权，尚需分别覆盖本窗口和其他进程的延迟检查点锁。",
+      "cases": [
+        "tests/test_server.py::test_cli_cannot_delete_a_web_session_with_a_pending_checkpoint",
+        "tests/test_server.py::test_web_delete_waits_for_its_own_checkpoint_lock_to_be_released",
+        "tests/test_server.py::test_web_keeps_the_session_open_while_another_instance_finishes_a_checkpoint"
+      ]
+    },
+    {
+      "source": "src/mcp_cli.blood",
+      "symbol": "mcp_cli",
+      "finding": "有 MCP 操作入口，仍需网页添加、调用及移除的完整往返。",
+      "cases": [
+        "tests/test_server.py::test_mcp_servers_are_added_asked_and_removed_from_the_page"
+      ]
+    },
+    {
+      "source": "src/rewind.blood",
+      "symbol": "rewind_locked",
+      "finding": "已补回退所选消息图片，保留编号间隙并在重发请求中核对实际字节。",
+      "cases": [
+        "tests/test_server.py::test_rewind_restores_pictures_only_for_the_selected_message",
+        "tests/test_web_server_extras.py::test_images_of_a_message_come_back_with_a_rewind_and_are_sent_again"
+      ]
+    },
+    {
+      "source": "web/src/bridge.blood",
+      "symbol": "bw_event",
+      "finding": "尚需核对编辑器内列表续行和滚动，不应把换行当作提交。",
+      "cases": [
+        "tests/test_server.py::test_shift_enter_in_a_list_starts_the_next_item"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "draw",
+      "finding": "初次绘制前主题取值和载入期间闪烁需在浏览器检查。",
+      "cases": [
+        "tests/test_server.py::test_the_page_comes_in_the_chosen_theme_before_any_script_runs"
+      ]
+    },
+    {
+      "source": "src/snapshot_repositories.blood",
+      "symbol": "protected_descendants",
+      "finding": "目录保护在修改前执行。已测撤销指向外部仓库的新增链接，并核验外部目录和数据不变。不可读子目录仍需受限账号验收。",
+      "cases": [
+        "tests/test_snapshot_repositories.py::test_an_unreadable_directory_aborts_the_plan_before_any_changes",
+        "tests/test_snapshot_repositories.py::test_removing_a_symlink_to_a_repository_leaves_the_repository_alone"
+      ]
+    },
+    {
+      "source": "src/undo.blood",
+      "symbol": "apply_plan",
+      "finding": "在落盘前核对计划，仍需证明分批构造失败不改变工作树。",
+      "cases": [
+        "tests/test_snapshots.py::test_checkout_batches_are_planned_before_removing_files"
+      ]
+    },
+    {
+      "source": "src/ws_transport.blood",
+      "symbol": "socket_response",
+      "finding": "远端拨号交给 Blood 网络库，尚无双栈竞速、共享截止时间、代理 IPv6 和取消后句柄清理的完整对照。",
+      "cases": [
+        "tests/test_tcp.py::test_alternate_family_gets_the_second_attempt_without_reordering_peers",
+        "tests/test_tcp.py::test_cancel_closes_pending_sockets",
+        "tests/test_tcp.py::test_only_the_winner_is_returned_with_the_original_timeout",
+        "tests/test_tcp.py::test_short_deadline_still_reaches_a_third_address",
+        "tests/test_tcp.py::test_writable_socket_can_report_a_refusal",
+        "tests/test_tcp.py::test_ws_stalled_addresses_share_one_deadline",
+        "tests/test_ws_proxy_ipv6.py::test_proxy_connect_uses_an_unambiguous_authority"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "terminal_lines",
+      "finding": "有摘要和详情分派，失败尾部、长输出截断与展开待验。",
+      "cases": [
+        "tests/test_terminal.py::test_a_failed_command_shows_the_end_of_its_output_and_a_long_one_says_how_to_see_the_rest",
+        "tests/test_tui_details.py::test_your_own_command_shows_most_of_its_output",
+        "tests/test_tui_fixes.py::test_ctrl_o_shows_a_running_command_whole_with_every_line_of_a_heredoc"
+      ]
+    },
+    {
+      "source": "src/terminal_markdown.blood",
+      "symbol": "reply_inline",
+      "finding": "核对同文地址去重与终端控制符清理。",
+      "cases": [
+        "tests/test_terminal.py::test_a_link_in_a_reply_reads_as_its_words_and_address_not_as_escape_codes",
+        "tests/test_tui.py::test_a_link_whose_words_are_its_address_is_shown_once"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "style_for",
+      "finding": "有显式明暗配色，未逐个测量可读性。",
+      "cases": [
+        "tests/test_terminal.py::test_both_palettes_follow_the_logo_and_every_colour_can_be_read",
+        "tests/test_terminal.py::test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal",
+        "tests/test_terminal.py::test_the_spectrum_is_for_the_mark_and_the_context_bar_is_one_calm_colour"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_wrap",
+      "finding": "按终端宽度折行，中英文断词与闭合标点需专项测试。",
+      "cases": [
+        "tests/test_terminal.py::test_long_lines_wrap_beside_the_thread_in_a_narrow_terminal",
+        "tests/test_wrap.py::test_a_chinese_paragraph_fills_every_line_but_its_last",
+        "tests/test_wrap.py::test_english_still_wraps_at_spaces",
+        "tests/test_wrap.py::test_no_line_starts_with_closing_punctuation_or_ends_with_opening"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_view",
+      "finding": "菜单按可用行裁切，需检查小窗口可见性及宽字符整列对齐。",
+      "cases": [
+        "tests/test_terminal.py::test_pickers_keep_their_labels_whole_and_wrap_what_they_ask_about",
+        "tests/test_terminal.py::test_the_command_menu_and_the_shortcuts_fit_a_narrow_terminal",
+        "tests/test_tui_audit.py::test_small_picker_keeps_the_selected_choice_and_cancel_hint_visible",
+        "tests/test_tui_fixes.py::test_rows_with_wide_characters_line_up_in_pickers_and_the_menu"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_view",
+      "finding": "活动行含状态和计时，需按宽度核对页脚取舍。",
+      "cases": [
+        "tests/test_terminal.py::test_the_activity_line_names_the_running_command_and_times_it",
+        "tests/test_terminal.py::test_the_footer_gives_up_the_least_important_first_as_the_terminal_narrows",
+        "tests/test_tui_fixes.py::test_the_footer_keeps_the_cost_and_the_hint_before_the_bar_and_shell_mode_has_one_mark"
+      ]
+    },
+    {
+      "source": "src/branding.blood",
+      "symbol": "render_mark",
+      "finding": "使用独立标志，需首屏验收。",
+      "cases": [
+        "tests/test_terminal.py::test_the_welcome_is_the_logos_f_the_name_and_the_slogan"
+      ]
+    },
+    {
+      "source": "src/terminal_login.blood",
+      "symbol": "choose_signin",
+      "finding": "已有目录服务选择，需验证从首次启动到会话采用。",
+      "cases": [
+        "tests/test_terminal.py::test_a_first_start_can_pick_a_service_like_deepseek_and_the_session_uses_it",
+        "tests/test_terminal.py::test_a_first_start_can_pick_aimlapi_and_the_session_uses_it"
+      ]
+    },
+    {
+      "source": "src/login.blood",
+      "symbol": "service_fields",
+      "finding": "区域、资源、部署和项目参与构造端点，未登录对应供应商。",
+      "cases": [
+        "tests/test_terminal.py::test_a_first_start_can_pick_amazon_bedrock_and_name_its_region",
+        "tests/test_terminal.py::test_a_first_start_can_pick_azure_openai_and_name_its_resource_and_deployment",
+        "tests/test_terminal.py::test_a_first_start_can_pick_vertex_ai_and_only_its_project_is_asked_for"
+      ]
+    },
+    {
+      "source": "src/login.blood",
+      "symbol": "secret_line",
+      "finding": "原始模式屏蔽密钥回显，支持 Esc 与 Ctrl+C 退出。浏览器等待取消另验。",
+      "cases": [
+        "tests/test_terminal.py::test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_a_key_unseen",
+        "tests/test_terminal.py::test_a_secret_is_typed_unseen_and_a_wait_can_be_given_up",
+        "tests/test_tui_fixes.py::test_esc_leaves_the_key_question_at_once"
+      ]
+    },
+    {
+      "source": "src/terminal_login.blood",
+      "symbol": "select_new_default",
+      "finding": "补上第二个密钥保存后的默认连接确认，当前会话保留原供应商。",
+      "cases": [
+        "tests/test_terminal.py::test_a_second_key_asks_before_it_changes_the_provider_of_new_sessions"
+      ]
+    },
+    {
+      "source": "src/terminal_login.blood",
+      "symbol": "back_to_composer",
+      "finding": "独立登录和退出菜单，需验证实际选择删除一项而保留其他凭据。",
+      "cases": [
+        "tests/test_terminal.py::test_login_lists_the_ways_and_esc_leaves_everything_as_it_was",
+        "tests/test_terminal.py::test_logout_removes_the_one_credential_or_asks_which"
+      ]
+    },
+    {
+      "source": "src/login.blood",
+      "symbol": "authentication_cli",
+      "finding": "远程授权链接与本机浏览器处理需实机验收。",
+      "cases": [
+        "tests/test_terminal.py::test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_back"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "run_input",
+      "finding": "未知斜杠命令报错，需检查重建会话后信任不丢失。",
+      "cases": [
+        "tests/test_terminal.py::test_a_new_session_keeps_the_folders_trust_and_a_mistyped_command_is_not_sent_to_the_model",
+        "tests/test_tui_details.py::test_a_failing_command_is_said_and_a_typo_is_not_turned_into_another_command"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "slash_command",
+      "finding": "本地指令单独分派，未统一回显所有命令。",
+      "cases": [
+        "tests/test_terminal.py::test_a_slash_command_is_echoed_without_starting_a_turn"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_view",
+      "finding": "活动行显示排队和图片数量，未完整呈现待发回答摘要。",
+      "cases": [
+        "tests/test_terminal.py::test_an_answer_sent_while_the_model_works_waits_as_what_was_said",
+        "tests/test_tui_fixes.py::test_images_are_counted_in_words"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "console_reply",
+      "finding": "可按倒数序号和代码块选择，需验剪贴板实际内容。",
+      "cases": [
+        "tests/test_terminal.py::test_copy_puts_the_models_last_reply_on_the_clipboard",
+        "tests/test_tui_fixes.py::test_copy_takes_an_earlier_reply_or_a_code_block"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "slash_command",
+      "finding": "diff 和 diff all 有不同过滤条件，范围说明待验。",
+      "cases": [
+        "tests/test_terminal.py::test_diff_shows_what_the_files_changed_since_the_last_message",
+        "tests/test_tui_fixes.py::test_diff_all_covers_the_whole_session_and_says_which_range"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "console_help",
+      "finding": "补入登录、退出和 MCP，菜单、帮助与文档枚举仍需比对。",
+      "cases": [
+        "tests/test_terminal.py::test_every_command_is_in_a_help_group_and_in_the_usage_document"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "terminal_mcp",
+      "finding": "补上服务选择和工具查询，用本地子进程检查分页末项和零模型回合。",
+      "cases": [
+        "tests/test_terminal.py::test_mcp_lists_the_servers_and_the_tools_of_the_one_picked"
+      ]
+    },
+    {
+      "source": "src/terminal_status.blood",
+      "symbol": "terminal_status",
+      "finding": "按会话显示凭据和计数，需复核多连接情况。",
+      "cases": [
+        "tests/test_terminal.py::test_status_names_the_credentials_and_counts_mcp_servers_and_skills",
+        "tests/test_tui_fixes.py::test_status_names_the_key_in_use_the_way_the_credentials_list_does"
+      ]
+    },
+    {
+      "source": "src/terminal_listing.blood",
+      "symbol": "offer_models",
+      "finding": "按连接筛选可用性，当前发现为空与 Copilot 可用的组合待验。",
+      "cases": [
+        "tests/test_terminal_model_connections.py::test_signed_in_copilot_is_offered_even_when_current_discovery_returns_nothing"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "slash_command",
+      "finding": "差异。支持手动明暗及 auto 值，尚无完整终端背景订阅、重查、退出恢复协议。",
+      "cases": [
+        "tests/test_terminal_theme.py::test_a_late_background_answer_recolours_the_trust_prompt_and_does_not_cancel_it",
+        "tests/test_terminal_theme.py::test_appearance_changes_while_the_model_works_do_not_interrupt_or_send_a_message",
+        "tests/test_terminal_theme.py::test_auto_requests_fresh_background_without_blocking_or_eating_typeahead",
+        "tests/test_terminal_theme.py::test_background_replies",
+        "tests/test_terminal_theme.py::test_exit_on_exception_disables_notifications_and_restores_parser",
+        "tests/test_terminal_theme.py::test_explicit_theme_at_startup_never_subscribes",
+        "tests/test_terminal_theme.py::test_fullscreen_cli_follows_or_rechecks_background_and_restores_terminal",
+        "tests/test_terminal_theme.py::test_late_capability_reply_does_not_override_explicit_theme",
+        "tests/test_terminal_theme.py::test_negotiation_and_cleanup_restore_the_original_mode",
+        "tests/test_terminal_theme.py::test_no_response_keeps_the_current_palette_and_input_usable",
+        "tests/test_tui_fixes.py::test_theme_auto_keeps_the_last_reported_palette_until_a_new_reply"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "terminal_session",
+      "finding": "解码依赖 Blood 终端库，背景通知、粘贴、分包和 Escape 超时交错未实测。",
+      "cases": [
+        "tests/test_terminal_theme.py::test_notifications_preserve_a_draft_and_work_while_a_picker_is_open",
+        "tests/test_terminal_theme.py::test_other_keyboard_mouse_and_cursor_input_is_unchanged",
+        "tests/test_terminal_theme.py::test_plain_text_output_and_non_vt_input_do_not_send_terminal_queries",
+        "tests/test_terminal_theme.py::test_repainting_history_preserves_scroll_selection_search_and_partial_stream",
+        "tests/test_terminal_theme.py::test_pasted_reports_remain_literal_text",
+        "tests/test_terminal_theme.py::test_reports_can_split_at_every_byte_without_becoming_keys",
+        "tests/test_terminal_theme.py::test_slow_reports_survive_escape_timeout_but_escape_and_alt_keys_still_work"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_view",
+      "finding": "续聊列表使用当前终端配色，待窗口验收。",
+      "cases": [
+        "tests/test_terminal_theme.py::test_the_resume_picker_is_drawn_in_the_terminal_colours"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_rows",
+      "finding": "历史逐行绘制，重放、详情展开与日志增长时选择器状态待验。",
+      "cases": [
+        "tests/test_tui.py::test_jumping_to_a_message_does_not_deadlock_with_output_being_printed",
+        "tests/test_tui.py::test_replay_keeps_long_replies_and_pasted_context_tags",
+        "tests/test_tui.py::test_replies_have_no_padding_around_them",
+        "tests/test_tui_fixes.py::test_a_long_session_shows_its_last_steps_and_ctrl_o_draws_the_rest",
+        "tests/test_tui_fixes.py::test_a_picker_open_during_a_turn_is_drawn_again_as_the_log_grows",
+        "tests/test_tui_fixes.py::test_a_resumed_session_reads_as_it_did_live"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_view",
+      "finding": "有图片计数，需复核平台特定快捷键。",
+      "cases": [
+        "tests/test_tui.py::test_no_image_hint_does_not_suggest_mac_shortcuts_on_windows"
+      ]
+    },
+    {
+      "source": "src/terminal_models.blood",
+      "symbol": "model_rows",
+      "finding": "模型列表支持过滤，焦点及空列表需按键验证。",
+      "cases": [
+        "tests/test_tui.py::test_picker_body_draws_the_tabs_the_search_and_an_empty_list",
+        "tests/test_tui.py::test_select_moves_with_arrows_filters_by_typing_and_cancels"
+      ]
+    },
+    {
+      "source": "src/agent.blood",
+      "symbol": "submit",
+      "finding": "已补前导空格字面语义，核对命令与路径在模型请求中的原文。",
+      "cases": [
+        "tests/test_tui_audit.py::test_a_leading_space_sends_literal_text_and_absolute_paths_remain_messages"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "terminal_session",
+      "finding": "本地 shell 独立执行，中断展示、并发键入及流式输出待验。",
+      "cases": [
+        "tests/test_tui_details.py::test_a_command_stopped_with_esc_reads_as_ran_and_stopped",
+        "tests/test_tui_details.py::test_a_command_typed_while_a_command_runs_leaves_its_line_to_finish",
+        "tests/test_tui_fixes.py::test_your_own_command_streams_its_output_to_the_screen"
+      ]
+    },
+    {
+      "source": "src/terminal_view.blood",
+      "symbol": "console_editor",
+      "finding": "视口按高度裁切，需确认长消息末尾可见。",
+      "cases": [
+        "tests/test_tui_details.py::test_a_long_message_keeps_its_end_in_sight"
+      ]
+    },
+    {
+      "source": "src/terminal_listing.blood",
+      "symbol": "offer_models",
+      "finding": "手输未列出的模型名时提供相近名称、继续使用原输入、保留当前模型三种选择。列表不可用时仍允许手输。旧列表刷新另验。",
+      "cases": [
+        "tests/test_tui_details.py::test_a_model_name_the_service_does_not_list_is_asked_about_not_saved",
+        "tests/test_tui_fixes.py::test_the_model_list_is_kept_and_fetched_again_behind_it_when_old"
+      ]
+    },
+    {
+      "source": "src/terminal_completions.blood",
+      "symbol": "update_completion",
+      "finding": "候选来自文件索引，工具新建文件排除待验。",
+      "cases": [
+        "tests/test_tui_details.py::test_at_suggestions_leave_out_what_tools_wrote"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "handle_launch",
+      "finding": "区分草稿和上下文，改动提示待核。",
+      "cases": [
+        "tests/test_tui_details.py::test_context_says_whether_it_was_edited"
+      ]
+    },
+    {
+      "source": "src/terminal_input.blood",
+      "symbol": "console_key",
+      "finding": "Ctrl+R 在空闲和工作中均检索本终端历史，倒序去重，确定只填入输入框。取消恢复原稿，选取后可以用上箭头取回被替换内容。",
+      "cases": [
+        "tests/test_tui_details.py::test_ctrl_r_searches_what_was_sent_and_puts_the_pick_in_the_input",
+        "tests/test_tui_fixes.py::test_ctrl_r_searches_what_was_sent_while_the_model_works_and_ctrl_l_redraws"
+      ]
+    },
+    {
+      "source": "src/terminal_input.blood",
+      "symbol": "console_key",
+      "finding": "有翻页与输入历史，跨行查找、滚动锚定及逐消息跳转未完整支持。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_alt_up_and_down_move_between_your_messages_and_end_goes_to_the_newest",
+        "tests/test_tui_fixes.py::test_resizing_while_scrolled_back_keeps_the_place",
+        "tests/test_tui_fixes.py::test_search_marks_the_matches_and_moves_between_them",
+        "tests/test_tui_fixes.py::test_search_measures_dense_matches_in_one_pass"
+      ]
+    },
+    {
+      "source": "src/terminal_input.blood",
+      "symbol": "console_key",
+      "finding": "Ctrl+D 区分空闲与忙，工作中二次确认需复核。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_ctrl_d_while_the_model_works_asks_in_a_flash_not_in_the_conversation"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "edit_transcript",
+      "finding": "编辑器按参数数组启动，未统一指定末尾光标位置。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_the_editor_opens_at_the_end_of_what_is_typed"
+      ]
+    },
+    {
+      "source": "src/console.blood",
+      "symbol": "console_event",
+      "finding": "重试与回退分开处理，倒计时和提示去重待验。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_a_retry_counts_down_and_says_what_the_service_said",
+        "tests/test_tui_fixes.py::test_transport_fallback_is_shown_once_without_a_retry_count"
+      ]
+    },
+    {
+      "source": "src/terminal_status.blood",
+      "symbol": "terminal_goodbye",
+      "finding": "用量生成离开提示，订阅与未知费用需核对。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_leaving_says_the_tokens_and_the_cost"
+      ]
+    },
+    {
+      "source": "src/terminal.blood",
+      "symbol": "terminal_lines",
+      "finding": "终端分行显示，需与非交互摘要对照。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_the_headless_summary_is_one_line_the_terminal_wraps"
+      ]
+    },
+    {
+      "source": "src/terminal_listing.blood",
+      "symbol": "poll_listing",
+      "finding": "异步发现，命令的实时输出和展开待验证。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_the_models_command_shows_the_end_of_its_output_while_it_runs_and_ctrl_o_all_of_it"
+      ]
+    },
+    {
+      "source": "src/terminal_login.blood",
+      "symbol": "terminal_authenticate",
+      "finding": "可再登录，修复后原会话继续需验证。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_a_refused_key_is_fixed_with_login_in_the_terminal"
+      ]
+    },
+    {
+      "source": "src/instructions.blood",
+      "symbol": "expand_command",
+      "finding": "自定义命令展开，转义与排队交错需验。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_commands_of_your_own_are_in_the_menu_and_send_their_text"
+      ]
+    },
+    {
+      "source": "src/history.blood",
+      "symbol": "fork_session",
+      "finding": "分支复制历史，终端后续发送隔离待测。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_fork_goes_on_in_a_copy_and_leaves_the_session_as_it_was"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "slash_command",
+      "finding": "新会话恢复进程启动覆盖值，需检查原会话临时更改不传递。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_new_starts_on_a_clean_page_and_keeps_this_processes_model_and_effort"
+      ]
+    },
+    {
+      "source": "src/console_actions.blood",
+      "symbol": "console_choose",
+      "finding": "可选目录或全部会话，选择器内改名删除待核。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_resume_lists_this_folder_then_every_folder_and_renames_and_deletes"
+      ]
+    },
+    {
+      "source": "src/terminal_input.blood",
+      "symbol": "history_input",
+      "finding": "按内存历史导航，跨目录排序需补验证。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_the_history_puts_this_folders_messages_first"
+      ]
+    },
+    {
+      "source": "src/terminal_undo.blood",
+      "symbol": "menu_undo",
+      "finding": "默认保留文件，冲突后另行确认。",
+      "cases": [
+        "tests/test_tui_fixes.py::test_undo_asks_with_keeping_the_files_first"
+      ]
+    },
+    {
+      "source": "src/updates.blood",
+      "symbol": "update_notice",
+      "finding": "读取每日缓存并异步检查，损坏、禁用、失败和多进程竞争需隔离安装试验。",
+      "cases": [
+        "tests/test_updates.py::test_a_damaged_state_file_counts_as_no_check",
+        "tests/test_updates.py::test_a_failed_check_is_silent_and_waits_for_the_next_day",
+        "tests/test_updates.py::test_a_headless_run_does_not_check",
+        "tests/test_updates.py::test_a_newer_release_is_named_with_the_command_that_installs_it",
+        "tests/test_updates.py::test_a_slow_index_does_not_delay_the_start",
+        "tests/test_updates.py::test_sessions_that_start_together_check_once",
+        "tests/test_updates.py::test_the_terminal_shows_the_line_and_checks_at_start",
+        "tests/test_updates.py::test_turned_off_there_is_no_check_and_no_line"
+      ]
+    },
+    {
+      "source": "src/release.blood",
+      "symbol": "release_parts",
+      "finding": "版本拆分和数字解析，超长缓存值待专项验证。",
+      "cases": [
+        "tests/test_updates.py::test_oversized_cached_version_does_not_interrupt_startup"
+      ]
+    },
+    {
+      "source": "src/cli.blood",
+      "symbol": "entry",
+      "finding": "全局选项分派，需核对目录追踪和 check 模型覆盖。",
+      "cases": [
+        "tests/test_ux_matrix.py::test_trace_finds_headless_session_in_cwd_and_check_keeps_toplevel_flags"
+      ]
+    },
+    {
+      "source": "web/src/drafts.blood",
+      "symbol": "ui_loaded",
+      "finding": "草稿按会话键加载。多标签之间需分别检查保留本地未保存版本和拉取远端更新。",
+      "cases": [
+        "tests/test_web_attachments.py::test_a_draft_saved_in_another_tab_leaves_this_ones_attachments",
+        "tests/test_web_attachments.py::test_reloading_a_session_preserves_the_new_conversation_draft",
+        "tests/test_web_attachments.py::test_switching_chats_picks_up_draft_attachment_changes_from_another_tab"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "composer",
+      "finding": "文件卡片和图片使用不同控件，窄屏换行、徽标与移除热区待浏览器验收。",
+      "cases": [
+        "tests/test_web_attachments.py::test_cards_and_brand_copy_survive_reload_and_fit_small_windows",
+        "tests/test_web_attachments.py::test_file_chips_stay_on_one_line_in_a_small_window_and_every_attachment_is_removed_the_same_way"
+      ]
+    },
+    {
+      "source": "web/src/pending_drafts.blood",
+      "symbol": "finish_delivery",
+      "finding": "补上现有会话及纯文本送达跟踪。失败时在原草稿前恢复内容，保留两次相同输入，重复回执不能再次恢复。",
+      "cases": [
+        "tests/test_web_attachments.py::test_failed_send_restores_the_card_and_draft",
+        "tests/test_web_composer.py::test_failed_followup_returns_to_its_own_draft_after_switch",
+        "tests/test_web_composer.py::test_failed_send_restores_attachments_before_newer_draft_even_after_reload",
+        "tests/test_web_composer.py::test_reload_after_failed_draft_save_preserves_identical_text_once_each",
+        "tests/test_web_slow_service.py::test_failed_first_message_restores_the_welcome_message_and_attachments"
+      ]
+    },
+    {
+      "source": "web/src/upload.blood",
+      "symbol": "upload_reply",
+      "finding": "读取与草稿关联，受理前阻止发送。跨会话延迟、取消和重载仍需浏览器复验。",
+      "cases": [
+        "tests/test_web_attachments.py::test_previews_do_not_block_send_or_cross_drafts_and_removal_wins",
+        "tests/test_web_ui.py::test_attachment_reads_stay_with_drafts_and_block_send",
+        "tests/test_web_ui.py::test_restored_images_wait_and_belong_to_original_draft",
+        "tests/test_web_ui.py::test_slow_attachment_survives_switch_away_and_back_before_completion"
+      ]
+    },
+    {
+      "source": "client/src/attachments.blood",
+      "symbol": "text_name",
+      "finding": "文件分类依赖文件名和扩展名，纯 MIME 无扩展名仍需核对。",
+      "cases": [
+        "tests/test_web_attachments.py::test_text_mime_types_still_attach_contents_without_a_text_extension"
+      ]
+    },
+    {
+      "source": "client/src/git.blood",
+      "symbol": "git_dialog",
+      "finding": "可生成分支操作，搜索重置、本地化和小视口交互待验。",
+      "cases": [
+        "tests/test_web_branch_picker.py::test_all_branches_can_be_searched_and_main_selected",
+        "tests/test_web_branch_picker.py::test_branch_picker_dismissal_search_reset_and_small_viewports",
+        "tests/test_web_branch_picker.py::test_only_current_branch_still_offers_actions_and_localized_search"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "composer",
+      "finding": "忙碌时区分排队和立即插入。工具提示、回退说明与图片单独发送入口需验证。",
+      "cases": [
+        "tests/test_web_composer.py::test_busy_composer_explains_both_intents_and_the_transport_fallback"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "submit",
+      "finding": "明确发送 mode，旧服务可立即插入。缺排队能力时保留消息并阻止请求。",
+      "cases": [
+        "tests/test_web_composer.py::test_composer_sends_explicit_intent_and_keeps_old_backend_steering",
+        "tests/test_web_composer.py::test_old_backend_cannot_silently_turn_queue_into_steer"
+      ]
+    },
+    {
+      "source": "src/inbox.blood",
+      "symbol": "change_queue",
+      "finding": "队列项通过唯一编号操作，撤回和插入分别处理。跨标签回执顺序需另验。",
+      "cases": [
+        "tests/test_web_composer.py::test_delivery_does_not_remove_identical_deferred_followup_or_resurrect_it",
+        "tests/test_web_composer.py::test_late_send_acknowledgement_cannot_recreate_delivered_queue_card",
+        "tests/test_web_composer.py::test_restored_queue_can_take_back_exact_duplicate_with_files_and_images",
+        "tests/test_web_composer.py::test_switching_conversations_and_reloading_restores_authoritative_queue"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "on",
+      "finding": "组合输入、长按和 Shift 不发送，Ctrl+Enter 走排队。需核对平台修饰键差异。",
+      "cases": [
+        "tests/test_web_composer.py::test_enter_steers_and_modified_enter_queues_without_breaking_ime_or_newlines"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "poll",
+      "finding": "获取事件使用游标轮询，未实现上游相同的 SSE Last-Event-ID 重连协议。",
+      "cases": [
+        "tests/test_web_composer.py::test_first_connection_recovers_an_expired_replay_without_reconnecting",
+        "tests/test_web_e2e.py::test_sse_last_event_id_replays_missed_events_without_full_reload"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "submitted",
+      "finding": "提交按编号绑定草稿，迟到确认不应清空新输入。服务等待期间的乐观展示待验。",
+      "cases": [
+        "tests/test_web_composer.py::test_first_message_stays_with_its_session_during_config",
+        "tests/test_web_composer.py::test_navigation_during_first_send_keeps_the_two_drafts_separate",
+        "tests/test_web_daily.py::test_late_send_acknowledgement_cannot_restore_an_already_finished_spinner",
+        "tests/test_web_e2e_more.py::test_a_message_sent_while_a_chosen_project_loads_goes_there_and_its_conversation_stays_open",
+        "tests/test_web_slow_service.py::test_a_first_message_shows_it_is_on_its_way_and_says_when_it_was_not_sent",
+        "tests/test_web_slow_service.py::test_first_message_is_visible_through_opening_and_echoed_only_once"
+      ]
+    },
+    {
+      "source": "web/src/pending_effort.blood",
+      "symbol": "effort_caption",
+      "finding": "分别核对当前等级与下一轮显示文案。新模型会重新适配先前选择，排队出队前读取落盘配置。窄屏宽度和切换后的真实请求待验。",
+      "cases": [
+        "tests/test_web_composer.py::test_model_chip_distinguishes_pending_effort_from_the_current_turn",
+        "tests/test_web_composer.py::test_pending_effort_shows_the_level_the_new_model_will_use"
+      ]
+    },
+    {
+      "source": "web/src/navigation.blood",
+      "symbol": "open_folder",
+      "finding": "选择目录先绑定独立草稿，等待项目确认再发送。失败时回到原目录，保留失败目录的草稿。选择过新目录的请求不能重新提交。",
+      "cases": [
+        "tests/test_web_composer.py::test_opening_another_chat_while_a_send_waits_for_the_project_cancels_delivery",
+        "tests/test_web_slow_service.py::test_a_late_project_cannot_take_over_a_newer_draft",
+        "tests/test_web_slow_service.py::test_a_message_does_not_go_to_the_project_before_when_the_chosen_one_does_not_open",
+        "tests/test_web_slow_service.py::test_a_refresh_meanwhile_does_not_lose_the_chosen_project",
+        "tests/test_web_slow_service.py::test_a_refresh_waiting_for_one_project_follows_the_next_choice_too"
+      ]
+    },
+    {
+      "source": "web/src/drafts.blood",
+      "symbol": "ui_loaded",
+      "finding": "退回消息按运行标识合并，跨标签在首次落盘前的竞态待验。",
+      "cases": [
+        "tests/test_web_composer.py::test_other_tab_restores_return_once_before_first_save_completes",
+        "tests/test_web_composer.py::test_reopening_before_a_returned_draft_syncs_does_not_duplicate_it"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "composer",
+      "finding": "可见队列独立于流式消息，长文本展开和位置待验。",
+      "cases": [
+        "tests/test_web_composer.py::test_pending_message_stays_below_streaming_work_and_expands_full_text"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "accept_session",
+      "finding": "会话与事件游标一起恢复，首段重放、未结束回复待验。",
+      "cases": [
+        "tests/test_web_composer.py::test_reopening_a_conversation_shows_the_reply_from_its_start"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "accept",
+      "finding": "撤回响应核对会话和返回标识，原会话持久化由服务端执行。",
+      "cases": [
+        "tests/test_web_composer.py::test_withdrawal_during_navigation_restores_the_original_conversation_draft"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "on",
+      "finding": "换行不触发模型，长列表滚动与光标定位待浏览器复验。",
+      "cases": [
+        "tests/test_web_composer.py::test_shift_enter_in_the_middle_of_a_long_list_keeps_the_edit_in_view",
+        "tests/test_web_composer.py::test_shift_enter_keeps_the_last_line_of_a_wrapped_draft_in_view"
+      ]
+    },
+    {
+      "source": "web/src/forms.blood",
+      "symbol": "form_result",
+      "finding": "通过请求编号匹配当前表单，保存与探测的交错、重试和跨连接超时不能由单一响应测试证明。",
+      "cases": [
+        "tests/test_web_connection_checks.py::test_check_runs_once_after_save_without_locking_and_can_be_retried",
+        "tests/test_web_connection_checks.py::test_failed_check_is_inline_translated_and_does_not_undo_save",
+        "tests/test_web_connection_checks.py::test_first_model_does_not_replace_a_custom_model_draft",
+        "tests/test_web_connection_checks.py::test_late_check_cannot_replace_new_check_or_unsaved_draft",
+        "tests/test_web_connection_checks.py::test_result_is_scoped_to_its_connection_and_survives_reopening",
+        "tests/test_web_connection_checks.py::test_simple_add_and_key_replacement_share_checks_without_duplicate_discovery",
+        "tests/test_web_connection_checks.py::test_timeout_is_nonblocking_and_late_success_does_not_clear_it"
+      ]
+    },
+    {
+      "source": "web/src/mentions.blood",
+      "symbol": "find_candidates",
+      "finding": "建议取决于当前目录和附加目录，需复核首次会话创建前后的范围。",
+      "cases": [
+        "tests/test_web_daily.py::test_add_dir_and_remove_dir_change_the_web_file_picker",
+        "tests/test_web_daily.py::test_additional_folders_in_the_project_picker_before_the_first_message"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "read_draft",
+      "finding": "分会话恢复文字、图片、标签、文件和失败项，需真实页面往返验证。",
+      "cases": [
+        "tests/test_web_daily.py::test_daily_round_trip_preserves_each_draft_and_attachment"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "dismiss",
+      "finding": "对话框和菜单独立关闭，焦点、嵌套、外部点击与键盘边界需浏览器验收。",
+      "cases": [
+        "tests/test_web_daily.py::test_external_dialog_close_settles_and_does_not_close_a_replacement",
+        "tests/test_web_daily.py::test_hidden_sidebar_is_not_keyboard_reachable_and_escape_closes_the_top_layer",
+        "tests/test_web_daily.py::test_native_shortcuts_respect_the_same_modal_boundary_as_page_keys",
+        "tests/test_web_dialogs.py::test_closing_parent_settles_its_nested_question",
+        "tests/test_web_dialogs.py::test_generic_dialog_outside_click_cancels_but_padding_and_drags_do_not"
+      ]
+    },
+    {
+      "source": "web/src/forms.blood",
+      "symbol": "form_request",
+      "finding": "有独立表单请求序号，取消、失败重试和文件面板并行待验证。",
+      "cases": [
+        "tests/test_web_daily.py::test_late_settings_open_cannot_replace_the_latest_page",
+        "tests/test_web_daily.py::test_settings_does_not_disable_the_files_panel_and_can_be_reopened",
+        "tests/test_web_daily.py::test_settings_failed_load_retries_in_place",
+        "tests/test_web_daily.py::test_settings_responds_immediately_and_can_cancel_a_slow_open"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "navigation",
+      "finding": "刷新会重绘侧栏，未确认按下与抬起之间的目标稳定性。",
+      "cases": [
+        "tests/test_web_daily.py::test_search_results_refresh_cannot_swallow_a_click_in_progress"
+      ]
+    },
+    {
+      "source": "web/src/mentions.blood",
+      "symbol": "choose_candidate",
+      "finding": "选取前需要验证候选仍属于当前输入，晚到列表和转场待验。",
+      "cases": [
+        "tests/test_web_daily.py::test_slow_file_suggestions_cannot_return_after_the_person_moves_on"
+      ]
+    },
+    {
+      "source": "web/src/terminal.blood",
+      "symbol": "terminal_received",
+      "finding": "终端请求和对话分离。需真实 PTY 与浏览器确认创建期间隐藏、取消、重复打开和重试。",
+      "cases": [
+        "tests/test_web_daily.py::test_hiding_a_loading_terminal_keeps_it_hidden_and_preserves_focus",
+        "tests/test_web_daily.py::test_repeated_terminal_open_does_not_create_multiple_shells",
+        "tests/test_web_daily.py::test_shell_escape_during_process_start_is_not_lost",
+        "tests/test_web_daily.py::test_terminal_failure_offers_retry_without_losing_the_draft",
+        "tests/test_web_daily.py::test_terminal_late_response_stays_with_its_original_conversation",
+        "tests/test_web_workbench.py::test_more_terminals_than_fit_keep_the_one_in_use_in_sight_and_show_no_scrollbar",
+        "tests/test_web_workbench.py::test_terminal_does_not_send_model_messages_and_appearance_survives_reload"
+      ]
+    },
+    {
+      "source": "web/src/restore.blood",
+      "symbol": "history_click",
+      "finding": "仅对话路径无需等待文件预览。丢失检查点、强制覆盖、多次预览及旧服务协议需补交互测试。",
+      "cases": [
+        "tests/test_web_dialogs.py::test_compact_rewind_confirmation_and_file_toggle",
+        "tests/test_web_dialogs.py::test_conversation_only_does_not_wait_for_a_file_preview",
+        "tests/test_web_dialogs.py::test_preview_failure_and_retry_keep_the_explicit_conversation_only_choice",
+        "tests/test_web_dialogs.py::test_rewind_cancellation_never_confirms",
+        "tests/test_web_dialogs.py::test_rewind_names_kept_and_overwritten_changes_and_asks_to_revert_anyway",
+        "tests/test_web_dialogs.py::test_rewind_preview_failure_retry_and_late_result",
+        "tests/test_web_dialogs.py::test_rewind_rows_keep_the_file_name_and_line_up_what_happens_to_each",
+        "tests/test_web_dialogs.py::test_rewind_without_file_changes_and_enter_confirmation",
+        "tests/test_web_rewind_compatibility.py::test_old_service_does_not_substitute_the_latest_checkpoint_for_an_unrecorded_earlier_one",
+        "tests/test_web_rewind_compatibility.py::test_old_service_no_changes_is_not_reported_as_a_preview_failure",
+        "tests/test_web_rewind_compatibility.py::test_old_service_previews_the_selected_checkpoint_and_rewinds_real_files"
+      ]
+    },
+    {
+      "source": "web/src/picture.blood",
+      "symbol": "picture_input",
+      "finding": "预览手势和关闭分开处理，暗区点击与焦点恢复待窗口验证。",
+      "cases": [
+        "tests/test_web_dialogs.py::test_image_drag_does_not_close_and_stacked_preview_only_closes_itself",
+        "tests/test_web_dialogs.py::test_image_preview_all_empty_space_closes_and_restores_focus"
+      ]
+    },
+    {
+      "source": "web/src/resource_tickets.blood",
+      "symbol": "renew_media",
+      "finding": "有资源凭据更新路径，长时间打开与过期窗口需实测。",
+      "cases": [
+        "tests/test_web_e2e.py::test_urls_built_with_an_asset_ticket_stay_good_while_the_page_is_open"
+      ]
+    },
+    {
+      "source": "web/src/transcript.blood",
+      "symbol": "tool_row",
+      "finding": "已有工具状态展示，仍需区分停止、失败和重载后的状态。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed",
+        "tests/test_web_ui.py::test_work_summary_distinguishes_failed_from_stopped"
+      ]
+    },
+    {
+      "source": "src/agent.blood",
+      "symbol": "resume_failed",
+      "finding": "重试依赖失败轮号，需跨界面核对原图和已完成步骤不重复。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_a_failed_turn_is_tried_again_with_the_same_message",
+        "tests/test_web_e2e_more.py::test_try_again_keeps_images_and_completed_steps"
+      ]
+    },
+    {
+      "source": "src/inbox.blood",
+      "symbol": "change_queue",
+      "finding": "通过项编号撤回附件，停止后未送达内容返回草稿。需窗口重放确认视觉状态和后续重发。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_a_queued_message_is_taken_back_before_the_model_reads_it",
+        "tests/test_web_e2e_more.py::test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered",
+        "tests/test_web_e2e_more.py::test_stopping_returns_a_queued_image_to_the_composer"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "notify",
+      "finding": "事件驱动状态机需要补交错输入、超时和导航序列的随机回归。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_state_machine_fuzz_invariants"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "on",
+      "finding": "组合输入和按键分派存在，未确认页面无焦点、输入历史和草稿返回的完整行为。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_the_composer_does_not_lose_or_misread_what_the_person_does",
+        "tests/test_web_e2e.py::test_web_e2e_typing_with_nothing_focused_writes_in_the_input",
+        "tests/test_web_e2e.py::test_web_e2e_up_and_down_go_through_sent_messages_and_back_to_the_draft",
+        "tests/test_web_feel.py::test_before_a_model_is_connected_the_cursor_is_not_in_the_message_box_but_typing_goes_there"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "choose_model",
+      "finding": "未创建会话时选择模型只查元数据。需对照不同模型允许的推理级别。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_the_model_is_picked_on_a_new_session_without_starting_one",
+        "tests/test_web_e2e_more.py::test_the_effort_buttons_are_those_the_picked_model_takes",
+        "tests/test_web_e2e_more.py::test_the_model_chip_opens_one_panel_at_once_with_the_models_and_the_effort"
+      ]
+    },
+    {
+      "source": "web/src/inline.blood",
+      "symbol": "web_link",
+      "finding": "外部网址与本地路径分流，错误中的网址打开行为待验。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_the_page_an_error_names_can_be_opened"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "process_events",
+      "finding": "依据当前游标与任务识别更新，跨进程只读跟随和双标签一致性待验。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_two_tabs_on_one_session_stay_in_step",
+        "tests/test_web_e2e_more.py::test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_stays",
+        "tests/test_web_slow_service.py::test_current_conversation_tracks_the_stream_even_when_the_overview_is_stale"
+      ]
+    },
+    {
+      "source": "web/src/restore.blood",
+      "symbol": "applied",
+      "finding": "已补回退内容放在新草稿前并同时恢复所选图片标签。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_unsent_and_rewound_messages_come_back_without_replacing_the_input"
+      ]
+    },
+    {
+      "source": "client/src/places.blood",
+      "symbol": "template_config",
+      "finding": "用地址模板构造区域、资源、部署和项目字段。未用供应商账号验收。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_amazon_bedrock_is_added_in_the_region_named",
+        "tests/test_web_e2e.py::test_web_e2e_azure_openai_is_added_with_its_resource_and_deployment",
+        "tests/test_web_e2e.py::test_web_e2e_vertex_ai_is_added_with_its_project_and_no_key"
+      ]
+    },
+    {
+      "source": "web/src/forms.blood",
+      "symbol": "form_clicked",
+      "finding": "本地表单动作和密钥存储分离，覆盖、删除确认及取消后的秘密保留待检。",
+      "cases": [
+        "tests/test_web_e2e.py::test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question",
+        "tests/test_web_e2e_more.py::test_settings_ask_before_removing_or_replacing_and_say_what_they_did"
+      ]
+    },
+    {
+      "source": "src/turns.blood",
+      "symbol": "keep_interrupted",
+      "finding": "需要检查手动停止后只把当前尝试已接受的部分回复交给下一轮。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it"
+      ]
+    },
+    {
+      "source": "desktop/src/notices.blood",
+      "symbol": "completed_notice",
+      "finding": "由原生通知接管任务完成提示，网页与桌面默认值和点击跳转需实测。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_a_session_that_finishes_in_the_background_notifies_and_its_notification_opens_it",
+        "tests/test_web_e2e_more.py::test_reply_notifications_default_to_desktop_only"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "click",
+      "finding": "项目路径同步落在界面状态，概览返回只应补空值，需并发选择验证。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_a_sidebar_reload_does_not_undo_a_project_that_is_still_loading",
+        "tests/test_web_slow_service.py::test_a_chosen_project_is_named_before_the_service_answers",
+        "tests/test_web_slow_service.py::test_new_conversation_uses_the_open_session_project_while_the_sidebar_loads"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "request_panel",
+      "finding": "打开和获取面板内容分离，延迟及关闭后的响应需验证不会污染其他面板。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_before_the_list_comes_the_panel_says_so_and_fills_in",
+        "tests/test_web_e2e_more.py::test_the_drawer_leaves_the_input_in_sight_and_closes_from_beside_it",
+        "tests/test_web_layout.py::test_panel_opens_immediately_and_ignores_closed_or_outdated_requests"
+      ]
+    },
+    {
+      "source": "client/src/sidebar.blood",
+      "symbol": "sidebar",
+      "finding": "侧栏按项目与活动分类，历史分页独立。概览仍包含完整会话数组，未满足所有按需加载断言。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_overview_changes_follow_a_running_turn_and_an_undo",
+        "tests/test_web_e2e_more.py::test_sessions_are_pinned_and_archived_from_their_menu",
+        "tests/test_web_e2e_more.py::test_sidebar_limits_apply_independently_without_limiting_history",
+        "tests/test_web_e2e_more.py::test_the_sidebar_lists_every_project_and_session_and_search_finds_projects",
+        "tests/test_web_no_project.py::test_conversations_pagination_pins_archives_search_and_keyboard",
+        "tests/test_web_no_project.py::test_pinned_conversations_activity_and_sticky_section_headings",
+        "tests/test_web_server_extras.py::test_sessions_are_pinned_and_archived_and_the_sidebar_lists_every_project",
+        "tests/test_web_server_extras.py::test_sidebar_assembles_only_visible_rows",
+        "tests/test_web_server_extras.py::test_sidebar_skips_unrelated_histories_and_reuses_unchanged_summaries"
+      ]
+    },
+    {
+      "source": "src/instructions.blood",
+      "symbol": "expand_command",
+      "finding": "复用原生命令正文和参数，需验证网页首发与忙碌插入均按同一规则展开。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_slash_commands_that_are_messages_are_offered_and_sent_as_their_text",
+        "tests/test_web_server_extras.py::test_slash_commands_that_are_messages_are_listed_and_sent_as_their_text"
+      ]
+    },
+    {
+      "source": "client/src/attachments.blood",
+      "symbol": "with_files",
+      "finding": "文字和本机路径分开编码，实际上传不可读文件与二进制拒绝待验。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_text_files_go_with_a_message_and_other_files_are_refused_or_given_as_paths"
+      ]
+    },
+    {
+      "source": "web/src/terminal_view.blood",
+      "symbol": "global_key",
+      "finding": "全局按键和终端输入分派分开，需按焦点检查弹窗返回。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_keys_toggle_the_sidebar_list_the_keys_rename_and_return_from_menus"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "draw",
+      "finding": "全页面可访问名称与朗读频率需真实辅助技术核验。",
+      "cases": [
+        "tests/test_web_e2e_more.py::test_the_conversation_is_not_read_out_word_by_word_and_every_button_has_a_name"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "process_events",
+      "finding": "流式文本和最终记录分开维护，需浏览器验证恢复标签、滚动和分帧结束。",
+      "cases": [
+        "tests/test_web_feel.py::test_a_finished_turn_shows_the_whole_reply_before_the_next_frame",
+        "tests/test_web_feel.py::test_a_reply_flows_in_at_a_pace_a_person_can_read",
+        "tests/test_web_feel.py::test_external_progress_keeps_the_open_work_and_reading_position",
+        "tests/test_web_feel.py::test_returning_to_a_live_reply_skips_only_the_accumulated_text"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "draw",
+      "finding": "视觉交互待验。按钮、对话框、拖入提示、追随和减少动态效果不能用后端测试替代。",
+      "cases": [
+        "tests/test_web_feel.py::test_a_menu_grows_from_its_control_and_a_dialog_comes_forward",
+        "tests/test_web_feel.py::test_back_to_latest_travels_and_keeps_following",
+        "tests/test_web_feel.py::test_buttons_give_under_the_pointer",
+        "tests/test_web_feel.py::test_files_held_over_the_window_ring_the_input_in_the_logos_colours",
+        "tests/test_web_feel.py::test_one_turn_has_no_rail_of_marks_beside_it",
+        "tests/test_web_feel.py::test_reduced_motion_leaves_everything_still"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "click",
+      "finding": "归档、删除与恢复需要真实用户操作验证时间窗和会话定位。",
+      "cases": [
+        "tests/test_web_feel.py::test_archiving_and_deleting_can_be_undone_from_the_toast"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "draw",
+      "finding": "中文控件存在，尚未实现完整语言包动态切换与所有界面文案对照。",
+      "cases": [
+        "tests/test_web_feel.py::test_chinese_covers_the_settings_pages_and_the_pickers",
+        "tests/test_web_model_settings.py::test_model_configuration_has_chinese_labels_without_translating_model_ids",
+        "tests/test_web_saved_model_lists.py::test_the_models_card_speaks_chinese",
+        "tests/test_web_service_tier.py::test_tier_control_is_translated_and_can_save_in_chinese",
+        "tests/test_web_tool_titles.py::test_waiting_for_an_answer_is_said_in_the_language_of_the_interface"
+      ]
+    },
+    {
+      "source": "web/src/forms.blood",
+      "symbol": "form_result",
+      "finding": "切换默认后触发刷新，徽标和成功提示待实测。",
+      "cases": [
+        "tests/test_web_feel.py::test_making_a_connection_the_default_moves_its_badge_and_says_so"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "navigation",
+      "finding": "区分空会话和已选会话，需检查导航高亮。",
+      "cases": [
+        "tests/test_web_feel.py::test_new_session_is_marked_only_while_no_session_is_open"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "picker_rows",
+      "finding": "无发现结果时回退到连接模型，仍需验证已手填但未被列表包含的模型。",
+      "cases": [
+        "tests/test_web_feel.py::test_the_model_in_use_is_listed_where_the_service_lists_none"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "previous_messages",
+      "finding": "旧记录分页有游标，追加日志后的查找位置仍需浏览器验收。",
+      "cases": [
+        "tests/test_web_feel.py::test_watched_journal_append_does_not_jump_back_to_the_first_search_match"
+      ]
+    },
+    {
+      "source": "web/src/restore.blood",
+      "symbol": "applied",
+      "finding": "按选择提交还原并刷新会话，需核对指定文件及二次确认。",
+      "cases": [
+        "tests/test_web_file_revert.py::test_confirm_whole_file_and_put_it_back"
+      ]
+    },
+    {
+      "source": "web/src/documents.blood",
+      "symbol": "document_preview",
+      "finding": "预览按文件类型分派。浏览器、移动布局、页签滚动和刷新交错仍需视觉与文件校验。",
+      "cases": [
+        "tests/test_web_file_review.py::test_file_matrix_previews_menus_downloads_copy_and_finder",
+        "tests/test_web_file_review.py::test_html_source_refresh_tabs_browser_actions_and_mobile",
+        "tests/test_web_preview.py::test_document_layout_and_responsive_chrome",
+        "tests/test_web_preview.py::test_preview_default_and_context_actions",
+        "tests/test_web_preview.py::test_tabs_keep_pdf_mounted_scroll_refresh_and_keyboard",
+        "tests/test_web_preview.py::test_unsupported_document_stays_inline_and_file_browser_has_context_menu",
+        "tests/test_web_ui.py::test_preview_tabs_markdown_source_html_and_stale_requests",
+        "tests/test_worktree_files.py::test_worktree_markdown_preview_and_context_actions"
+      ]
+    },
+    {
+      "source": "src/editors.blood",
+      "symbol": "external_open",
+      "finding": "本机程序以参数启动，未逐一验证配置页、显式 POST、平台回退与失败状态。",
+      "cases": [
+        "tests/test_web_files.py::test_about_opens_the_user_config_without_an_active_session",
+        "tests/test_web_files.py::test_native_actions_are_authenticated_post_only_and_use_argv",
+        "tests/test_web_files.py::test_native_failures_and_linux_fallback",
+        "tests/test_web_files.py::test_open_settings_only_launches_the_user_config_on_request"
+      ]
+    },
+    {
+      "source": "src/workspace.blood",
+      "symbol": "workspace_request",
+      "finding": "以会话根和文件边界检查读取，仍需工作目录变化及符号链接组合验证。",
+      "cases": [
+        "tests/test_web_files.py::test_files_resolve_against_current_workdir_and_survive_reload",
+        "tests/test_web_files.py::test_invalid_missing_outside_and_symlink_paths_are_refused",
+        "tests/test_web_ui.py::test_preview_is_readonly_capped_authenticated_and_root_restricted"
+      ]
+    },
+    {
+      "source": "src/html_preview.blood",
+      "symbol": "granted_document",
+      "finding": "浏览和下载使用授权检查，脚本不可执行和类型误判需在实际浏览器核实。",
+      "cases": [
+        "tests/test_web_files.py::test_programs_cannot_be_opened_and_html_downloads_cannot_execute"
+      ]
+    },
+    {
+      "source": "web/src/link_labels.blood",
+      "symbol": "inline_file",
+      "finding": "链接解析与文件按钮分流。带空白、特殊协议、流式重绘需逐例对照。",
+      "cases": [
+        "tests/test_web_files.py::test_file_links_in_saved_and_streaming_replies",
+        "tests/test_web_files.py::test_local_links_allow_whitespace_around_destination",
+        "tests/test_web_files.py::test_local_markdown_links_have_open_and_menu_buttons",
+        "tests/test_web_files.py::test_nonlocal_schemes_do_not_become_file_controls",
+        "tests/test_web_files.py::test_padded_destinations_keep_web_links_and_scheme_checks"
+      ]
+    },
+    {
+      "source": "web/src/picture_view.blood",
+      "symbol": "picture_view",
+      "finding": "有预览与缩放界面，原始像素复制、另存和窗口缩放待验。",
+      "cases": [
+        "tests/test_web_images.py::test_image_actions_copy_original_pixels_and_save_current_attachment",
+        "tests/test_web_images.py::test_image_preview_fits_both_axes_and_resizes_without_scrolling"
+      ]
+    },
+    {
+      "source": "client/src/sidebar.blood",
+      "symbol": "review_targets",
+      "finding": "已读回执以会话为单位生成，手动未读跨刷新需界面复验。",
+      "cases": [
+        "tests/test_web_layout.py::test_mark_unread_survives_sidebar_refresh_until_reviewed_or_opened"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "navigation",
+      "finding": "侧栏导航入口依赖页面状态，无项目时的可达性待验。",
+      "cases": [
+        "tests/test_web_layout.py::test_sidebar_search_and_inbox_are_reachable_without_project_tabs"
+      ]
+    },
+    {
+      "source": "src/bash.blood",
+      "symbol": "find_bash",
+      "finding": "Windows 采用 Git Bash。ACP 已有本机实现，上游平台禁用行为需单列。",
+      "cases": [
+        "tests/test_ux_matrix.py::test_windows_with_git_bash_is_not_turned_away_and_acp_says_why_it_cannot_run"
+      ]
+    },
+    {
+      "source": "client/src/connections.blood",
+      "symbol": "merge_models",
+      "finding": "模型元数据与手动覆盖合并。空结果不能清除用户设置，切换时需区分自动值。",
+      "cases": [
+        "tests/test_web_model_metadata.py::test_automatic_limits_save_per_model_and_existing_sessions_stay_unchanged",
+        "tests/test_web_model_metadata.py::test_editing_and_clearing_saved_suggestions_updates_the_same_model",
+        "tests/test_web_model_metadata.py::test_existing_manual_connection_limits_are_not_replaced",
+        "tests/test_web_model_metadata.py::test_lookup_failure_keeps_custom_model_usable",
+        "tests/test_web_model_metadata.py::test_removing_known_model_override_does_not_restore_it_from_catalog",
+        "tests/test_web_model_metadata.py::test_selecting_and_typing_fill_limits_and_unknown_models_clear_only_automatic_values",
+        "tests/test_web_model_metadata.py::test_unsaved_custom_connection_can_fill_limits_without_loading_remote_models"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "accept",
+      "finding": "有序号及模型名检查，需补同名不同连接和手工编辑的交错。",
+      "cases": [
+        "tests/test_web_model_metadata.py::test_late_metadata_cannot_overwrite_a_newer_model_or_manual_edit"
+      ]
+    },
+    {
+      "source": "web/src/forms.blood",
+      "symbol": "form_view",
+      "finding": "中文元数据、手工输入和窄屏布局待实机验证。",
+      "cases": [
+        "tests/test_web_model_metadata.py::test_real_bundled_metadata_in_chinese_desktop_and_mobile",
+        "tests/test_web_model_settings.py::test_model_discovery_failure_keeps_custom_input_and_mobile_layout_fits"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "load_route",
+      "finding": "新会话的预选模型绑定连接配置摘要。同一连接修改地址也会失效。草稿恢复时没有摘要只恢复思考等级。",
+      "cases": [
+        "tests/test_web_model_picker.py::test_default_change_before_creation_cannot_apply_a_pick_from_the_old_connection",
+        "tests/test_web_model_picker.py::test_editing_a_connection_invalidates_its_cache_but_preserves_the_old_session",
+        "tests/test_web_model_picker.py::test_pending_new_model_does_not_follow_a_default_connection_change",
+        "tests/test_web_model_picker.py::test_saved_new_model_is_restored_only_for_the_same_connection"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "browse_models",
+      "finding": "已补 A 到 B 再到 A 和关闭后返回的响应隔离。",
+      "cases": [
+        "tests/test_web_model_picker.py::test_discovery_from_a_new_default_cannot_be_shown_under_the_old_scope",
+        "tests/test_web_model_picker.py::test_old_discovery_cannot_fill_or_finish_a_new_request_even_after_switching_back",
+        "tests/test_web_model_picker_groups.py::test_a_late_answer_is_not_drawn_into_a_reopened_panel",
+        "tests/test_web_model_picker_groups.py::test_slow_discovery_on_one_connection_does_not_replace_another_list"
+      ]
+    },
+    {
+      "source": "src/models.blood",
+      "symbol": "models_scope",
+      "finding": "按连接身份与端点确定范围，不依赖模型和思考等级，需逐入口复核。",
+      "cases": [
+        "tests/test_web_model_picker.py::test_gateway_model_scope_does_not_change_with_the_models_route",
+        "tests/test_web_model_picker.py::test_model_scope_changes_with_connection_identity",
+        "tests/test_web_model_picker.py::test_model_scope_is_shared_by_state_and_discovery_and_ignores_model_and_effort"
+      ]
+    },
+    {
+      "source": "src/models.blood",
+      "symbol": "picker_models",
+      "finding": "各连接保存列表优先级与旧格式继承待核。",
+      "cases": [
+        "tests/test_web_model_picker.py::test_lists_kept_before_show_on_each_connection_until_it_has_its_own"
+      ]
+    },
+    {
+      "source": "src/credentials.blood",
+      "symbol": "run_credential",
+      "finding": "持续推理要求支持的模型和认证方式，客户端选项可见性另验。",
+      "cases": [
+        "tests/test_web_model_picker.py::test_persistent_is_an_explicit_choice_only_on_the_supported_model"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "picker_rows",
+      "finding": "无结果时允许手输，错误提示与匹配前缀时保留自定义项待验。",
+      "cases": [
+        "tests/test_web_model_picker.py::test_safe_discovery_errors_keep_manual_model_entry",
+        "tests/test_web_model_picker.py::test_unavailable_discovery_keeps_manual_input_without_advertising_global_history",
+        "tests/test_web_model_picker_groups.py::test_a_typed_custom_name_still_applies_to_the_default_connection"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "choose_row",
+      "finding": "选择显式连接和模型并把原有默认连接摘要交给服务端。已补刷新后保留选择，跨窗口保存连接的冲突提示仍需实测。",
+      "cases": [
+        "tests/test_web_model_picker_groups.py::test_a_connection_without_a_default_model_saves_the_pick_and_activates",
+        "tests/test_web_model_picker_groups.py::test_an_overview_reload_during_the_pick_keeps_the_picked_model",
+        "tests/test_web_model_picker_groups.py::test_clicking_a_groups_row_activates_that_connection_for_the_first_message",
+        "tests/test_web_model_picker_groups.py::test_enter_on_a_group_row_switches_connections_too",
+        "tests/test_web_model_picker_groups.py::test_picking_after_an_edit_elsewhere_does_not_overwrite_it"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "browse_models",
+      "finding": "分组按选择发起请求，多连接的等待和错误状态需验证互不阻塞。",
+      "cases": [
+        "tests/test_web_model_picker_groups.py::test_a_failing_connection_shows_its_error_inline_and_the_rest_still_work",
+        "tests/test_web_model_picker_groups.py::test_a_keyless_openai_chat_connection_lists_models_in_its_group",
+        "tests/test_web_model_picker_groups.py::test_a_slow_default_connection_does_not_hold_back_the_groups",
+        "tests/test_web_model_picker_groups.py::test_switcher_only_on_new_conversations_and_other_lists_load_on_demand"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "highlighted",
+      "finding": "已补精确匹配优先及同名时优先当前连接。显式导航优先自动高亮。",
+      "cases": [
+        "tests/test_web_model_picker_groups.py::test_a_shared_model_is_marked_current_only_in_the_default_list",
+        "tests/test_web_model_picker_groups.py::test_an_exact_id_another_connection_lists_is_highlighted_there",
+        "tests/test_web_model_picker_groups.py::test_typing_after_navigating_moves_the_highlight_to_the_first_match",
+        "tests/test_web_model_picker_groups.py::test_typing_an_exact_id_of_a_group_wins_over_a_prefix_match_of_the_default_list",
+        "tests/test_web_model_picker_groups.py::test_typing_an_id_the_default_list_also_lists_stays_on_the_default_connection"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "picker_rows",
+      "finding": "搜索跨组，清空后按浏览组显示，需验设置变化后重开。",
+      "cases": [
+        "tests/test_web_model_picker_groups.py::test_browsing_is_local_and_clicking_keeps_the_same_panel",
+        "tests/test_web_model_picker_groups.py::test_search_crosses_connections_and_clearing_it_restores_the_browsed_list",
+        "tests/test_web_model_picker_groups.py::test_settings_changes_show_up_when_the_panel_is_opened_again"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "model_key",
+      "finding": "未查询时高亮当前行。当前自定义模型未列出时回车需防误选。",
+      "cases": [
+        "tests/test_web_model_picker_groups.py::test_enter_right_after_opening_cannot_switch_from_a_namesake_group_row"
+      ]
+    },
+    {
+      "source": "client/src/connections.blood",
+      "symbol": "connection_act",
+      "finding": "有连接配置、切换和发现入口，需用多个端点验证额外参数往返。",
+      "cases": [
+        "tests/test_web_model_settings.py::test_add_edit_discover_and_switch_independent_connections",
+        "tests/test_web_model_settings.py::test_advanced_can_load_new_connection_models_immediately_after_saving",
+        "tests/test_web_model_settings.py::test_custom_connection_key_gateway_and_extra_parameters_round_trip",
+        "tests/test_web_model_settings.py::test_gateway_can_configure_the_runtime_supported_anthropic_endpoint",
+        "tests/test_web_model_settings.py::test_load_models_is_explicit_uses_saved_defaults_and_accepts_custom_ids",
+        "tests/test_web_model_settings.py::test_models_page_lists_each_connection_with_its_model_and_key_and_edits_the_one_picked"
+      ]
+    },
+    {
+      "source": "web/src/forms.blood",
+      "symbol": "form_result",
+      "finding": "按表单序号接收响应，脏表单和保存期间的并发操作待验。",
+      "cases": [
+        "tests/test_web_model_settings.py::test_dirty_switch_can_be_cancelled_without_losing_key_or_draft",
+        "tests/test_web_model_settings.py::test_invalid_json_and_failed_save_preserve_draft_and_do_not_change_settings",
+        "tests/test_web_model_settings.py::test_key_save_failure_is_explicit_and_unlocks_form_without_losing_key",
+        "tests/test_web_model_settings.py::test_save_locks_the_submitted_form_until_defaults_are_written",
+        "tests/test_web_model_settings.py::test_slow_discovery_does_not_replace_choices_after_connection_changes"
+      ]
+    },
+    {
+      "source": "src/settings.blood",
+      "symbol": "new_config",
+      "finding": "新会话合成默认配置，部分写入保护和显式端点校验需从表单运行完整流程。",
+      "cases": [
+        "tests/test_web_model_settings.py::test_empty_model_and_effort_restore_defaults_and_custom_chatgpt_auth_is_rejected",
+        "tests/test_web_model_settings.py::test_invalid_connection_settings_do_not_partially_save"
+      ]
+    },
+    {
+      "source": "client/src/admin.blood",
+      "symbol": "management",
+      "finding": "常规配置与会话配置分开，需核对其他页原样保留。",
+      "cases": [
+        "tests/test_web_model_settings.py::test_general_keeps_limits_and_environment_folded_and_saves_only_them",
+        "tests/test_web_model_settings.py::test_models_edits_defaults_without_changing_existing_session_or_other_settings"
+      ]
+    },
+    {
+      "source": "client/src/connections.blood",
+      "symbol": "set_profile",
+      "finding": "移除覆盖后的默认值需逐字段复测。",
+      "cases": [
+        "tests/test_web_model_settings.py::test_model_override_editor_roundtrips_and_removal_restores_connection_limits"
+      ]
+    },
+    {
+      "source": "client/src/connections.blood",
+      "symbol": "connection_act",
+      "finding": "删除确认和保留独立凭据需对照真实操作。",
+      "cases": [
+        "tests/test_web_model_settings.py::test_nondefault_delete_requires_confirmation_and_preserves_saved_key"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "select_session",
+      "finding": "无项目会话有独立草稿键，导航刷新待实测。",
+      "cases": [
+        "tests/test_web_no_project.py::test_no_project_browser_turn_navigation_and_restore"
+      ]
+    },
+    {
+      "source": "desktop/src/model.blood",
+      "symbol": "switch_to",
+      "finding": "原生窗口恢复选择和首次无项目状态待验。",
+      "cases": [
+        "tests/test_web_no_project.py::test_desktop_restores_selection_or_starts_with_no_project"
+      ]
+    },
+    {
+      "source": "web/src/drafts.blood",
+      "symbol": "flush_drafts",
+      "finding": "草稿按键和修订发送，大体积 UTF-8、失败重试与提示清除待验。",
+      "cases": [
+        "tests/test_web_notices.py::test_chinese_draft_larger_than_keepalive_byte_limit_saves",
+        "tests/test_web_notices.py::test_failed_draft_sync_retries_and_clears_the_warning"
+      ]
+    },
+    {
+      "source": "web/src/forms.blood",
+      "symbol": "form_result",
+      "finding": "连接探测有独立编号，需验证超时不会将运行中任务误标空闲。",
+      "cases": [
+        "tests/test_web_notices.py::test_failed_connection_probe_does_not_pretend_running_turn_is_idle",
+        "tests/test_web_notices.py::test_late_connection_probe_cannot_revive_old_session_or_notice"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "forget_work",
+      "finding": "切换时清理预览和提交编号，需验证旧失败回执与停止后的刷新。",
+      "cases": [
+        "tests/test_web_notices.py::test_late_rewind_response_cannot_change_another_conversation",
+        "tests/test_web_notices.py::test_late_stop_failure_cannot_unstop_the_new_session",
+        "tests/test_web_notices.py::test_rewind_error_notice_is_cleared_on_navigation",
+        "tests/test_web_notices.py::test_rewind_refreshes_stale_busy_state_after_stop",
+        "tests/test_web_notices.py::test_switch_while_confirming_rewind_never_targets_the_new_session"
+      ]
+    },
+    {
+      "source": "web/src/terminal_view.blood",
+      "symbol": "terminal_panel",
+      "finding": "终端依赖 PTY 和键盘转换，组合字符、备用屏、滚动与终端查询待专项复测。",
+      "cases": [
+        "tests/test_web_panels.py::test_a_mark_without_a_base_does_not_consume_a_column_or_replace_existing_text",
+        "tests/test_web_panels.py::test_colours_and_attributes_are_kept_per_cell",
+        "tests/test_web_panels.py::test_combining_marks_stay_with_their_base_across_writes_and_at_the_margin",
+        "tests/test_web_panels.py::test_combining_runs_stay_bounded_without_advancing_or_forcing_an_early_wrap",
+        "tests/test_web_panels.py::test_full_screen_programs_get_their_alternate_screen_and_scroll_region_back",
+        "tests/test_web_panels.py::test_lines_scrolled_off_stay_in_the_scrollback_and_resizing_keeps_the_last_lines",
+        "tests/test_web_panels.py::test_marks_keep_the_base_style_and_do_not_displace_the_next_character",
+        "tests/test_web_panels.py::test_the_shell_s_questions_are_answered_and_keys_follow_its_cursor_mode",
+        "tests/test_web_panels.py::test_the_terminal_moves_its_cursor_erases_and_overwrites_as_a_shell_expects",
+        "tests/test_web_panels.py::test_wide_characters_take_two_cells_and_lines_wrap_at_the_edge"
+      ]
+    },
+    {
+      "source": "web/src/restore.blood",
+      "symbol": "patch_preview",
+      "finding": "有差异预览，行号及逐行审查备注映射待核。",
+      "cases": [
+        "tests/test_web_panels.py::test_diff_lines_carry_their_numbers_and_file_for_a_review_comment_and_are_coloured"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "composer_model",
+      "finding": "按连接和模型生成展示名，技术标识不得随翻译改变。",
+      "cases": [
+        "tests/test_web_panels.py::test_the_composer_names_a_model_as_people_say_it",
+        "tests/test_web_polish.py::test_the_model_picker_says_names_as_people_do_and_which_service_offers_each"
+      ]
+    },
+    {
+      "source": "src/login.blood",
+      "symbol": "service_of",
+      "finding": "按实际端点和供应商匹配模板，需验证改址后不沿用旧标识。",
+      "cases": [
+        "tests/test_web_polish.py::test_a_gateway_is_not_taken_for_the_service_its_endpoint_once_named"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "submit",
+      "finding": "失败恢复草稿，缺少模型时连接引导待验。",
+      "cases": [
+        "tests/test_web_polish.py::test_a_message_without_a_model_opens_the_way_to_connect_one_and_stays"
+      ]
+    },
+    {
+      "source": "client/src/places.blood",
+      "symbol": "template_fields",
+      "finding": "预置服务按模板收集参数，需验证首次配置。",
+      "cases": [
+        "tests/test_web_polish.py::test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key"
+      ]
+    },
+    {
+      "source": "client/src/sidebar.blood",
+      "symbol": "sidebar",
+      "finding": "折叠项目中工作和未读标志待视觉检查。",
+      "cases": [
+        "tests/test_web_polish.py::test_a_working_conversation_is_seen_in_a_folded_project_and_its_dot_never_covers_a_title",
+        "tests/test_web_polish.py::test_folded_conversations_show_working_then_unread_until_reviewed"
+      ]
+    },
+    {
+      "source": "web/src/transcript.blood",
+      "symbol": "conversation",
+      "finding": "回答与工作区块分别绘制，跨插话折叠及重放边界待验。",
+      "cases": [
+        "tests/test_web_polish.py::test_work_folds_on_its_own_side_of_a_message_sent_meanwhile_however_the_session_is_opened",
+        "tests/test_web_tool_titles.py::test_multiple_command_groups_have_no_count_headers_live_or_in_history",
+        "tests/test_web_tool_titles.py::test_the_work_folds_on_each_side_of_an_answer_and_waiting_for_it_is_not_work"
+      ]
+    },
+    {
+      "source": "web/src/picture.blood",
+      "symbol": "show_picture",
+      "finding": "图片统一预览，文件和附件的动作差异与焦点待实测。",
+      "cases": [
+        "tests/test_web_preview.py::test_desktop_picture_menu_distinguishes_files_from_attachments",
+        "tests/test_web_preview.py::test_image_file_entry_points_share_popup",
+        "tests/test_web_preview.py::test_reply_image_opens_popup_with_keyboard_without_changing_sidebar"
+      ]
+    },
+    {
+      "source": "src/workspace.blood",
+      "symbol": "image_bytes",
+      "finding": "需验真实文件类型和符号链接越界限制。",
+      "cases": [
+        "tests/test_web_preview.py::test_image_symlink_with_document_name_uses_server_type"
+      ]
+    },
+    {
+      "source": "web/src/settings_layout.blood",
+      "symbol": "settings",
+      "finding": "进度选项、旧版服务和失败反馈需联测。",
+      "cases": [
+        "tests/test_web_progress.py::test_chinese_label_and_mobile_layout",
+        "tests/test_web_progress.py::test_desktop_restart_is_explicit_and_failure_stays_visible_above_settings",
+        "tests/test_web_progress.py::test_failed_save_leaves_the_switch_as_it_was",
+        "tests/test_web_progress.py::test_old_service_explains_restart_instead_of_showing_an_unsupported_switch",
+        "tests/test_web_progress.py::test_on_by_default_and_switches_without_a_cost_question"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "process_events",
+      "finding": "重试来自事件消费，重连、倒计时和诊断去重待验。",
+      "cases": [
+        "tests/test_web_retry.py::test_a_retry_is_tinted_and_marked_as_a_notice_is_and_has_no_bar_down_its_side",
+        "tests/test_web_retry.py::test_a_retry_that_fails_again_at_once_keeps_one_box_in_place",
+        "tests/test_web_retry.py::test_diagnostics_are_visible_escaped_and_countdown_does_not_duplicate",
+        "tests/test_web_retry.py::test_final_errors_clear_retry_and_keep_provider_guidance",
+        "tests/test_web_retry.py::test_network_status_restores_from_hello_and_is_translated"
+      ]
+    },
+    {
+      "source": "web/src/favorites.blood",
+      "symbol": "toggle_star",
+      "finding": "连接收藏与可见模型列表不同，设置入口、排序和即时写入仍需验证。",
+      "cases": [
+        "tests/test_web_saved_model_lists.py::test_a_big_discovery_is_listed_off_until_chosen",
+        "tests/test_web_saved_model_lists.py::test_a_pending_pick_survives_a_list_edit",
+        "tests/test_web_saved_model_lists.py::test_a_switch_answers_the_click_before_the_save_and_goes_back_when_the_save_fails",
+        "tests/test_web_saved_model_lists.py::test_all_from_the_service_goes_back_to_discovery_and_remembers_the_choice",
+        "tests/test_web_saved_model_lists.py::test_choosing_starts_from_the_model_in_use_and_each_change_applies_at_once",
+        "tests/test_web_saved_model_lists.py::test_opening_the_models_card_adds_no_connection_models_request",
+        "tests/test_web_saved_model_lists.py::test_reopening_during_a_list_save_cannot_reuse_the_previous_reply",
+        "tests/test_web_saved_model_lists.py::test_the_card_names_its_two_states_and_uses_the_apps_own_switches",
+        "tests/test_web_saved_model_lists.py::test_the_chosen_list_follows_the_display_order",
+        "tests/test_web_saved_model_lists.py::test_the_conversation_picker_offers_the_saved_list_and_the_edit",
+        "tests/test_web_saved_model_lists.py::test_the_new_session_page_offers_the_saved_list",
+        "tests/test_web_saved_model_lists.py::test_turning_a_model_on_keeps_focus_and_scroll"
+      ]
+    },
+    {
+      "source": "web/src/transcript.blood",
+      "symbol": "conversation",
+      "finding": "消息由持久记录和流式事件绘制。文件元数据、纯附件、旧语法与路径分离待补。",
+      "cases": [
+        "tests/test_web_sent_files.py::test_a_message_offers_copy_and_undo_but_no_edit",
+        "tests/test_web_sent_files.py::test_file_only_message_has_a_pill_without_an_empty_bubble",
+        "tests/test_web_sent_files.py::test_image_only_message_has_no_placeholder_bubble",
+        "tests/test_web_sent_files.py::test_images_wrap_above_files_and_text_live_and_after_reload",
+        "tests/test_web_sent_files.py::test_old_messages_multiple_references_and_images_render_without_metadata",
+        "tests/test_web_sent_files.py::test_parser_preserves_prose_commands_code_and_whitespace",
+        "tests/test_web_sent_files.py::test_restoring_a_message_keeps_paths_out_of_current_draft",
+        "tests/test_web_sent_files.py::test_sent_file_and_text_are_separate_live_after_reload_and_reopening"
+      ]
+    },
+    {
+      "source": "client/src/tiers.blood",
+      "symbol": "tier_act",
+      "finding": "服务等级独立设置，未知值、订阅提示和保存失败待验。",
+      "cases": [
+        "tests/test_web_service_tier.py::test_chatgpt_hint_and_mobile_layout",
+        "tests/test_web_service_tier.py::test_model_limit_suggestions_do_not_infer_or_scope_the_connection_tier",
+        "tests/test_web_service_tier.py::test_unknown_saved_tier_and_failed_save_preserve_draft"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "select_session",
+      "finding": "按会话恢复草稿，浏览器历史与重新打开待验。",
+      "cases": [
+        "tests/test_web_sessions.py::test_browser_session_switching"
+      ]
+    },
+    {
+      "source": "web/src/local_commands.blood",
+      "symbol": "run_local",
+      "finding": "本地命令独立请求，需覆盖重复 Enter 和新建失败后的发送锁解除。",
+      "cases": [
+        "tests/test_web_slow_service.py::test_a_second_enter_does_not_start_another_session_for_a_shell_command",
+        "tests/test_web_slow_service.py::test_failed_shell_session_creation_releases_the_send_guard"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "accept",
+      "finding": "概览按序号接收，切换时需保证命令目录只取当前工作目录。",
+      "cases": [
+        "tests/test_web_slow_service.py::test_a_slow_command_list_cannot_replace_the_next_sessions_commands"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "on",
+      "finding": "输入法组合状态不应提交，延迟项目选择期间需实机核验。",
+      "cases": [
+        "tests/test_web_slow_service.py::test_a_word_being_composed_is_not_entered_twice_when_the_project_answers"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "process_events",
+      "finding": "事件和概览独立请求，需压测连续事件期间的写入和调度。",
+      "cases": [
+        "tests/test_web_slow_service.py::test_event_burst_leaves_room_for_saving_and_refreshes_again_afterwards",
+        "tests/test_web_slow_service.py::test_live_replies_do_not_wait_for_a_project_overview"
+      ]
+    },
+    {
+      "source": "web/src/navigation.blood",
+      "symbol": "browse_session",
+      "finding": "点击后等读取成功再切换会话，重复点击复用请求。切换目标取消旧请求。失败时原有流式回复及草稿不动。",
+      "cases": [
+        "tests/test_web_slow_service.py::test_history_timeout_keeps_the_previous_session_and_allows_retry",
+        "tests/test_web_slow_service.py::test_leaving_an_opening_session_releases_its_connection_for_a_draft",
+        "tests/test_web_slow_service.py::test_switch_keeps_the_visible_chat_live_and_cancels_superseded_reads"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "activity_request",
+      "finding": "按目标列表批量提交，需窗口内统计实际请求。",
+      "cases": [
+        "tests/test_web_slow_service.py::test_sidebar_batches_seen_updates_instead_of_saving_the_whole_list_per_row"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "process_events",
+      "finding": "快照跳过说明在命令结束后是否留存待验。",
+      "cases": [
+        "tests/test_web_snapshot_wait.py::test_show_skipped_snapshot_for_a_completed_command"
+      ]
+    },
+    {
+      "source": "web/src/inline.blood",
+      "symbol": "request_media",
+      "finding": "有媒体键和会话快照。流式刷新时节点身份和同名路径替换待验。",
+      "cases": [
+        "tests/test_web_streamed_images.py::test_failed_image_fallback_stays_stable_during_streaming",
+        "tests/test_web_streamed_images.py::test_image_already_shown_at_block_end_does_not_revert_when_text_resumes",
+        "tests/test_web_streamed_images.py::test_multiple_and_repeated_images_keep_their_own_nodes",
+        "tests/test_web_streamed_images.py::test_pending_image_request_survives_more_streamed_text",
+        "tests/test_web_streamed_images.py::test_reply_image_loads_before_stream_ends_and_keeps_its_node",
+        "tests/test_web_streamed_images.py::test_streamed_image_survives_source_deletion_and_path_reuse"
+      ]
+    },
+    {
+      "source": "web/src/ui.blood",
+      "symbol": "composer",
+      "finding": "输入框中显示建议，移动端点击焦点和多语言占位符待验。",
+      "cases": [
+        "tests/test_web_suggestions.py::test_a_suggestion_leaves_the_placeholder_in_the_language_of_the_page",
+        "tests/test_web_suggestions.py::test_clicking_suggestion_area_only_focuses_editor_on_desktop_and_mobile",
+        "tests/test_web_suggestions.py::test_global_consent_and_mobile_layout_for_next_question"
+      ]
+    },
+    {
+      "source": "web/src/suggestion.blood",
+      "symbol": "request_hint",
+      "finding": "以回合标识和请求编号管理取消与返回。已接受建议、清空输入、组合输入和跨会话复用需联合验证。",
+      "cases": [
+        "tests/test_web_suggestions.py::test_accepted_suggestion_does_not_return_after_a_turn_or_session_change_or_attachment",
+        "tests/test_web_suggestions.py::test_accepted_suggestion_returns_when_draft_is_cleared_without_another_request",
+        "tests/test_web_suggestions.py::test_attachments_cancel_and_stale_sse_results_are_ignored_and_render_as_text",
+        "tests/test_web_suggestions.py::test_clearing_typed_text_restores_the_same_suggestion_without_another_request",
+        "tests/test_web_suggestions.py::test_gray_suggestion_is_not_a_draft_and_only_tab_or_right_accept_without_sending",
+        "tests/test_web_suggestions.py::test_ime_temporarily_hides_suggestions_and_escape_dismisses_them",
+        "tests/test_web_suggestions.py::test_late_responses_cannot_replace_typing_or_cross_turns_or_sessions",
+        "tests/test_web_suggestions.py::test_sending_typed_text_does_not_restore_the_old_suggestion_while_waiting",
+        "tests/test_web_suggestions.py::test_switching_away_preserves_ready_suggestion_but_still_cancels_pending_requests"
+      ]
+    },
+    {
+      "source": "web/src/transcript.blood",
+      "symbol": "tool_row",
+      "finding": "使用模型给出的说明，需分别验证实时状态、结束、重载和保留原文。",
+      "cases": [
+        "tests/test_web_suggestions.py::test_description_drives_live_status_without_reasoning_and_stops_cleanly",
+        "tests/test_web_suggestions.py::test_model_generated_status_and_suggestion_are_not_translated_as_interface_labels",
+        "tests/test_web_suggestions.py::test_reloading_history_uses_only_a_still_running_tool_description"
+      ]
+    },
+    {
+      "source": "web/src/suggestion.blood",
+      "symbol": "can_suggest",
+      "finding": "建议需空闲且无文字或附件。需验证授权开关、正在读取附件和失败文件也阻止请求。",
+      "cases": [
+        "tests/test_web_suggestions.py::test_no_request_by_default_while_busy_or_with_a_draft_and_settings_require_cost_consent"
+      ]
+    },
+    {
+      "source": "web/src/suggestion.blood",
+      "symbol": "hint_reply",
+      "finding": "有回合标识检查，重载复用次数待真实浏览器验证。",
+      "cases": [
+        "tests/test_web_suggestions.py::test_real_session_navigation_and_reload_reuse_the_same_model_result"
+      ]
+    },
+    {
+      "source": "src/history_search.blood",
+      "symbol": "search_history",
+      "finding": "历史索引搜索与页内定位存在差异。展开工作区、跨格式文本范围和变长大小写的高亮位置待补。",
+      "cases": [
+        "tests/test_web_timeline.py::test_find_defaults_to_messages_and_can_include_work_without_retyping",
+        "tests/test_web_timeline.py::test_find_fetches_old_work_and_stale_pages_cannot_overwrite_a_session",
+        "tests/test_web_timeline.py::test_find_reveals_matches_inside_both_scroll_areas",
+        "tests/test_web_timeline.py::test_find_searches_the_conversation_that_replaced_the_one_on_screen",
+        "tests/test_web_timeline.py::test_find_spans_inline_formatting_but_not_separate_lines_or_paragraphs",
+        "tests/test_web_timeline.py::test_find_uses_original_offsets_when_lowercasing_would_expand_a_letter",
+        "tests/test_web_timeline.py::test_old_search_finishing_after_navigation_keeps_the_new_match_count"
+      ]
+    },
+    {
+      "source": "web/src/transcript.blood",
+      "symbol": "conversation",
+      "finding": "有分页和消息工作区。跳转中断、跟随底部、图片延迟及双滚动区需实测。",
+      "cases": [
+        "tests/test_web_timeline.py::test_long_chat_groups_preview_list_keyboard_and_mobile",
+        "tests/test_web_timeline.py::test_turn_previews_jump_follow_scroll_and_clear",
+        "tests/test_web_timeline.py::test_finishing_a_reply_keeps_the_reading_position_or_follows_the_bottom",
+        "tests/test_web_timeline.py::test_history_replay_scrolls_only_once",
+        "tests/test_web_timeline.py::test_last_turn_jump_finishes_when_an_image_loads_mid_scroll",
+        "tests/test_web_timeline.py::test_live_output_does_not_drag_reader_back_to_bottom",
+        "tests/test_web_timeline.py::test_older_turns_prepend_without_moving_the_reader_or_disturbing_a_live_reply",
+        "tests/test_web_timeline.py::test_wheel_interrupts_a_timeline_jump",
+        "tests/test_web_timeline.py::test_work_and_output_have_independent_bounded_scroll_areas"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "previous_messages",
+      "finding": "共享早期消息分页，需核对输入历史调用、取消和不覆盖新输入。",
+      "cases": [
+        "tests/test_web_timeline.py::test_rapid_recall_shares_a_page_request_and_never_replaces_new_typing",
+        "tests/test_web_timeline.py::test_up_recalls_unloaded_session_inputs_before_other_sessions_without_rendering_work"
+      ]
+    },
+    {
+      "source": "client/src/step_title.blood",
+      "symbol": "step_title",
+      "finding": "标题使用说明和兼容回退，需从键盘查看完整原始命令和错误文本。",
+      "cases": [
+        "tests/test_web_tool_titles.py::test_a_long_sentence_from_the_model_gives_way_to_the_clock_beside_it",
+        "tests/test_web_tool_titles.py::test_completed_history_uses_description_and_legacy_steps_keep_command_titles",
+        "tests/test_web_tool_titles.py::test_description_and_raw_source_are_plain_text_and_full_source_is_not_truncated",
+        "tests/test_web_tool_titles.py::test_description_is_the_step_title_and_click_or_keyboard_reveals_exact_source_and_output",
+        "tests/test_web_tool_titles.py::test_failed_described_command_opens_source_and_error_without_losing_title"
+      ]
+    },
+    {
+      "source": "src/question_history.blood",
+      "symbol": "question_text",
+      "finding": "回答按组还原题目标题，需核对稍后答复、跳过、旧格式和折叠显示。",
+      "cases": [
+        "tests/test_web_tool_titles.py::test_a_question_left_for_later_skipped_or_from_an_older_service_reads_plainly",
+        "tests/test_web_tool_titles.py::test_a_question_waits_as_a_sentence_and_its_answer_is_the_persons_reply",
+        "tests/test_web_tool_titles.py::test_the_answers_are_one_bubble_that_shows_two_lines_of_a_long_question",
+        "tests/test_web_tool_titles.py::test_wait_by_id_and_its_skip_list_the_original_questions"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "forget_work",
+      "finding": "过时读请求不再应用。仍需验证两种搜索关闭后中止底层网络。",
+      "cases": [
+        "tests/test_web_ui.py::test_closing_either_search_aborts_the_pending_fetch"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "request_panel",
+      "finding": "面板和状态请求编号独立，需验证晚到概览不会替换正在审阅的差异。",
+      "cases": [
+        "tests/test_web_ui.py::test_late_overview_refresh_does_not_replace_a_turn_diff"
+      ]
+    },
+    {
+      "source": "web/src/actions.blood",
+      "symbol": "click",
+      "finding": "项目键和无项目键分开，移动端侧栏隐藏与草稿留存待验。",
+      "cases": [
+        "tests/test_web_ui.py::test_new_conversation_closes_the_mobile_sidebar_and_preserves_project_draft",
+        "tests/test_web_ui.py::test_switcher_does_not_offer_no_project_as_a_project"
+      ]
+    },
+    {
+      "source": "web/src/local_commands.blood",
+      "symbol": "run_local",
+      "finding": "本地命令独立分派，命令选择器刷新次数和快捷键范围待验。",
+      "cases": [
+        "tests/test_web_ui.py::test_palette_keyboard_groups_search_race_and_no_model_command",
+        "tests/test_web_ui.py::test_quick_command_refreshes_changes_once"
+      ]
+    },
+    {
+      "source": "web/src/transcript.blood",
+      "symbol": "markdown",
+      "finding": "代码围栏和 Markdown 共用解析，动态代码块复制、焦点、换行和嵌套预览需窗口验证。",
+      "cases": [
+        "tests/test_web_ui.py::test_code_toolbar_preserves_wrap_focus_scroll_selection_and_original_copy",
+        "tests/test_web_ui.py::test_markdown_fence_preview_source_and_copy_while_streaming",
+        "tests/test_web_ui.py::test_markdown_preview_keeps_nested_code_independent",
+        "tests/test_web_ui.py::test_streamed_text_blocks_share_markdown_fences"
+      ]
+    },
+    {
+      "source": "web/src/restore.blood",
+      "symbol": "patch_preview",
+      "finding": "差异预览有独立文件状态，分屏、折叠和实时更新时滚动位置需实测。",
+      "cases": [
+        "tests/test_web_ui.py::test_diff_split_wrap_folds_current_file_and_live_refresh_position"
+      ]
+    },
+    {
+      "source": "web/src/link_labels.blood",
+      "symbol": "label_nodes",
+      "finding": "文件链接和图标独立渲染，需在浏览器核对转义与版面宽度。",
+      "cases": [
+        "tests/test_web_ui.py::test_file_link_style_does_not_style_type_icons_as_code_or_reserve_menu_space",
+        "tests/test_web_ui.py::test_local_link_type_icons_are_escaped_local_svg"
+      ]
+    },
+    {
+      "source": "web/src/panels.blood",
+      "symbol": "stats",
+      "finding": "独立统计页面按服务与模型汇总，需检查账号订阅估价和实际支出的标签。",
+      "cases": [
+        "tests/test_web_usage.py::test_usage_page_leads_with_the_total_and_shows_each_models_share",
+        "tests/test_web_usage.py::test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_money_spent"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "update_questions",
+      "finding": "按组保存回答，需验证跨标签过期、刷新、跳过及未发送正文隔离。",
+      "cases": [
+        "tests/test_web_user_input.py::test_expiry_preserves_the_page_and_selection_in_another_window",
+        "tests/test_web_user_input.py::test_new_wait_does_not_move_the_draft_and_each_group_sends_separately",
+        "tests/test_web_user_input.py::test_question_survives_reload_and_answer_does_not_send_the_draft",
+        "tests/test_web_user_input.py::test_sync_question_mirrors_another_tab_and_skips"
+      ]
+    },
+    {
+      "source": "web/src/network.blood",
+      "symbol": "set_groups",
+      "finding": "按问题组编号保留未提交的答案，回答或跳过只移除对应组。移动端长选项、折叠和跨标签行为需另验。",
+      "cases": [
+        "tests/test_web_user_input.py::test_other_answer_survives_collapse_without_interrupting_the_turn",
+        "tests/test_web_user_input.py::test_phone_promotes_the_same_group_and_skips_only_that_group",
+        "tests/test_web_user_input.py::test_phone_starts_with_one_line_and_keeps_long_options_readable"
+      ]
+    },
+    {
+      "source": "client/src/sidebar.blood",
+      "symbol": "sidebar",
+      "finding": "等待回答标识需确认折叠项目和未读状态可并存。",
+      "cases": [
+        "tests/test_web_user_input.py::test_sidebar_badges_a_conversation_that_waits_for_answers"
+      ]
+    },
+    {
+      "source": "client/src/git.blood",
+      "symbol": "git_rows",
+      "finding": "提交、暂存与分支在面板生成，需核对提交文本跨重绘与设置单窗口。",
+      "cases": [
+        "tests/test_web_workbench.py::test_a_commit_message_being_written_survives_staging_and_goes_once_committed",
+        "tests/test_web_workbench.py::test_git_names_an_untracked_file_as_a_person_would_and_offers_the_commit_once_something_is_staged",
+        "tests/test_web_workbench.py::test_overview_commits_shows_the_branch_and_settings_is_one_window"
+      ]
+    },
+    {
+      "source": "web/src/transcript.blood",
+      "symbol": "tool_row",
+      "finding": "实时工具和完成记录的标题来源需一致。",
+      "cases": [
+        "tests/test_web_workbench.py::test_a_turn_says_what_it_is_doing"
+      ]
+    },
+    {
+      "source": "client/src/sidebar.blood",
+      "symbol": "review_targets",
+      "finding": "支持批量已读和撤回目标，需实测旧活动卡片更新不会误清当前工作。",
+      "cases": [
+        "tests/test_web_workbench.py::test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo"
+      ]
+    },
+    {
+      "source": "web/src/documents.blood",
+      "symbol": "document_preview",
+      "finding": "CSV 视图按面板打开状态生成，关闭期间语言切换的开销未实测。",
+      "cases": [
+        "tests/test_web_workbench.py::test_closed_csv_preview_skips_localization_until_reopened"
+      ]
+    },
+    {
+      "source": "src/compaction.blood",
+      "symbol": "compaction_settings",
+      "finding": "压缩受配置和阈值约束，需从工作台验证默认值、当前会话覆盖及非法值。",
+      "cases": [
+        "tests/test_web_workbench.py::test_context_settings_are_opt_in_and_save_current_or_new_defaults",
+        "tests/test_workbench.py::test_compaction_settings_defaults_validation_and_current_session"
+      ]
+    },
+    {
+      "source": "src/workspace.blood",
+      "symbol": "browse_folder",
+      "finding": "目录枚举独立于模型任务，需实机验证盘符导航、文件打开返回和 CSV 审阅。",
+      "cases": [
+        "tests/test_web_workbench.py::test_drive_paths_are_navigable_and_match_git_in_changed_files",
+        "tests/test_web_workbench.py::test_files_shows_its_folder_as_steps_and_keeps_it_when_a_file_is_opened_and_closed",
+        "tests/test_web_workbench.py::test_workbench_panels_file_csv_git_and_safe_review"
+      ]
+    },
+    {
+      "source": "web/src/terminal_view.blood",
+      "symbol": "global_key",
+      "finding": "页面与原生搜索入口分开，快捷键一致性需窗口对照。",
+      "cases": [
+        "tests/test_web_workbench.py::test_native_and_page_search_use_the_same_switcher"
+      ]
+    },
+    {
+      "source": "web/src/drafts.blood",
+      "symbol": "ui_loaded",
+      "finding": "使用本机工作台存储，跨端口重连的附件、首选项及选择状态需实测。",
+      "cases": [
+        "tests/test_web_workbench.py::test_port_change_restores_text_attachments_preferences_and_session"
+      ]
+    },
+    {
+      "source": "src/html_preview.blood",
+      "symbol": "granted_document",
+      "finding": "预览单独授权，需在浏览器核对不同来源之间 cookie 和服务访问限制。",
+      "cases": [
+        "tests/test_web_workbench.py::test_preview_uses_different_cookie_host_and_blocks_service_origin"
+      ]
+    },
+    {
+      "source": "src/instructions.blood",
+      "symbol": "list_skills",
+      "finding": "共享和项目信任范围区分读取，设置页只读约束需补交互验证。",
+      "cases": [
+        "tests/test_web_workbench.py::test_skill_settings_keep_shared_skills_read_only_and_separate_from_project"
+      ]
+    },
+    {
+      "source": "src/git_actions.blood",
+      "symbol": "workspace_git",
+      "finding": "非仓库目录需与可重试 Git 错误区分，需联测状态和按钮。",
+      "cases": [
+        "tests/test_web_workbench.py::test_the_git_panel_of_a_folder_outside_a_repository_explains_and_offers_nothing_to_retry",
+        "tests/test_workbench.py::test_a_folder_outside_any_repository_is_said_to_be_one_rather_than_a_failure"
+      ]
+    },
+    {
+      "source": "src/terminal_api.blood",
+      "symbol": "terminal_api",
+      "finding": "终端会话由控制器和工作目录约束，需独立验证归属、输入与中断。",
+      "cases": [
+        "tests/test_workbench.py::test_active_terminal_keeps_its_session_and_workspace",
+        "tests/test_workbench.py::test_terminal_interaction_interrupt_and_owner_isolation"
+      ]
+    },
+    {
+      "source": "src/api.blood",
+      "symbol": "ui_state",
+      "finding": "活动结果和本地用量从工作台汇总，需确认失败任务与过期回执。",
+      "cases": [
+        "tests/test_workbench.py::test_app_inbox_keeps_outcomes_and_usage_is_local"
+      ]
+    },
+    {
+      "source": "src/editors.blood",
+      "symbol": "external_open",
+      "finding": "外部工具使用参数启动。繁忙时写保护和 Windows 系统打开方式待实机验证。",
+      "cases": [
+        "tests/test_workbench.py::test_editor_argv_and_busy_folder_writes",
+        "tests/test_workbench.py::test_windows_folder_and_editor_share_the_system_launcher"
+      ]
+    },
+    {
+      "source": "src/projects.blood",
+      "symbol": "project_settings",
+      "finding": "项目设置和已有会话保存路径不同，需验证显式移动后旧上下文仍可使用。",
+      "cases": [
+        "tests/test_workbench.py::test_explicit_project_move_leaves_original_context_and_empty_folder"
+      ]
+    },
+    {
+      "source": "src/workspace.blood",
+      "symbol": "browse_folder",
+      "finding": "独立列目录并校验路径，需活动任务期间覆盖符号链接与隐藏项。",
+      "cases": [
+        "tests/test_workbench.py::test_explorer_independent_of_replies_and_symlink_boundaries"
+      ]
+    },
+    {
+      "source": "src/mcp_cli.blood",
+      "symbol": "mcp_options",
+      "finding": "命令行参数与表单数据分别解析，带空格路径、引号、赋值和技能修改需逐项往返。",
+      "cases": [
+        "tests/test_workbench.py::test_mcp_quotes_advanced_settings_and_skill_management",
+        "tests/test_workbench.py::test_windows_mcp_paths_and_quoted_assignments"
+      ]
+    },
+    {
+      "source": "src/git_actions.blood",
+      "symbol": "git_path_action",
+      "finding": "Git 用选中的相对路径暂存、取消暂存并丢弃改动，核验恢复旧链接后被指向文件的独立编辑仍在。",
+      "cases": [
+        "tests/test_workbench.py::test_discard_retargeted_link_preserves_edit_to_its_new_target",
+        "tests/test_workbench.py::test_git_panel_operates_on_the_selected_symbolic_link"
+      ]
+    },
+    {
+      "source": "src/git_actions.blood",
+      "symbol": "git_action",
+      "finding": "真实仓库内检查提交、分支、远端配置和历史。不连接用户远端。",
+      "cases": [
+        "tests/test_workbench.py::test_git_commit_branch_remote_configuration_and_history"
+      ]
+    },
+    {
+      "source": "src/desktop_document.blood",
+      "symbol": "desktop_document",
+      "finding": "PDF 按数据预览，文件大小与魔数校验需覆盖无渲染工具的分支。",
+      "cases": [
+        "tests/test_workbench.py::test_pdf_is_data_only_with_size_and_magic_checks"
+      ]
+    },
+    {
+      "source": "src/worktree_files.blood",
+      "symbol": "readable_file",
+      "finding": "工作树读取与外部文件定位权限不同，需明确只允许显示位置和复制的动作。",
+      "cases": [
+        "tests/test_worktree_files.py::test_external_file_can_only_be_revealed_by_its_explicit_path",
+        "tests/test_worktree_files.py::test_external_reveal_only_uses_the_file_manager",
+        "tests/test_worktree_files.py::test_external_zip_menu_offers_only_reveal_and_copy"
+      ]
+    }
+  ]
+}

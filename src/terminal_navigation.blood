@@ -1,0 +1,188 @@
+namespace bloodhand
+
+priv fn east_asian(text:str) -> bool {
+    for ch:u32 in text.chars() {
+        if ch>=0x2e80 && ch<=0x9fff || ch>=0xac00 && ch<=0xd7af || ch>=0xff01 && ch<=0xff60 {return true}
+    }
+    false
+}
+
+priv fn wrap_multilingual(mut rows:Vec<TextRow>,text:str,width:u64,style:terminal.Style) {
+    for paragraph in text.split("\n") {
+        if paragraph.is_empty() {rows.push(TextRow {text:"",style});continue}
+        let start=0u64
+        while start<paragraph.len() {
+            let end=start
+            let cols=0u64
+            let last=start
+            while end<paragraph.len() {
+                let next=std.text.next_grapheme_bytes(paragraph,end)
+                let size=ui.tokens.cluster_width_with(paragraph,end,next,.Unicode)
+                let ch=paragraph[end..next]
+                if end>start {
+                    let prev=paragraph[std.text.prev_grapheme_bytes(paragraph,end)..end]
+                    if (prev==" " || ch==" " || ch.len()>1 || prev.len()>1) && !"（《【「『“‘".contains(prev) && !"，。）】、：；！？》」』”’".contains(ch) {last=end}
+                }
+                if cols+size>width && end>start {if last>start {end=last};break}
+                cols+=size
+                end=next
+            }
+            let next=end
+            while next<paragraph.len() && paragraph.byte(next)==' ' {next+=1}
+            let shown=paragraph[start..end].trim_end()
+            let after=if next==paragraph.len() {"\n"} else {paragraph[start+shown.len()..next].clone()}
+            rows.push(TextRow {text:shown.clone(),style,after})
+            start=next
+        }
+    }
+}
+
+priv fn shortcut_page(page:u64) -> Vec<str> {
+    if page==0 {return ["输入与编辑","Enter 发送","Shift+Enter 换行","Ctrl+Enter 换行","Tab 补全","Ctrl+R 输入历史","Ctrl+G 外部编辑器","Ctrl+U 删除到行首","Ctrl+K 删除到行末"]}
+    if page==1 {return ["查看对话","PgUp / PgDn 滚动","Alt+↑↓ 逐条浏览提问","End 最新消息","Ctrl+F 搜索对话","Ctrl+O 展开详情","F2 回答问题","F3 跳过"]}
+    ["会话与操作","/new 新会话","/resume 打开会话","/model 选择模型","/theme 切换配色","/help 所有命令","Esc 停止本轮","Esc Esc 回退或清空输入","Ctrl+D 退出"]
+}
+
+priv fn viewport_lines(c:Console) -> u64 {
+    let used=4+footer_extra(c,c.viewport_h)+editor_height(console_editor(c,c.viewport_w).len(),c.viewport_h)+if c.mode=="find" {1u64} else {0u64}
+    if c.viewport_h>used {c.viewport_h-used} else {1}
+}
+
+priv fn size_console(mut c:Console,width:u64,height:u64) {
+    if width<4 || height<7 || width==c.viewport_w && height==c.viewport_h {return}
+    let source=0u64
+    let relative=0u64
+    if c.page>0 {
+        let old=console_rows(c,c.viewport_w-2)
+        let below=c.page+viewport_lines(c)
+        if old.len()>=below {
+            let at=old.len()-below
+            source=old[at].source
+            let i=at
+            while i>0 && old[i-1].source==source {
+                i-=1
+                relative+=old[i].text.len()+old[i].after.len()-std.num.min<u64>(old[i].text.len(),old[i].skip)
+            }
+        }
+    }
+    c.viewport_w=width
+    c.viewport_h=height
+    if source>0 {
+        let current=console_rows(c,width-2)
+        for i in 0..current.len() {
+            if current[i].source!=source {continue}
+            let length=current[i].text.len()+current[i].after.len()-std.num.min<u64>(current[i].text.len(),current[i].skip)
+            if relative<length || i+1==current.len() || current[i+1].source!=source {
+                scroll_to(mut c,i,current.len())
+                break
+            }
+            relative-=length
+        }
+    }
+    if c.mode=="find" {find_log(mut c,0)}
+}
+
+priv fn scroll_to(mut c:Console,index:u64,count:u64) {
+    let end=index+viewport_lines(c)
+    c.page=if count>end {count-end} else {0u64}
+}
+
+priv fn jump_question(mut c:Console,earlier:bool) {
+    let rows=console_rows(c,c.viewport_w-2)
+    let below=c.page+viewport_lines(c)
+    let top=if rows.len()>below {rows.len()-below} else {0u64}
+    let chosen=if earlier {0u64} else {rows.len()}
+    for i in 0..rows.len() {
+        if !rows[i].text.starts_with("› ") || rows[i].skip!="› ".len() {continue}
+        if earlier && i<top {chosen=i}
+        if !earlier && i>top {chosen=i;break}
+    }
+    scroll_to(mut c,chosen,rows.len())
+}
+
+@derive(Copy)
+priv struct FindPoint {priv index:u64,priv at:u64}
+
+priv fn find_log(mut c:Console,direction:i64) {
+    c.find_query=c.draft.clone()
+    let needle=std.text.lower(c.find_query)
+    let points:Vec<FindPoint>=[]
+    let rows=console_rows(c,c.viewport_w-2)
+    if !needle.is_empty() {
+        for i in 0..rows.len() {
+            let text=std.text.lower(rows[i].text)
+            let pos=0u64
+            while pos<text.len() {
+                if (try text[pos..].find(needle)) is .Ok(offset) {
+                    points.push(FindPoint {index:i,at:pos+offset})
+                    pos+=offset+needle.len()
+                } else {break}
+            }
+        }
+    }
+    let count=points.len()
+    c.find_total=count
+    if count==0 {c.find_index=0;return}
+    c.find_index=if direction==0 {count-1} else {(c.find_index+if direction<0 {count-1} else {1})%count}
+    let point=points[c.find_index]
+    c.find_row=point.index
+    c.find_byte=point.at
+    scroll_to(mut c,point.index,rows.len())
+}
+
+priv fn highlight_hits(mut screen:terminal.Screen,c:Console,row:TextRow,index:u64,at:u64) {
+    if c.find_query.is_empty() {return}
+    let text=std.text.lower(row.text)
+    if text.len()!=row.text.len() {return}
+    let needle=std.text.lower(c.find_query)
+    let pos=0u64
+    let x=1u64
+    let width=screen.cols.to_u64()
+    while pos<text.len() {
+        if (try text[pos..].find(needle)) is .Ok(offset) {
+            let start=pos+offset
+            let end=start+needle.len()
+            x+=ui.tokens.str_width_range_with(row.text,pos,start,screen.grid.width_method,0)
+            if x>=width-1 {return}
+            let style=if index==c.find_row && start==c.find_byte {style_for("user",c.light)} else {row.style}
+            style.attr.bits=style.attr.bits | terminal.ATTR_REVERSE.bits
+            let _=terminal.put_str_range(mut screen.grid,x,at,width-1-x,row.text,start,end,style)
+            x+=ui.tokens.str_width_range_with(row.text,start,end,screen.grid.width_method,0)
+            pos=end
+        } else {return}
+    }
+}
+
+priv fn console_navigation(mut c:Console,code:u32,mods:u8) -> bool {
+    let up=code==terminal.KEY_UP
+    let down=code==terminal.KEY_DOWN
+    if c.mode=="shortcuts" {
+        if up || code==terminal.KEY_PAGE_UP {c.selected=(c.selected+2)%3}
+        if down || code==terminal.KEY_PAGE_DOWN {c.selected=(c.selected+1)%3}
+        if code==terminal.KEY_ESCAPE || code==63 || code==terminal.KEY_ENTER {console_menu(mut c,"")}
+        return true
+    }
+    if c.mode=="find" {
+        if up || down || code==terminal.KEY_ENTER {find_log(mut c,if down {1} else {-1});return true}
+        if code==terminal.KEY_ESCAPE || (mods & terminal.MOD_CTRL)!=0 && code==99 {
+            console_menu(mut c,"")
+            c.find_query=""
+            c.find_total=0
+            c.draft=std.mem.take(mut c.recall_draft)
+            c.pos=c.recall_pos
+            return true
+        }
+    }
+    if !c.mode.is_empty() {return false}
+    if code==63 && c.draft.is_empty() && !c.normal {console_menu(mut c,"shortcuts");return true}
+    if (mods & terminal.MOD_CTRL)!=0 && code==102 {
+        c.recall_draft=std.mem.take(mut c.draft)
+        c.recall_pos=c.pos
+        c.pos=0
+        console_menu(mut c,"find")
+        return true
+    }
+    if (mods & terminal.MOD_ALT)!=0 && (up || down) {jump_question(mut c,up);return true}
+    if code==terminal.KEY_END {c.page=0}
+    false
+}

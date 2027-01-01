@@ -1,0 +1,162 @@
+namespace bloodhand
+
+priv fn trusted_fixture(root:str) -> App needs {Local} fails {Problem} {
+    let app=temporary_app(root)?
+    app.settings.put("projects",obj([(real(app.cwd),js("trusted"))]))
+    app
+}
+
+test "snapshot warmup requires explicit trust and refuses both directions of private profile nesting" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trust")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        warm_snapshot(app,app.cwd)?
+        app.settings.put("projects",obj([(real(app.cwd),js("untrusted"))]))
+        warm_snapshot(app,app.cwd)?
+        let child=join(app.home,"workspaces/chat")
+        mkdir(child)?
+        for path in [tmp.path().clone(),app.home.clone(),child.clone()] {
+            app.settings.put("projects",obj([(real(path),js("trusted"))]))
+            warm_snapshot(app,path)?
+        }
+        assert !directory(join(app.home,"snapshots")) && !directory(join(app.home,"sessions"))
+    }
+}
+
+test "snapshot warmup is a private index only and the send boundary captures later edits and ignore rules" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-warm")?
+        defer tmp.close_quiet()
+        let app=trusted_fixture(tmp.path())?
+        let repo=git_fixture(app)?
+        let note=join(app.cwd,"note")
+        let local=join(app.cwd,"local")
+        let gone=join(app.cwd,"gone")
+        let small=join(app.cwd,"small")
+        let large=join(app.cwd,"large")
+        write(note,"draft")?
+        write(local,"before ignore")?
+        write(gone,"gone")?
+        write(small,"x".repeat(SNAPSHOT_LIMIT+1))?
+        write(large,"temporary")?
+        let _=repo_write(repo,["add","note"])?
+        let index=join(app.cwd,".git/index")
+        let bytes=std.sys.Fs.read(index)?
+        warm_snapshot(app,app.cwd)?
+        warm_snapshot(app,app.cwd)?
+        assert !directory(join(app.home,"sessions"))
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let cache=join(store.repo,"warm-index")
+        assert file(cache) && !file(join(store.repo,"index")) && !file(join(dir,"snapshots.json"))
+        assert snapshot_git(store,["for-each-ref"])?.is_empty() && std.sys.Fs.read(index)?.view_of().eq(bytes.view_of())
+        write(small,"now small")?
+        write(large,"x".repeat(SNAPSHOT_LIMIT+1))?
+        write(note,"typed before sending")?
+        erase_file(gone)
+        write(join(app.cwd,"extra"),"new")?
+        write(join(app.cwd,".gitignore"),"local\n")?
+        let start=snapshot_begin(store,"first","")?
+        assert snapshot_git(store,["ls-tree","-r","--name-only",start.clone()])?.trim()==".gitignore\nextra\nnote\nsmall"
+        assert !file(cache) && snapshot_entries(store)?.len()==1
+        write(note,"model edit")?
+        write(local,"ignored")?
+        let _=snapshot_finish(store,start,true)?
+        let _=undo_files(store,J {})?
+        assert read(note)=="typed before sending" && read(local)=="ignored" && !file(gone)
+        warm_snapshot(app,app.cwd)?
+        assert !file(cache) && std.sys.Fs.read(index)?.view_of().eq(bytes.view_of())
+    }
+}
+
+test "snapshot warmup discards a truncated cache and rechecks the original working tree" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-broken-warm")?
+        defer tmp.close_quiet()
+        let app=trusted_fixture(tmp.path())?
+        let file=join(app.cwd,"memo")
+        write(file,"initial")?
+        warm_snapshot(app,app.cwd)?
+        let store=snapshot_store(app,new_session(app,app.cwd,true,false,J {})?,app.cwd)?
+        let cache=join(store.repo,"warm-index")
+        assert exists(cache)
+        write(cache,"broken")?
+        write(file,"before sending")?
+        let start=snapshot_begin(store,"recover","")?
+        assert !exists(cache) && snapshot_git(store,["show","$start:memo"])?=="before sending"
+    }
+}
+
+test "snapshot warmup detects filesystem case aliases using actual entries and the parent fallback" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-case-fs")?
+        defer tmp.close_quiet()
+        let folder=join(tmp.path(),"Work")
+        mkdir(folder)?
+        let name=join(folder,"Foo.txt")
+        write(name,"x")?
+        assert snapshot_ignores_case(folder)==exists(join(folder,"fOO.TXT"))
+        erase_file(name)
+        assert snapshot_ignores_case(folder)==exists(join(tmp.path(),"wORK"))
+        assert !snapshot_ignores_case(join(tmp.path(),"missing"))
+    }
+}
+
+test "snapshot warmup preserves a case-only rename even when the private git configuration disagrees" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-case-alias")?
+        defer tmp.close_quiet()
+        let app=trusted_fixture(tmp.path())?
+        let prior=join(app.cwd,"Foo.txt")
+        let renamed=join(app.cwd,"foo.txt")
+        let stage=join(app.cwd,"tmp.txt")
+        write(prior,"keep me")?
+        let store=snapshot_store(app,new_session(app,app.cwd,true,true,J {})?,app.cwd)?
+        let start=snapshot_begin(store,"rename","")?
+        let _=snapshot_git(store,["config","core.ignorecase","false"])?
+        std.sys.Fs.rename(prior,stage)?
+        std.sys.Fs.rename(stage,renamed)?
+        let _=snapshot_finish(store,start,true)?
+        let _=undo_files(store,J {})?
+        assert entries(app.cwd).len()==1 && read(prior)=="keep me"
+    }
+}
+
+test "snapshot warmup exclusion does not disable file undo inside a standalone session workspace" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-no-project")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,"",true,true,J {})?
+        let cwd=load(join(dir,"config.json")).s("workdir")
+        let store=snapshot_store(app,dir,cwd)?
+        let path=join(cwd,"notes.txt")
+        write(path,"before")?
+        let start=snapshot_begin(store,"edit","")?
+        write(path,"after")?
+        let _=snapshot_finish(store,start,true)?
+        let undo=undo_files(store,J {})?
+        assert undo.get("files").size()==1 && read(path)=="before"
+    }
+}
+
+test "snapshot warmup never records an expired job and the next session sees the same independent store" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-expired")?
+        defer tmp.close_quiet()
+        let app=trusted_fixture(tmp.path())?
+        let _=git_fixture(app)?
+        write(join(app.cwd,"memo"),"before")?
+        warm_snapshot(app,app.cwd)?
+        let one=snapshot_store(app,new_session(app,app.cwd,true,true,J {})?,app.cwd)?
+        let two=snapshot_store(app,new_session(app,app.cwd,true,false,J {})?,app.cwd)?
+        assert one.repo==two.repo && file(join(one.repo,"objects/info/alternates"))
+        let .Err(err)=try snapshot_begin(one,"late",join(one.dir,"expired.json")) else {assert false;return}
+        assert err.code=="expired" && snapshot_entries(one)?.is_empty()
+        write(join(app.cwd,"memo"),"not rolled back")?
+        let second=snapshot_begin(two,"second","")?
+        assert snapshot_git(two,["show","$second:memo"])?=="not rolled back"
+        assert snapshot_entries(one)?.is_empty() && snapshot_entries(two)?.len()==1
+    }
+}

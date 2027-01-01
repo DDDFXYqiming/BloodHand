@@ -1,0 +1,141 @@
+namespace bloodhand
+
+priv fn model_once(app: App, cfg: J, prompt: str, items: [J], tools: J, sid: str, out: Output, force: bool, mut trace: Trace,mut cloud:CloudTicket)
+    -> Answer needs { Local } fails { Problem } {
+    let cred=if cfg.s("auth")=="google" && cfg.s("reasoning_effort")!="persistent" {
+        Credential {kind:"google",token:cloud_token(app,cfg,force,mut cloud)?}
+    } else {run_credential(app,cfg,force)?}
+    let plan = cred.kind == "chatgpt"
+    let body = request_with_images(join(app.home, "sessions/${out.session}"), cfg, prompt, items, tools, sid, plan)
+    let key = if member([CHAT, CLAUDE], cfg.s("provider")) { "messages" } else if cfg.s("provider") == COPILOT { "items" } else { "input" }
+    let message_count=0u64
+    if cfg.s("provider")==CLAUDE && !cfg.flag("_compacting",false) {
+        let (marked,points,count)=request_marks(trace.request_ends,body)?
+        trace_wire(mut trace,body,key,out.turn,marked,points)?
+        body=marked
+        message_count=count
+    } else {trace_request(mut trace,body,key,out.turn)?}
+    let start = ticks()
+    let result = try exchange_transport(app,cfg,sid,cred,body,out,items,mut trace)
+    trace_response(mut trace, result, start)?
+    let answer=(move result)?
+    answer.request_number=trace.n
+    answer.trace_fields=J {}
+    remember_request(mut trace.request_ends,message_count)
+    answer.auth_kind=cred.kind.clone()
+    if answer.reason=="tool_use" && refresh_interval(cfg)>0 && answer.usage.n("cached_tokens")+answer.usage.n("cache_write_tokens")>0 {
+        answer.cached_wire=body
+        answer.sent_at=start
+    }
+    answer
+}
+
+priv fn exchange_model(app: App, cfg: J, sid: str, cred: Credential, body: str, out: Output,items:[J])
+    -> Answer needs { Local } fails { Problem } {
+    if cfg.s("provider") == COPILOT { return copilot_call(app,cfg,parse(body),out)? }
+    let headers = model_headers(cfg, cred.token, sid)
+    let progress=out.clone()
+    progress.watch_stream=cfg.flag("stream",true) || cred.kind=="chatgpt"
+    let reply = http(app, "POST", request_url(cfg), headers, body, progress, cfg.n("stream_idle_timeout_ms"))?
+    if reply.status < 200 || reply.status >= 300 {
+        fail service_problem(reply,cred)
+    }
+    let answer = response_payload_history(cfg,reply,progress.watch_stream,items)?
+    if !answer.streamed || (!reply.body.contains("output_text.delta") && !reply.body.contains("content_block_delta")
+        && !reply.body.contains("\"delta\"")) {
+        delta(out, "text", answer.text)
+    }
+    answer
+}
+
+priv fn response_payload(cfg:J,reply:Reply,requested:bool) -> Answer needs {std.sys.Clock} fails {Problem} {
+    response_payload_history(cfg,reply,requested,[])?
+}
+
+priv fn response_payload_history(cfg:J,reply:Reply,requested:bool,items:[J]) -> Answer needs {std.sys.Clock} fails {Problem} {
+    let media=std.text.lower(reply.headers.s("content-type"))
+    let stream=media.contains("event-stream") || requested && !media.contains("json")
+    read_response_history(cfg,reply.body,stream,items) catch {e=>{
+        let error=e.clone()
+        if stream && error.advice.is_none() && (!error.remote.is_empty() || error.code=="stream_failure") {
+            error.advice=retry_after(reply.headers.s("retry-after"),now())
+        }
+        fail error
+    }}
+}
+
+priv fn refresh_signin(error:Problem,mut refreshed:bool) -> bool {
+    if refreshed || error.code!="http_401" || !member(["chatgpt","google"],error.auth_kind) {return false}
+    refreshed=true
+    true
+}
+
+priv fn retry_wait(out: Output, delay: u64) needs { std.sys.Clock, std.sys.Fs } fails { Problem } {
+    let start = ticks()
+    loop {
+        let elapsed = ticks() - start
+        if elapsed >= delay { return }
+        if stopped(out) { fail interrupted() }
+        pause(std.num.min<u64>(delay - elapsed, 100))
+    }
+}
+
+priv fn request_route(cfg:J,trace:Trace) -> J {
+    let route=cfg.clone()
+    if cfg.s("provider")==CHAT && trace.no_stream_options {route.put("no_stream_options",jb(true))}
+    route
+}
+
+priv fn retry_chat_options(route:J,error:Problem,mut trace:Trace) -> bool {
+    if error.code!="http_400" || route.s("provider")!=CHAT || !route.flag("stream",true) ||
+        route.flag("no_stream_options",false) || trace.no_stream_options {return false}
+    if !error.detail.contains("stream_options") && !error.message.contains("stream_options") {return false}
+    trace.no_stream_options=true
+    true
+}
+
+priv fn call_model(app: App, cfg: J, prompt: str, items: [J], tools: J, sid: str, out: Output, mut trace: Trace,mut cloud:CloudTicket,pending_edit:bool)
+    -> Answer needs { Local } fails { Problem } {
+    verify_endpoint(cfg)?
+    let force = false
+    let refreshed = false
+    let retries = RetryState {pending_edit}
+    let route = request_route(cfg,trace)
+    loop {
+        if stopped(out) { fail interrupted() }
+        let response = try model_once(app, route, prompt, items, tools, sid, out, force, mut trace,mut cloud)
+        force = false
+        if response.is_ok() { return (move response)? }
+        let .Err(error) = response else { fail problem("Model call failed") }
+        if stopped(out) {fail interrupted()}
+        if overflow_error(error) {fail error.clone()}
+        if refresh_signin(error,mut refreshed) {
+            force = true
+            continue
+        }
+        if retry_chat_options(route,error,mut trace) {
+            route=request_route(cfg,trace)
+            continue
+        }
+        let plan = next_retry(mut retries, cfg, error, jitter())
+        let .Some(wait) = plan else {
+            if exhausted_socket(trace,route,out,retries,error) {
+                if error.advice is .Some(ms) {
+                    if ms>std.u64.MAX-retries.waited {fail error.clone()}
+                    if !cfg.get("retry_budget_s").raw.is_null() && ms.to_f64()+retries.waited.to_f64()>cfg.num("retry_budget_s")*1000.0 {fail error.clone()}
+                    retry_wait(out,ms)?
+                    retries.waited+=ms
+                }
+                fallback_http(mut trace,out,error)
+                retries.streams=0
+                retries.requests=0
+                continue
+            }
+            let last=error.clone()
+            last.wait_ms=retries.waited
+            fail last
+        }
+        emit_retry(out, wait, error)
+        retry_wait(out, wait.delay)?
+    }
+}

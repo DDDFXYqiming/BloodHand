@@ -1,0 +1,148 @@
+namespace bloodhand_desktop
+
+priv struct ConsoleTab {
+    priv id: str = ""
+    priv tabs: Vec<Data> = []
+    priv frame: Data = Data {}
+    priv large: bool = false
+    priv writing: bool = false
+    priv start: u64 = 0
+}
+
+priv fn show_shell(mut s: Model) {
+    s.menu = ""
+    s.panel = "terminal"
+    if s.chosen.is_empty() { spawn_shell(mut s,"","") }
+    else { request(mut s,"terminals",Data {}) }
+}
+
+priv fn spawn_shell(mut s: Model, command: str, label: str) {
+    s.menu = ""
+    s.panel = "terminal"
+    let overrides = object([("model",text(s.model)),("reasoning_effort",text(s.effort)),("connection_id",text(s.connection))])
+    let body = object([("cwd",text(s.cwd)),("standalone",flag(s.standalone)),("overrides",overrides),("worktree",next_tree(s)),
+        ("expected_scope",text(s.state.s("models_scope"))),("expected_default",text(first(s.state.get("settings").s("active_connection"),"current"))),
+        ("action",text("start")),("command",text(command)),("name",text(label)),("cols",num(if s.compact { 112 } else { 88 })),("rows",num(16))])
+    request(mut s,"terminal",body)
+}
+
+priv fn shell_operation(mut s: Model, action: str, value: str) {
+    let tab = s.shell.id.clone()
+    if tab.is_empty() { return }
+    let payload = object([("action",text(action)),("terminal_id",text(tab)),("text",text(value)),
+        ("cursor",s.shell.frame.get("cursor")),("cols",num(if s.shell.large { 116 } else { 88 })),
+        ("rows",num(if s.shell.large { 28 } else { 16 }))])
+    if action == "input" && !s.requests.is_empty() {
+        let last = s.requests.len()-1
+        if s.requests[last].name == "terminal" {
+            let prev = decode(s.requests[last].body)
+            if prev.s("action") == "input" && prev.s("terminal_id") == tab && prev.s("text").len()+value.len() <= 65536 {
+                let merged = object([("action",text("input")),("terminal_id",text(tab)),("text",text("${prev.s("text")}$value"))])
+                s.requests[last] = encode_request("terminal",s.chosen,merged,s.generation)
+                return
+            }
+        }
+    }
+    request(mut s,"terminal",payload)
+}
+
+priv fn terminal_click(mut s: Model, key: str, arg: str) {
+    match key {
+        "tty" => if s.panel == "terminal" { s.panel = "" } else { show_shell(mut s) }
+        "tty-new" => spawn_shell(mut s,"","")
+        "tty-tab" => {
+            s.shell.id = arg.clone()
+            s.shell.frame = Data {}
+            s.shell.start = 0
+            shell_operation(mut s,"read","")
+        }
+        "tty-size" => { s.shell.large = !s.shell.large; shell_operation(mut s,"resize","") }
+        "tty-stop" => shell_operation(mut s,"interrupt","")
+        "tty-close" => shell_operation(mut s,"close","")
+        "tty-key" => shell_operation(mut s,"input",arg)
+        "tty-past" => s.shell.start += 12
+        "tty-end" => s.shell.start = 0
+        "tty-copy" => s.clipboard = s.shell.frame.s("output")
+        _ => ()
+    }
+}
+
+priv fn terminal_response(mut s: Model, req: Request, data: Data) {
+    let body = decode(req.body)
+    let action = body.s("action")
+    if req.name == "terminals" {
+        s.shell.tabs = data.get("items").entries()
+        if s.shell.tabs.is_empty() {
+            if s.panel == "terminal" { spawn_shell(mut s,"","") }
+            return
+        }
+        let id = s.shell.tabs[0].s("id")
+        for row in s.shell.tabs { if row.s("id") == s.shell.id { id = s.shell.id.clone() } }
+        terminal_click(mut s,"tty-tab",id)
+    } else if action == "start" {
+        if data.get("session").raw.is_object() {
+            if s.chosen.is_empty() {s.next_route=handui.NextRoute {}}
+            opened(mut s,data.get("session"))
+            refresh(mut s)
+        }
+        s.shell.id = data.s("id")
+        request(mut s,"terminals",Data {})
+    } else if action == "read" {
+        if data.s("id") == s.shell.id && data.get("output").raw.is_str() { s.shell.frame = data.clone() }
+    } else if action == "close" {
+        s.shell.id = ""
+        s.shell.frame = Data {}
+        if s.shell.tabs.len() <= 1 { s.panel = ""; s.shell = ConsoleTab {} }
+        else { request(mut s,"terminals",Data {}) }
+    }
+}
+
+priv fn desktop_terminal(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let current = s.shell.frame
+    let running = current.get("exit").raw.is_null()
+    v.row("tabs",ui.Box { gap:4.0,align:.Center }) { mut v =>
+        for i in 0..s.shell.tabs.len() {
+            let tab = s.shell.tabs[i]
+            pill(mut v,"tty-tab",short(first(tab.s("name"),"终端 ${i+1}"),13),tab.s("id"),if s.shell.id == tab.s("id") { t.marked } else { t.tab })
+        }
+        act(mut v,"tty-new","+","",t.tab)
+        v.space()
+        if running && !s.shell.id.is_empty() {
+            act(mut v,"tty-stop","中断","",t.quiet)
+            act(mut v,"tty-size",if s.shell.large { "收窄" } else { "展开" },"",t.quiet)
+        }
+        if !s.shell.id.is_empty() { act(mut v,"tty-close","关闭","",t.tab) }
+    }
+    if s.shell.id.is_empty() { v.text("waiting","正在打开终端…",t.light); return }
+    let output = current.s("output").lines()
+    let end = output.len()
+    while end > current.n("row")+1 && output[end-1].trim().is_empty() { end -= 1 }
+    let at = if s.shell.start < end { end - s.shell.start } else { end }
+    let n: u64 = if s.shell.large { 26 } else { 12 }
+    let start = if at > n { at-n } else { 0u64 }
+    let buffer = ""
+    for i in start..at {
+        buffer.push(output[i])
+        if current.yes("visible") && current.n("row") == i { buffer.push("▏") }
+        if i + 1 < at { buffer.push("\n") }
+    }
+    v.text_box("screen",buffer,.Fill,.Hug,t.mono)
+    if running {
+        field(mut v,"tty-input","终端输入 · Enter 执行","",t.editor,44.0)
+        v.on_key(.Enter,ui.Mods {},.Click("tty-key","\r"))
+        v.on_key(.Tab,ui.Mods {},.Click("tty-key","\t"))
+        v.on_key(.Backspace,ui.Mods {},.Click("tty-key","\x7f"))
+        v.on_key(.Up,ui.Mods {},.Click("tty-key","\x1b[A"))
+        v.on_key(.Down,ui.Mods {},.Click("tty-key","\x1b[B"))
+        v.on_key(.Left,ui.Mods {},.Click("tty-key","\x1b[D"))
+        v.on_key(.Right,ui.Mods {},.Click("tty-key","\x1b[C"))
+        v.on_key(.Char { ch:99 },ui.Mods { cmd:!(std.os.target() is .MacOs),ctrl:std.os.target() is .MacOs },.Click("tty-stop",""))
+    } else { v.text("status","进程已退出 · ${current.n("exit")}",t.light) }
+    v.row("moves",ui.Box {gap:8.0}) { mut v =>
+        if start > 0 { act(mut v,"tty-past","更早","",t.tab) }
+        if s.shell.start > 0 { act(mut v,"tty-end","回到底部","",t.tab) }
+        act(mut v,"tty-copy","复制输出","",t.quiet)
+        v.space()
+        v.text("info","终端输出不会自动发送给模型",t.light)
+    }
+}

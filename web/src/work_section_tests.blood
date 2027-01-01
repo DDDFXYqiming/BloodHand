@@ -1,0 +1,30 @@
+namespace bloodhand_web
+
+test "work folds stop at queued messages answers and final assistant text" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.records=parse(r#"[{"kind":"user","text":"start"},{"kind":"assistant","text":"Checking","ts":11},{"kind":"tool_call","text":"ls"},{"kind":"tool_result","text":"done\n[exit 0, 0.1s]","ts":16},{"kind":"user","queued":true,"text":"focus"},{"kind":"tool_call","text":"git diff","ts":21},{"kind":"tool_result","text":"oops\n[exit 1, 0.2s]","ts":28},{"kind":"question","status":"Answered","answers":[{"question":"Proceed?","answer":"Yes"}]},{"kind":"tool_call","text":"pytest","status":"stopped"},{"kind":"assistant","text":"Final"}]"#).entries()
+    assert group_end(s.records,1)==4 && group_end(s.records,5)==7 && group_end(s.records,8)==9 && group_end(s.records,9)==9
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.split("class=\"work-section\"").len()==4 && html.split("data-kind=\"tool\"").len()==4
+    assert html.contains("已工作 5s") && html.contains("已工作 7s") && html.contains("1 条失败") && html.contains("已停止")
+    assert html.contains("Final") && html.contains("asked-reply")
+    search_log(mut s,"oops",mut cmds)
+    assert s.reading.hits.is_empty()
+    click(mut s,"log-work","",mut cmds)
+    assert s.reading.hits.len()==1 && s.reading.hits[0].row==6
+    let result=web.View.new<Msg>()
+    conversation(s,mut result)
+    assert result.render_html(.Static).contains("id=\"entry-6\"")
+}
+
+test "error references only make HTTP addresses clickable and keep punctuation and literal markup" {
+    let s=State.open("local")
+    let v=web.View.new<Msg>()
+    error_links(s,mut v,"Read <script> [oops](bad.exe) https://example.org/credits.")
+    let html=v.render_html(.Static)
+    assert html.contains("href=\"https://example.org/credits\"") && html.contains("[oops](bad.exe)") && html.ends_with(".")
+    assert !html.contains("<script>") && !html.contains("data-file=")
+}

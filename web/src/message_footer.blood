@@ -1,0 +1,184 @@
+namespace bloodhand_web
+
+priv fn shown_title(s:State) -> str {
+    let title=side_record(s,s.chosen).s("title")
+    first(title,first(s.active.get("info").s("title"),page_label(s,"新对话","New conversation")))
+}
+
+priv fn short_tokens(n:u64) -> str {
+    if n<1000 {return "$n"}
+    if n>=100000 && n<1000000 {return "${(n+500)/1000}K"}
+    let unit=if n>=1000000 {"M"} else {"K"}
+    let step=if n>=1000000 {100000u64} else {100u64}
+    let tenths=n/step+if n%step>=step/2 {1u64} else {0u64}
+    "${tenths/10}.${tenths%10}$unit"
+}
+
+priv fn side_age(s:State,raw:str) -> str {
+    if raw=="now" {return page_label(s,"刚刚","now")}
+    if raw.len()<2 {return raw.clone()}
+    let unit=raw.byte(raw.len()-1)
+    if unit!='m' && unit!='h' && unit!='d' {return raw.clone()}
+    let n=std.num.parse_u64(raw[0..raw.len()-1]) ?? 0
+    if n==0 {return raw.clone()}
+    if unit=='m' {return page_label(s,"$n 分钟",raw)}
+    if unit=='h' {return page_label(s,"$n 小时",raw)}
+    page_label(s,"$n 天",raw)
+}
+
+priv fn reply_time(wall:str,today:str) -> str {
+    if wall.len()!=19 || !wall.is_char_boundary(10) || !wall.is_char_boundary(11) || !wall.is_char_boundary(16) {return ""}
+    if wall[0..10]==today {wall[11..16].clone()} else {wall[0..16].clone()}
+}
+
+priv fn calendar_stamp(s:State,wall:str) -> str {
+    let stamp=reply_time(wall,s.state.s("today"))
+    if stamp.len()!=16 || !stamp.is_char_boundary(5) || !stamp.is_char_boundary(7) || !stamp.is_char_boundary(8) {return stamp}
+    let m=std.num.parse_u64(stamp[5..7]) ?? 0
+    let d=std.num.parse_u64(stamp[8..10]) ?? 0
+    if m<1 || m>12 || d<1 || d>31 {return stamp}
+    let t=stamp[11..].clone()
+    let lang=locale_code(s)
+    if lang.starts_with("zh") || lang=="ja" {return "${m}月${d}日 $t"}
+    if lang=="ko" {return "${m}월 ${d}일 $t"}
+    if lang=="en" {
+        let months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+        let hour=std.num.parse_u64(t[0..2]) ?? 0
+        let suffix=if hour<12 {"AM"} else {"PM"}
+        return "${months[m-1]} $d, ${(hour+11)%12+1}${t[2..]} $suffix"
+    }
+    stamp[5..].clone()
+}
+
+priv fn message_copy(s:State,mut v:web.View<Msg>,index:u64,user:bool) {
+    let done=s.reply_copy.index==index && s.reply_copy.timer!=0
+    let hint=if done {page_label(s,"已复制","Copied")} else if user {page_label(s,"复制消息","copy message")} else {page_label(s,"复制回复","copy reply")}
+    v.button {v=>
+        v.type_attr("button")
+        v.class(if done {"iconbtn copied"} else {"iconbtn"})
+        v.attr("aria-label",if user || done {hint.clone()} else {"Copy"})
+        v.attr("title",hint)
+        v.on_click(.Click("copy-record","$index"))
+        icon(mut v,if done {"check"} else {"copy"})
+    }
+}
+
+@derive(Copy)
+priv struct ReplyCopy {
+    priv index:u64=0
+    priv timer:u32=0
+}
+
+priv fn copy_record(mut s:State,value:str,mut cmds:web.Cmds<u32>) {
+    let index=std.num.parse_u64(value) ?? std.u64.MAX
+    if index>=s.records.len() {return}
+    let row=s.records[index]
+    let body=first(row.s("display"),row.s("text"))
+    if body.is_empty() {return}
+    cmds.clipboard_write(body)
+    s.seq+=1
+    s.reply_copy=ReplyCopy {index,timer:1000+s.seq%1000}
+    cmds.timeout(s.reply_copy.timer,1400)
+}
+
+priv fn reply_controls(s:State,mut v:web.View<Msg>,index:u64,after:u64) {
+    let row=s.records[index]
+    let wall=row.s("wall")
+    let stamp=calendar_stamp(s,wall)
+    v.div {v=>
+        v.class("reply-actions")
+        if !row.s("text").is_empty() {message_copy(s,mut v,index,false)}
+        if after>s.first_turn {
+            let turn=after-1
+            let disabled=s.busy || s.sending || s.last_action!=0
+            v.button {v=>
+                v.type_attr("button")
+                v.class("iconbtn branch-reply")
+                let label=page_label(s,"分支到新会话","Branch in new chat")
+                v.attr("title",if disabled {page_label(s,"等它完成或停止后再试","once this finishes or stops")} else {label.clone()})
+                v.attr("aria-label",label)
+                v.attr("data-turn","$turn")
+                v.disabled(disabled)
+                v.on_click(.Click("branch","$turn"))
+                icon(mut v,"fork")
+            }
+        }
+        if !stamp.is_empty() {
+            v.custom("time") {v=>
+                v.attr("title",wall)
+                if !row.s("instant").is_empty() {v.attr("datetime",row.s("instant"))}
+                v.text(stamp)
+            }
+        }
+    }
+}
+
+priv fn settled_reply(s:State,index:u64) -> bool {
+    if s.records[index].has("finished_at") {return true}
+    for j in index+1..s.records.len() {
+        let next=s.records[j]
+        if handui.user_boundary(next.raw) {return true}
+        let kind=next.s("kind")
+        if kind=="question" || kind=="assistant" || kind=="user" && next.yes("queued") {return false}
+    }
+    !s.busy
+}
+
+priv fn final_answer(s:State,mut v:web.View<Msg>,index:u64,after:u64) {
+    let item=s.records[index]
+    v.article {v=>
+        v.class("assistant answer")
+        v.div {v=>v.class("prose");markdown_hit(s,item.n("turn"),mut v,item.s("text"),0,active_line(s.reading,index))}
+        if settled_reply(s,index) {reply_controls(s,mut v,index,after)}
+    }
+}
+
+priv struct TitleEdit {
+    priv id:str=""
+    priv text:str=""
+    priv initial:str=""
+}
+
+priv fn title_editor(s:State,mut v:web.View<Msg>) {
+    if !s.title_edit.id.is_empty() && s.title_edit.id==s.chosen {
+        v.input {v=>
+            v.id("chat-title")
+            v.attr("aria-label",page_label(s,"会话标题","Conversation title"))
+            v.type_attr("text")
+            v.value_prop(s.title_edit.text)
+            v.on_focus(.Writing(true))
+            v.on_blur(.TitleBlur(s.chosen.clone()))
+            v.on_keydown(.TitleKey)
+            v.on_input(.Input("chat-title"))
+        }
+    } else {button(mut v,"conversation-title",binding("edit-title",""),"",shown_title(s))}
+}
+
+priv fn start_title(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.chosen.is_empty() || !s.title_edit.id.is_empty() {return}
+    let text=shown_title(s)
+    s.title_edit=TitleEdit {id:s.chosen.clone(),initial:text.clone(),text}
+    cmds.focus_sel("#chat-title")
+}
+
+priv fn finish_title(mut s:State,id:str,save:bool,mut cmds:web.Cmds<u32>) -> bool {
+    if id.is_empty() || s.title_edit.id!=id {return false}
+    let edit=std.mem.replace(mut s.title_edit,TitleEdit {})
+    s.writing_focus=false
+    let name=edit.text.trim()
+    if save && id==s.chosen && !name.is_empty() && name!=edit.initial {
+        current_patch(mut s,mut cmds,"title",val(name))
+    }
+    true
+}
+
+priv fn title_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || s.title_edit.id.is_empty() {return false}
+    if key.key!="Escape" && key.key!="Enter" {return false}
+    let id=s.title_edit.id.clone()
+    cmds.prevent_default()
+    cmds.stop_propagation()
+    let changed=finish_title(mut s,id,key.key=="Enter",mut cmds)
+    cmds.focus_sel("#composer")
+    changed
+}

@@ -1,0 +1,60 @@
+namespace bloodhand
+
+test "terminal recall filters newest first during work preserves multiline text and saves the replaced draft" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for job in ["","working"] {
+            let c=terminal_fixture()
+            c.job=job.clone()
+            c.history=["fix the parser\n测试","write docs","fix the parser\n测试"]
+            fill_draft(mut c,"half typed")
+            console_key(mut c,114,terminal.MOD_CTRL)?
+            assert c.mode=="recall" && c.values==["fix the parser\n测试","write docs"]
+            insert_input(mut c,"PARS")
+            console_key(mut c,terminal.KEY_ENTER,0)?
+            assert c.draft=="fix the parser\n测试" && c.job==job && c.mode.is_empty()
+            console_key(mut c,114,terminal.MOD_CTRL)?
+            insert_input(mut c,"unmatched")
+            console_key(mut c,terminal.KEY_ESCAPE,0)?
+            assert c.draft=="fix the parser\n测试" && c.job==job
+            history_input(mut c,true)
+            assert c.draft=="half typed"
+        }
+    }
+}
+
+test "terminal recall empty history and a filter without matches do not send a message" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        fill_draft(mut c,"draft")
+        c.pos=1
+        start_recall(mut c)
+        assert c.mode.is_empty() && c.draft=="draft"
+        c.history=["one"]
+        start_recall(mut c)
+        insert_input(mut c,"two")
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.mode=="recall" && c.draft=="two" && c.values.is_empty()
+        cancel_input(mut c,false)?
+        assert c.draft=="draft" && c.pos==1 && c.job.is_empty()
+    }
+}
+
+test "terminal model name unknown choices suggest three closest names and wait for a decision" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=terminal_fixture()
+        let before=c.config.clone()
+        let list:Vec<str>=["gpt-5","gpt-5-mini","gpt-5-pro","gpt-5-max","other"]
+        assert !confirm_model_name(mut c,"gpt-5",list)
+        assert !confirm_model_name(mut c,"custom",[])
+        assert confirm_model_name(mut c,"gpt-5-mnii",list)
+        assert c.mode=="confirm-model" && c.values.len()==5 && c.values[0]=="gpt-5-mini"
+        assert c.values[3]=="gpt-5-mnii" && c.values[4].is_empty() && c.config==before
+        cancel_input(mut c,false)?
+        assert c.mode.is_empty() && c.config==before
+        assert confirm_model_name(mut c,"ZZZZZ",list)
+        assert c.values==["ZZZZZ",""]
+        console_choose(mut c,"")?
+        assert c.config==before && c.mode.is_empty()
+    }
+}
+

@@ -1,0 +1,100 @@
+namespace bloodhand_web
+
+priv fn restore_messages(mut s:State,messages:Value) {
+    fit_labels(mut s)
+    let labels:Vec<str>=[]
+    for message in messages.entries() {
+        let names=message.get("image_labels").texts()
+        let photos=message.get("images").texts()
+        for i in 0..photos.len() {labels.push(if i<names.len() {names[i].clone()} else {""})}
+    }
+    labels.append_cloned(s.image_labels)
+    s.image_labels=labels
+    let normalized=restored_references(messages,s.files)
+    handui.restore_returned(mut s.composer,mut s.attachments,mut s.files,normalized)
+}
+
+priv fn fit_labels(mut s:State) {
+    let n=s.attachments.len()
+    if s.image_labels.len()>n {s.image_labels.truncate(n)}
+    if s.image_labels.len()<n {
+        s.image_labels.reserve(n-s.image_labels.len())
+        while s.image_labels.len()<n {s.image_labels.push("")}
+    }
+}
+
+priv fn drop_photo(mut s:State,index:u64) {
+    if index>=s.attachments.len() {return}
+    fit_labels(mut s)
+    let _=s.attachments.remove(index) ?? ""
+    let _=s.image_labels.remove(index) ?? ""
+}
+
+priv fn photo_strip(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("photo-strip")
+        for i in 0..s.attachments.len() {
+            let path=s.attachments[i]
+            if path.starts_with("data:image/") {
+                let name=if i<s.image_labels.len() {first(s.image_labels[i],"图片 ${i+1}")} else {"图片 ${i+1}"}
+                v.div {v=>
+                    v.class("photo-tile")
+                    v.button {v=>
+                        v.class("photo")
+                        v.id("draft-photo-$i")
+                        v.type_attr("button")
+                        v.attr("title",name)
+                        v.attr("aria-label",page_label(s,"预览图片 ${i+1}","Preview image ${i+1}"))
+                        v.on_click(.Click("draft-picture","$i"))
+                        if s.window_bridge.enabled {file_context_trigger(mut v,"draft-context","$i")}
+                        raster_view(mut v,path,"图片 ${i+1}") {v=>v.class("mini-photo")}
+                    }
+                    action(mut v,binding("drop-upload","$i"),"close",page_label(s,"移除图片 ${i+1}","Remove image ${i+1}"))
+                }
+            } else {
+                let fallback=if path.starts_with("bloodhand-image:") || path.starts_with("freehand-image:") {"图片 ${i+1}"} else {basename(path)}
+                let title=if i<s.image_labels.len() {first(s.image_labels[i],fallback)} else {fallback}
+                v.div {v=>
+                    v.class("photo-tile")
+                    v.button {v=>
+                        v.id("draft-photo-$i")
+                        v.type_attr("button")
+                        v.class("attachment")
+                        v.on_click(.Click("draft-picture","$i"))
+                        v.text(title)
+                    }
+                    action(mut v,binding("drop-upload","$i"),"close",page_label(s,"移除图片 ${i+1}","Remove image ${i+1}"))
+                }
+            }
+        }
+    }
+}
+
+test "photo strip keeps all eight labels their order and an unsent draft when removing or previewing equal images" {
+    let s=State.open("local")
+    s.chosen="one"
+    s.composer="keep"
+    let row=std.json.Value.parse(r#"{"name":"very long 头像.png","bytes":2034,"image":"data:image/png;base64,Qg=="}"#)?
+    let batch=obj([("items",Value {raw:.List(std.buf.new<std.json.Value>())})])
+    let list=std.buf.new<std.json.Value>()
+    for i in 0..8u64 {
+        if i==2 {list.push(obj([("image",val("data:image/png;base64,Qg==")),("name",val("remove me"))]).raw.clone())}
+        else {list.push(row.clone())}
+    }
+    assert attach_uploaded(mut s,obj([("items",Value {raw:.List(list)})])).is_empty()
+    assert !attach_uploaded(mut s,batch).is_empty()
+    let v=web.View.new<Msg>()
+    photo_strip(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.split("photo-tile").len()==9 && html.contains("very long 头像.png · 2 KB") && html.contains("移除图片 8")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"draft-picture","2",mut cmds)
+    assert s.pic.index==2 && s.pic.sources.len()==8
+    let _=picture_input(mut s,"Escape",mut cmds)
+    click(mut s,"drop-upload","2",mut cmds)
+    save_draft(mut s)
+    s.attachments.clear()
+    s.image_labels.clear()
+    read_draft(mut s)
+    assert s.composer=="keep" && s.image_labels.len()==7 && !s.image_labels.contains("remove me") && s.attachments.len()==7
+}

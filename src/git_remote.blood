@@ -1,0 +1,90 @@
+namespace bloodhand
+
+priv fn valid_remote(remote: str) -> bool {
+    !remote.is_empty() && remote.len() <= 200 && !remote.starts_with("-") && !remote.starts_with("/") && !remote.starts_with(".") &&
+        !remote.contains("..") && git_word(remote,true)
+}
+
+priv fn require_branch(repo: Repo, branch: str) needs { Local } fails { Problem } {
+    if branch.is_empty() || branch.starts_with("-") || branch.contains("\0") ||
+        repo_try(repo,["check-ref-format","--branch",branch.clone()]) != branch { fail problem("Invalid branch name.") }
+}
+
+priv struct PushPlan {
+    priv branch: str
+    priv remote: str
+    priv target: str
+    priv track: bool
+}
+
+priv fn push_plan(repo: Repo, explicit: str) -> PushPlan needs { Local } fails { Problem } {
+    let branch = repo_try(repo,["branch","--show-current"])
+    if branch.is_empty() { fail problem("Switch to a branch before pushing.") }
+    require_branch(repo,branch)?
+    let remotes = nonempty_lines(repo_read(repo,["remote"])?)
+    if remotes.is_empty() { fail problem("Add a remote in the Git panel before pushing.") }
+    let track = !explicit.is_empty() || repo_try(repo,["rev-parse","--abbrev-ref","@{upstream}"]).is_empty()
+    let (remote,target) = if track { (first(explicit,remote_for(remotes)),branch.clone()) } else { push_target(repo,branch) }
+    if !track && remote.is_empty() {fail invalid("conflict","Git's configuration does not name one branch this push would update. Push from a terminal.")}
+    if !valid_remote(remote) || !remotes.contains(remote) { fail problem("Choose a configured remote.") }
+    require_branch(repo,target)?
+    if !track && target==branch && repo_try(repo,["config","--get","branch.$branch.remote"])==remote &&
+        repo_try(repo,["config","--get","branch.$branch.merge"])!="refs/heads/$target" {track=true}
+    PushPlan { branch,remote,target,track }
+}
+
+priv fn repo_push(repo: Repo, body: J) -> str needs { Local } fails { Problem } {
+    if !body.get("upstream").raw.is_null() && !valid_remote(body.s("upstream")) {fail problem("Invalid remote name.")}
+    let plan = push_plan(repo,body.s("upstream"))?
+    let shown = "${plan.remote}/${plan.target}"
+    if body.has("expect") && body.s("expect") != shown {
+        fail invalid("conflict","The push target changed to $shown after you confirmed. Nothing was pushed. Check the branch and remote, then push again.")
+    }
+    let args: Vec<str> = ["push","--receive-pack=git-receive-pack"]
+    if plan.track { args.push("--set-upstream") }
+    args.push("--")
+    args.push(plan.remote.clone())
+    args.push("refs/heads/${plan.branch}:refs/heads/${plan.target}")
+    repo_write(repo,args)?
+}
+
+priv fn compare_url(info: J) -> str fails { Problem } {
+    if info.s("web").is_empty() { fail problem("Install the GitHub CLI (gh), or add a GitHub remote, to open a pull request from here.") }
+    let base = percent(first(info.s("default"),"main"))
+    let branch = percent(info.s("branch"))
+    "${info.s("web")}/compare/$base...$branch?expand=1"
+}
+
+priv fn create_pr(app: App, repo: Repo, body: J) -> J needs { Local } fails { Problem } {
+    let s = git_overview(app,repo,false,false)?
+    let name = s.s("branch")
+    if name.is_empty() || name == s.s("default") { fail problem("Create a branch for this work first: pull requests go into the default branch.") }
+    require_branch(repo,name)?
+    if s.s("upstream").is_empty() || s.n("ahead") > 0 { let _ = repo_push(repo,body)? }
+    erase_file(pr_cache(app,repo,name))
+    if !s.flag("gh",false) { return obj([("created",jb(false)),("url",js(compare_url(s)?))]) }
+    let args: Vec<str> = ["pr","create","--head",name.clone()]
+    if !s.s("default").is_empty() { args.push("--base"); args.push(s.s("default")) }
+    if body.s("title").trim().is_empty() { args.push("--fill") }
+    else {
+        args.push("--title")
+        args.push(prefix_chars(body.s("title"),300))
+        args.push("--body")
+        args.push(prefix_chars(body.s("body"),20000))
+    }
+    let output = gh_run(repo,args,120)?
+    let url = ""
+    for token in output.replace("\n"," ").split(" ") { if token.starts_with("https://") { url = token.trim() } }
+    obj([("created",jb(true)),("url",js(url)),("output",js(output))])
+}
+
+priv fn change_remote(repo: Repo, body: J) -> str needs { Local } fails { Problem } {
+    let name = body.s("name")
+    if !valid_remote(name) || name.contains("/") || name.starts_with("_") { fail problem("Choose a valid remote name.") }
+    if body.s("action") == "remote-remove" { return repo_write(repo,["remote","remove",name])? }
+    let remote = body.s("url")
+    if !(remote.starts_with("https://") && valid_base(remote)) && (remote.contains("://") || repo_web(remote).is_empty()) {
+        fail problem("Use an HTTPS or user@host:repository Git URL.")
+    }
+    repo_write(repo,["remote","add",name,remote])?
+}

@@ -1,0 +1,17 @@
+namespace bloodhand
+
+test "Copilot editable messages round trip through Chat Responses and Anthropic and preserve Bash history" {
+    let hello=parse(r#"{"role":"user","content":"hello"}"#)
+    let run=parse(r#"{"call_id":"call1","name":"bash","arguments":"{\"command\":\"pwd\"}"}"#)
+    for provider in [CHAT,RESPONSES,CLAUDE] {
+        let round=convert_items(convert_items([hello.clone()],COPILOT,provider),provider,COPILOT)
+        assert round.len()==1 && round[0].s("role")=="user" && round[0].s("content")=="hello"
+        let items=[hello.clone(),tool_item(COPILOT,run),tool_result(COPILOT,"call1","edited\nexit 0")]
+        let back=convert_items(convert_items(items,COPILOT,provider),provider,COPILOT)
+        assert back.len()==3
+        assert tool_calls(back[1])[0].s("name")=="bash"
+        assert result_pairs(back[2])[0].1=="edited\nexit 0"
+        let imported=sdk_history(arr(back))?
+        assert imported.json().contains("edited") && imported.json().contains("tool.execution_complete")
+    }
+}

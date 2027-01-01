@@ -1,0 +1,163 @@
+namespace bloodhand
+
+priv struct Gate {
+    priv folder: str = ""
+    priv commit: str = ""
+    priv tools: u64 = 0
+    priv waited: bool = false
+    priv deadline:u64=0
+}
+
+priv fn gate_deadline(mut gate:Gate,at:u64,on_windows:bool) -> u64 {
+    if gate.deadline==0 {gate.deadline=at+if on_windows {5000u64} else {2000u64}}
+    gate.deadline
+}
+
+priv fn update_boundary(dir: str, index: u64, when: f64, commit: str) needs { std.sys.Fs } fails { Problem } {
+    let guard = acquire(join(dir, ".state/messages.lock"), true)?
+    defer close_file(move guard)
+    let path = join(dir, "messages.json")
+    let rows = load(path).list()
+    if index >= rows.len() || rows[index].num("time") != when || !rows[index].s("commit").is_empty() { return }
+    rows[index].put("commit", js(commit))
+    save(path, arr(rows))?
+}
+
+priv fn truncate_boundaries(dir:str,index:u64) needs {std.sys.Fs} fails {Problem} {
+    let guard=acquire(join(dir,".state/messages.lock"),true)?
+    defer close_file(move guard)
+    let path=join(dir,"messages.json")
+    let rows=load(path).list()
+    rows.truncate(std.num.min<u64>(index,rows.len()))
+    save(path,take_rows(move rows))?
+}
+
+priv fn record_boundary(s: Session, original: str) needs { Local } fails { Problem } {
+    save_boundary(s,original,s.items.len(),"")?
+}
+
+priv fn save_boundary(s:Session,original:str,before:u64,commit:str) needs {Local} fails {Problem} {
+    let guard = acquire(join(s.dir, ".state/messages.lock"), true)?
+    defer close_file(move guard)
+    let path = join(s.dir, "messages.json")
+    let messages = load(path).list()
+    messages.push(obj([("items", jn(before)), ("time", jf(now())), ("commit", if commit.is_empty() {J {}} else {js(commit)}), ("text", js(prefix_chars(original, 4000)))]))
+    save(path, arr(messages))?
+}
+
+priv fn headless_begin(app:App,s:Session,text:str,before:u64) -> str needs {Local} fails {Problem} {
+    let original=if text.starts_with("<context>") && text.contains("</context>\n\n") {cut(text,"</context>\n\n").1} else {text.trim()}
+    let label=prefix_chars(first(cut(original.trim(),"\n").0.trim(),"headless task"),80)
+    let commit=if (try snapshot_store(app,s.dir,s.cfg.s("workdir"))) is .Ok(store) {
+        snapshot_begin(store,label,"") ?? ""
+    } else {""}
+    errdefer headless_finish(app,s,commit)
+    save_boundary(s,original,before,commit)?
+    commit
+}
+
+priv fn headless_finish(app:App,s:Session,commit:str) needs {Local} {
+    if commit.is_empty() {return}
+    if (try snapshot_store(app,s.dir,s.cfg.s("workdir"))) is .Ok(store) {
+        if (try snapshot_finish(store,commit,true)) is .Err(e) {
+            journal(s.dir,s.out.turn,"snapshot_warning",obj([("text",js(e.message))])) ?? ()
+        }
+    }
+}
+
+priv fn publish_checkpoint(app: App, dir: str, folder: str) needs { Local } fails { Problem } {
+    let owner = guard_session(dir,true,true)?
+    defer close_file(move owner)
+    let request = join(folder, "request.json")
+    let spec = read_object(request)?
+    if spec.s("id") != leaf(dir) || file(join(folder, "ready")) || !file(request) { fail problem("Unknown file checkpoint request.") }
+    let store = snapshot_store(app, dir, read_object(join(dir, "config.json"))?.s("workdir"))?
+    let commit = snapshot_begin(store, spec.s("label"), request)?
+    if !spec.flag("retry", false) { update_boundary(dir, spec.n("index"), spec.num("time"), commit)? }
+    if file(join(folder, "no-tools")) { let _ = snapshot_finish(store, commit, false)?;request_sweep(app) ?? () }
+}
+
+priv fn snapshot_worker(app: App, id: str, job: str) needs { Local } fails { Problem } {
+    if !simple_name(id) || job.len() != 24 || !std.enc.is_lower_hex(job) { fail problem("Invalid snapshot request") }
+    let dir = session_dir(app, id)?
+    let folder = join(dir, ".state/checkpoints/$job")
+    if !directory(folder) || folded(real(folder)) != folded(folder) { fail problem("Invalid snapshot directory.") }
+    let previous=load(join(folder,"request.json")).s("previous")
+    if !previous.is_empty() && previous!=job {wait_checkpoint(dir,previous)?}
+    publish_checkpoint(app, dir, folder) catch { e => {
+        if directory(folder) {write(join(folder, "failure"), e.message)?}
+        erase_file(join(folder, "request.json"))
+        fail e.clone()
+    } }
+}
+
+priv fn checkpoint_start(app: App, s: Session, text: str, retry: bool) -> Gate needs { Local } fails { Problem } {
+    let health=load(join(s.dir,".state/snapshot-health.json"))
+    if health.n("timeouts")>=2 {fail invalid("undo_off",health.s("message"))}
+    let id = leaf(s.dir)
+    let job = random_id(12)?
+    let folder = safe_folder(safe_folder(join(s.dir, ".state"), "checkpoints")?, job)?
+    let rows = load(join(s.dir, "messages.json"))
+    let i = if rows.size() == 0 { 0 } else { rows.size() - 1 }
+    let label = if retry { "Try again" } else { prefix_chars(cut(text, "\n").0, 80) }
+    let input = obj([("id", js(id)), ("label", js(label)), ("retry", jb(retry)), ("index", jn(i)), ("time", rows.at(i).get("time"))])
+    let latest=join(s.dir,".state/latest-checkpoint.json")
+    let prior=load(latest).s("job")
+    if checkpoint_queued(s.dir,prior) {input.put("previous",js(prior))}
+    let owner=if s.out.control.is_empty() {app.owner.clone()} else {load(join(s.out.control,"run.json")).s("controller")}
+    input.put("created",jf(now()))
+    let path = std.sys.Process.self_path() catch { _ => fail problem("Cannot locate snapshot worker.") }
+    save(join(folder, "request.json"), input)?
+    errdefer erase_file(join(folder,"request.json"))
+    save(latest,obj([("controller",js(owner)),("job",js(job))]))?
+    let cmd = command(path, ["snapshot-worker", id, job], app.cwd, 0)
+    let _ = launch_detached(cmd, join(folder, "log"))?
+    Gate { folder, tools: s.meta.n("bash_calls") }
+}
+
+priv fn checkpoint_warning(s: Session, error: str) needs { Local } {
+    journal(s.dir, s.out.turn, "snapshot_warning", obj([("text", js(error))])) ?? ()
+    emit(s.out, "snapshot_warning", obj([("text", js(error))]))
+}
+
+priv fn await_snapshot(mut s: Session) needs { Local } fails { Problem } {
+    if s.gate.folder.is_empty() || s.gate.waited { return }
+    s.gate.waited = true
+    let folder = s.gate.folder.clone()
+    let until=gate_deadline(mut s.gate,ticks(),windows())
+    let ready = join(folder, "ready")
+    let failure = join(folder, "failure")
+    while ticks() < until && !file(ready) && !file(failure) {
+        if stopped(s.out) { fail interrupted() }
+        pause(15)
+    }
+    let guard = acquire(join(folder, "gate.lock"), true)?
+    defer close_file(move guard)
+    let id = read(ready).trim()
+    if valid_oid(id) { s.gate.commit = id; return }
+    erase_file(join(folder, "request.json"))
+    checkpoint_warning(s, first(read(failure), SNAPSHOT_SKIPPED))
+}
+
+priv fn end_snapshot(app: App, s: Session) needs { Local } fails { Problem } {
+    let folder = s.gate.folder.clone()
+    if folder.is_empty() { return }
+    let commit = s.gate.commit.clone()
+    if commit.is_empty() {
+        let guard = acquire(join(folder, "gate.lock"), true)?
+        defer close_file(move guard)
+        commit = read(join(folder, "ready")).trim()
+        if !valid_oid(commit) { write(join(folder, "no-tools"), "")?; return }
+    }
+    let store = snapshot_store(app, s.dir, s.cfg.s("workdir"))?
+    let changed = s.meta.n("bash_calls") > s.gate.tools || s.gate.waited && stopped(s.out)
+    let end = snapshot_finish(store, commit, changed)?
+    request_sweep(app) ?? ()
+    if !changed { return }
+    let delta = snapshot_diff(store, commit, end)?
+    let files = delta.get("files").list()
+    if files.is_empty() { return }
+    let fields = obj([("commit", js(commit)), ("to", js(end)), ("files", arr(files[0..std.num.min<u64>(200, files.len())]))])
+    journal(s.dir, s.out.turn, "changes", fields)?
+    emit(s.out, "changes", fields)
+}

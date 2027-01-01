@@ -1,0 +1,117 @@
+namespace bloodhand_web
+
+priv fn activity_fixture() -> State {
+    let s=State.open("local")
+    s.ready=true
+    s.composer="Keep this text"
+    s.chosen="read"
+    s.state=parse(r#"{"settings":{"web_language":"en"},"activity":{"answers":1,"failed":1,"running":1,"unread":2},"sessions":[{"id":"a","title":"Needs attention","busy":true,"question_count":2,"model_calls":13,"tool_calls":4,"elapsed":61},{"id":"bad","title":"Failed test","status":"error","summary":"No input","failed":true,"unread":true,"updated":12.34},{"id":"done","title":"Completed test","unread":true,"updated":12.35},{"id":"read","title":"Current"},{"id":"old","archived":true,"title":"Archived"}]}"#)
+    s.sessions=s.state.children("sessions")
+    s
+}
+
+priv fn activity_html(s:State) -> str {
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    v.render_html(.Static)
+}
+
+test "activity opens in its own drawer and answers take priority only until a tab is selected" {
+    let s=activity_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"activity","",mut cmds)
+    assert s.panel=="tasks" && s.filter.is_empty() && s.last_work==0 && task_tab(s)=="answers"
+    assert workspace_request_body(cmds,s.last_state).yes("task_details")
+    let html=activity_html(s)
+    assert html.contains("Needs attention") && html.contains("2 questions") && !html.contains("act-stop") && !html.contains("Failed test")
+    click(mut s,"activity-tab","failed",mut cmds)
+    activity_loaded(mut s)
+    assert task_tab(s)=="failed" && activity_html(s).contains("No input")
+    click(mut s,"mark","review",mut cmds)
+    let targets=workspace_request_body(cmds,s.last_state).get("review_targets")
+    assert targets.has("bad") && !targets.has("done") && (targets.get("bad").get("updated").raw.as_f64() ?? 0.0)==12.34
+    click(mut s,"activity-tab","all",mut cmds)
+    let all=activity_html(s)
+    assert !all.contains("Archived") && all.contains("Completed test") && all.contains("1:01")
+    assert task_clock(3700)=="1:01:40" && task_clock(59)=="59s"
+    click(mut s,"review-task","done",mut cmds)
+    let single=workspace_request_body(cmds,s.last_state).get("review_targets")
+    assert single.has("done") && !single.has("bad")
+    assert s.composer=="Keep this text" && s.chosen=="read"
+}
+
+test "stopping a different conversation stays targeted and cannot cancel this draft" {
+    let s=activity_fixture()
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"panel","tasks",mut cmds)
+    click(mut s,"activity-tab","running",mut cmds)
+    click(mut s,"stop-task","a",mut cmds)
+    let request=s.seq
+    assert workspace_request_body(cmds,request).s("id")=="a" && !s.input_flow.stopping
+    click(mut s,"stop-task","a",mut cmds)
+    click(mut s,"stop-task","read",mut cmds)
+    assert s.seq==request && s.activity.stopping.contains("a")
+    click(mut s,"close","",mut cmds)
+    accept(mut s,request,parse("{}"),mut cmds)
+    assert !s.activity.stopping.contains("a") && s.panel.is_empty() && s.composer=="Keep this text"
+    assert !notify(mut s,.Timeout(43),mut cmds) && !s.activity.ticking
+}
+
+test "activity uses live questions, falls back after the last answer and protects source edits" {
+    let s=activity_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.panel="file"
+    s.filename="notes.md"
+    s.hash="original"
+    s.draft="changed"
+    click(mut s,"activity","",mut cmds)
+    assert s.modal=="discard-edit" && s.panel=="file"
+    click(mut s,"keep-edit","",mut cmds)
+    assert s.draft=="changed" && s.panel=="file"
+    click(mut s,"activity","",mut cmds)
+    click(mut s,"discard-edit","",mut cmds)
+    assert s.panel=="tasks"
+    s.chosen="a"
+    s.busy=true
+    assert task_tab(s)=="running" && !activity_html(s).contains("data-filter=\"answers\"")
+    s.busy=false
+    activity_loaded(mut s)
+    assert task_tab(s)=="unread"
+    s.questions=parse(r#"[{"id":"q","questions":[{"text":"Continue?"}]}]"#).entries()
+    assert task_tab(s)=="unread" && task_count(s,"answers")==1
+    click(mut s,"activity-tab","answers",mut cmds)
+    assert activity_html(s).contains("1 question")
+}
+
+test "review undo is tied to the latest receipt even if the old timer fires" {
+    let s=activity_fixture()
+    let cmds=web.Cmds.new<u32>()
+    review_receipt(mut s,parse(r#"{"undo":{"one":{"updated":10,"previous":0}}}"#),mut cmds)
+    let old=s.activity.receipt
+    review_receipt(mut s,parse(r#"{"undo":{"bad":{"updated":12.34,"previous":-1}}}"#),mut cmds)
+    let _=notify(mut s,.Timeout(old),mut cmds)
+    click(mut s,"mark","undo",mut cmds)
+    assert workspace_request_body(cmds,s.last_state).get("review_targets").has("bad")
+    let _=notify(mut s,.Timeout(s.activity.receipt),mut cmds)
+    assert s.receipts.raw.is_null()
+}
+
+test "a reviewed response that overtakes the first refresh cannot reset the filter before undo" {
+    let s=activity_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="bad"
+    s.state=parse(r#"{"activity":{"unread":1},"sessions":[{"id":"bad","updated":3.5,"unread":true}]}"#)
+    s.sessions=s.state.children("sessions")
+    click(mut s,"activity","",mut cmds)
+    let fetch=s.last_state
+    assert task_tab(s)=="unread"
+    click(mut s,"mark","review",mut cmds)
+    assert s.last_state>fetch
+    accept(mut s,s.last_state,parse(r#"{"activity":{"undo":{"bad":{"previous":-1,"updated":3.5}}},"sessions":[{"id":"bad","updated":3.5}]}"#),mut cmds)
+    assert task_tab(s)=="unread" && activity_html(s).contains("act-empty")
+    click(mut s,"mark","undo",mut cmds)
+    accept(mut s,s.last_state,parse(r#"{"activity":{"unread":1,"undo":{}},"sessions":[{"id":"bad","updated":3.5,"unread":true}]}"#),mut cmds)
+    assert task_tab(s)=="unread" && activity_html(s).contains("act-review")
+    click(mut s,"open-task","bad",mut cmds)
+    assert s.panel.is_empty() && s.reopen==s.last_open && s.last_open!=0
+}

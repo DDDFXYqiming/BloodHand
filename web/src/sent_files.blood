@@ -1,0 +1,194 @@
+namespace bloodhand_web
+
+priv struct SentMessage {
+    priv text:str=""
+    priv files:Vec<str>=[]
+}
+
+priv fn sent_path(raw:str) -> str {
+    let path=if raw.starts_with("\"") {(std.json.Value.parse(raw) ?? .Null).as_str() ?? ""}
+        else {
+            for c in ["\"","'","|","<",">",";","$$","\x60"] {if raw.contains(c) {return ""}}
+            raw.clone()
+        }
+    if path.is_empty() {return ""}
+    for j in 0..path.len() {if path.byte(j)<32 || path.byte(j)==127 {return ""}}
+    let unix=path.starts_with("/") && !path.starts_with("//")
+    let drive=path.len()>3 && math_letter(path.byte(0)) && path.byte(1)==':' && (path.byte(2)=='/' || path.byte(2)=='\\')
+    if !unix && !drive {
+        if !path.starts_with("\\\\") {return ""}
+        let parts=path.split("\\")
+        if parts.len()<5 || parts[2].is_empty() || parts[3].is_empty() {return ""}
+    }
+    let name=if unix {let at=path.rfind("/") ?? 0;path[at+1..].clone()} else {basename(path)}
+    let .Ok(dot)=try name.rfind(".") else {return ""}
+    if name.len()-dot<2 || name.len()-dot>13 {return ""}
+    for i in dot+1..name.len() {
+        let b=name.byte(i)
+        if !math_letter(b) && (b<'0' || b>'9') {return ""}
+    }
+    handui.attach_path(name,path)
+}
+
+priv fn sent_space(text:str,at:u64) -> u64 {
+    let c=text.byte(at)
+    if c<128 {return if c==32 || c>=9 && c<=13 {1u64} else {0u64}}
+    if (c&192)==128 {return 0}
+    let end=at+1
+    while end<text.len() && (text.byte(end)&192)==128 {end+=1}
+    if text[at..end].trim().is_empty() {end-at} else {0u64}
+}
+
+priv fn sent_tokens(block:str) -> Vec<str> {
+    let text=block.trim()
+    let result:Vec<str>=[]
+    let i=0u64
+    while i<text.len() {
+        let start=i
+        if text.byte(i)=='"' {
+            i+=1
+            while i<text.len() && text.byte(i)!='"' {
+                if text.byte(i)=='\\' {i+=1}
+                i+=1
+            }
+            if i>=text.len() {return []}
+            i+=1
+        } else {
+            while i<text.len() && sent_space(text,i)==0 {i+=1}
+        }
+        if i==start || i<text.len() && sent_space(text,i)==0 {return []}
+        let file=sent_path(text[start..i].clone())
+        if file.is_empty() {return []}
+        result.push(file)
+        while i<text.len() {
+            let skip=sent_space(text,i)
+            if skip==0 {break}
+            i+=skip
+        }
+    }
+    result
+}
+
+priv fn sent_block(block:str,mut fence:str) -> Vec<str> {
+    let code=!fence.is_empty()
+    for line in block.lines() {
+        if line.starts_with("    ") || line.starts_with("\t") {code=true;continue}
+        let n=0u64
+        while n<line.len() && line.byte(n)==' ' {n+=1}
+        let label=line[n..].clone()
+        let mark=fence_marker(label)
+        if mark.is_empty() {continue}
+        code=true
+        if fence.is_empty() {fence=mark.clone()}
+        else if mark.starts_with(fence) && label[mark.len()..].trim().is_empty() {fence=""}
+    }
+    if code {return []}
+    sent_tokens(block)
+}
+
+priv fn sent_message(text:str,photo:bool) -> SentMessage {
+    if photo && text=="(see the image)" {return SentMessage {}}
+    if !text.contains("/") && !text.contains("\\") {return SentMessage {text:text.clone()}}
+    let message=SentMessage {}
+    let fence=""
+    let begin=0u64
+    let prev=""
+    let i=0u64
+    loop {
+        let end=text.len()
+        let next=text.len()
+        while i<text.len() {
+            let .Ok(lf)=try text.find_from("\n",i) else {break}
+            i=lf+1
+            let pos=i
+            while pos<text.len() && (text.byte(pos)==' ' || text.byte(pos)=='\t') {pos+=1}
+            if pos<text.len() && text.byte(pos)=='\r' {pos+=1}
+            if pos>=text.len() || text.byte(pos)!='\n' {continue}
+            end=if lf>begin && text.byte(lf-1)=='\r' {lf-1} else {lf}
+            next=pos+1
+            break
+        }
+        let block=text[begin..end].clone()
+        let files=sent_block(block,mut fence)
+        if files.is_empty() {
+            message.text.push(prev)
+            message.text.push(block)
+        } else {message.files.append_cloned(files)}
+        if end==text.len() {break}
+        prev=if begin==0 && !files.is_empty() {""} else {text[end..next].clone()}
+        begin=next
+        i=next
+    }
+    if !message.files.is_empty() {message.text=message.text.trim()}
+    message
+}
+
+priv fn record_sent(mut s:State,data:Value,images:[str]) {
+    if images.len==0 {record(mut s,"user",data.s("text"));return}
+    s.records.push(obj([("kind",val("user")),("turn",num(s.turn)),("text",data.get("text")),("images",strings(images))]))
+}
+
+priv fn restored_references(messages:Value,kept:[str]) -> std.json.Value {
+    let known:Set<str>=Set.new()
+    for file in kept {let _=known.insert(handui.attachment_path(file))}
+    let rows=std.buf.new<std.json.Value>()
+    for message in messages.entries() {
+        if message.has("draft_text") || !message.get("files").texts().is_empty() {rows.push(message.raw.clone());continue}
+        let parsed=sent_message(message.s("text"),message.get("images").raw.len()>0)
+        let files:Vec<str>=[]
+        for file in parsed.files {
+            let path=handui.attachment_path(file)
+            if known.contains(path) {continue}
+            let _=known.insert(path)
+            files.push(file.clone())
+        }
+        rows.push(obj([("text",val(parsed.text)),("images",message.get("images")),("files",strings(files))]).raw.clone())
+    }
+    .List(rows)
+}
+
+priv fn sent_article(s:State,mut v:web.View<Msg>,item:Value,index:u64) {
+    let images=item.get("images").texts()
+    let message=sent_message(item.s("text"),!images.is_empty())
+    v.article {v=>
+        v.class("user")
+        if !images.is_empty() {
+            v.div {v=>
+                v.class("sent-images")
+                for j in 0..images.len() {
+                    let pair=obj([("i",num(index)),("j",num(j))])
+                    let path=images[j]
+                    let name=page_label(s,"查看图片 ${j+1}","View image ${j+1}")
+                    v.button {v=>
+                        v.type_attr("button")
+                        v.attr("aria-label",name)
+                        v.on_click(.Click("past-picture",pair.raw.encode()))
+                        if path.starts_with("data:image/") || path.starts_with("/resource/") {
+                            v.class("sent-image")
+                            if s.window_bridge.enabled {file_context_trigger(mut v,"sent-context",pair.raw.encode())}
+                            raster_view(mut v,path,name) {v=>v.attr("loading","lazy")}
+                        } else {
+                            v.class("chip")
+                            icon(mut v,"image")
+                            v.text(name)
+                        }
+                    }
+                }
+            }
+        }
+        if !message.files.is_empty() {
+            v.div {v=>
+                v.class("sent-files")
+                for file in message.files {
+                    v.span {v=>
+                        v.class("sent-file")
+                        v.attr("title",handui.attachment_path(file))
+                        icon(mut v,"doc")
+                        small_text(mut v,"ellipsis",handui.attachment_name(file))
+                    }
+                }
+            }
+        }
+        if !message.text.is_empty() {v.div {v=>v.class("sent-text");found_text(mut v,message.text,active_line(s.reading,index))}}
+    }
+}

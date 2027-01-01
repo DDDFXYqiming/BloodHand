@@ -1,0 +1,164 @@
+namespace bloodhand_web
+
+priv struct AttachmentUpload {
+    priv skill:bool=false
+    priv key:str=""
+    priv request:u32=0
+    priv draft:str=""
+    priv issue:str=""
+}
+
+priv fn leave_upload(mut s:State) {
+    if s.upload.request!=0 {let _=s.old_reads.insert(s.upload.request)}
+    s.upload=AttachmentUpload {}
+}
+
+priv fn begin_upload(mut s:State,mut cmds:web.Cmds<u32>) {
+    leave_upload(mut s)
+    s.upload.draft=draft_key(s)
+    s.upload.request=send(mut s,mut cmds,"upload-begin",Value {})
+}
+
+priv fn active_upload(s:State) -> bool {
+    if s.upload.skill {s.modal=="settings" && s.prefs.tab=="skills"} else {s.modal=="upload" && s.upload.draft==draft_key(s)}
+}
+
+priv fn check_upload(mut s:State,mut cmds:web.Cmds<u32>) {
+    if !active_upload(s) {leave_upload(mut s);return}
+    if s.upload.key.is_empty() || s.upload.request!=0 {return}
+    let body=obj([("key",val(s.upload.key))])
+    s.upload.request=send(mut s,mut cmds,"upload-read",body)
+}
+
+priv fn attach_uploaded(mut s:State,batch:Value) -> str {
+    let images:Vec<str>=[]
+    let labels:Vec<str>=[]
+    let files:Vec<str>=[]
+    let failed:Vec<str>=[]
+    let matched=false
+    for row in batch.get("items").entries() {
+        let name=row.s("name")
+        let problem=first(row.s("problem"),row.s("error"))
+        if !problem.is_empty() {
+            failed.push("$name · $problem")
+            continue
+        }
+        if row.has("path") {
+            let path=reference_location(row.s("path"))
+            if path.is_empty() {return "请提供文件原始路径。"}
+            matched=true
+            let thumbnail=row.s("thumbnail")
+            if s.window_bridge.enabled && thumbnail.starts_with("data:image/bmp;base64,") && thumbnail.len()<=310000 {
+                if s.window_bridge.thumbnails.len()>=16 {s.window_bridge.thumbnails=Map.new()}
+                let _=s.window_bridge.thumbnails.put(path.clone(),thumbnail)
+            }
+            if !contains_reference(s.files,path) && !contains_reference(files,path) {files.push(reference_file(path,row.n("bytes")))}
+        } else if row.has("image") {
+            let url=row.s("image")
+            if !url.starts_with("data:image/") || !url.contains(";base64,") {return "无法读取图片。"}
+            images.push(url)
+            let size=row.n("bytes")
+            labels.push(if size==0 {name.clone()} else if size<1024 {"$name · $size B"} else {"$name · ${(size+512)/1024} KB"})
+        } else if row.has("text") {
+            let file=handui.attach_text(name,row.s("text"))
+            if file.is_empty() {return "无法读取 $name。"}
+            files.push(file)
+        } else {return "无法读取 $name。"}
+    }
+    if files.is_empty() && images.is_empty() && failed.is_empty() && !matched {return "请选择文件。"}
+    if images.len()+s.attachments.len()>8 {return "每条消息最多添加 8 个图片附件。"}
+    let size=0u64
+    for item in images {size+=item.len()}
+    for item in files {size+=item.len()}
+    for item in s.files {size+=item.len()}
+    for item in s.attachments {size+=item.len()}
+    if size>26000000 {return "当前附件合计过大，请分开发送。"}
+    fit_labels(mut s)
+    s.image_labels.append_cloned(labels)
+    s.attachments.append_cloned(images)
+    s.files.append_cloned(files)
+    s.failed_files.append_cloned(failed)
+    ""
+}
+
+priv fn desktop_files(mut s:State,data:Value,editable:bool,mut cmds:web.Cmds<u32>) {
+    if data.has("draft_key") && data.s("draft_key")!=draft_key(s) {return}
+    if !data.s("error").is_empty() {s.error=data.s("error");return}
+    let items=data.get("items").entries()
+    if items.is_empty() {return}
+    if editable {
+        let paths:Vec<str>=[]
+        for item in items {
+            let issue=first(item.s("error"),item.s("problem"))
+            if !issue.is_empty() {s.error=issue;return}
+            let path=reference_location(item.s("path"))
+            if path.is_empty() {s.error="无法取得文件原始路径。";return}
+            paths.push(path)
+        }
+        for path in paths {handui.insert_reference(mut s.composer,path)}
+    } else {
+        let problem=attach_uploaded(mut s,data)
+        if !problem.is_empty() {s.error=problem;return}
+    }
+    clear_recall(mut s.sent)
+    hide_candidates(mut s)
+    if s.modal=="upload" {click(mut s,"dismiss","",mut cmds)}
+    if s.modal=="attach-path" || s.modal=="attach" || s.modal=="attach-text" {dismiss(mut s)}
+    s.menu=""
+    if !s.failed_files.is_empty() {s.error="有附件未能读取，请移除或重新添加后再发送。"}
+    draft_changed(mut s,mut cmds,true)
+    cmds.focus_sel("#composer")
+}
+
+priv fn upload_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.upload.request {return false}
+    s.upload.request=0
+    if !active_upload(s) {leave_upload(mut s);return true}
+    if data.yes("waiting") {cmds.timeout(11,650);return true}
+    if data.has("key") {
+        s.upload.key=data.s("key")
+        cmds.timeout(11,650)
+        return true
+    }
+    s.upload.key=""
+    if s.upload.skill {imported_skill(mut s,data,mut cmds);return true}
+    let issue=first(data.s("problem"),data.s("error"))
+    if issue.is_empty() {issue=attach_uploaded(mut s,data)}
+    if !issue.is_empty() {s.upload.issue=issue;return true}
+    s.modal=""
+    leave_upload(mut s)
+    draft_changed(mut s,mut cmds,true)
+    cmds.focus_sel("#composer")
+    true
+}
+
+priv fn upload_view(s:State,mut v:web.View<Msg>) {
+    button(mut v,"choice",binding("reference-dialog",""),"doc",locale_text(s,"Office、PDF 等文件，引用本机路径"))
+    if !s.upload.issue.is_empty() {
+        v.p { v => v.attr("role","alert");v.text(s.upload.issue) }
+        button(mut v,"solid",binding("modal","upload"),"",locale_text(s,"重新选择"))
+    } else if s.upload.key.is_empty() {v.p { v => v.text(locale_text(s,"正在准备本机上传…")) }}
+    else {
+        v.form { v =>
+            v.key(s.upload.key)
+            v.class("upload-form")
+            v.attr("action","/upload/${s.upload.key}")
+            v.attr("enctype","multipart/form-data")
+            v.attr("method","post")
+            v.label { v =>
+                v.class("upload-zone")
+                v.strong { v => v.text(locale_text(s,"拖放文件到这里，或点击选择")) }
+                small_text(mut v,"muted",locale_text(s,"UTF-8 文本、PNG、JPEG、WebP 或 GIF"))
+                v.input { v =>
+                    v.type_attr("file")
+                    v.attr("name","files")
+                    v.attr("aria-label",locale_text(s,"选择本机附件"))
+                    v.attr("multiple","multiple")
+                    v.attr("required","required")
+                }
+            }
+            small_text(mut v,"muted",locale_text(s,"每个文本文件最多 200 KB，每张图片最多 20 MB。添加后留在草稿中，发送时才会提交给模型。"))
+            v.button { v => v.type_attr("submit");v.class("solid");v.text(locale_text(s,"添加到草稿")) }
+        }
+    }
+}

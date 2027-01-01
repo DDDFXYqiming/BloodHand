@@ -1,0 +1,22 @@
+namespace handui
+
+pub fn mention(input: str) -> str {
+    let .Ok(at)=try input.rfind("@") else { return "" }
+    if at>0 && !input[0..at].ends_with(" ") && !input[0..at].ends_with("\n") && !input[0..at].ends_with("\t") { return "" }
+    let suffix=input[at..].clone()
+    for gap in [" ","\t","\n","\r"] { if suffix.contains(gap) { return "" } }
+    suffix
+}
+
+pub fn complete(input: str, token: str, path: str) -> str {
+    if token.is_empty() || mention(input)!=token || path.is_empty() { return input.clone() }
+    "${input[0..input.len()-token.len()]}$path "
+}
+
+test "mention insertion never adds a prompt or changes an email address or a newer draft" {
+    assert mention("邮箱 a@b.com")==""
+    assert mention("@source next")==""
+    assert mention("总结\n@报")=="@报"
+    assert complete("总结 @报","@报","资料/报告 1.md")=="总结 资料/报告 1.md "
+    assert complete("总结 @表","@报","old")=="总结 @表"
+}

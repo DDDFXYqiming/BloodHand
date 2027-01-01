@@ -1,0 +1,150 @@
+namespace bloodhand
+
+priv fn install_file(dest: str, bytes: [u8], executable: bool) needs { std.sys.Fs } fails { Problem } {
+    let mode: u32 = if executable { 493 } else { 420 }
+    let tmp = std.sys.AtomicFile.create(dest,mode) catch { _ => fail problem("Cannot stage ${leaf(dest)}.") }
+    if (try tmp.write_all(bytes)).is_err() { tmp.abort(); fail problem("Cannot write ${leaf(dest)}.") }
+    tmp.commit() catch { _ => fail problem("Cannot publish ${leaf(dest)}.") }
+}
+
+priv fn version_folder(prefix: str, tag: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if tag.len() != 64 || !std.enc.is_lower_hex(tag) { fail problem("Invalid version pointer.") }
+    let path = join(real(prefix),"versions/$tag")
+    if !directory(path) || folded(real(path)) != folded(path) { fail problem("The selected installation is unavailable.") }
+    path
+}
+
+priv fn active_install() -> str needs { std.sys.Fs, std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if leaf(exe) != native_name() { return "" }
+    let parent_dir = parent(exe)
+    let prefix = parent(parent(parent_dir))
+    if leaf(parent(parent_dir)) != "versions" || !file(join(prefix,INSTALL_MARKER)) { return "" }
+    let state = load(join(prefix,INSTALL_MARKER))
+    if state.s("format") != UPDATE_FORMAT || state.s("active") != leaf(parent_dir) { return "" }
+    prefix
+}
+
+priv fn version_env(root: str) -> J {
+    obj([("BLOODHAND_ASSETS",js(join(root,"assets"))),("BLOODHAND_DESKTOP",js(join(root,client_name())))])
+}
+
+priv fn launch_active(args: [str]) -> Option<u8> needs { Local } fails { Problem } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if leaf(exe) != native_name() { return .None }
+    let prefix = parent(exe)
+    let path = join(prefix,INSTALL_MARKER)
+    if !file(path) { return .None }
+    let state = decode_object(text_file(path,65536)?,"Installation marker")?
+    if state.s("format") != UPDATE_FORMAT { fail problem("Invalid installation marker.") }
+    let root = version_folder(prefix,state.s("active"))?
+    let target = join(root,native_name())
+    if !file(target) || folded(real(target)) != folded(target) { fail problem("Invalid BloodHand launcher target.") }
+    let cmd = command(target,args,real("."),0)
+    cmd.env = .Some(child_env(J {},version_env(root)))
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Inherit
+    opts.stdout = .Inherit
+    opts.stderr = .Inherit
+    opts.own_group = false
+    let child = std.sys.spawn_io(cmd,opts) catch { _ => fail problem("Could not launch $target.") }
+    let result = child.close_exit() catch { _ => fail problem("Lost contact with $target.") }
+    .Some(std.num.min<u64>(exit_number(result),255).to_u8())
+}
+
+priv fn check_version(root: str, data: J) needs { Local } fails { Problem } {
+    let exe = join(root,native_name())
+    let cmd = command(exe,["--version"],root,20)
+    cmd.env = .Some(child_env(obj([("inherit",js("core"))]),version_env(root)))
+    let result = std.sys.Process.run_status(cmd) catch { _ => fail problem("The staged core failed to start.") }
+    if !(result.status is .Code(0)) || result.stdout.trim() != "bloodhand ${data.s("version")}" {
+        fail problem("The staged core did not report the signed version.")
+    }
+    let _ = decode_object(text_file(join(root,"assets/catalog.json"),8388608)?,"Installed catalog")?
+}
+
+priv fn verify_install(root: str, hash: str, key: str) -> J needs { std.sys.Fs } fails { Problem } {
+    let raw = text_file(join(root,"release.json"),262144)?
+    if fingerprint(raw) != hash { fail problem("Installed manifest changed.") }
+    let data = release_payload(raw,key)?
+    for name in release_paths() {
+        let path = join(root,name)
+        if folded(real(path)) != folded(path) || fingerprint(release_read(path)?.view_of()) != data.get("files").s(name) {
+            fail problem("Installed file changed: $name")
+        }
+    }
+    data
+}
+
+@derive(Copy)
+priv struct ReleaseSource {
+    priv url:view str
+    priv key:view str
+}
+
+priv fn stage_install(app:App,prefix:str,source:ReleaseSource,signed:str) -> str needs {Local} fails {Problem} {
+    let hash = fingerprint(signed)
+    let data = release_payload(signed,source.key)?
+    let versions = safe_folder(prefix,"versions")?
+    let dest = join(versions,hash)
+    if exists(dest) {
+        let _ = verify_install(version_folder(prefix,hash)?,hash,source.key)?
+        return hash
+    }
+    let tmp = safe_folder(versions,"stage-${random_id(12)?}")?
+    errdefer { remove_tree(versions,tmp) ?? () }
+    let assets = safe_folder(tmp,"assets")?
+    let _ = safe_folder(assets,"vendor")?
+    for name in release_paths() {
+        let bytes = update_download(app,source.url,name,RELEASE_LIMIT)?
+        if bytes.len() > 0 && fingerprint(bytes.view_of()) == data.get("files").s(name) {
+            install_file(join(tmp,name),bytes.view_of(),name == native_name() || name == client_name())?
+        } else { fail invalid("digest","Release file is incomplete or modified: $name") }
+    }
+    write(join(tmp,"release.json"),signed)?
+    std.sys.Fs.rename(tmp,dest) catch { _ => fail problem("Cannot publish the staged installation.") }
+    hash
+}
+
+priv fn publish_version(prefix: str, state: J, hash: str) -> J needs { Local } fails { Problem } {
+    let path = join(prefix,INSTALL_MARKER)
+    let current = load(path)
+    if current.s("active") != state.s("active") { fail problem("Another installation became active.") }
+    if current.s("active") == hash { fail problem("This version is already active.") }
+    let root = version_folder(prefix,hash)?
+    let data = verify_install(root,hash,state.s("key"))?
+    check_version(root,data)?
+    let next = state.clone()
+    next.put("previous",state.get("active"))
+    next.put("active",js(hash))
+    next.put("version",data.get("version"))
+    next.put("updated_at",js(stamp()))
+    private_write(path,next.pretty())?
+    next
+}
+
+priv fn install_cli(app: App, args: [str]) needs { Local } fails { Problem } {
+    let dest = flag_value(args,"--prefix")
+    let source = flag_value(args,"--source")
+    let key = flag_value(args,"--public-key")
+    if !absolute(dest) || !update_source(source) || key.len() != 64 {
+        fail problem("Usage: bloodhand install --prefix NEW_DIRECTORY --source DIRECTORY_OR_HTTPS_URL --public-key HEX")
+    }
+    let prefix = normal(dest)
+    if exists(prefix) || inside(app.home,prefix) || inside(prefix,app.home) { fail problem("Choose a new, separate installation directory.") }
+    let source_root = real(parent(prefix))
+    if source_root.is_empty() || !simple_name(leaf(prefix)) { fail problem("Choose a new folder under an existing directory.") }
+    let target = join(source_root,leaf(prefix))
+    if inside(real(app.home),target) || exists(target) { fail problem("Choose a new folder outside the profile.") }
+    let (data,signed) = update_catalog(app,source,key)?
+    std.sys.Fs.create_dir_mode(target,448) catch { _ => fail problem("Cannot create the installation directory.") }
+    errdefer { remove_tree(source_root,target) ?? () }
+    let hash = stage_install(app,target,ReleaseSource {url:source,key:key},signed)?
+    let root = version_folder(target,hash)?
+    let state = obj([("format",js(UPDATE_FORMAT)),("key",js(key)),("source",js(source))])
+    let _ = publish_version(target,state,hash)?
+    let core = release_read(join(root,native_name()))?
+    if fingerprint(core.view_of()) != data.get("files").s(native_name()) { fail problem("Launcher integrity check failed.") }
+    install_file(join(target,native_name()),core.view_of(),true)?
+    line("Installed BloodHand ${data.s("version")} in $target.")
+}

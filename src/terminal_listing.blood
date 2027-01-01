@@ -1,0 +1,109 @@
+namespace bloodhand
+
+priv fn listed_names(rows:J) -> Vec<str> {
+    let names:Vec<str>=[]
+    for item in rows.list() {
+        let name=item.text()
+        if !name.is_empty() {names.push(name)}
+    }
+    names
+}
+
+priv fn menu_listing(app:App,cfg:J) -> J needs {Local} {
+    let result=available_models(app,cfg,false) catch {e=>{
+        let message=if e.code.starts_with("discovery_") {e.message.clone()} else {discovery_failure(e).message}
+        return obj([("error",js(message))])
+    }}
+    result.pick(["models"])
+}
+
+priv fn model_list_worker(app:App,id:str) needs {Local} fails {Problem} {
+    if id.len()!=32 || !command_chars(id) {fail problem("Invalid listing id.")}
+    let base=join(safe_folder(app.home,".commands")?,id)
+    let input="$base.in"
+    let cfg=read_object(input)?
+    if !cfg.has("provider") {return}
+    let result=menu_listing(app,cfg)
+    if !file(input) {return}
+    private_write("$base.out",result.json())?
+    if !file(input) {clear_command_files(base)}
+}
+
+priv fn start_listing(app:App,cfg:J) -> str needs {Local} fails {Problem} {
+    let base=command_files(app.home)?
+    errdefer clear_command_files(base)
+    let program=std.sys.Process.self_path() catch {_=>fail problem("Cannot locate model list worker.")}
+    let fields=cfg.pick(["provider","api_base","api_key_env","auth","model","connection_id","gateway"])
+    private_write("$base.in",fields.json())?
+    let _=launch_detached(command(program,["models-worker",leaf(base)],app.cwd,0),"")?
+    base
+}
+
+priv fn stop_listing(menu:ModelMenu) needs {std.sys.Fs} {
+    for tab in menu.tabs {if !tab.probe.is_empty() {clear_command_files(tab.probe)}}
+}
+
+priv fn poll_listing(mut c:Console) -> bool needs {Local} {
+    let in_flight:u64=0
+    let pending=false
+    let stamp=ticks()
+    for i in 0..c.picker.tabs.len() {
+        let base=c.picker.tabs[i].probe
+        if base.is_empty() {continue}
+        if !file("$base.out") && stamp-c.picker.tabs[i].started<70000 {in_flight+=1;continue}
+        let reply=load("$base.out")
+        if i==0 {c.picker.error=reply.s("error")}
+        clear_command_files(base)
+        c.picker.tabs[i].probe=""
+        c.picker.tabs[i].models=listed_names(reply.get("models"))
+    }
+    for i in 0..c.picker.tabs.len() {
+        if !c.picker.tabs[i].cfg.has("provider") {continue}
+        if in_flight>=8 {pending=true;break}
+        let cfg=std.mem.replace(mut c.picker.tabs[i].cfg,J {})
+        let .Ok(base)=try start_listing(c.app,cfg) else {continue}
+        c.picker.tabs[i].probe=base
+        c.picker.tabs[i].started=stamp
+        in_flight+=1
+    }
+    if in_flight>0 || pending {return false}
+    finish_listing(mut c)
+    true
+}
+
+priv fn offer_models(mut c:Console) needs {Local} fails {Problem} {
+    if file(join(c.app.home,"config.json")) {c.app.settings=read_object(join(c.app.home,"config.json"))?}
+    let profiles=materialize(c.app,c.app.settings)?.get("connections")
+    let auth=auth_store(c.app)?
+    let own=if c.dir.is_empty() {c.config.clone()} else {read_object(join(c.dir,"config.json"))?}
+    let here=first(own.s("connection_id"),"current")
+    let names:Vec<str>=[here.clone()]
+    for id in profiles.keys() {if id!=here {names.push(id.clone())}}
+    let background=c.terminal && folded(profile()?)==folded(c.app.home)
+    let menu=ModelMenu {used:!c.dir.is_empty() && (c.usage.n("turn")>0 || observed_dialogue(c.log))}
+    for id in names {
+        let profile=profiles.get(id)
+        let cfg=own.clone()
+        if id!=here {
+            let original=profile.get("config")
+            if original.s("provider")!=CHAT && !connection_credential(original,auth).flag("ready",false) {continue}
+            let .Ok(other)=try connection_picker(c.app,id,"") else {continue}
+            cfg=other
+        }
+        let name=first(profile.s("name"),if id==here {"当前连接"} else {id.clone()})
+        let tab=ModelTab {id:id.clone(),name,models:listed_names(saved_models(c.app,cfg))}
+        if tab.models.is_empty() {
+            if background {
+                tab.cfg=cfg
+                menu.listing=true
+            } else {
+                let result=menu_listing(c.app,cfg)
+                if id==here {menu.error=result.s("error")}
+                tab.models=listed_names(result.get("models"))
+            }
+        }
+        menu.tabs.push(move tab)
+    }
+    c.picker=move menu
+    if c.picker.listing {let _=poll_listing(mut c)} else {finish_listing(mut c)}
+}

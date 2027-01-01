@@ -1,0 +1,38 @@
+namespace bloodhand_web
+
+priv struct DiffView {
+    priv split:bool=false
+    priv wrap:bool=false
+    priv focus:str=""
+    priv folded:Set<str>=Set.new()
+    priv commit:str=""
+    priv to:str=""
+    priv pending:bool=false
+}
+
+priv fn refresh_changes(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.panel!="changes" || s.chosen.is_empty() || s.past {return}
+    if s.last_work!=0 {s.diff_ui.pending=true;return}
+    s.diff_ui.pending=false
+    s.last_work=send(mut s,mut cmds,"changes",obj([("all",bit(s.all_turns))]))
+}
+
+priv fn diff_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if s.panel!="changes" && s.panel!="diff" || !name.starts_with("diff-") {return false}
+    if name=="diff-mode" {s.diff_ui.split=arg=="split"}
+    else if name=="diff-wrap" {s.diff_ui.wrap= !s.diff_ui.wrap}
+    else if name=="diff-fold" {
+        if s.diff_ui.folded.contains(arg) {let _=s.diff_ui.folded.remove(arg)}
+        else {let _=s.diff_ui.folded.insert(arg.clone())}
+        cmds.prevent_default()
+    } else if name=="diff-focus" {
+        let files=s.work.get("files").entries()
+        let at=std.num.parse_u64(arg) ?? files.len()
+        if at>=files.len() {return true}
+        let path=files[at].s("path")
+        s.diff_ui.focus=path.clone()
+        let _=s.diff_ui.folded.remove(path)
+        cmds.scroll_to_sel("#diff-file-$at",false)
+    } else {return false}
+    true
+}

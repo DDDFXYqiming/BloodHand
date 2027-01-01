@@ -1,0 +1,314 @@
+namespace bloodhand_web
+
+priv fn rendered_controls(s:State) -> str {
+    let v=web.View.new<Msg>()
+    top(s,mut v)
+    v.render_html(.Static)
+}
+
+priv fn rendered_workbench(s:State) -> str {
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    v.render_html(.Static)
+}
+
+test "home header disables only unavailable targets and reports drawer visibility" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="C:/project"
+    s.standalone=true
+    let page=rendered_controls(s)
+    assert page.contains("aria-pressed=\"false\"") && page.split("disabled").len()==3
+    click(mut s,"menu","workspace",mut cmds)
+    assert s.menu.is_empty()
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert s.panel=="files" && rendered_controls(s).contains("aria-pressed=\"true\"")
+    s.standalone=false
+    assert rendered_controls(s).split("disabled").len()==2
+    click(mut s,"menu","workspace",mut cmds)
+    assert s.menu=="workspace"
+    s.standalone=true
+    s.chosen="session"
+    assert !rendered_controls(s).contains("disabled")
+}
+
+test "draft workbench shows four tabs and refresh never creates a session or calls the model" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.standalone=true
+    s.composer="keep this draft"
+    for tab in ["files","status","dev-preview","changes"] {
+        click(mut s,"panel",tab,mut cmds)
+        let selected=if tab=="changes" {"files"} else {tab.clone()}
+        assert s.panel==selected
+        let html=rendered_workbench(s)
+        assert html.contains("drawer-tabs") && html.contains("panel-empty") && html.contains("新建会话不会调用模型")
+        assert html.contains("改动") && html.contains("文件") && html.contains("Git") && html.contains("预览")
+        assert html.split("data-panel=").len()==5 && html.split("aria-current=\"true\"").len()==2
+        assert html.contains("刷新") && !html.contains("项目文件")
+        click(mut s,"reload-panel","",mut cmds)
+        assert s.panel==selected && s.last_work==0 && s.documents.creating==0 && s.last_submit==0
+    }
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert s.composer=="keep this draft" && s.panel.is_empty() && s.chosen.is_empty()
+}
+
+test "drawer reopens only usable tabs and ignores changes from an earlier turn" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.standalone=false
+    s.records.push(parse(r#"{"kind":"changes","files":[{"path":"report.txt"}]}"#))
+    assert preferred_tab(s)=="changes"
+    s.records.push(parse(r#"{"kind":"user","text":"newer"}"#))
+    assert preferred_tab(s)=="files"
+    let _=notify(mut s,.Storage(49,"status"),mut cmds)
+    assert preferred_tab(s)=="files"
+    s.branches=BranchPicker {session:"one",cwd:s.cwd.clone(),data:parse(r#"{"repo":true}"#)}
+    assert preferred_tab(s)=="status"
+    s.chosen="two"
+    assert preferred_tab(s)=="files"
+    s.sizing.tab="dev-preview"
+    s.state=parse(r#"{"service_port":8011}"#)
+    s.development.port=8011
+    s.development.saved=parse(r#"{"one":"localhost:5000"}"#)
+    assert preferred_tab(s)=="files"
+    s.chosen="one"
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert s.panel=="dev-preview" && s.development.active=="http://localhost:5000/"
+    let revision=s.development.revision
+    click(mut s,"reload-panel","",mut cmds)
+    assert s.development.revision>revision && s.last_work==0
+}
+
+test "drawer displaces the rail at tablet widths without overwriting the desktop sidebar choice" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let _=notify(mut s,.WindowResize(web.ResizeEvent.parse("1280,760,1")),mut cmds)
+    assert !rail_floating(s) && !rail_hidden(s)
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert rail_floating(s) && rail_hidden(s) && displayed_limits(s,"drawer").2==538
+    click(mut s,"nav","",mut cmds)
+    assert rail_covering(s) && !rail_hidden(s)
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert rail_hidden(s) && s.panel=="files" && !s.input_flow.hidden_rail
+    click(mut s,"close","",mut cmds)
+    assert !rail_hidden(s)
+    let _=size_screen(mut s,1440.0)
+    click(mut s,"toggle-workbench","",mut cmds)
+    assert !rail_floating(s) && displayed_limits(s,"drawer").2==605
+    assert resize_by_key(mut s,"drawer",web.KeyEvent.parse("End\tEnd\t0\t0\t0"),mut cmds)
+    assert s.sizing.drawer==826
+    click(mut s,"nav","",mut cmds)
+    assert s.input_flow.hidden_rail && displayed_limits(s,"drawer").1==900
+    let _=size_screen(mut s,900.0)
+    assert rail_floating(s) && rail_hidden(s) && displayed_limits(s,"drawer").2==550
+    let _=size_screen(mut s,1440.0)
+    assert rail_hidden(s) && s.sizing.drawer==826
+}
+
+test "home shortcuts connection and localized reasoning match the actual selection" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    s.standalone=true
+    s.window_bridge.enabled=true
+    s.state=parse(r#"{"ready":true,"settings":{"active_connection":"a"},"connections":[{"id":"a","name":"Magpie"}]}"#)
+    s.model="group/model"
+    s.effort="max"
+    s.levels=["high","max"]
+    let v=web.View.new<Msg>()
+    draw(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("Ctrl+N") && html.contains("Ctrl+K") && html.contains("Magpie") && html.contains("最高")
+    s.window_bridge.enabled=false
+    assert key_label(s,"new","n")=="Ctrl+N"
+    assert global_key(mut s,web.KeyEvent.parse("O\tKeyO\t3\t0\t0"),mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("n\tKeyN\t2\t0\t0"),mut cmds)
+}
+
+test "first shell and first model submissions retire the unbound panel only on success" {
+    for started in [r#"{"id":"new-chat","run":"one"}"#,r#"{"id":"new-chat","job":"local"}"#] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.composer="task"
+        click(mut s,"panel","files",mut cmds)
+        submit(mut s,mut cmds,false)
+        assert s.panel=="files" && s.last_work==0
+        let request=s.last_submit
+        accept(mut s,request,parse(started),mut cmds)
+        assert s.chosen=="new-chat" && s.panel.is_empty() && s.last_work==0
+        click(mut s,"toggle-workbench","",mut cmds)
+        assert s.panel=="files" && s.last_work!=0
+        assert workspace_request_body(cmds,s.last_work).s("id")=="new-chat"
+    }
+}
+
+test "first paint loads the selected model mark once and ignores an older icon response" {
+    let s=State.open("local")
+    s.ready=true
+    let cmds=web.Cmds.new<u32>()
+    s.model="group/first"
+    sync_model_mark(mut s,mut cmds)
+    let old=s.model_mark.request
+    assert old!=0 && workspace_request_body(cmds,old).s("op")=="model-icons"
+    sync_model_mark(mut s,mut cmds)
+    assert s.seq==old
+    s.model="group/second"
+    sync_model_mark(mut s,mut cmds)
+    let fresh=s.model_mark.request
+    assert fresh>old && s.old_reads.contains(old)
+    let data=parse(r#"{"icons":{"group/first":"old","group/second":"current"}}"#)
+    assert !model_mark_result(mut s,old,data) && model_mark_result(mut s,fresh,data)
+    let v=web.View.new<Msg>()
+    model_control(s,mut v)
+    assert v.render_html(.Static).contains("/api/model-icons/current.svg")
+}
+
+test "folder menu keeps checked order and scope without extra reads for sorting" {
+    let s=State.open("local")
+    s.chosen="one"
+    s.panel="files"
+    s.work=parse(r#"{"path":"/work","root":"/work","items":[]}"#)
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"menu","folder-options",mut cmds)
+    assert trigger(s)=="#folder-options"
+    let rows=menu_entries(s)
+    assert rows[0].checked && rows[3].checked && !rows[4].checked
+    click(mut s,"file-order","recent",mut cmds)
+    assert s.documents.recent && s.last_work==0 && s.menu.is_empty()
+    click(mut s,"menu","folder-options",mut cmds)
+    assert menu_entries(s)[4].checked
+    click(mut s,"file-scope","session",mut cmds)
+    assert workspace_request_body(cmds,s.last_work).s("area")=="session" && folder_entries(s).len()==5
+    assert file_bytes(857)=="857 B" && file_bytes(1040)=="1.0 KB" && file_bytes(1300000)=="1.3 MB" && file_bytes(1210000000)=="1.21 GB"
+}
+
+test "commit text follows the conversation across drawer tabs and is removed after commit success" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let repo=parse(r#"{"repo":true,"branch":"work","files":[{"path":"doc.md","index":"M","worktree":" "}]}"#)
+    for session in ["a","b","a"] {
+        if session!=s.chosen {select_session(mut s,mut cmds,session)}
+        click(mut s,"panel","status",mut cmds)
+        let pending=s.last_work
+        accept(mut s,pending,repo,mut cmds)
+        if session=="a" && !s.commit_drafts.contains("a") {
+            let _=on(mut s,.Input("form-message"),web.Event.text(web.EVENT_INPUT,"my change"),mut cmds)
+            click(mut s,"panel","files",mut cmds)
+            click(mut s,"panel","status",mut cmds)
+            let refresh_id=s.last_work
+            accept(mut s,refresh_id,repo,mut cmds)
+        }
+        assert s.form.field("message")==if session=="a" {"my change"} else {""}
+    }
+    s.form.mode="commit"
+    s.form_id=920
+    s.form_op="git"
+    assert form_result(mut s,920,parse(r#"{"error":"failed"}"#),mut cmds) && s.commit_drafts.contains("a")
+    s.form_id=921
+    assert form_result(mut s,921,parse(r#"{"ok":true}"#),mut cmds) && !s.commit_drafts.contains("a")
+}
+
+test "Git workspace stages selected paths together and only discards after a separate confirmation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    click(mut s,"panel","status",mut cmds)
+    let request=s.last_work
+    let repo=parse(r#"{"root":"/project","repo":true,"branch":"main","files":[{"path":"a.md","index":" ","worktree":"M"},{"path":"b.txt","index":" ","worktree":"M"},{"path":"unselected","index":"?","worktree":"?"}]}"#)
+    accept(mut s,request,repo,mut cmds)
+    assert s.git_review.file=="a.md" && s.git_review.request!=0
+    let previous=s.git_review.request
+    click(mut s,"git-view-diff","b.txt",mut cmds)
+    assert s.old_reads.contains(previous) && s.git_review.file=="b.txt"
+    assert !git_patch_result(mut s,previous,Value {})
+    click(mut s,"git-view-check","a.md",mut cmds)
+    click(mut s,"git-view-check","b.txt",mut cmds)
+    let html=rendered_workbench(s)
+    assert html.contains("暂存所选") && html.contains("git-review") && html.contains("提交说明")
+    click(mut s,"git-view-selected","discard",mut cmds)
+    assert s.form.mode=="discard" && s.form_id==0 && s.form.target=="a.md\nb.txt"
+    click(mut s,"form-cancel","",mut cmds)
+    assert s.form_id==0 && s.form.mode.is_empty()
+    click(mut s,"git-view-selected","stage",mut cmds)
+    let stage=workspace_request_body(cmds,s.form_id)
+    assert stage.s("action")=="stage" && stage.get("paths").texts()==["a.md","b.txt"]
+    let action=s.form_id
+    assert form_result(mut s,action,parse(r#"{"ok":true}"#),mut cmds)
+    let reloading=s.form_id
+    assert form_result(mut s,reloading,repo,mut cmds) && s.git_review.selected.len()==0
+    click(mut s,"git-view-check","a.md",mut cmds)
+    click(mut s,"git-view-selected","discard",mut cmds)
+    click(mut s,"form-apply","",mut cmds)
+    let confirmed=workspace_request_body(cmds,s.form_id)
+    assert confirmed.s("action")=="discard" && confirmed.yes("confirm") && confirmed.get("paths").texts()==["a.md"]
+}
+
+test "Git draft belongs to the repository and file feedback only changes the current draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    click(mut s,"panel","status",mut cmds)
+    let request=s.last_work
+    let repo=parse(r#"{"repo":true,"root":"D:/docs","files":[{"path":"test.md","index":"M","worktree":" "}]}"#)
+    accept(mut s,request,repo,mut cmds)
+    assert commit_key(s.form,"a")=="D:/docs" && s.git_review.staged
+    let _=on(mut s,.Input("form-message"),web.Event.text(web.EVENT_INPUT,"note"),mut cmds)
+    click(mut s,"git-view-feedback","test.md",mut cmds)
+    s.input="please fix"
+    click(mut s,"file-add-feedback","test.md",mut cmds)
+    assert s.composer.contains("please fix") && s.last_submit==0
+    select_session(mut s,mut cmds,"b")
+    click(mut s,"panel","status",mut cmds)
+    let second=s.last_work
+    accept(mut s,second,repo,mut cmds)
+    assert s.form.field("message")=="note" && s.git_review.selected.len()==0
+}
+
+test "a new service port restores the panel layout and a late read never overwrites a local resize" {
+    let s=State.open("test")
+    let cmds=web.Cmds.new<u32>()
+    let stored=parse(r#"{"client":"first","data":{"bloodhand.sideWidth":"271","bloodhand.drawerWidth":"900","bloodhand.panelTab":"files","bloodhand.rail":"hidden"}}"#)
+    ui_loaded(mut s,stored,mut cmds)
+    assert s.sizing.side==271 && s.sizing.drawer==900 && s.sizing.tab=="files" && s.collapsed
+    let _=notify(mut s,.Storage(46,"420"),mut cmds)
+    assert s.sizing.drawer==900
+    let _=size_screen(mut s,1600.0)
+    assert resize_by_key(mut s,"drawer",web.KeyEvent.parse("Home\tHome\t0\t0\t0"),mut cmds)
+    let request=workspace_request_body(cmds,s.seq)
+    assert request.s("op")=="ui_state" && request.get("patch").s("bloodhand.drawerWidth")=="340"
+    ui_loaded(mut s,stored,mut cmds)
+    assert s.sizing.drawer==340
+    let down=web.PointerEvent.parse("4,120,1200,120,10,900,7,1,0")
+    let seq=s.seq
+    assert resize_by_pointer(mut s,"drawer","down",down,mut cmds)
+    assert resize_by_pointer(mut s,"drawer","move",web.PointerEvent.parse("4,120,1080,120,10,900,7,1,0"),mut cmds)
+    assert s.sizing.drawer==460 && s.seq==seq
+    assert resize_by_pointer(mut s,"drawer","up",web.PointerEvent.parse("4,120,1080,120,10,900,7,0,0"),mut cmds)
+    assert s.seq==seq+1 && workspace_request_body(cmds,s.seq).get("patch").s("bloodhand.drawerWidth")=="460"
+}
+
+test "model prefetch is shared with the picker and discarded when the connection changes" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.auth=false
+    s.ready=true
+    s.state=parse(r#"{"ready":true,"models_scope":"one"}"#)
+    s.model="alpha"
+    s.connection="old"
+    warm_picker(mut s,mut cmds)
+    let old=s.discovery.request
+    assert old!=0
+    warm_picker(mut s,mut cmds)
+    assert s.discovery.request==old
+    s.connection="new"
+    warm_picker(mut s,mut cmds)
+    assert s.old_reads.contains(old) && s.discovery.request>old
+    let request=s.discovery.request
+    s.menu="model"
+    browse_models(mut s,"new",mut cmds)
+    assert s.discovery.request==0 && s.last_model==request
+    accept(mut s,request,parse(r#"{"models":["alpha","beta"],"models_scope":"one"}"#),mut cmds)
+    assert s.models.len()==2 && s.input_flow.cached_models.contains("new") && !s.input_flow.cached_models.contains("old")
+}

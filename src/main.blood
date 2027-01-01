@@ -1,0 +1,25 @@
+namespace bloodhand
+
+priv const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, pty.PtySys } {
+        let args = std.os.args()
+        let os = if std.os.target() is .Windows { provide { WindowsRelease } { windows_release() } } else { "" }
+        let state_home=first(env("BLOODHAND_HOME"),join(user_home(),".bloodhand"))
+        try {
+            if std.os.target() is .Windows {
+                provide {CommandTextWin} {
+                    provide {HostStateFiles(state_home)} {
+                        provide {CommandLogFiles} {entry(args,os)?}
+                    }
+                }
+            }
+            else {entry(args,os)?}
+        } catch { err => {
+            warn(err.message)
+            if args.contains("--json") {line(startup_result(err,"").json())}
+            err.status
+        } }
+    }
+}

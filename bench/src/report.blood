@@ -1,0 +1,316 @@
+namespace trials
+
+priv fn canonical(v: std.json.Value) -> str {
+    if v is .List(xs) {
+        let rows: Vec<str> = []
+        for i in 0..xs.len() { rows.push(canonical(xs.get(i))) }
+        return "[${std.text.join(rows, ",")}]"
+    }
+    if v is .Object { keys, values } {
+        let pairs: Vec<str> = []
+        for i in 0..keys.len() {
+            pairs.push("${std.json.encode(keys.get(i))}:${canonical(values.get(i))}")
+        }
+        pairs.sort()
+        return "{${std.text.join(pairs, ",")}}"
+    }
+    v.encode()
+}
+
+priv fn only_session(home: str) -> str needs { Host } fails { Fault } {
+    let list = std.sys.Fs.list(join(home, "sessions")) catch { _ => fail bad("No sessions in trial") }
+    let id = ""
+    for entry in list {
+        if entry.kind is .Dir {
+            if !id.is_empty() { fail bad("More than one session in trial") }
+            id = entry.name.clone()
+        }
+    }
+    if id.is_empty() { fail bad("Missing trial session") }
+    id
+}
+
+priv fn seconds(record: std.json.Value, key: str) -> f64 {
+    if record.get_view(key) is .Some(x) { return x.as_f64() ?? 0.0 }
+    0.0
+}
+
+priv fn signature(profile: str, id: str) -> (str, u64) needs { Host } fails { Fault } {
+    first_request(profile, id, "headless")?
+}
+
+priv fn first_request(profile: str, id: str, surface: str) -> (str, u64) needs { Host } fails { Fault } {
+    let dir = join(profile, "sessions/$id")
+    let work = field(parse(read(join(dir, "config.json"))), "workdir")
+    let root = join(profile, "trace/$id")
+    let log = read(join(root, "requests.jsonl")).lines()
+    if log.is_empty() { fail bad("Trace unavailable.") }
+    let request = parse(log[0])
+    let frame_id = field(request, "frame")
+    let ids = request.get("add") ?? .Null
+    if frame_id.is_empty() || ids.len() != 1 || field(request, "key") != "input" { fail bad("Unexpected initial frame") }
+    let item_id = (ids.at(0) ?? .Null).as_str() ?? ""
+    let frame = std.json.Value.Null
+    let item = std.json.Value.Null
+    for line in read(join(root, "blobs.jsonl")).lines() {
+        let rec = parse(line)
+        if field(rec, "h") == frame_id { frame = rec.get("v") ?? .Null }
+        if field(rec, "h") == item_id { item = rec.get("v") ?? .Null }
+        if !frame.is_null() && !item.is_null() { break }
+    }
+    let key = field(frame, "prompt_cache_key")
+    let path = join(dir, "transcript.json")
+    let instructions = field(frame, "instructions")
+    if work.is_empty() || key.is_empty() || item.is_null() || !instructions.contains(path) { fail bad("Incomplete request or unexpected transcript path.") }
+    let normalized = canonical(frame).replace(std.json.encode(key), "\"<session>\"").replace(escaped(path), "<transcript>")
+    let input = canonical(item).replace(escaped(work), "<workspace>")
+    let protocol = field(frame, "model") == GROUP && field(frame.get("reasoning") ?? .Null, "effort") == "high"
+    let tools = frame.get("tools") ?? .Null
+    let questions = surface == "web" || surface == "terminal"
+    if !protocol || tools.len() != (if questions { 2 } else { 1 }) || field(tools.at(0) ?? .Null, "name") != "bash"
+        || questions && field(tools.at(1) ?? .Null, "name") != "request_user_input" {
+        fail bad("Model or $surface tool contract changed")
+    }
+    if surface != "headless" { write(join(profile, "canonical.txt"), "$normalized\n$input")? }
+    let count: u64 = 0
+    for row in log {
+        let event = parse(row)
+        if field(event, "kind") == "request" {
+            if field(event, "frame") != frame_id { fail bad("The model, tool list or instructions changed during this trial.") }
+            count += 1
+        }
+    }
+    let audit = join(env("TRIAL_HOME"), ".audit")
+    make(audit)?
+    let cmd = process(false, audit, audit, ["trace", "--source", root, "--verify"])?
+    let result = std.sys.Process.run_status(cmd) catch { e => fail bad("Verification failed: ${e.kind}") }
+    if !(result.status is .Code(0)) || !result.stdout.starts_with("$count of $count ") { fail bad("Trace rebuild error: ${result.stderr}") }
+    (digest("$normalized\n$input"), count)
+}
+
+@derive(std.Json)
+priv struct Metric {
+    priv harness: str
+    priv version: str
+    priv first: bool
+    priv prompt_contract: str
+    priv request_count: u64
+    priv verified_bytes: bool
+    priv official_checks: bool
+    priv worktree_intact: bool
+    priv recovered_records: Option<u64> = .None
+    priv elapsed_ms: u64
+    priv model_ms: u64
+    priv tools_ms: u64
+    priv remaining_ms: i64
+    priv input_tokens: u64
+    priv output_tokens: u64
+    priv cached_tokens: u64
+    priv output_hash: str
+    priv status: str
+}
+
+priv fn metric(path: str, case: Case) -> Metric needs { Host } fails { Fault } {
+    let rec = parse(read(join(path, "sample.json")))
+    let profile = join(path, "profile")
+    let id = only_session(profile)?
+    let dir = join(profile, "sessions/$id")
+    let (sig, requests) = signature(profile, id)?
+    let total_tools = 0.0
+    for row in read(join(dir, "log/journal.jsonl")).lines() {
+        let event = parse(row)
+        if field(event, "kind") == "tool_result" { total_tools += seconds(event, "duration_s") }
+    }
+    let elapsed = num(rec, "wall_ms")
+    let latency = num(rec, "model_ms")
+    let tool_ms = (total_tools * 1000.0 + 0.5).to_u64()
+    let (checks, extra, hash) = verify(case, join(path, "work"))?
+    if hash != field(rec, "output_hash") || checks != ((rec.get("official_checks") ?? .Null).as_bool() ?? false) {
+        fail bad("Trial workspace changed after measurement.")
+    }
+    Metric { harness: field(rec, "harness"), version: field(rec, "version"), first: (rec.get("first") ?? .Null).as_bool() ?? false,
+        prompt_contract: sig, request_count: requests, verified_bytes: true, official_checks: checks, worktree_intact: extra, elapsed_ms: elapsed,
+        model_ms: latency, tools_ms: tool_ms, remaining_ms: elapsed.to_i64() - latency.to_i64() - tool_ms.to_i64(),
+        input_tokens: num(rec, "input_tokens"), output_tokens: num(rec, "output_tokens"), cached_tokens: num(rec, "cached_tokens"),
+        recovered_records: if case.name == RECOVER { .Some(count_records(case.expected, read(join(path, "work/recover.json")))) } else { .None },
+        output_hash: hash, status: field(rec, "status") }
+}
+
+@derive(std.Json)
+priv struct Pair {
+    priv task: str
+    priv trial: u64
+    priv input_hash: str
+    priv prompt_hash: str
+    priv same_request: bool
+    priv reference: Metric
+    priv candidate: Metric
+}
+
+priv fn median(values: [i64]) -> f64 {
+    let ordered: Vec<i64> = []
+    for x in values { ordered.push(x) }
+    ordered.sort()
+    let n = ordered.len()
+    if n == 0 { return 0.0 }
+    (ordered[n / 2] + ordered[(n - 1) / 2]).to_f64() / 2.0
+}
+
+@derive(std.Json)
+priv struct Aggregate {
+    priv harness: str
+    priv samples: u64 = 0
+    priv completed: u64 = 0
+    priv passed: u64 = 0
+    priv input_tokens: u64 = 0
+    priv cached_tokens: u64 = 0
+    priv output_tokens: u64 = 0
+    priv request_count: u64 = 0
+    priv median_ms: f64 = 0.0
+    priv median_remaining_ms: f64 = 0.0
+    priv mean_ms: f64 = 0.0
+    priv mean_model_ms: f64 = 0.0
+    priv mean_tools_ms: f64 = 0.0
+    priv mean_remaining_ms: f64 = 0.0
+    priv sum_ms: u64 = 0
+    priv sum_model_ms: u64 = 0
+    priv sum_tools_ms: u64 = 0
+}
+
+priv fn compute_means(mut stats:Aggregate) {
+    if stats.samples==0 {return}
+    let count=stats.samples.to_f64()
+    stats.mean_ms=stats.sum_ms.to_f64()/count
+    stats.mean_model_ms=stats.sum_model_ms.to_f64()/count
+    stats.mean_tools_ms=stats.sum_tools_ms.to_f64()/count
+    stats.mean_remaining_ms=(stats.sum_ms.to_f64()-stats.sum_model_ms.to_f64()-stats.sum_tools_ms.to_f64())/count
+}
+
+priv fn aggregate(pairs: [Pair], original: bool) -> Aggregate {
+    let stats = Aggregate { harness: if original { "FreeHand" } else { "BloodHand" } }
+    let times: Vec<i64> = []
+    let rest: Vec<i64> = []
+    for p in pairs {
+        let m = if original { p.reference.clone() } else { p.candidate.clone() }
+        stats.samples+=1
+        if m.status == "done" { stats.completed += 1 }
+        if m.official_checks { stats.passed += 1 }
+        stats.sum_ms += m.elapsed_ms
+        stats.sum_model_ms += m.model_ms
+        stats.sum_tools_ms += m.tools_ms
+        stats.input_tokens += m.input_tokens
+        stats.output_tokens += m.output_tokens
+        stats.cached_tokens += m.cached_tokens
+        stats.request_count += m.request_count
+        rest.push(m.remaining_ms)
+        times.push(m.elapsed_ms.to_i64())
+    }
+    stats.median_ms = median(times)
+    stats.median_remaining_ms = median(rest)
+    compute_means(mut stats)
+    stats
+}
+
+@derive(std.Json)
+priv struct TaskReport {
+    priv task:str
+    priv reference:Aggregate
+    priv candidate:Aggregate
+}
+
+priv fn by_task(pairs:[Pair]) -> Vec<TaskReport> fails {Fault} {
+    let reports:Vec<TaskReport>=[]
+    for name in [FIX_GIT,LOGS,SCHEDULE,RECOVER] {
+        let selected:Vec<Pair>=[]
+        for pair in pairs {
+            if pair.task!=name {continue}
+            for earlier in selected {
+                if pair.trial==earlier.trial {fail bad("Repeated trial for $name")}
+                if pair.input_hash!=earlier.input_hash || pair.prompt_hash!=earlier.prompt_hash {
+                    fail bad("The initial files or published task changed across repeats of $name")
+                }
+            }
+            selected.push(pair.clone())
+        }
+        if !selected.is_empty() {
+            reports.push(TaskReport {task:name.clone(),reference:aggregate(selected,true),candidate:aggregate(selected,false)})
+        }
+    }
+    reports
+}
+
+@derive(std.Json)
+priv struct Report {
+    priv suite: str
+    priv revision: str
+    priv model: str
+    priv effort: str
+    priv matched: u64
+    priv candidate_faster: u64
+    priv median_paired_saving_ms: f64
+    priv reference: Aggregate
+    priv candidate: Aggregate
+    priv per_task: Vec<TaskReport>
+    priv pairs: Vec<Pair>
+}
+
+priv fn escaped(text: str) -> str {
+    let quoted = std.json.encode(text)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn report(src: str, root: str, dest: str) needs { Host } fails { Fault } {
+    let records = read(join(root, "trials.jsonl")).lines()
+    let pairs: Vec<Pair> = []
+    let differences: Vec<i64> = []
+    let faster: u64 = 0
+    let matched: u64 = 0
+    let expected = log_cases(join(root, "oracle"), join(src, LOGS))?
+    for line in records {
+        let row = parse(line)
+        if field(row, "harness") != "FreeHand" { continue }
+        let name = field(row, "task")
+        let trial = num(row, "trial")
+        if name != LOGS && name != FIX_GIT && name != SCHEDULE && name != RECOVER { fail bad("Unexpected task.") }
+        let dir = join(root, "$trial/$name")
+        let raw = field(row, "input_hash")
+        let hash = field(row, "request_hash")
+        let prompt = read(join(src, "$name/instruction.md")).replace("/app", ".")
+        if hash != digest(prompt) { fail bad("The task differs from the published instruction.") }
+        let other = parse(read(join(dir, "candidate/sample.json")))
+        if field(other, "input_hash") != raw || field(other, "request_hash") != hash { fail bad("Fixture or task mismatch.") }
+        let answers = if name == RECOVER { recovery_targets(join(src, name))? } else { expected.clone() }
+        let case = Case { name: name.clone(), expected: answers, before: raw.clone(), prompt }
+        let reference = metric(join(dir, "reference"), case)?
+        let candidate = metric(join(dir, "candidate"), case)?
+        if reference.first == candidate.first { fail bad("Incorrect execution order.") }
+        if candidate.elapsed_ms < reference.elapsed_ms { faster += 1 }
+        differences.push(reference.elapsed_ms.to_i64() - candidate.elapsed_ms.to_i64())
+        let same = reference.prompt_contract == candidate.prompt_contract
+        if same { matched += 1 }
+        pairs.push(Pair { task: name, trial, input_hash: raw, prompt_hash: hash, same_request: same, reference, candidate })
+    }
+    if pairs.is_empty() || pairs.len() * 2 != records.len() { fail bad("Incomplete pairs.") }
+    let result = Report { suite: "Terminal-Bench legacy (Windows Git Bash, Blood validators)", model: GROUP, effort: "high",
+        revision: REVISION, matched, candidate_faster: faster, median_paired_saving_ms: median(differences),
+        reference: aggregate(pairs, true), candidate: aggregate(pairs, false), per_task:by_task(pairs)?, pairs }
+    print_line(std.json.encode(result.reference))
+    print_line(std.json.encode(result.candidate))
+    print_line("matched=$matched faster=$faster saving_ms=${result.median_paired_saving_ms}")
+    write(dest, "${std.json.format_pretty(std.json.encode(result)) ?? std.json.encode(result)}\n")?
+    if matched != result.pairs.len() { fail bad("Initial request contract differs.") }
+    for item in result.pairs {
+        if item.reference.status != "done" || item.candidate.status != "done" || !item.reference.official_checks || !item.candidate.official_checks {
+            fail bad("One or more samples failed the task.")
+        }
+    }
+}
+
+test "timing summaries include every attempt and keep signed residuals when component clocks overlap" {
+    let stats=Aggregate {harness:"BloodHand",samples:2,completed:1,passed:1,sum_ms:101,sum_model_ms:98,sum_tools_ms:6}
+    compute_means(mut stats)
+    assert stats.mean_ms==50.5 && stats.mean_model_ms==49.0 && stats.mean_tools_ms==3.0
+    assert stats.mean_remaining_ms== -1.5 && stats.completed==1 && stats.passed==1
+    let empty=aggregate([],true)
+    assert empty.samples==0 && empty.mean_ms==0.0
+}

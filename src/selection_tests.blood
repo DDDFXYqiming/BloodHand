@@ -1,0 +1,76 @@
+namespace bloodhand
+
+priv fn select_sample(text:str,a:u64,b:u64,legacy:bool) -> str {
+    let rows=[TextRow {text:text.clone(),style:terminal.default_style()}]
+    let mark=LogSelection {}
+    let _=select_log(mut mark,rows,log_point(rows[0],0,a),terminal.MOUSE_PRESS,0,1)
+    select_log(mut mark,rows,log_point(rows[0],0,b),terminal.MOUSE_RELEASE,if legacy {3} else {0},5)
+}
+
+test "mouse selection spans whole CJK cells and reversed emoji even without a motion event" {
+    assert select_sample("中文abc中文def",4,14,false)=="abc中文def"
+    assert select_sample("中文abc",4,7,false)=="abc"
+    assert select_sample("中文🙂abc尾",8,5,true)=="🙂abc"
+    assert select_sample("a👨‍👧b",1,3,false)=="👨‍👧b"
+    assert select_sample("éfg",1,0,false)=="éf"
+}
+
+test "mouse selection includes the release cell and ignores nonprimary presses" {
+    let rows=[TextRow {text:"hello world",style:terminal.default_style()}]
+    let mark=LogSelection {}
+    let _=select_log(mut mark,rows,log_point(rows[0],0,6),terminal.MOUSE_PRESS,0,1)
+    let _=select_log(mut mark,rows,log_point(rows[0],0,9),terminal.MOUSE_DRAG,0,2)
+    assert select_text(rows,mark)=="worl"
+    assert select_log(mut mark,rows,log_point(rows[0],0,10),terminal.MOUSE_RELEASE,0,3)=="world"
+    for button in [1u8,2u8,3u8] {
+        for kind in [terminal.MOUSE_PRESS,terminal.MOUSE_DRAG,terminal.MOUSE_RELEASE] {
+            assert select_log(mut mark,rows,log_point(rows[0],0,1),kind,button,10).is_empty()
+            assert select_text(rows,mark)=="world"
+        }
+    }
+    assert select_sample("hello world",7,7,false).is_empty()
+    assert select_sample("hello world",10,6,false)=="world"
+}
+
+test "mouse selection double click copies one CJK or ASCII word" {
+    for word in ["中文","hello"] {
+        let rows=[TextRow {text:" $word world",style:terminal.default_style()}]
+        let mark=LogSelection {}
+        let pos=log_point(rows[0],0,2)
+        let _=select_log(mut mark,rows,pos,terminal.MOUSE_PRESS,0,1)
+        assert select_log(mut mark,rows,pos,terminal.MOUSE_RELEASE,0,2).is_empty()
+        let _=select_log(mut mark,rows,pos,terminal.MOUSE_PRESS,0,50)
+        assert select_log(mut mark,rows,pos,terminal.MOUSE_RELEASE,0,60)==word
+    }
+}
+
+test "mouse selection joins visual wraps preserves line breaks and excludes thread glyphs" {
+    let c=terminal_fixture()
+    let message="Some reply text\nover two lines\nA reply paragraph that goes on long enough to wrap, ending in averyveryverylongwordthatisfolded."
+    push_line(mut c,"assistant",message)
+    let rows=console_rows(c,24)
+    let end=rows.len()-1
+    let mark=LogSelection {width:26}
+    let _=select_log(mut mark,rows,log_point(rows[1],1,0),terminal.MOUSE_PRESS,0,1)
+    assert select_log(mut mark,rows,log_point(rows[end],end,50),terminal.MOUSE_RELEASE,0,3)==message
+    let screen=sample_screen(26,22)
+    draw_selection(mut screen,3,rows[1],1,mark)
+    assert (terminal.cell_style(screen.grid,1,3).attr.bits & terminal.ATTR_REVERSE.bits)==0
+    assert (terminal.cell_style(screen.grid,3,3).attr.bits & terminal.ATTR_REVERSE.bits)!=0
+}
+
+test "mouse selection idle edge clicks keep scroll and offscreen releases remain bounded" {
+    let c=terminal_fixture()
+    let screen=sample_screen(30,12)
+    for i in 0..22 {push_line(mut c,"info","line $i")}
+    c.page=3
+    for row in [2u64,8u64] {
+        assert log_mouse(mut c,screen,terminal.MOUSE_PRESS,0,4,row,100).is_empty()
+        assert log_mouse(mut c,screen,terminal.MOUSE_RELEASE,0,4,row,101).is_empty()
+        assert c.page==3
+    }
+    let _=log_mouse(mut c,screen,terminal.MOUSE_PRESS,0,4,3,200)
+    let _=log_mouse(mut c,screen,terminal.MOUSE_RELEASE,0,200,500,201)
+    assert !c.selection.held
+    assert log_mouse(mut c,screen,terminal.MOUSE_PRESS,0,2,800,300).is_empty()
+}

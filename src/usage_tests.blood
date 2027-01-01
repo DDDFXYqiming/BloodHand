@@ -1,0 +1,33 @@
+namespace bloodhand
+
+test "reported chat cost fills missing prices but never overrides a rate and cache reads do not advance the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp=std.r#test.TempDir.with_prefix("bh-usage")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let s=open_session(dir,true,Output {})?
+        s.cfg.put("pricing_per_token",obj([]))
+        let used=normalize_usage(parse(r#"{"prompt_tokens":100,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":50},"cost":0.05100012}"#),CHAT)
+        account(mut s,Answer {usage:used.clone()},1.0)?
+        assert s.meta.num("cost_usd")==0.051 && s.meta.flag("cost_known",false)
+        assert s.meta.n("cache_write_tokens")==50 && s.meta.n("last_context_tokens")==100
+        s.cfg.put("pricing_per_token",parse(r#"{"input":0.001,"cached_input":0.0001,"cache_write":0.002,"output":0.003}"#))
+        account(mut s,Answer {usage:used.clone()},1.0)?
+        assert s.meta.num("cost_usd")==0.171
+        s.cache.charges.push(parse(r#"{"ok":true,"hit":true,"input_tokens":90,"cached_tokens":90,"cost_usd":0.009}"#))
+        apply_refresh(mut s)
+        assert s.meta.n("cache_keepalives")==1 && s.meta.num("cache_keepalive_cost_usd")==0.009
+        assert s.meta.num("cost_usd")==0.18 && s.meta.n("model_calls")==2
+        assert s.meta.n("last_context_tokens")==100 && s.meta.n("input_tokens")==290
+        assert s.meta.num("model_latency_s")==2.0 && s.cache.charges.is_empty()
+        s.cfg.put("max_cost_usd",jf(0.18))
+        assert (try check_budget(s,2)).is_err()
+    }
+}
+
+test "non-numeric usage costs do not make a budget enforceable" {
+    assert !normalize_usage(parse(r#"{"cost":"0"}"#),CHAT).has("cost_usd")
+    assert !normalize_usage(parse(r#"{"cost":false}"#),CHAT).has("cost_usd")
+    assert normalize_usage(parse(r#"{"cost":0}"#),CHAT).has("cost_usd")
+}

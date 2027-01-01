@@ -1,0 +1,166 @@
+namespace bloodhand
+
+priv const PHOTO_PNG:str="iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR42mP8z4AATAxEcQAz0QEH0oWRNwAAAABJRU5ErkJggg=="
+priv const PHOTO_JPEG:str="/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAEAAQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCLAGVxf//Z"
+priv const PHOTO_WEBP:str="UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoEAAQAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA="
+priv const PHOTO_GIF:str="R0lGODdhBAAEAIEAAP8AAAAAAAAAAAAAACwAAAAABAAEAAAICQABCBxIsCCAgAA7"
+
+priv layer RefuseAttachment:std.sys.Fs needs {std.sys.Fs} {
+    fn open(path:str,how:std.sys.OpenHow) -> std.os.Fd fails {std.sys.IoError} {
+        if path.ends_with("denied.png") {fail std.sys.io(.Denied,"unreadable image")}
+        std.sys.Fs.open(path,how)?
+    }
+    ..
+}
+
+test "image snapshot unreadable file yields a permission note and leaves other content intact" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-denied")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        std.sys.Fs.write_atomic(join(dir,"denied.png"),std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?)?
+        let part=parse(r#"{"type":"image","path":"denied.png"}"#)
+        provide {RefuseAttachment} {
+            let result=claude_image_result(dir,part,true)
+            assert result.s("type")=="text" && result.s("text").contains("Permission denied")
+        }
+    }
+}
+
+test "image snapshot recognizes five file signatures under wrong extensions in nested and top level user blocks" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-sniff")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        let cache=parse(r#"{"type":"ephemeral"}"#)
+        for (mime,payload) in [("png",PHOTO_PNG),("jpeg",PHOTO_JPEG),("webp",PHOTO_WEBP),("gif",PHOTO_GIF),("gif",PHOTO_GIF.replace("R0lGODdh","R0lGODlh"))] {
+            let file=join(dir,"not-an-image.txt")
+            std.sys.Fs.write_atomic(file,std.enc.base64_decode_vec(payload,.Standard)?)?
+            for path in [file.clone(),"not-an-image.txt"] {
+                for nested in [false,true] {
+                    let part=obj([("type",js("image")),("path",js(path)),("cache_control",cache.clone())])
+                    let expected=image_part(CLAUDE,"data:image/$mime;base64,$payload")
+                    expected.put("cache_control",cache.clone())
+                    assert claude_image_result(dir,part,nested)==expected && claude_image_result(dir,part,nested)==expected
+                }
+            }
+        }
+    }
+}
+
+test "image snapshot capture freezes submitted data while history keeps edited shapes and signed tool inputs" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-history")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        let url="data:image/png;base64,$TINY_PNG"
+        for protocol in [CHAT,CLAUDE,RESPONSES] {
+            let cfg=obj([("provider",js(protocol)),("workdir",js(dir))])
+            let item=user_message(protocol,"keep",[url.clone()])
+            let original=item.json()
+            assert !map_images(dir,cfg,mut item,.History) && item.json()==original
+            assert map_images(dir,cfg,mut item,.Capture) && !item.json().contains(TINY_PNG) && item.json().contains(BLOB)
+            assert !map_images(dir,cfg,mut item,.History)
+            assert map_images(dir,cfg,mut item,.Send) && item.json()==original
+        }
+        let cfg=obj([("provider",js(CLAUDE)),("model",js("claude-test")),("workdir",js(dir))])
+        let items=parse(r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"Keep this reasoning.","signature":"sig"},{"type":"tool_use","name":"bash","id":"toolu_1","input":{"example":{"type":"image","path":"denied.png"}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"denied.png"},{"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"},"cache_control":{"type":"ephemeral"}}],"is_error":true}]},{"role":"user","content":"Keep this string."}]"#)
+        let copy=items.list()
+        assert !freeze_history(dir,cfg,mut copy)
+        assert parse(request_with_images(dir,cfg,"",copy,arr([]),"",false)).get("messages")==items && arr(copy)==items
+    }
+}
+
+test "image snapshot local URI query fragment encoded plus same name overwrite and resumed conversation keep historical bytes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-uri")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.cfg.put("provider",js(CHAT))
+        save(join(s.dir,"config.json"),s.cfg)?
+        let base=app.cwd.replace("\\","/")
+        let file=join(app.cwd,"plot +#1.png")
+        let path=if base.starts_with("/") {base.clone()} else {"/$base"}
+        let uri="FILE://LoCaLhOsT$path/plot%20+%231.png?size=10#ignored"
+        std.sys.Fs.write_atomic(file,std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?)?
+        assert folded(local_image(s.dir,app.cwd,uri)?)==folded(real(file))
+        let photo=obj([("type",js("image_url")),("image_url",obj([("url",js(uri)),("detail",js("low"))]))])
+        s.items=[message("user",arr([photo,image_part(CHAT,"plot +#1.png")]))]
+        assert freeze_history(s.dir,s.cfg,mut s.items)
+        checkpoint(mut s)?
+        assert std.sys.Fs.list(join(s.dir,"image-blobs"))?.len()==1 && !read(join(s.dir,"transcript.json")).contains("base64")
+        std.sys.Fs.write_atomic(file,std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        s.items.push(user_message(CHAT,"next",[file.clone()]))
+        assert freeze_history(s.dir,s.cfg,mut s.items)
+        checkpoint(mut s)?
+        erase_file(file)
+        let after=open_session(s.dir,true,Output {})?
+        assert !freeze_history(after.dir,after.cfg,mut after.items)
+        let sent=parse(request_with_images(after.dir,after.cfg,"",after.items,arr([]),"",false)).get("messages")
+        let parts=sent.at(1).get("content")
+        assert image_url(parts.at(0))=="data:image/png;base64,$PHOTO_PNG" && parts.at(0).get("image_url").s("detail")=="low"
+        assert image_url(parts.at(1))==image_url(parts.at(0))
+        assert image_url(sent.at(2).get("content").at(1))=="data:image/png;base64,$TINY_PNG"
+        assert std.sys.Fs.list(join(s.dir,"image-blobs"))?.len()==2
+        for bad in ["file:////remote/share/a.png","file://other-host/shot.png","file:relative","file://localhost","\\\\other\\share\\plot.png"] {
+            assert (try local_image(s.dir,app.cwd,bad)).is_err()
+        }
+    }
+}
+
+test "image snapshot truncated files missing paths and private reference errors spare adjacent local and remote images" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-damage")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        let good=std.enc.base64_decode_vec(TINY_PNG,.Standard)?
+        std.sys.Fs.write_atomic(join(dir,"good"),good)?
+        let remote="https://example.invalid/ok.png"
+        for payload in [PHOTO_PNG,PHOTO_GIF,PHOTO_WEBP,PHOTO_JPEG] {
+            let data=std.enc.base64_decode_vec(payload,.Standard)?
+            std.sys.Fs.write_atomic(join(dir,"bad"),data[0..data.len()-1])?
+            for protocol in [RESPONSES,CHAT,CLAUDE] {
+                let cfg=obj([("provider",js(protocol)),("workdir",js(dir))])
+                let msg=user_message(protocol,"file:///not-loaded.png",["good","bad","./missing","file://other-host/shot.png","${BLOB}invalid",remote.clone()])
+                assert map_images(dir,cfg,mut msg,.History)
+                assert !msg.json().contains("base64") && std.sys.Fs.list(join(dir,"image-blobs"))?.len()==1
+                assert map_images(dir,cfg,mut msg,.Send)
+                let sent=msg.get("content")
+                assert sent.at(0).s("text")=="file:///not-loaded.png" && image_url(sent.at(1))=="data:image/png;base64,$TINY_PNG" && image_url(sent.at(6))==remote
+                for i in 2..6u64 {
+                    assert sent.at(i).s("type")==if protocol==RESPONSES {"input_text"} else {"text"}
+                    assert sent.at(i).s("text").starts_with("[harness] image not sent: ")
+                }
+            }
+        }
+    }
+}
+
+test "image snapshot per session limits tampered bytes and older incomplete PNG with matching digest never reach the request" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-recheck")?
+        defer tmp.close_quiet()
+        let dir=tmp.path()
+        let png=std.enc.base64_decode_vec(TINY_PNG,.Standard)?
+        let other=std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?
+        assert other.len()>png.len()
+        let cfg=obj([("provider",js(CHAT)),("workdir",js(dir)),("image_max_bytes",jn(png.len()))])
+        std.sys.Fs.write_atomic(join(dir,"small"),png)?
+        std.sys.Fs.write_atomic(join(dir,"large"),other)?
+        let item=user_message(CHAT,"",["small","large"])
+        assert map_images(dir,cfg,mut item,.History)
+        assert item.get("content").at(1).s("text").contains("too large")
+        let folder=join(dir,"image-blobs")
+        assert std.sys.Fs.list(folder)?.len()==1
+        let tiny=png[0..8]
+        let hash=fingerprint(tiny)
+        std.sys.Fs.write_atomic(join(folder,hash),tiny)?
+        std.sys.Fs.write_atomic(join(folder,fingerprint(png)),other)?
+        let legacy=user_message(CHAT,"",["freehand-image:$hash"])
+        for pass in 0..2 {
+            let wire=request_with_images(dir,cfg,"",[item.clone(),legacy.clone()],arr([]),"",false)
+            assert !wire.contains("base64") && !wire.contains("image_url") && wire.split("image not sent").len()==4
+        }
+    }
+}

@@ -1,0 +1,66 @@
+namespace bloodhand_web
+
+priv struct DialogPointer {
+    priv modal:str=""
+    priv id:u32=0
+    priv x:f64=0.0
+    priv y:f64=0.0
+}
+
+priv fn dialog_mask(mut v:web.View<Msg>,modal:str) {
+    v.on_pointer_down(.DialogPointer("start",modal.clone()))
+    v.on_pointer_move(.DialogPointer("move",modal.clone()))
+    v.on_pointer_up(.DialogPointer("end",modal.clone()))
+    v.on_pointer_cancel(.DialogPointer("cancel",modal.clone()))
+}
+
+priv fn dialog_inside(mut v:web.View<Msg>) {
+    v.attr("aria-modal","true")
+    v.on_pointer_down(.DialogPointer("cancel",""))
+    v.on_pointer_up(.DialogPointer("cancel",""))
+    v.on_pointer_enter(.DialogPointer("cancel",""))
+}
+
+priv fn dialog_pointer(mut s:State,mode:str,layer:str,point:web.PointerEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if mode=="cancel" || layer!=s.modal || s.modal.is_empty() || !s.pic.sources.is_empty() {
+        s.input_flow.press=DialogPointer {}
+        return false
+    }
+    if mode=="start" && point.buttons==1 {
+        s.input_flow.press=DialogPointer {modal:layer.clone(),id:point.pointer_id,x:point.client_x,y:point.client_y}
+        return false
+    }
+    let key=s.input_flow.press
+    let dx=point.client_x-key.x
+    let dy=point.client_y-key.y
+    let cancel=key.id!=point.pointer_id || key.modal!=layer || dx*dx+dy*dy>16.0
+    if mode=="end" || cancel {s.input_flow.press=DialogPointer {}}
+    if cancel || mode!="end" {return false}
+    click(mut s,"dismiss","",mut cmds)
+    cmds.focus_sel("#composer")
+    true
+}
+
+priv fn blank_press(mut s:State,mode:str,point:web.PointerEvent) -> bool {
+    if mode=="blank" && !s.pic.lens.a.active && point.buttons==1 {
+        s.input_flow.blank=DialogPointer {modal:"picture",id:point.pointer_id,x:point.client_x,y:point.client_y}
+        return false
+    }
+    let press=s.input_flow.blank
+    let dx=point.client_x-press.x
+    let dy=point.client_y-press.y
+    let held=press.modal=="picture" && press.id==point.pointer_id && dx*dx+dy*dy<=16.0
+    if !held || mode!="move" {s.input_flow.blank=DialogPointer {}}
+    held && mode=="end"
+}
+
+
+priv fn close_layers(mut s:State,layer:str,mut cmds:web.Cmds<u32>) {
+    if layer.is_empty() {return}
+    if layer=="settings" && s.modal=="suggestion-consent" {s.modal="settings"}
+    if layer!=s.modal {return}
+    if !s.pic.sources.is_empty() {let _=picture_input(mut s,"Escape",mut cmds)}
+    click(mut s,"dismiss","",mut cmds)
+}
+
+

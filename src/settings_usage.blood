@@ -1,0 +1,50 @@
+namespace bloodhand
+
+priv fn local_midnight_seconds(date:std.time.Date) -> f64 needs {std.sys.Clock} {
+    let midnight=std.time.days_from_civil(date)*86400
+    let local=midnight
+    for _ in 0..3 {
+        let shift=std.sys.Clock.zone_offset(std.time.Timestamp {ns:local*1000000000}) ?? 0
+        let next=midnight-shift
+        if next==local {break}
+        local=next
+    }
+    local.to_f64()
+}
+
+priv fn settings_period(today:std.time.Date,instant:f64,period:str) -> J needs {std.sys.Clock} {
+    let month=std.time.Date {year:today.year,month:today.month,day:std.time.Day(1)}
+    let first_day=if period=="year" {std.time.Date {year:today.year,month:std.time.Month(1),day:std.time.Day(1)}}
+        else if period=="month" {month} else {std.time.add_days(today,-7)}
+    let prior=std.time.add_days(first_day,-1)
+    let previous=if period=="year" {std.time.Date {year:prior.year,month:std.time.Month(1),day:std.time.Day(1)}}
+        else if period=="month" {std.time.Date {year:prior.year,month:prior.month,day:std.time.Day(1)}}
+        else {std.time.add_days(first_day,-7)}
+    let start=local_midnight_seconds(first_day)
+    let earlier=local_midnight_seconds(previous)
+    let stop=if period=="week" {start} else {earlier+(instant-start)}
+    let bars:Vec<J>=[]
+    let count=if period=="year" {12u64} else if period=="month" {today.day.to_u64()} else {7u64}
+    for i in 0..count {
+        let date=if period=="year" {std.time.Date {year:today.year,month:std.time.Month((i+1).to_u8()),day:std.time.Day(1)}}
+            else {std.time.add_days(today,i.to_i64()+1-count.to_i64())}
+        let label=if period=="year" {std.time.format_date(date)[0..7].clone()} else {std.time.format_date(date)[5..].clone()}
+        bars.push(obj([("label",js(label)),("start",jf(local_midnight_seconds(date)))]))
+    }
+    obj([("from",jf(start)),("earlier",jf(earlier)),("stop",jf(stop)),("bars",take_rows(move bars))])
+}
+
+priv fn settings_usage(app:App,body:J) -> J needs {Local} {
+    let data=task_activity(app)
+    let at=std.sys.Clock.wall()
+    let today=(std.time.local(at) ?? std.time.utc(at)).date
+    let windows=obj([])
+    for period in ["week","month","year"] {windows.put(period,settings_period(today,at.ns.to_f64()/1000000000.0,period))}
+    let service=service_display(app,app.settings,"",active_account(auth_store(app) ?? J {}))
+    let rows:Vec<J>=[]
+    for row in data.get("items").list() {
+        if row.s("id")==body.s("id") {service=row.s("service")}
+        rows.push(row.pick(["updated","model","cost","cost_known","service","plan","input","output","steps"]))
+    }
+    obj([("items",take_rows(move rows)),("periods",move windows),("current_service",js(service)),("as_of",jf(at.ns.to_f64()/1000000000.0)),("note",data.get("note"))])
+}

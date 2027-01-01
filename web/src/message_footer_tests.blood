@@ -1,0 +1,150 @@
+namespace bloodhand_web
+
+priv fn message_screen(s:State) -> str {
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    v.render_html(.Static)
+}
+
+test "reply footer indexes user messages rather than tool turns and survives loading history" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    s.state=parse(r#"{"today":"2027-01-01"}"#)
+    s.chosen="one"
+    s.first_turn=41
+    s.records=parse(r#"[{"kind":"user","text":"问候"},{"kind":"assistant","text":"Working","turn":101},{"kind":"tool_call","text":"echo hello"},{"kind":"tool_result","text":"hello\n[exit 0, 0.1s]"},{"kind":"assistant","turn":102,"text":"hi","finished_at":10,"wall":"2026-12-31 21:30:27"},{"kind":"user","text":"next"},{"kind":"user","queued":true,"text":"hint"},{"kind":"assistant","turn":107,"text":"ok","finished_at":15,"wall":"2027-01-01 02:45:59"}]"#).entries()
+    let page=message_screen(s)
+    assert page.split("reply-actions").len()==3 && page.split("branch-reply").len()==3
+    assert page.contains("12月31日 21:30</time>") && page.contains(">02:45</time>")
+    assert page.contains("data-turn=\"41\"") && page.contains("data-turn=\"42\"") && !page.contains("data-turn=\"102\"")
+    assert page.find("hi</p>")?<page.find("branch-reply")?
+    click(mut s,"copy-record","4",mut cmds)
+    let first=s.reply_copy.timer
+    click(mut s,"copy-record","7",mut cmds)
+    let _=notify(mut s,.Timeout(first),mut cmds)
+    assert s.reply_copy.index==7 && message_screen(s).contains("已复制")
+    accept_earlier(mut s,parse(r#"{"info":{"id":"one"},"first":40,"messages":[{"kind":"user","text":"old"},{"kind":"assistant","text":"older"}]}"#),mut cmds)
+    assert s.reply_copy.index==9 && message_screen(s).contains("data-turn=\"42\"")
+    click(mut s,"branch","41",mut cmds)
+    let request=s.last_action
+    let body=workspace_request_body(cmds,request)
+    assert body.s("id")=="one" && body.s("op")=="branch" && body.n("index")==41
+    click(mut s,"branch","42",mut cmds)
+    assert s.last_action==request
+}
+
+test "copy remains available on completed replies while branching waits for streaming to end" {
+    let s=State.open("local")
+    s.chosen="test"
+    s.records=parse(r#"[{"kind":"user","text":"hello"},{"kind":"assistant","text":"first"},{"kind":"user","text":"next"},{"kind":"assistant","text":"partial"}]"#).entries()
+    s.busy=true
+    let active=message_screen(s)
+    assert active.split("branch-reply").len()==2 && !active.contains("once this finishes or stops") && active.contains("等它完成或停止后再试")
+    assert active.split("reply-actions").len()==2 && !active.contains("<time")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"branch","0",mut cmds)
+    assert s.last_action==0
+    s.busy=false
+    assert message_screen(s).split("branch-reply").len()==3
+    assert reply_time("invalid","today")==""
+}
+
+test "header and sidebar use the same generated title and localized clock and the menu holds context usage" {
+    let s=State.open("local")
+    s.chosen="a"
+    s.state=parse(r#"{"sessions":[{"id":"a","title":"友好问候"}]}"#)
+    s.active=parse(r#"{"info":{"title":"你好"},"usage":{"last_context_tokens":5956},"config":{"context_window":500000}}"#)
+    assert rendered_controls(s).contains("友好问候") && side_age(s,"now")=="刚刚" && side_age(s,"12m")=="12 分钟" && side_age(s,"1h")=="1 小时"
+    assert short_tokens(5956)=="6.0K" && short_tokens(500000)=="500K" && short_tokens(2300000)=="2.3M"
+    s.menu="conversation-more"
+    let menu=web.View.new<Msg>()
+    conversation_menu(s,mut menu)
+    assert menu.render_html(.Static).contains("上下文已用 6.0K / 500K")
+    let hint=web.View.new<Msg>()
+    dock_hint(s,mut hint)
+    let footer=hint.render_html(.Static)
+    assert footer.contains("Enter 发送") && !footer.contains("5956")
+    s.locale.language="en"
+    assert side_age(s,"1h")=="1h" && side_age(s,"now")=="now"
+}
+
+test "current completion is reported once and a finished session in another window is announced separately" {
+    let s=State.open("local")
+    s.ready=true
+    s.window_bridge.enabled=true
+    s.chosen="a"
+    s.busy=true
+    s.run="run-1"
+    s.sessions=parse(r#"[{"id":"a","busy":true},{"id":"b","busy":true}]"#).entries()
+    let cmds=web.Cmds.new<u32>()
+    let finished=parse(r#"{"done":true,"events":[{"type":"result","status":"replied"}]}"#)
+    process_events(mut s,finished,mut cmds)
+    process_events(mut s,finished,mut cmds)
+    assert s.alerts.pending.len()==1
+    let rows=parse(r#"[{"id":"a"},{"id":"b"},{"id":"b"}]"#).entries()
+    other_finished(mut s,rows,mut cmds)
+    assert s.alerts.pending.len()==2
+    finish_toast(mut s,"a","current",mut cmds)
+    assert s.alerts.toast.is_empty()
+    finish_toast(mut s,"b","review",mut cmds)
+    assert s.alerts.toast=="b" && s.alerts.label.contains("review")
+    let timer=s.alerts.timer
+    let _=notify(mut s,.Timeout(timer),mut cmds)
+    assert s.alerts.toast.is_empty()
+}
+
+test "title editing commits on Enter and blur while Escape and composition preserve both conversation and draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    s.chosen="session"
+    s.composer="unsent draft"
+    s.busy=true
+    s.active=parse(r#"{"info":{"title":"first"}}"#)
+    assert global_key(mut s,web.KeyEvent.parse("F2\tF2\t0\t0\t0"),mut cmds)
+    assert rendered_controls(s).contains("chat-title") && s.modal.is_empty()
+    let _=on(mut s,.Input("chat-title"),web.Event.text(web.EVENT_INPUT,"partial"),mut cmds)
+    assert !title_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t1"),mut cmds)
+    assert title_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.last_action==0 && s.busy && !s.input_flow.stopping && s.composer=="unsent draft"
+    click(mut s,"edit-title","",mut cmds)
+    s.title_edit.text=" new title "
+    assert title_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert workspace_request_body(cmds,s.last_action).get("patch").s("title")=="new title"
+    assert !finish_title(mut s,"session",true,mut cmds)
+    click(mut s,"edit-title","",mut cmds)
+    s.title_edit.text="blurred"
+    assert finish_title(mut s,"session",true,mut cmds)
+    assert workspace_request_body(cmds,s.last_action).get("patch").s("title")=="blurred" && s.composer=="unsent draft"
+}
+
+test "visible current sessions update seen on refresh while a hidden tab cannot mark another window read" {
+    let s=State.open("test")
+    s.ready=true
+    s.chosen="visible"
+    let cmds=web.Cmds.new<u32>()
+    refresh(mut s,mut cmds)
+    assert workspace_request_body(cmds,s.last_state).yes("reading")
+    s.hidden=true
+    refresh(mut s,mut cmds)
+    assert !workspace_request_body(cmds,s.last_state).yes("reading")
+    let _=notify(mut s,.Visibility(true),mut cmds)
+    let restored=workspace_request_body(cmds,s.last_state)
+    assert restored.s("id")=="visible" && restored.yes("reading") && restored.s("review_action")=="complete"
+}
+
+test "a note before an interactive question stays visible but only the completed answer can be copied or branched" {
+    let s=State.open("local")
+    s.chosen="sample"
+    s.records=parse(r#"[{"kind":"user","text":"请选择方向"},{"kind":"assistant","turn":1,"text":"现在请你选择方向。","wall":"2027-01-01 18:50:30"},{"kind":"question","answers":[{"question":"方向","answer":"east"}]},{"kind":"assistant","turn":2,"text":"east","finished_at":10,"wall":"2027-01-01 18:50:51"}]"#).entries()
+    let html=message_screen(s)
+    assert html.contains("现在请你选择方向。") && html.contains("asked-reply")
+    assert html.split("reply-actions").len()==2 && html.split("branch-reply").len()==2
+    assert html.contains("data-turn=\"0\"") && !html.contains("18:50:30") && html.contains("18:50:51")
+    s.busy=true
+    assert !settled_reply(s,1) && settled_reply(s,3)
+    s.records[2]=parse(r#"{"kind":"user","queued":true,"text":"continue"}"#)
+    s.busy=false
+    assert !settled_reply(s,1) && settled_reply(s,3)
+}

@@ -1,0 +1,122 @@
+namespace handui
+
+priv fn change_mode(mut form: Form, mode: str, key: str) {
+    let draft=if form.screen=="status" {form.field("message")} else {""}
+    form.mode=mode.clone()
+    form.target=key.clone()
+    form.fields=Map.new()
+    if !draft.is_empty() {form.edit("message",draft)}
+    form.detail=.Null
+    form.revision+=1
+}
+
+priv fn git_command(form: Form, op: str, key: str) -> Request {
+    let branch = first(form.field("branch"),key)
+    let message=if op.starts_with("commit") {form.field("message")} else {""}
+    let action_name = if op=="push-pr" || op=="commit-push-pr" { "create-pr" } else { op.clone() }
+    let args = object([("action",text(action_name)),("paths",strings([key.clone()])),("confirm",.Bool(true)),
+        ("branch",text(branch)),("base",text(form.field("base"))),("path",text(key)),("message",text(message)),
+        ("url",text(form.field("url"))),("name",text(first(form.field("name"),key))),("title",text(form.field("title"))),
+        ("body",text(form.field("body"))),("upstream",if form.field("upstream").is_empty() {.Null} else {text(form.field("upstream"))}),("expect",text(target(form)))])
+    Request { op:"git",body:args }
+}
+
+priv fn git_act(mut form: Form, op: str, key: str) -> Request {
+    if op=="tab" { form.tab=key.clone(); change_mode(mut form,"",""); return Request {} }
+    if op=="destination" { form.edit("upstream",key); return Request {} }
+    if op=="refresh" { return Request { op:"status" } }
+    if op=="back" || op=="cancel" { change_mode(mut form,"",""); return Request {} }
+    if op=="log" || op=="staged" || op=="new-file" || op=="diff" {
+        form.title=key.clone()
+        let args=object([("path",text(if op=="log" { "" } else { key.clone() })),("commit",text(key)),
+            ("staged",.Bool(op=="staged")),("untracked",.Bool(op=="new-file"))])
+        return Request { op:if op=="log" { "git-commit" } else { "git-diff" },body:args }
+    }
+    if op=="stage" || op=="unstage" { return git_command(form,op,key) }
+    if op=="apply" && !form.mode.is_empty() {
+        if form.mode.starts_with("commit") && form.field("message").trim().is_empty() { form.notice="请填写提交说明"; return Request {} }
+        return git_command(form,form.mode,form.target)
+    }
+    change_mode(mut form,op,key)
+    Request {}
+}
+
+pub fn Form.display(form: Form) -> Vec<Row> {
+    let result: Vec<Row> = []
+    if !form.notice.is_empty() { result.push(label(form.notice)) }
+    if !form.link.is_empty() { result.push(Row { kind:"link",label:form.link.clone() }) }
+    if form.waiting { result.push(caption("处理中…")); return result }
+    if form.screen=="servers" && form.mode=="add" {mcp_fields(form,mut result);return result}
+    if form.screen=="status" { result.append_cloned(git_rows(form)) }
+    if form.screen=="scripts" { result.append_cloned(script_rows(form)) }
+    if management().contains(form.screen) { result.append_cloned(info_rows(form)) }
+    result
+}
+
+pub fn Form.act(mut form: Form, op: str, key: str) -> Request {
+    if form.waiting { return Request {} }
+    form.notice=""
+    form.link=""
+    let item = match form.screen {
+        "servers" => mcp_form_action(mut form,op,key)
+        "status" => git_act(mut form,op,key)
+        "scripts" => script_act(mut form,op,key)
+        _ => info_act(mut form,op,key)
+    }
+    form.waiting=!item.op.is_empty() && item.op!="run-script"
+    item
+}
+
+pub fn Form.accept(mut form: Form, op: str, data: std.json.Value) -> Request {
+    form.waiting=false
+    if op=="limits-install" {
+        change_mode(mut form,"","")
+        form.notice=first(string(data,"detail"),if yes(data,"ok") {"安装完成"} else {"安装失败"})
+        if !yes(data,"ok") {return Request {}}
+        form.waiting=true
+        return Request {op:"limits",body:object([("fresh",.Bool(true))])}
+    }
+    if op=="connection-models" && form.screen=="connections" && form.mode=="models" {
+        merge_models(mut form,data)
+        return Request {}
+    }
+    if op=="servers" && prop(data,"tools").is_array() { form.detail=data.clone(); return Request {} }
+    if op=="connection" || op=="repair-config" || op=="cleanup" || op=="purge" || op=="restore" {
+        change_mode(mut form,"","")
+        form.notice=first(string(data,"backup"),"操作完成")
+        form.waiting=true
+        return Request { op:form.screen.clone() }
+    }
+    if op=="git" {
+        if form.mode.starts_with("commit") {form.edit("message","")}
+        let note=first(string(data,"output"),first(string(data,"path"),"已完成"))
+        form.notice=note
+        form.link=string(data,"url")
+        change_mode(mut form,"","")
+        form.waiting=true
+        return Request { op:"status" }
+    } else if op=="git-diff" || op=="git-commit" { form.detail=data.clone() }
+    else { form.data=data.clone(); change_mode(mut form,"","") }
+    Request {}
+}
+
+pub fn panel(screen: str, data: std.json.Value) -> Form {
+    Form { screen:screen.clone(),data:data.clone(),tab:"files" }
+}
+
+test "Git workflow carries the target visible before confirmation and separates discard from stage" {
+    let page=object([("repo",.Bool(true)),("branch",text("dev")),("remote",text("origin")),("files",.Null)])
+    let view=panel("status",page)
+    assert !view.display().is_empty()
+    assert view.act("push","").op.is_empty()
+    assert target(view)=="origin/dev"
+    let req=view.act("apply","")
+    assert req.op=="git" && string(req.body,"expect")=="origin/dev" && yes(req.body,"confirm")
+    assert view.act("apply","").op.is_empty()
+    assert view.accept("git",.Null).op=="status"
+    let _=view.accept("status",page)
+    assert view.act("discard","code").op.is_empty()
+    assert view.act("cancel","").op.is_empty()
+    let staging=view.act("stage","code")
+    assert staging.op=="git" && string(staging.body,"action")=="stage"
+}

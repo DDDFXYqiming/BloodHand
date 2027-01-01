@@ -1,0 +1,36 @@
+Package {
+    name: "bloodhand_desktop"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodhand_desktop.main"
+    deps: [
+        Dep { name: "handui", source: .Path { path: "../client" }, caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["@indirect","bloodhand_wv_*","LoadLibraryExW","GetProcAddress","CoTaskMemAlloc","CoTaskMemFree","GetClientRect","GetFocus","OleInitialize","OleUninitialize","SHCreateMemStream","ShellExecuteW","CreateMutexW","GetLastError","CloseHandle","FindWindowExW","GetPropW","SystemParametersInfoW","GetDpiForSystem",
+            "bh_drag_*","CreateWindowExW","SetLayeredWindowAttributes","SetWindowPos","DestroyWindow","GetAsyncKeyState","ScreenToClient","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium","DragQueryFileW",
+            "SHCreateItemFromParsingName","GetDriveTypeW","GetObjectW","DeleteObject","GetDC","ReleaseDC","GetDIBits",
+            "DwmGetWindowAttribute","MonitorFromWindow","LoadImageW","GetSystemMetrics","MessageBoxW",
+            "blood_ui_desktop_*","SetCurrentProcessExplicitAppUserModelID","GetCurrentProcessId","GetForegroundWindow","GetAncestor","MonitorFromPoint","GetMonitorInfoW","GetWindowRect","GetDpiForMonitor","GetWindowThreadProcessId","FlashWindowEx","CreateIcon","DestroyIcon","SendMessageW","MessageBeep",
+            "bloodhand_tray_callback","SetWindowSubclass","RemoveWindowSubclass","DefSubclassProc","SetPropW","RemovePropW","Shell_NotifyIconW","CreatePopupMenu","AppendMenuW","GetCursorPos","TrackPopupMenu","DestroyMenu","ShowWindow","SetForegroundWindow","PostMessageW","RegisterWindowMessageW","IsWindowVisible","IsIconic"]
+        common: Link { include_dirs: ["vendor/ui-desktop"] }
+        macos: Link {
+            c_sources: ["vendor/ui-desktop/mac/desktop_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation", "UniformTypeIdentifiers", "UserNotifications"]
+        }
+        linux: Link {
+            c_sources: ["vendor/ui-desktop/desktop_stub.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["vendor/ui-desktop/win/desktop_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
+            libs: ["shell32", "ole32", "oleaut32", "user32", "uuid", "comctl32","shlwapi","gdi32","dwmapi","shcore"]
+        }
+    }
+    windows: Windows { icon: "bloodhand.ico", product: "BloodHand", description: "BloodHand Desktop" }
+}

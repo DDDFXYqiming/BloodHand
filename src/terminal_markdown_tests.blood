@@ -1,0 +1,72 @@
+namespace bloodhand
+
+test "terminal markdown arbitrary streaming splits render lists headings fenced code and full table borders" {
+    let text="# Plan\nSome **bold** text and `code`.\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nx = 1\n\ny = 2\n```\nafter"
+    let c=terminal_fixture()
+    let at=0u64
+    while at<text.len() {
+        let end=std.num.min<u64>(text.len(),at+7)
+        console_event(mut c,obj([("type",js("text")),("delta",js(text[at..end].clone()))]))
+        let _=command_screen(c,80)
+        at=end
+    }
+    assert c.live==text
+    let visible=command_screen(c,80)
+    let event=obj([("kind",js("assistant")),("text",js(text))])
+    let lines=std.text.join(terminal_lines(event,false,false),"\n")
+    assert lines.contains(" │  - one") && lines.contains(" │  - two")
+    for out in [visible,lines] {
+        assert !out.contains("**") && !out.contains("`code`") && out.contains("Some bold text and code.")
+        assert out.contains("Plan") && !out.contains("# Plan") && !out.contains("```")
+        assert out.contains("│ a │ b │") && out.contains("├───┼───┤") && out.contains("┌───┬───┐") && out.contains("└───┴───┘")
+        assert out.contains("x = 1") && out.contains("y = 2") && out.contains("after")
+        let rest=cut(out,"x = 1").1
+        assert rest.split("\n").len()>=4 && cut(rest,"y = 2").1.contains("after")
+    }
+    c.live=""
+    c.log.push(event)
+    assert command_screen(c,80).trim()==command_screen_from_reply(text).trim()
+}
+
+priv fn command_screen_from_reply(text:str) -> str {
+    let c=terminal_fixture()
+    c.live=text.clone()
+    command_screen(c,80)
+}
+
+test "terminal markdown one address per link nested ordered tasks and wide cells preserve literal code" {
+    let text="[a b](a%20b) [Guide](https://example.com/guide) <https://x.example/>\n\n> 3. [x] **Done**\n>    - child\n\n|列|b|\n|---|---:|\n|甲|`a\\|b`|\n\n```\n**keep**\n- code\n```"
+    let plain=command_screen_from_reply(text)
+    assert plain.contains("a b Guide (https://example.com/guide)") && !plain.contains("a%20b")
+    assert plain.split("https://x.example/").len()==2 && plain.contains("3. [x] Done") && plain.contains("- child")
+    assert plain.contains("├────┼─────┤") && plain.contains("│ 甲 │ a|b │")
+    assert plain.contains("**keep**") && plain.contains("- code")
+    assert !command_screen_from_reply("bad\u{1b}[2J **hello**").contains("\u{1b}")
+}
+
+test "terminal markdown narrow screens never lose a cell or inject styles from a reply" {
+    let c=terminal_fixture()
+    c.live="| Name | Count |\n| --- | --- |\n| Test | 100 |"
+    let out=command_screen(c,12)
+    assert out.contains("Name") && out.contains("Count") && out.contains("Test") && out.contains("100")
+    assert !out.contains("┌") && !out.contains("─┬─")
+    push_line(mut c,"user","# keep **raw**")
+    assert command_screen(c,80).contains("# keep **raw**")
+}
+
+test "release 022 only rendered reply links accept clicks and dragging across one copies plain text" {
+    let rows:Vec<TextRow>=[]
+    let url="https://example.org/docs"
+    wrap_reply(mut rows,"[**说明**]($url) and <https://example.org>\n\n`https://localhost`\n\n```\n[bad]($url)\n```",22,false)
+    assert rows[0].links.len()==1 && rows[0].links[0].url==url && rows[1].links[0].url==url
+    let mark=LogSelection {}
+    let first=log_point(rows[0],0,2)
+    assert select_log(mut mark,rows,first,terminal.MOUSE_PRESS,0,100).is_empty()
+    assert select_log(mut mark,rows,first,terminal.MOUSE_RELEASE,0,101).is_empty() && mark.link==url
+    let second=log_point(rows[0],0,5)
+    let _=select_log(mut mark,rows,first,terminal.MOUSE_PRESS,0,102)
+    assert select_log(mut mark,rows,second,terminal.MOUSE_RELEASE,0,103)=="说明" && mark.link.is_empty()
+    for row in rows {if row.code || row.text.contains("localhost") {assert row.links.is_empty()}}
+    for address in ["file:///bad","https://example.org/x\ny","javascript:x","https://",url.repeat(100)] {assert !web_address(address)}
+    assert terminal_link_style(false,true).fg==terminal.rgb(0,150,175) && terminal_link_style(true,false).fg==terminal.rgb(0,95,135)
+}

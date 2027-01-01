@@ -1,0 +1,34 @@
+[
+  {
+    "harness": "FreeHand",
+    "surface": "terminal",
+    "contract": "befb21eb18443adfcbb25c27fcd41bfdb3f563b2b6ec1c05d3fe7f94ce597cfa",
+    "requests": 2,
+    "answer": "75",
+    "passed": true
+  },
+  {
+    "harness": "BloodHand",
+    "surface": "terminal",
+    "contract": "befb21eb18443adfcbb25c27fcd41bfdb3f563b2b6ec1c05d3fe7f94ce597cfa",
+    "requests": 3,
+    "answer": "75",
+    "passed": true
+  },
+  {
+    "harness": "FreeHand",
+    "surface": "web",
+    "contract": "31c4b44f1bbcf34574e65026d3ff2a0445852ed8d99cac47fe77a6c618a0d5ac",
+    "requests": 3,
+    "answer": "75",
+    "passed": true
+  },
+  {
+    "harness": "BloodHand",
+    "surface": "web",
+    "contract": "31c4b44f1bbcf34574e65026d3ff2a0445852ed8d99cac47fe77a6c618a0d5ac",
+    "requests": 2,
+    "answer": "75",
+    "passed": true
+  }
+]

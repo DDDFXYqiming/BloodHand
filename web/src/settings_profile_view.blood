@@ -1,0 +1,177 @@
+namespace bloodhand_web
+
+priv fn profile_model_list(s:State,item:Value) -> Vec<str> {
+    let models:Vec<str>=[]
+    let current=profile_value(item,"model")
+    if !current.is_empty() {models.push(current.clone())}
+    let selected=effective_choices(s,item)
+    let live=s.connections.results.get(item.s("id")) ?? Value {}
+    let offered=if selected.is_empty() {live.get("models").texts()} else {selected}
+    for name in offered {if !name.is_empty() && !models.contains(name) {models.push(name.clone())}}
+    models
+}
+
+priv fn profile_key_control(s:State,item:Value,mut v:web.View<Msg>) {
+    let auth=profile_value(item,"auth")
+    let provider=profile_value(item,"provider")
+    let credential=item.get("credential")
+    let source=credential.s("source")
+    let ready=credential.yes("ready")
+    let title=page_label(s,"API 密钥","API key")
+    let saved=source=="saved" || source=="environment"
+    if auth=="none" || source=="none" {
+        v.div {v=>v.class("card");settings_label(mut v,page_label(s,"密钥","Key"),page_label(s,"此服务不需要密钥。","This service does not need a key."))}
+        return
+    }
+    if provider=="copilot" || auth=="chatgpt" || auth=="google" || source=="sign-in" {
+        let name=if provider=="copilot" {"GitHub Copilot"} else if auth=="google" {"Google Cloud"} else {"ChatGPT"}
+        let command=if provider=="copilot" {"bloodhand login copilot"} else if auth=="google" {"gcloud auth application-default login"} else {"bloodhand login chatgpt"}
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,name,if ready {page_label(s,"已登录","Signed in")} else {page_label(s,"请在终端运行 $command 登录。","Run $command in a terminal to sign in.")})
+            if !ready && auth!="google" {button(mut v,"soft",binding("signin-start",if provider=="copilot" {"copilot"} else {"chatgpt"}),"",page_label(s,"登录","Sign in"))}
+        }
+        return
+    }
+    if saved && !s.prefs.profile.replacing {
+        v.div {v=>
+            v.class("card")
+            let detail=if source=="saved" {page_label(s,"已保存在本机。","Saved on this computer.")} else {page_label(s,"来自环境变量。","From your environment.")}
+            settings_label(mut v,title,detail)
+            button(mut v,"soft",binding("profile-replace",""),"",page_label(s,"替换","Replace"))
+        }
+    } else {
+        v.form {v=>
+            v.class("card profile-entry")
+            v.on_submit(.Click("profile-key",""))
+            settings_label(mut v,title,page_label(s,"粘贴此服务提供的密钥。","Paste the key from your account with this service."))
+            v.input {v=>
+                v.id("profile-key")
+                v.type_attr("password")
+                v.attr("autocomplete","new-password")
+                v.attr("aria-label",title)
+                v.attr("placeholder",page_label(s,"粘贴 API 密钥","Paste your API key"))
+                v.value_prop(s.prefs.profile.key)
+                v.on_input(.Input("settings-profile-key"))
+                v.disabled(profile_busy(s))
+            }
+            v.button {v=>
+                v.type_attr("submit")
+                v.class("solid")
+                v.disabled(profile_busy(s) || s.prefs.profile.key.trim().is_empty())
+                v.text(page_label(s,"保存密钥","Save key"))
+            }
+        }
+    }
+}
+
+priv fn profile_model_control(s:State,item:Value,mut v:web.View<Msg>) {
+    let cid=item.s("id")
+    let current=profile_value(item,"model")
+    let choices=profile_model_list(s,item)
+    let fallback=item.s("default_model")
+    let label=page_label(s,"模型","Model")
+    let custom=s.prefs.profile.custom
+    let busy=profile_busy(s) || s.connections.saving.contains(cid)
+    let note=if s.connections.active.contains(cid) {page_label(s,"正在读取服务提供的模型…","Loading the models this service offers…")}
+        else if choices.is_empty() {page_label(s,"选择「其他模型」可输入模型 ID。","Choose Other model to type a model ID.")}
+        else {page_label(s,"从列表选择或直接输入模型 ID。","Pick one, or choose Other model to type one.")}
+    v.div {v=>
+        v.class("card profile-model")
+        settings_label(mut v,label,note)
+        v.select {v=>
+            v.key("$cid/$current/$custom")
+            v.attr("aria-label",label)
+            v.attr("title",current)
+            v.disabled(busy)
+            v.on_change(.Input("settings-profile-model"))
+            v.option {v=>
+                v.attr("value","")
+                if current.is_empty() && !custom {v.attr("selected","")}
+                v.text(page_label(s,"服务默认","Service default"))
+                if !fallback.is_empty() {v.text(" (${pretty_model(fallback)})")}
+            }
+            for name in choices {
+                v.option {v=>
+                    v.key("id:$name")
+                    v.attr("value","id:$name")
+                    v.attr("title",name)
+                    if current==name && !custom {v.attr("selected","")}
+                    v.text(pretty_model(name))
+                    if name.contains("/") {v.text(" · ${name.split("/")[0]}")}
+                }
+            }
+            v.option {v=>
+                v.attr("value","other")
+                if custom {v.attr("selected","")}
+                v.text(page_label(s,"其他模型…","Other model…"))
+            }
+        }
+    }
+    if custom {
+        v.form {v=>
+            v.class("card profile-entry")
+            v.on_submit(.Click("profile-custom",""))
+            settings_label(mut v,page_label(s,"模型 ID","Model ID"),"")
+            v.input {v=>
+                v.id("profile-model-id")
+                v.type_attr("text")
+                v.attr("autocomplete","off")
+                v.attr("spellcheck","false")
+                v.attr("aria-label",page_label(s,"模型 ID","Model ID"))
+                v.value_prop(s.prefs.profile.model)
+                v.on_input(.Input("settings-profile-custom"))
+                v.on_change(.Input("settings-profile-commit"))
+                v.disabled(busy)
+            }
+            v.button {v=>
+                v.type_attr("submit")
+                v.class("solid")
+                v.disabled(busy)
+                v.text(page_label(s,"保存","Save"))
+            }
+        }
+    }
+}
+
+priv fn profile_effort_control(s:State,item:Value,mut v:web.View<Msg>) {
+    let current=profile_value(item,"reasoning_effort")
+    let efforts:Vec<(str,str)>=[("",page_label(s,"默认","Default")),("low",page_label(s,"低","Low")),("medium",page_label(s,"中","Medium")),("high",page_label(s,"高","High"))]
+    if !current.is_empty() && current!="low" && current!="medium" && current!="high" {efforts.push((current.clone(),level_label(s,current)))}
+    let label=page_label(s,"思考等级","Thinking")
+    v.div {v=>
+        v.class("card profile-effort")
+        settings_label(mut v,label,page_label(s,"模型在回答前的思考强度。","How hard the model thinks before it answers."))
+        v.div {v=>
+            v.class("model-list-mode")
+            v.role("group")
+            v.attr("aria-label",label)
+            for (key,name) in efforts {
+                v.button {v=>
+                    v.type_attr("button")
+                    v.attr("data-effort",key)
+                    v.attr("aria-pressed",if current==key {"true"} else {"false"})
+                    v.class(if current==key {"on"} else {"off"})
+                    v.on_click(.Click("profile-effort",key.clone()))
+                    v.disabled(profile_busy(s) || s.connections.saving.contains(item.s("id")))
+                    v.text(name)
+                }
+            }
+        }
+    }
+}
+
+priv fn profile_details(s:State,item:Value,mut v:web.View<Msg>) {
+    profile_key_control(s,item,mut v)
+    profile_model_control(s,item,mut v)
+    v.div {v=>
+        v.class("card")
+        settings_label(mut v,page_label(s,"连接检查","Connection check"),profile_value(item,"api_base"))
+        check_view(s,mut v,item.s("id"))
+    }
+    v.div {v=>
+        v.class("card profile-picks")
+        model_choices(s,item,true,mut v)
+    }
+    profile_effort_control(s,item,mut v)
+}

@@ -1,0 +1,290 @@
+namespace bloodhand
+
+priv const RESPONSES: str = "openai-responses"
+priv const CHAT: str = "openai-chat"
+priv const CLAUDE: str = "anthropic"
+priv const COPILOT: str = "copilot"
+priv const OPENAI_URL: str = "https://api.openai.com/v1"
+priv const ANTHROPIC_URL: str = "https://api.anthropic.com"
+
+priv struct App {
+    priv models:ModelDirectory=ModelDirectory {}
+    priv auto_catalog:bool=false
+    priv started: f64 = 0.0
+    priv config_error: str = ""
+    priv owner: str = ""
+    priv release: str = ""
+    priv home: str
+    priv cwd: str
+    priv assets: str
+    priv settings: J
+    priv catalog: J
+}
+
+priv fn open_app() -> App needs { Local } fails { Problem } {
+    open_mode(false)?
+}
+
+priv fn load_preferences(mut app: App) needs { std.sys.Fs } {
+    app.config_error=""
+    let path=join(app.home,"config.json")
+    app.settings=read_object(path) catch { e => { app.config_error=e.message; obj([]) } }
+}
+
+priv fn open_mode(recover: bool) -> App needs { Local } fails { Problem } {
+    let home = profile()?
+    let assets = resources()?
+    let catalog = read_object(join(assets, "catalog.json"))?
+    let cwd = real(".")
+    if cwd.is_empty() { fail problem("Cannot resolve current directory") }
+    let app=App { home,cwd,assets,settings:obj([]),catalog,started:now() }
+    load_preferences(mut app)
+    if !recover && !app.config_error.is_empty() { fail invalid("invalid_json",app.config_error) }
+    app
+}
+
+priv fn update_settings(app: App, patch: J) needs { std.sys.Fs } fails { Problem } {
+    let lock = acquire(join(app.home, ".settings.lock"), true)?
+    defer close_file(move lock)
+    let path = join(app.home, "config.json")
+    let settings = read_object(path)?
+    settings.merge(patch)
+    sync_default(mut settings)
+    save(path, settings)?
+}
+
+priv fn connection_fields() -> Vec<str> {
+    ["provider","model","api_base","api_key_env","auth","request_extra","gateway","model_options",
+        "reasoning_effort","context_window","max_output_tokens","image_max_bytes","service_tier"]
+}
+
+priv fn connection_settings(settings: J) -> J {settings.pick(connection_fields())}
+
+priv fn user_fields() -> Vec<str> {
+    ["reasoning_effort","bash_timeout_s","retry_budget_s","request_max_retries","stream_max_retries",
+        "unbounded_connection_retries","stream_idle_timeout_ms","cache_keepalive_s","cache_keepalive_max",
+        "shell_environment_policy","compaction","progress_updates","request_user_input","next_question","stream",
+        "tool_output_max_chars","max_cost_usd","max_turns","pricing_per_token","parallel_tool_calls",
+        "prompt_cache_key","keep_reasoning_items","reasoning_summary","send_reasoning","mid_turn_steering"]
+}
+
+priv fn sidebar_limits(input:J) -> J {
+    let valid=obj([])
+    for key in ["conversations","sessions","projects"] {
+        let n=input.n(key)
+        if n>=1 && n<=60 {valid.put(key,jn(n))}
+    }
+    valid
+}
+
+priv fn endpoint(provider: str) -> str {
+    if provider == RESPONSES { return OPENAI_URL }
+    if provider == CLAUDE { return ANTHROPIC_URL }
+    if provider == COPILOT { return COPILOT_URL }
+    ""
+}
+
+priv fn key_name(cfg: J) -> str {
+    let provider = first(cfg.s("provider"), RESPONSES)
+    if cfg.s("auth") == "none" { return "" }
+    if !cfg.s("api_key_env").is_empty() { return cfg.s("api_key_env") }
+    let own = endpoint(provider)
+    if first(untrail(cfg.s("api_base"), "/"), own) != own { return "" }
+    if provider == RESPONSES { return "OPENAI_API_KEY" }
+    if provider == CLAUDE { return "ANTHROPIC_API_KEY" }
+    if provider == COPILOT { return "COPILOT_GITHUB_TOKEN" }
+    ""
+}
+
+priv fn valid_env(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn valid_base(url: str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return false }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c == 127 || c == '\\' || c == '"' || c == '#' || c == '?' { return false }
+    }
+    let authority = cut(cut(url, "://").1, "/").0
+    !authority.is_empty() && !authority.contains("@")
+}
+
+priv fn select_gateway(model: str, gw: J) -> J {
+    let base = untrail(gw.s("api_base"), "/")
+    let route = obj([("auth", js("api_key")), ("api_key_env", gw.get("api_key_env")),
+        ("accounts", gw.get("accounts")), ("api_base", js(base)), ("provider", js(RESPONSES))])
+    if model.contains("claude-") {
+        route.put("provider", js(CLAUDE))
+        route.put("api_base", js(first(gw.s("anthropic_api_base"), untrail(base, "/v1"))))
+    } else if model.contains("gemini-") {
+        route.put("provider", js(CHAT))
+    }
+    route
+}
+
+priv fn deployment(cfg: J) -> str {
+    let model = cfg.s("model")
+    let accounts = cfg.get("accounts")
+    for prefix in accounts.keys() {
+        let account = accounts.s(prefix)
+        if prefix.len() > 0 && model.len() > prefix.len() && !account.is_empty() && model.starts_with(prefix) {
+            return "${untrail(prefix, "-")}/${without(model, prefix)}@$account"
+        }
+    }
+    model
+}
+
+priv fn base_model(model: str) -> str {
+    let parts = cut(model, "@").0.split("/")
+    if parts.is_empty() { return model.clone() }
+    let slug = std.text.lower(cut(parts[parts.len() - 1], ":").0)
+    for name in ["gpt-", "claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"] {
+        let at = slug.find(name) ?? slug.len()
+        if at < slug.len() { return slug[at..slug.len()].clone() }
+    }
+    slug
+}
+
+priv fn model_info(app: App, model: str) -> J needs { std.sys.Fs } {
+    let base=base_model(model)
+    let known=model_directory(app).get("models")
+    let windows_table=app.catalog.get("windows")
+    let cached=capability_fields(known.get(model))
+    let limit=or_num(cached.n("context_window"),or_num(windows_table.n(model),windows_table.n(base)))
+    if limit>0 && limit<=100000000 {cached.put("context_window",jn(limit))}
+    else if model!="auto" && !model.is_empty() {
+        let bundled=load(join(app.assets,"model-metadata.json")).get("models")
+        cached=merged_capabilities(model,windows_table,bundled,known)
+    }
+    let price=known.get(model).get("pricing")
+    if !price.raw.is_object() {price=known.get(base).get("pricing")}
+    if price.raw.is_object() {cached.put("pricing",move price)}
+    cached
+}
+
+priv fn apply_model(app: App, mut cfg: J, model: str) needs { std.sys.Fs } {
+    let gw = cfg.get("gateway")
+    if !gw.s("api_base").is_empty() { cfg.merge(select_gateway(model, gw)) }
+    model_settings(app,mut cfg,model)
+}
+
+priv fn model_settings(app:App,mut cfg:J,model:str) needs {std.sys.Fs} {
+    let previous=cfg.s("model")
+    let defaults = cfg.get("model_defaults")
+    cfg.put("model", js(model))
+    let models=cfg.get("model_options")
+    cfg.put("context_window",defaults.get("context_window"))
+    if models.size()>0 {
+        let options = models.get(model)
+        for key in ["context_window", "max_output_tokens", "image_max_bytes", "request_extra", "service_tier", "reasoning_effort"] {
+            let value=options.get(key)
+            if !value.raw.is_null() {cfg.put(key,value)}
+            else if key=="reasoning_effort" && !defaults.has(key) {cfg.put(key,js("high"))}
+            else {cfg.put(key,defaults.get(key))}
+        }
+    }
+    let info = model_info(app, model)
+    fit_config(app,mut cfg,previous!=model)
+    if cfg.n("context_window")==0 && !(cfg.s("provider")==COPILOT && model=="auto") { cfg.put("context_window", info.get("context_window")) }
+    if cfg.s("provider")!=RESPONSES || cfg.get("service_tier").raw.is_null() {cfg=cfg.omit(["service_tier"])}
+    let rates = app.catalog.get("pricing").get(base_model(model))
+    if !cfg.has("pricing_per_token") || cfg.flag("catalog_pricing", false) {
+        cfg.put("pricing_per_token", if rates.raw.is_null() { info.get("pricing") } else { rates.clone() })
+        cfg.put("catalog_pricing", jb(true))
+    }
+}
+
+priv fn apply_run_overrides(app:App,mut cfg:J,overrides:J) needs {std.sys.Fs} {
+    let model=overrides.s("model")
+    if !model.is_empty() && model!=cfg.s("model") {model_settings(app,mut cfg,model)}
+    if overrides.has("reasoning_effort") {cfg.put("reasoning_effort",overrides.get("reasoning_effort"))}
+}
+
+priv fn remaining_overrides(overrides:J,changes:J) -> J {
+    if changes.has("model") || changes.has("connection_id") || changes.has("provider") {return J {}}
+    let active=overrides.pick(["model","reasoning_effort"])
+    if changes.has("reasoning_effort") {
+        if !active.has("model") {return J {}}
+        active.put("reasoning_effort",changes.get("reasoning_effort"))
+    }
+    active
+}
+
+priv fn new_config(app: App, cwd: str, interactive: bool, overrides: J) -> J needs { std.sys.Fs } fails { Problem } {
+    let settings = app.settings.clone()
+    let id = overrides.s("connection_id")
+    if !id.is_empty() && id != settings.s("active_connection") {
+        let conn = settings.get("connections").get(id)
+        if !conn.has("config") && id != "current" { fail problem("Unknown connection: $id") }
+        if conn.has("config") {
+            settings = settings.omit(connection_settings(settings).keys())
+            settings.merge(conn.get("config"))
+            settings.put("active_connection", js(id))
+        }
+    }
+    let saved = first(settings.s("provider"), RESPONSES)
+    let provider = first(overrides.s("provider"), saved)
+    if !member([RESPONSES, CHAT, CLAUDE, COPILOT], provider) { fail problem("Unknown provider: $provider") }
+    let cfg=settings.pick(user_fields())
+    if settings.get("status_line").raw.is_bool() {cfg.put("status_line",settings.get("status_line"))}
+    if provider == saved { cfg.merge(connection_settings(settings)) }
+    if overrides.has("provider") { cfg.put("gateway", J {}) }
+    cfg.put("provider", js(provider))
+    if cfg.s("api_base").is_empty() { cfg.put("api_base", js(endpoint(provider))) }
+    if cfg.s("auth").is_empty() { cfg.put("auth", js("auto")) }
+    if !cfg.has("retry_budget_s") {cfg.put("retry_budget_s",J {})}
+    if cfg.s("reasoning_effort").is_empty() { cfg.put("reasoning_effort", js("high")) }
+    cfg.put("workdir", js(cwd))
+    cfg.put("connection_id", js(first(settings.s("active_connection"), "current")))
+    if interactive {
+        cfg.put("max_turns", J {})
+        cfg.put("reasoning_summary", js("auto"))
+        if cfg.get("progress_updates").raw.is_null() { cfg.put("progress_updates", jb(true)) }
+    }
+    let defaults = obj([])
+    for key in ["reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes", "request_extra", "service_tier"] {
+        defaults.put(key, if overrides.has(key) { overrides.get(key) } else { cfg.get(key) })
+    }
+    cfg.put("model_defaults", move defaults)
+    let model = first(overrides.s("model"), first(cfg.s("model"), app.catalog.get("defaults").s(provider)))
+    apply_model(app, mut cfg, model)
+    cfg.merge(overrides)
+    if cfg.s("provider")!=RESPONSES {cfg=cfg.omit(["service_tier"])}
+    fit_config(app,mut cfg,false)
+    let key = first(cfg.s("api_key_env"),key_name(cfg))
+    cfg.put("api_key_env", if key.is_empty() { J {} } else { js(key) })
+    let _ = compaction_settings(cfg)?
+    cfg
+}
+
+
+priv fn verify_endpoint(cfg: J) fails { Problem } {
+    validate_endpoint(cfg,true)?
+}
+
+priv fn validate_endpoint(cfg:J,require_model:bool) fails {Problem} {
+    let provider = cfg.s("provider")
+    if !member([RESPONSES, CHAT, CLAUDE, COPILOT], provider) { fail problem("Unknown provider: $provider") }
+    if require_model && cfg.s("model").trim().is_empty() { fail invalid("missing_model", "Set --model or choose a model first.") }
+    if provider == COPILOT {
+        if !member(["","auto"],cfg.s("auth")) || untrail(first(cfg.s("api_base"),COPILOT_URL),"/") != COPILOT_URL ||
+            cfg.get("gateway").size() > 0 || cfg.get("request_extra").size() > 0 || cfg.n("max_output_tokens") > 0 {
+            fail problem("Copilot requires its official endpoint and authentication, with no extra request fields.")
+        }
+        return
+    }
+    let url = cfg.s("api_base")
+    if cfg.s("auth") == "google" && !vertex_endpoint(url) { fail problem("Google Cloud credentials require a Vertex AI endpoint.") }
+    if !valid_base(url) { fail invalid("invalid_endpoint", "Set --api-base to a valid HTTP(S) endpoint.") }
+    if cfg.s("auth") == "chatgpt" && (provider != RESPONSES || untrail(url, "/") != OPENAI_URL) {
+        fail invalid("invalid_endpoint", "ChatGPT sign-in requires the official OpenAI Responses endpoint.")
+    }
+    let key = key_name(cfg)
+    if !key.is_empty() && !valid_env(key) { fail problem("Invalid API key variable name") }
+}

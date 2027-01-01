@@ -1,0 +1,83 @@
+namespace bloodhand_web
+
+priv fn reference_location(raw:str) -> str {
+    let source=raw.trim()
+    let path=if source.len()>1 && source.starts_with("\"") && source.ends_with("\"") {
+        let unquoted=source[1..source.len()-1].clone()
+        if unquoted.len()>2 && unquoted.byte(1)==':' && unquoted.byte(2)=='\\' && !unquoted.contains("\\\\") {unquoted}
+        else {(std.json.Value.parse(source) ?? .Null).as_str() ?? unquoted}
+    } else {source.clone()}
+    if path.is_empty() || path.contains("\0") || path.contains("\r") || path.contains("\n") {return ""}
+    if std.text.lower(path.replace("\\","/")).starts_with("c:/fakepath/") {return ""}
+    path
+}
+
+priv fn reference_suffix(name:str) -> str {
+    let .Ok(i)=try name.rfind(".") else {return ""}
+    name[i+1..].clone()
+}
+
+priv fn reference_kind(name:str) -> str {
+    let ext=std.text.lower(reference_suffix(name))
+    match ext {
+        "xls" | "xlsx" | "xlsm" | "ods" | "csv" | "tsv" => "spreadsheet"
+        "doc" | "docx" | "docm" | "odt" | "rtf" => "document"
+        "ppt" | "pptx" | "pptm" | "odp" => "presentation"
+        "pdf" => "pdf"
+        _ => "file"
+    }
+}
+
+priv fn reference_title(name:str,size:u64) -> str {
+    let suffix=std.text.upper(reference_suffix(name))
+    let label=if !name.contains(".") || suffix.is_empty() || suffix.len()>12 {"文件"} else {suffix}
+    if size>0 {label.push(" · $size B")}
+    label
+}
+
+priv fn reference_file(path:str,size:u64) -> str {
+    let name=basename(path)
+    if size==0 {return handui.attach_path(name,path)}
+    obj([("name",val(name)),("path",val(path)),("bytes",num(size))]).raw.encode()
+}
+
+priv fn contains_reference(files:[str],path:str) -> bool {
+    for file in files {if handui.attachment_path(file)==path {return true}}
+    false
+}
+
+priv fn add_references(mut s:State,raw:str,editable:bool,mut cmds:web.Cmds<u32>) {
+    let paths:Vec<str>=[]
+    for line in raw.lines() {
+        if line.trim().is_empty() {continue}
+        let path=reference_location(line)
+        if path.is_empty() {s.error="无法取得本机文件路径，请粘贴原始路径。";return}
+        if !paths.contains(path) {paths.push(path)}
+    }
+    if paths.is_empty() {s.error="请提供本机文件路径。";return}
+    for path in paths {
+        if editable {handui.insert_reference(mut s.composer,path)}
+        else if !contains_reference(s.files,path) {s.files.push(reference_file(path,0))}
+    }
+    dismiss(mut s)
+    draft_changed(mut s,mut cmds,true)
+    cmds.focus_sel("#composer")
+}
+
+priv fn path_field(s:State,mut v:web.View<Msg>) {
+    small_text(mut v,"muted",locale_text(s,"可拖入路径文本或粘贴原始路径，每行一个。按住 Shift 确认可直接插入消息中。"))
+    v.textarea {v=>
+        v.id("dialog-field")
+        v.attr("rows","3")
+        v.attr("aria-label",locale_text(s,"引用本机路径"))
+        v.attr("placeholder",locale_text(s,"本机绝对路径或项目相对路径"))
+        v.attr("spellcheck","false")
+        v.value_prop(s.input)
+        v.on_input(.Input("input"))
+    }
+    v.div {v=>
+        v.class("tools")
+        button(mut v,"solid",binding("reference-paths",""),"doc",locale_text(s,"添加到附件"))
+        button(mut v,"soft",binding("reference-edit",""),"",locale_text(s,"插入可编辑路径"))
+    }
+}

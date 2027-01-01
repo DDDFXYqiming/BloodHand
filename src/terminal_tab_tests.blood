@@ -1,0 +1,155 @@
+namespace bloodhand
+
+test "terminal model menu terminal escape sequences search across tabs and type a model for the tab in view" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-key")?
+        defer tmp.close_quiet()
+        let (c,id)=menu_sample(tmp.path(),true)?
+        let screen=sample_screen(120,35)
+        terminal_feed(mut c,mut screen,"/model\r")?
+        assert c.mode=="model" && menu_header(c).contains("Work service")
+        terminal_feed(mut c,mut screen,"shared")?
+        assert c.picker.rows==[0u64,1u64] && c.choices[1].contains("Work service")
+        terminal_feed(mut c,mut screen,"\x1b[B\r")?
+        assert c.mode.is_empty() && c.config.s("connection_id")==id && c.draft.is_empty()
+        terminal_feed(mut c,mut screen,"/model\r\x1b[Ctyped-model\r")?
+        assert c.config.s("connection_id")=="current" && c.config.s("model")=="typed-model" && c.draft.is_empty()
+    }
+}
+
+test "terminal model menu typed IDs and saved choices up to one thousand characters keep their chosen connection" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for size in [201u64,1000u64] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-pick-long")?
+            defer tmp.close_quiet()
+            let (c,id)=menu_sample(tmp.path(),false)?
+            let name="m".repeat(size)
+            let _=change_profile(mut c.app,model_op(id,strings([name.clone()])))?
+            open_models(mut c)?
+            run_input(mut c,"Work service",false)?
+            assert c.config.s("model")==name && c.config.s("connection_id")==id
+            assert read_object(join(c.app.home,"config.json"))?.s("model")==name
+            let dir=c.dir.clone()
+            open_models(mut c)?
+            run_input(mut c,"my-unlisted-model",false)?
+            assert c.config.s("connection_id")==id && c.config.s("model")=="my-unlisted-model" && c.dir==dir
+        }
+    }
+}
+
+test "terminal model menu credential checks omit locked profiles and carry only a supported effort to another service" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-level")?
+        defer tmp.close_quiet()
+        let (c,id)=menu_sample(tmp.path(),true)?
+        let _=named_profile(mut c.app,"Locked",parse(r#"{"provider":"anthropic","auth":"api_key","api_key_env":"BH_MISSING_2096","model":"claude-model"}"#),"",false)?
+        let cfg=c.app.settings.get("connections").get(id).get("config").omit(["model_options"])
+        let _=change_profile(mut c.app,obj([("config",cfg),("id",js(id)),("name",js("Work service"))]))?
+        let _=change_profile(mut c.app,model_op(id,strings(["work-only"])))?
+        open_models(mut c)?
+        assert c.picker.tabs[1].id==id
+        let change=obj([("connection_id",js(id)),("model",js("work-only"))])
+        let before=read_object(join(c.dir,"config.json"))?
+        for effort in ["low","persistent"] {
+            before.put("reasoning_effort",js(effort))
+            let after=change_connection(c.app,before,change)?
+            let levels=model_efforts(c.app,after)
+            assert levels.contains(after.s("reasoning_effort")) && after.s("reasoning_effort")!="persistent"
+            if effort=="low" {assert after.s("reasoning_effort")=="low"}
+        }
+    }
+}
+
+priv fn menu_process(c:Console) -> pty.Pty needs {PtyHost} fails {Problem} {
+    let vars=obj([("BLOODHAND_HOME",js(c.app.home)),("BLOODHAND_ASSETS",js(c.app.assets)),("BLOODHAND_NO_UPDATE_CHECK",js("1")),
+        ("CLOUDSDK_CONFIG",js(c.app.cwd)),("TERM",js("xterm-256color")),("LANG",js("C.UTF-8"))])
+    let pairs:Vec<(str,str)>=[]
+    for row in child_env(parse(r#"{"inherit":"core"}"#),vars) {pairs.push(cut(row,"="))}
+    let options=pty.SpawnOptions {cwd:c.app.cwd.clone(),env:.Clear(pairs),size:pty.WinSize.new(32,120)}
+    pty.Pty.spawn(env("BLOODHAND_TEST_ENGINE"),["--resume",leaf(c.dir)],options) catch {e=>fail problem(e.kind.message())}
+}
+
+priv fn wait_menu_text(mut p:pty.Pty,expected:str) needs {PtyHost} fails {Problem} {
+    let start=ticks()
+    let bytes=std.bytes.Bytes.new()
+    while ticks()-start<7000 {
+        let n=p.read_within(mut bytes,std.time.millis(80)) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>1
+            e=>fail problem(e.kind.message())
+        }
+        if std.text.from_utf8_lossy(bytes.view_of()).contains(expected) {return}
+        if n==0 || bytes.len()>1000000 {break}
+    }
+    fail problem("Did not see $expected in terminal (${bytes.len()} bytes).")
+}
+
+priv fn exit_menu(mut p:pty.Pty) needs {PtyHost} fails {Problem} {
+    let start=ticks()
+    let bytes=std.bytes.Bytes.new()
+    while ticks()-start<3000 {
+        if p.try_wait() is .Some(status) {
+            if !status.is_success() {fail problem("Terminal reported a nonzero exit.")}
+            return
+        }
+        let _=p.read_within(mut bytes,std.time.millis(75)) ?? 0
+    }
+    fail problem("Listing delayed terminal exit.")
+}
+
+test "terminal model menu real PTY changes connection and persists the session without changing global settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks,pty.PtySys,std.os.Libc} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-pty")?
+        defer tmp.close_quiet()
+        let (c,id)=menu_sample(tmp.path(),true)?
+        update_settings(c.app,parse(r#"{"model_catalog_url":"","update_check":false}"#))?
+        let before=read(join(c.app.home,"config.json"))
+        let p=menu_process(c)?
+        defer {let _=pty.Pty.kill_and_close(move p)}
+        wait_menu_text(mut p,"Ctrl")?
+        pty_input(mut p,"/model\r")?
+        wait_menu_text(mut p,"Work service")?
+        pty_input(mut p,"\x1b[C\x1b[B\r")?
+        wait_menu_text(mut p,"Model:")?
+        pty_input(mut p,"/quit\r")?
+        exit_menu(mut p)?
+        let cfg=read_object(join(c.dir,"config.json"))?
+        assert cfg.s("model")=="shared" && cfg.s("connection_id")==id && cfg.s("provider")==CHAT
+        assert read(join(c.app.home,"config.json"))==before
+    }
+}
+
+test "terminal model menu real PTY leaves parallel pending local discovery without waiting for network timeouts" {
+    provide {std.sys.Host,std.tasks.PoolTasks,pty.PtySys,std.os.Libc} {
+        if env("BLOODHAND_TEST_ENGINE").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("bh-pick-exit")?
+        defer tmp.close_quiet()
+        let (c,_)=menu_sample(tmp.path(),true)?
+        update_settings(c.app,parse(r#"{"model_catalog_url":"","update_check":false}"#))?
+        let listener=oauth_listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port=std.sys.Net.local_port(listener)?
+        for name in ["First","Second"] {
+            let cfg=parse(r#"{"provider":"openai-chat","auth":"none","model":"local"}"#)
+            cfg.put("api_base",js("http://127.0.0.1:$port/$name"))
+            let _=named_profile(mut c.app,name,cfg,"",false)?
+        }
+        let p=menu_process(c)?
+        defer {let _=pty.Pty.kill_and_close(move p)}
+        wait_menu_text(mut p,"Ctrl")?
+        pty_input(mut p,"/model\r")?
+        let one=editor_accept(listener)?
+        defer std.sys.Net.close_quiet(move one)
+        let two=editor_accept(listener)?
+        defer std.sys.Net.close_quiet(move two)
+        let a=read_request(one)?
+        let b=read_request(two)?
+        assert a.path!=b.path && a.path.ends_with("/models") && b.path.ends_with("/models")
+        assert !a.headers.has("authorization") && !b.headers.has("authorization")
+        pty_input(mut p,"\x1b")?
+        pause(200)
+        pty_input(mut p,"/quit\r")?
+        exit_menu(mut p)?
+        assert entries(join(c.app.home,".commands")).is_empty()
+    }
+}

@@ -1,0 +1,46 @@
+namespace bloodhand
+
+priv fn render_mark(art: [u8], size: u64) -> image.Image fails { Problem } {
+    let surface = svg.render(art,size,size) catch { _ => fail problem("Cannot render the application mark.") }
+    image.Image { w:size.to_u32(),h:size.to_u32(),pixels:move surface.pixels }
+}
+
+priv fn windows_icon(art: [u8]) -> std.bytes.Bytes fails { Problem } {
+    let sizes: Vec<u64> = [16,20,24,32,40,48,64,96,128,256]
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(sizes.len().to_u16())
+    let frames = std.bytes.Bytes.new()
+    for size in sizes {
+        let data = image.png_encode(render_mark(art,size)?) catch { _ => fail problem("Could not encode icon frame.") }
+        let edge = if size == 256 { 0u8 } else { size.to_u8() }
+        out.push_byte(edge)
+        out.push_byte(edge)
+        out.push_u16_le(0)
+        out.push_u16_le(1)
+        out.push_u16_le(32)
+        out.push_u32_le(data.len().to_u32())
+        out.push_u32_le((6+16*sizes.len()+frames.len()).to_u32())
+        frames.push_bytes(data.view_of())
+    }
+    out.push_bytes(frames.view_of())
+    out
+}
+
+priv fn refresh_icon(app: App) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let project=parent(app.assets)
+    if !file(join(project,"workspace.blood")) { fail problem("Use a BloodHand development checkout.") }
+    let art=release_read(join(app.assets,"mark.svg"))?
+    let icon=windows_icon(art.view_of())?
+    let dest=join(app.assets,"bloodhand.ico")
+    install_file(dest,icon.view_of(),false)?
+    install_file(join(project,"desktop/bloodhand.ico"),icon.view_of(),false)?
+    line("$dest · 10 sizes · ${icon.len()} bytes")
+}
+
+priv fn mark_pixels(app: App) -> str needs { std.sys.Fs } fails { Problem } {
+    let art=release_read(join(app.assets,"mark.svg"))?
+    let image=render_mark(art.view_of(),64)?
+    std.enc.base64_str(image.pixels,.Standard)
+}

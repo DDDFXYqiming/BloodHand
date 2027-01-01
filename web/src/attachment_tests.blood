@@ -1,0 +1,26 @@
+namespace bloodhand_web
+
+test "late file reads stay out of other conversations and text files remain separate from images" {
+    let s=State.open("local")
+    let commands=web.Cmds.new<u32>()
+    s.chosen="one"
+    click(mut s,"attach-text","report.md",mut commands)
+    let id=s.attaching
+    assert id!=0
+    submit(mut s,mut commands,false)
+    assert !s.sending
+    select_session(mut s,mut commands,"two")
+    assert s.old_reads.contains(id) && s.files.is_empty() && s.attaching==0
+    click(mut s,"attach-text","data.csv",mut commands)
+    let next=s.attaching
+    accept(mut s,next,obj([("name",val("data.csv")),("text",val("a,b"))]),mut commands)
+    assert s.files.len()==1 && s.attachments.is_empty()
+    select_session(mut s,mut commands,"one")
+    assert s.files.is_empty()
+    select_session(mut s,mut commands,"two")
+    assert handui.attachment_name(s.files[0])=="data.csv"
+    submit(mut s,mut commands,false)
+    assert s.sending && s.files.is_empty() && s.pending_files.len()==1
+    assert handui.attachment_name(s.pending_files[0])=="data.csv"
+    assert stored_draft(s,"two").get("files").texts()==s.pending_files
+}

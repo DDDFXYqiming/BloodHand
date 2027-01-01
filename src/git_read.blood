@@ -1,0 +1,174 @@
+namespace bloodhand
+
+priv struct Repo {
+    priv root: str
+    priv program: str
+    priv filters: Vec<str> = []
+}
+
+priv fn git_env() -> Vec<str> needs { std.sys.Env } {
+    child_env(obj([("exclude",strings(["GIT_*"]))]),obj([("GIT_TERMINAL_PROMPT",js("0")),("GCM_INTERACTIVE",js("never")),
+        ("GIT_LITERAL_PATHSPECS",js("1")),("GIT_PAGER",js("cat")),("GH_PROMPT_DISABLED",js("1"))]))
+}
+
+priv fn repo_cmd(repo: Repo, args: [str], reading: bool, timeout: u64) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = command(repo.program,["--no-pager","-c","core.fsmonitor=false","-c","credential.interactive=false",
+        "-c","core.quotePath=false","-c","color.ui=false","-c","protocol.ext.allow=never"],repo.root,timeout)
+    cmd.env = .Some(git_env())
+    if reading {
+        let null = if windows() { "NUL" } else { "/dev/null" }
+        for arg in ["--no-optional-locks","-c","core.hooksPath=$null","-c","log.showSignature=false"] { std.sys.arg(mut cmd,arg) }
+        for name in repo.filters {
+            for op in ["clean=","smudge=","process=","required=false"] {
+                std.sys.arg(mut cmd,"-c")
+                std.sys.arg(mut cmd,"filter.$name.$op")
+            }
+        }
+    }
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    cmd
+}
+
+priv fn repo_output(cmd: std.sys.Command, allow_missing: bool) -> str needs { std.sys.Process } fails { Problem } {
+    let res = std.sys.run_bytes(cmd,33554432) catch { e => fail problem("Could not start Git: ${e.kind}") }
+    if res.timed_out { fail problem("The Git operation timed out.") }
+    if res.truncated { fail problem("The repository returned too much data.") }
+    if allow_missing && res.status is .Code(1) && res.stderr.is_empty() { return "" }
+    let text = std.text.from_utf8_lossy(res.stdout.view_of())
+    if !(res.status is .Code(0)) {
+        let message = first(std.text.from_utf8_lossy(res.stderr.view_of()),text)
+        fail invalid("git",tail(first(message.trim(),"The Git operation failed."),4000))
+    }
+    text
+}
+
+priv fn repo_read(repo: Repo, args: [str]) -> str needs { Local } fails { Problem } {
+    repo_output(repo_cmd(repo,args,true,20),false)?
+}
+
+priv fn repo_try(repo: Repo, args: [str]) -> str needs { Local } {
+    (repo_read(repo,args) ?? "").trim()
+}
+
+priv fn repo_write(repo: Repo, args: [str]) -> str needs { Local } fails { Problem } {
+    head(repo_output(repo_cmd(repo,args,false,120),false)?,1000000)
+}
+
+priv fn same_directory(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    if folded(a) == folded(b) { return true }
+    let .Ok(left)=try std.sys.Fs.stat(a) else { return false }
+    let .Ok(right)=try std.sys.Fs.stat(b) else { return false }
+    left.kind is .Dir && right.kind is .Dir && left.file_id().is_some() && left.file_id() == right.file_id()
+}
+
+priv fn repository(cwd: str) -> Repo needs { Local } fails { Problem } {
+    let path = real(cwd)
+    let program = std.sys.which("git",.BinaryOnly) ?? ""
+    if path.is_empty() || git_root(path).is_empty() || program.is_empty() { fail invalid("no_repo","This folder is not a Git repository.") }
+    let repo = Repo { root:path,program }
+    let raw = repo_read(repo,["rev-parse","--show-toplevel"])?.trim()
+    let actual = real(normal(raw))
+    let expected = git_root(repo.root)
+    if !same_directory(actual,expected) { fail problem("The Git worktree does not match its containing repository.") }
+    repo.root = expected
+    repo
+}
+
+priv fn protected_read(repo: Repo) -> Repo needs { Local } fails { Problem } {
+    let result = repo.clone()
+    let raw = repo_output(repo_cmd(repo,["config","-z","--includes","--name-only","--get-regexp","^filter\\."],true,5),true)?
+    for key in raw.split("\0") {
+        let i = key.rfind(".") ?? 0
+        if key.starts_with("filter.") && i > 7 {
+            let name = key[7..i].clone()
+            if name.contains("=") || name.contains("\n") || name.contains("\r") { fail problem("Unsupported Git filter name.") }
+            if !result.filters.contains(name) { result.filters.push(name) }
+        }
+    }
+    result
+}
+
+priv fn git_entry(repo: Repo, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if name.is_empty() || windows() && name.contains(":") && !absolute(name) { fail problem("Invalid file path.") }
+    for i in 0..name.len() { if name.byte(i) < 32 { fail problem("Invalid file path.") } }
+    let slash = if windows() { name.replace("\\","/") } else { name.clone() }
+    for part in slash.split("/") {
+        if part == ".." || std.text.lower(part) == ".git" { fail problem("Invalid Git path.") }
+    }
+    if !absolute(name) && slash.starts_with("/") { fail problem("Invalid file path.") }
+    let path = normal(if absolute(name) { name.clone() } else { join(repo.root,name) })
+    if !inside(repo.root,path) { fail invalid("outside_root","That path is outside this working folder.") }
+    if folded(repo.root) == folded(path) { return "." }
+    let folder = parent(path)
+    while !exists(folder) && inside(repo.root,folder) { folder = parent(folder) }
+    if folded(real(folder)) != folded(folder) { fail problem("Git does not traverse symbolic links.") }
+    let relative = path[repo.root.len()+1..].clone()
+    if windows() { relative.replace("\\","/") } else { relative }
+}
+
+priv fn parse_status(raw: str) -> Vec<J> fails { Problem } {
+    let fields = raw.split("\0")
+    let rows: Vec<J> = []
+    let i: u64 = 0
+    while i < fields.len() {
+        let row = fields[i]
+        i += 1
+        if row.is_empty() { continue }
+        if row.len() < 4 || row.byte(2) != ' ' { fail problem("Invalid Git status.") }
+        let x = row[..1].clone()
+        let y = row[1..2].clone()
+        let old = J {}
+        if member(["R","C"],x) || member(["R","C"],y) {
+            if i >= fields.len() || fields[i].is_empty() { fail problem("Incomplete rename.") }
+            old = js(fields[i])
+            i += 1
+        }
+        rows.push(obj([("index",js(x)),("worktree",js(y)),("path",js(row[3..].clone())),("from",old)]))
+    }
+    rows
+}
+
+priv fn repo_rows(repo: Repo) -> Vec<J> needs { Local } fails { Problem } {
+    let safe = protected_read(repo)?
+    let rows = parse_status(repo_read(safe,["status","--porcelain=v1","-z","--untracked-files=normal","--ignore-submodules=dirty"])?)?
+    if safe.filters.is_empty() { return rows }
+    let start: u64 = 0
+    while start < rows.len() {
+        let args: Vec<str> = ["check-attr","-z","filter","--"]
+        let length: u64 = 0
+        let end = start
+        while end < rows.len() {
+            let path = rows[end].s("path")
+            if length > 0 && length + path.len() > 14500 { break }
+            length += path.len()+3
+            args.push(move path)
+            end += 1
+        }
+        let fields = repo_read(safe,args)?.split("\0")
+        let i: u64 = 0
+        while start < end {
+            if i+2 >= fields.len() || fields[i] != rows[start].s("path") { fail problem("Incomplete Git filter check.") }
+            let unchecked = safe.filters.contains(fields[i+2]) && !member(["?","D"],rows[start].s("worktree"))
+            rows[start].put("unchecked",jb(unchecked))
+            i += 3
+            start += 1
+        }
+    }
+    rows
+}
+
+priv fn repo_trees(repo: Repo) -> Vec<J> needs { Local } fails { Problem } {
+    let listing = repo_read(repo,["worktree","list","--porcelain","-z"])?
+    if !listing.ends_with("\0\0") { fail problem("Incomplete worktree list.") }
+    let trees: Vec<J> = []
+    for block in listing.split("\0\0") {
+        let tree = obj([])
+        for line in block.split("\0") {
+            let (k,v) = cut(line," ")
+            if !k.is_empty() { tree.put(k,js(v)) }
+        }
+        if !tree.s("worktree").is_empty() { trees.push(move tree) }
+    }
+    trees
+}

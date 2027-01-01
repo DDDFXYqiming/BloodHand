@@ -1,0 +1,34 @@
+namespace bloodhand
+
+test "compaction notices keep the same visible note in the worker console history and escaped HTML" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-summary-log")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let c=Console {app:app.clone(),overrides:J {}}
+        let event=parse(r#"{"tokens_before":12540,"estimated_tokens_after":2076,"archive":"private_archive_path"}"#)
+        let expected="Context compacted: 12,540 → ~2,076 tokens; original transcript archived"
+        assert compaction_note(event)==expected
+        compaction_log(s,"compaction",event)?
+        let skipped="Context compaction skipped: summary <failed>"
+        compaction_log(s,"compaction_failed",obj([("error",js("summary <failed>"))]))?
+        let rows=timeline(s.dir)
+        let output=read(s.out.path).lines()
+        assert rows.len()==2 && output.len()==2
+        let notes=[expected.clone(),skipped]
+        for i in 0..2u64 {
+            let text=notes[i]
+            let item=parse(output[i])
+            assert item.s("type")=="compaction" && item.s("note")==text && !item.has("archive")
+            assert rows[i].s("kind")=="compaction" && rows[i].s("note")==text && rows[i].s("text")==text && !rows[i].has("archive")
+            console_event(mut c,item)
+            assert c.log[i].s("text")==text
+        }
+        let page=export_conversation(s.dir,true)
+        assert page.contains(expected) && page.contains("Context compaction skipped: summary &lt;failed&gt;")
+        assert !page.contains("private_archive_path")
+        event.put("fallback",jb(true))
+        assert compaction_note(event).starts_with("Context nearly full, compacted as a fallback:")
+    }
+}

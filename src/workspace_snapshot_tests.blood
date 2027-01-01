@@ -1,0 +1,13 @@
+namespace bloodhand
+
+test "snapshot warning survives history replay outside the paired command and never enters sent history" {
+    provide {std.sys.Host} {
+        let events=r#"{"kind":"tool_call","tool":"bash","args":"{}","call_id":"cmd"}
+{"kind":"snapshot_warning","text":"The files cannot be undone."}
+{"kind":"tool_result","call_id":"cmd","exit_code":0}"#
+        let rows=timeline_slice("",events,1,false)
+        assert rows.len()==3 && rows[0].s("kind")=="snapshot_warning" && rows[0].s("text")=="The files cannot be undone."
+        assert rows[1].s("kind")=="tool_call" && rows[1].flag("done",false) && rows[2].s("kind")=="tool_result"
+        assert timeline_slice("",events,1,true).is_empty()
+    }
+}

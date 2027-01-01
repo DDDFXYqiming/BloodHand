@@ -1,0 +1,43 @@
+namespace bloodhand
+
+test "reference wire separators escape only non-ASCII and preserve literal punctuation" {
+    assert legacy_wire(r#"{"a":"你好,🌙:\"","x":[true,2]}"#) == r#"{"a": "\u4f60\u597d,\ud83c\udf19:\"", "x": [true, 2]}"#
+    assert trace_slot(r#"{"instructions":"<items>","input":"<items>"}"#, "input")? == 34
+}
+
+test "reference trace restores moving Claude cache marks without changing the stored blob" {
+    let raw = r#"{"role":"user","content":[{"text":"a"},{"text":"b"}]}"#
+    let marked = legacy_mark(raw)?
+    let contents = parse(marked).get("content")
+    assert !contents.at(0).has("cache_control")
+    assert contents.at(1).get("cache_control").s("type") == "ephemeral"
+    assert !raw.contains("ephemeral")
+    assert (try legacy_mark("{}")).is_err()
+}
+
+test "lossless trace deduplicates tool history and survives a restart and edit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-trace")?
+        defer tmp.close_quiet()
+        let app = sample_app()
+        app.home = tmp.path().clone()
+        let id = "test-session"
+        let t = start_trace(app, id)?
+        let a = r#"{"instructions":"<items>","input":[{"role":"user","content":"你好\\world"}],"tools":[]}"#
+        let b = r#"{"instructions":"<items>","input":[{"role":"user","content":"你好\\world"},{"role":"assistant","content":"ok"}],"tools":[]}"#
+        trace_request(mut t, a, "input", 1)?
+        let again = start_trace(app, id)?
+        trace_request(mut again, b, "input", 2)?
+        let records = read(join(again.dir, "requests.jsonl")).lines()
+        assert records.len() == 2
+        assert parse(records[1]).n("keep") == 1
+        let data = trace_blobs(again.dir)?
+        assert data.len() == 3
+        assert trace_body(parse(records[0]), data, t.last)? == a
+        assert trace_body(parse(records[1]), data, again.last)? == b
+        let record = parse(records[1])
+        record.put("bytes", jn(7))
+        assert (try trace_body(record, data, again.last)).is_err()
+        assert !exists(join(app.home, "sessions/test-session/trace"))
+    }
+}

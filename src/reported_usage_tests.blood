@@ -1,0 +1,56 @@
+namespace bloodhand
+
+priv fn router_bill(fee:f64,amount:J) -> J {
+    normalize_usage(obj([("prompt_tokens",jn(10)),("completion_tokens",jn(2)),("cost",jf(fee)),
+        ("is_byok",jb(true)),("cost_details",obj([("upstream_inference_cost",amount.clone())]))]),CHAT)
+}
+
+test "OpenRouter BYOK missing upstream uses dotted Claude list rates but never the router fee alone" {
+    let catalog=parse(r#"{"pricing":{"claude-sonnet-5-5":{"input":0.000002,"output":0.00001}}}"#)
+    let fallback=byok_fallback(catalog,"anthropic/claude-sonnet-5.5")
+    for bad in [J {},js("unavailable"),jb(true),jf(-1.0)] {
+        let usage=router_bill(0.00001,bad)
+        assert usage.has("byok_cost_usd") && usage.get("byok_cost_usd").raw.is_null()
+        let (known,amount)=usage_cost(J {},usage,fallback)
+        assert known && usd(amount)==usd(0.00004)
+        assert usage_cost(J {},usage,J {})==(false,0.0)
+    }
+}
+
+test "OpenRouter BYOK zero is a reported total and only explicit prices override it" {
+    let cfg=parse(r#"{"pricing_per_token":{"output":0.0001},"catalog_pricing":true}"#)
+    assert usage_cost(cfg,router_bill(0.0,jn(0)),J {})==(true,0.0)
+    cfg.put("catalog_pricing",jb(false))
+    assert usage_cost(cfg,router_bill(0.0,jf(0.00007)),J {})==(true,0.0002)
+    for fee in [0.0f64,0.00001] {
+        let u=normalize_usage(obj([("is_byok",jb(false)),("cost",jf(fee)),("cost_details",obj([("upstream_inference_cost",jf(0.00007))]))]),CHAT)
+        assert !u.has("byok_cost_usd")
+        assert usage_cost(J {},u,parse(r#"{"input":1}"#))==(true,fee)
+    }
+}
+
+test "OpenRouter BYOK total enforces the session limit before another request" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-router")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for fee in [0.0f64,0.00001] {
+            let dir=new_session(app,app.cwd,true,true,J {})?
+            let s=open_session(dir,true,Output {})?
+            s.cfg.put("max_cost_usd",jf(0.00006))
+            s.cfg.put("catalog_pricing",jb(true))
+            account(mut s,Answer {usage:router_bill(fee,jf(0.00007))},1.0)?
+            assert s.meta.flag("cost_known",false) && usd(s.meta.num("cost_usd"))==usd(0.00007+fee)
+            let .Err(e)=try check_budget(s,1) else {assert false;return}
+            assert e.code=="max_cost" && s.meta.n("model_calls")==1
+        }
+    }
+}
+
+test "exhausted credit in a stream reports quota without a retry" {
+    let err=stream_error(parse(r#"{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"You have no credits remaining."}"#))
+    let state=RetryState {}
+    assert next_retry(mut state,J {},err,1.0).is_none() && state.waited==0
+    let message=display_problem(J {},err,false).message
+    assert message.contains("no credit or quota left") && !message.contains("could not be read")
+}

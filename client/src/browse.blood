@@ -1,0 +1,136 @@
+namespace handui
+
+pub struct Browse {
+    group: str = ""
+    query: str = ""
+    limit: u64 = 60
+    priv parent: bool = false
+    priv previous: str = ""
+    priv previous_limit: u64 = 60
+}
+
+pub fn Browse.new() -> Browse { Browse {} }
+
+pub fn Browse.request(b: Browse, filter: str) -> std.json.Value {
+    if !filter.is_empty() || b.group.is_empty() { return .Null }
+    let kind=if b.group=="projects" { "projects" } else if b.group=="@" { "conversations" } else { "sessions" }
+    object([("kind",text(kind)),("path",text(b.group)),("q",text(b.query)),("pages",std.json.Value.from_u64(b.limit/60))])
+}
+
+priv fn listed(page: std.json.Value) -> Vec<Entry> {
+    let result:Vec<Entry>=[]
+    for item in rows(page,"rows") {
+        if string(page,"kind")=="projects" {
+            result.push(Entry { project:true,browse:true,key:string(item,"path"),title:string(item,"name") })
+        } else { result.push(session_row(item)) }
+    }
+    if count(page,"matches")>result.len() { result.push(Entry {browse:true,key:"more",title:"加载更多"}) }
+    result
+}
+
+pub fn Browse.enter(mut b: Browse, key: str) {
+    if key=="more" { b.limit+=60; return }
+    if key=="back" {
+        if b.parent { b.group="projects"; b.query=b.previous.clone(); b.limit=b.previous_limit; b.parent=false }
+        else { b=Browse {} }
+        return
+    }
+    b.parent=b.group=="projects"
+    b.previous=b.query.clone()
+    b.previous_limit=b.limit
+    b.group=key.clone()
+    b.query=""
+    b.limit=60
+}
+
+pub fn Browse.search(mut b: Browse, value: str) {
+    b.query=value.clone()
+    b.limit=60
+}
+
+priv fn recent_limit(data: std.json.Value, kind: str) -> u64 {
+    let n=count(prop(prop(data,"settings"),"web_sidebar_limits"),kind)
+    if n>0 && n<=60 { n } else { 8 }
+}
+
+priv fn recent_entries(mut result: Vec<Entry>, entries: [Entry], chosen: str, limit: u64, key: str) {
+    if entries.len<=limit {
+        for row in entries { result.push(row.clone()) }
+        return
+    }
+    let last=limit-1
+    for i in limit..entries.len {
+        if entries[i].key==chosen { last=i; break }
+    }
+    for i in 0..limit-1 { result.push(entries[i].clone()) }
+    result.push(entries[last].clone())
+    let caption=if key=="projects" { "所有项目" } else { "所有对话" }
+    result.push(Entry { browse:true, key:key.clone(), title:"查看$caption  (${entries.len})" })
+}
+
+pub fn navigation(data: std.json.Value, filter: str, chosen: str, cwd: str, b: Browse) -> Vec<Entry> {
+    let page=prop(data,"sidebar")
+    if filter.is_empty() && !b.group.is_empty() && string(page,"path")==b.group && string(page,"q")==b.query { return listed(page) }
+    let all=sidebar(data,filter)
+    if !filter.is_empty() { return all }
+    let projects:Vec<Entry>=[]
+    let selected=cwd.clone()
+    let path="@"
+    let grouped:Map<str,Vec<Entry>>=Map.new()
+    let batch:Vec<Entry>=[]
+    for row in move all {
+        if row.project {
+            if !batch.is_empty() { let _=grouped.put(path.clone(),std.mem.take(mut batch)) }
+            path=row.key.clone()
+            if path!="@" { projects.push(move row) }
+        } else {
+            if row.key==chosen { selected=path.clone() }
+            batch.push(move row)
+        }
+    }
+    if !batch.is_empty() { let _=grouped.put(path.clone(),move batch) }
+    let result:Vec<Entry>=[]
+    if !b.group.is_empty() {
+        let query=std.text.lower(b.query.trim())
+        let list=if b.group=="projects" { move projects } else { grouped.get(b.group) ?? [] }
+        for row in move list {
+            if !query.is_empty() && !std.text.lower(row.title).contains(query) && !(row.project && std.text.lower(row.key).contains(query)) { continue }
+            if result.len()>=b.limit { result.push(Entry {browse:true,key:"more",title:"加载更多"}); break }
+            let item=move row
+            if item.project { item.browse=true }
+            result.push(move item)
+        }
+        return result
+    }
+    let shown:Vec<Entry>=[]
+    recent_entries(mut shown,projects,selected,recent_limit(data,"projects"),"projects")
+    let limit=recent_limit(data,"sessions")
+    for row in shown {
+        result.push(row.clone())
+        if row.browse { continue }
+        if grouped.get_view_str(row.key) is .Some(items) {recent_entries(mut result,items.view_of(),chosen,limit,row.key)}
+    }
+    if grouped.get_view_str("@") is .Some(other) {
+        if !projects.is_empty() { result.push(Entry {project:true,key:"@",title:"其他对话"}) }
+        recent_entries(mut result,other.view_of(),chosen,recent_limit(data,"conversations"),"@")
+    }
+    result
+}
+
+test "short lists retain the selected project and conversation and restore the filtered parent page" {
+    let data=std.json.Value.parse(r#"{"settings":{"web_sidebar_limits":{"projects":1,"sessions":1,"conversations":70}},"projects":[{"name":"Root","path":"/root","ids":[]},{"name":"Other","path":"/other","ids":["a","b"]}],"sessions":[{"id":"a","interactive":true,"project":"/other","title":"One"},{"id":"b","interactive":true,"project":"/other","title":"Two"}]}"#) ?? .Null
+    let b=Browse {}
+    let recent=navigation(data,"","b","/root",b)
+    assert recent.len()==4 && recent[0].key=="/other" && recent[1].key=="b" && recent[2].browse && recent[3].key=="projects"
+    assert recent_limit(data,"conversations")==8
+    b.enter("projects")
+    b.search("oth")
+    assert navigation(data,"","","",b).len()==1
+    b.enter("/other")
+    b.search("ON")
+    assert navigation(data,"","","",b)[0].key=="a"
+    b.enter("back")
+    assert b.group=="projects" && b.query=="oth"
+    b.enter("back")
+    assert b.group.is_empty() && b.query.is_empty()
+}

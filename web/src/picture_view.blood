@@ -1,0 +1,98 @@
+namespace bloodhand_web
+
+priv fn pic_button(mut v:web.View<Msg>,key:str,label:str,text:str,off:bool) {
+    v.button {v=>
+        let kind=match key {
+            "-"=>"zoom-out"
+            "+"=>"zoom-in"
+            "Escape"=>"close"
+            "prev"=>"previous picture-step"
+            "next"=>"next picture-step"
+            _=>key.clone()
+        }
+        v.class("picture-control picture-$kind")
+        v.type_attr("button")
+        v.attr("aria-label",label)
+        v.attr("title",label)
+        v.disabled(off)
+        v.on_click(.Click("picture",key.clone()))
+        v.text(text)
+    }
+}
+
+priv fn picture_view(s:State,mut v:web.View<Msg>) {
+    let pic=s.pic
+    let l=pic.lens
+    let pct=(l.scale*100.0+0.5).to_u64()
+    v.div {v=>
+        v.id("picture")
+        v.class("picture")
+        v.attr("role","dialog")
+        v.attr("aria-modal","true")
+        v.attr("aria-label",locale_text(s,"图片预览"))
+        v.attr("tabindex","-1")
+        v.div {v=>
+            v.class("picture-header")
+            v.div {v=>
+                v.class("picture-title")
+                if pic.index<pic.labels.len() {
+                    let name=pic.labels[pic.index]
+                    v.span {v=>v.class("picture-name ellipsis");v.attr("title",name);v.text(name)}
+                }
+                if pic.sources.len()>1 {small_text(mut v,"picture-count","${pic.index+1} / ${pic.sources.len()}")}
+            }
+            let waiting=pic.url.is_empty()
+            v.div {v=>
+                v.class("picture-controls")
+                pic_button(mut v,"-",locale_text(s,"缩小"),"−",waiting || l.scale<=0.05)
+                small_text(mut v,"picture-scale",if waiting {"—"} else {"$pct%"})
+                pic_button(mut v,"+",locale_text(s,"放大"),"+",waiting || l.scale>=8.0)
+                pic_button(mut v,"actual",locale_text(s,"原始尺寸"),"100%",waiting)
+                pic_button(mut v,"fit",locale_text(s,"适应窗口"),page_label(s,"适应","Fit"),waiting)
+            }
+            v.div {v=>
+                v.class("picture-actions")
+                if !waiting {
+                    if s.window_bridge.enabled {action(mut v,binding("picture-copy",""),"copy",page_label(s,"复制图片","Copy image"))}
+                    action(mut v,binding("picture-save",""),"down",page_label(s,locale_text(s,"保存当前图片"),"Download image"))
+                }
+                if !pic.file.is_empty() {item_controls(s,mut v,pic.file,"picture-more")}
+            }
+            pic_button(mut v,"Escape",locale_text(s,"关闭预览"),"×",false)
+        }
+        if pic.sources.len()>1 {
+            pic_button(mut v,"prev",locale_text(s,"上一张"),"‹",pic.index==0)
+            pic_button(mut v,"next",locale_text(s,"下一张"),"›",pic.index+1>=pic.sources.len())
+        }
+        v.div {v=>
+            v.id("picture-stage")
+            v.class("picture-stage")
+            v.attr("style","position:relative")
+            v.on_pointer_down(.PicturePointer("start"))
+            v.on_pointer_move(.PicturePointer("move"))
+            v.on_pointer_up(.PicturePointer("end"))
+            v.on_pointer_cancel(.PicturePointer("cancel"))
+            v.on_lost_pointer_capture(.PicturePointer("lost"))
+            v.on_wheel(.PictureWheel)
+            v.div {v=>
+                v.attr("style","position:absolute;inset:0")
+                v.attr("aria-hidden","true")
+                v.on_pointer_down(.PicturePointer("blank"))
+            }
+            if pic.url.is_empty() {v.text(if pic.request==0 {"图片暂时不可用"} else {"正在载入图片…"})}
+            else {
+                raster_view(mut v,pic.url,"图片 ${pic.index+1}") {v=>
+                    v.id("picture-image")
+                    if s.window_bridge.enabled {
+                        v.attr("tabindex","-1")
+                        file_context_trigger(mut v,"picture-context","")
+                    }
+                    v.class(if l.actual {"picture-actual"} else {"picture-fit"})
+                    v.attr("draggable","false")
+                    v.attr("style","position:relative;pointer-events:auto;transform:translate(${l.x}px,${l.y}px) scale(${l.scale})")
+                }
+            }
+        }
+        if s.menu=="file" && !s.modal.is_empty() && (s.file_info.source=="picture-context" || s.file_info.source=="picture-more") {selector(s,mut v)}
+    }
+}

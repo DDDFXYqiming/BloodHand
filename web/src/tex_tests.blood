@@ -1,0 +1,157 @@
+namespace bloodhand_web
+
+test "native MathML delimiters span line breaks respect fenced code and keep copy source" {
+    let s=State.open("local")
+    let v=web.View.new<Msg>()
+    let message="Inline \\(x +\ny\\) and \\[z^2\\] end"
+    reply(s,1,mut v,message)
+    let html=""
+    for node in v.nodes {if node.kind is .RawHtml {html.push(node.value)}}
+    assert html.contains("display=\"inline\"") && html.contains("display=\"block\"")
+    assert html.contains("<mi>x</mi><mo>+</mo><mi>y</mi>") && !html.contains("<br>")
+    let copied=false
+    for binding in v.bindings {
+        if binding.msg is .Click(op,arg) && op=="copy" && arg==message {copied=true}
+    }
+    assert copied
+    let code=web.View.new<Msg>()
+    markdown(s,1,mut code,"```latex\n\\section{Title}\n$$x$$ % source\n```")
+    for node in code.nodes {assert !(node.kind is .RawHtml)}
+    assert native_math("x % hidden\n+ y",true).contains("<mo>+</mo><mi>y</mi>")
+    assert pieces(r#"$\text{50\% and \$5}$"#)[0].label==r#"\text{50\% and \$5}"#
+}
+
+test "native MathML short formulas do not require a binary operator" {
+    for expr in ["f(x)","O(n)","f'(x)","(a, b)","[a, b]","x, y, z","-x","x!","(a-b)/c","0"] {
+        let parts=pieces("so $$$expr$$ holds")
+        assert parts.len()==3 && parts[1].kind=="math" && parts[1].label==expr
+        assert native_math(expr,false).contains("<math ")
+    }
+}
+
+test "native MathML fractions scripts limits accents functions and annotations" {
+    assert native_math(r#"x^2"#,false).contains(r#"<msup><mi>x</mi><mn>2</mn></msup>"#)
+    assert native_math(r#"\alpha"#,false).contains(r#"<mi>α</mi>"#)
+    assert native_math(r#"\frac{a}{b}"#,true).contains(r#"<mfrac><mrow><mi>a</mi></mrow><mrow><mi>b</mi></mrow></mfrac>"#)
+    assert native_math(r#"\sqrt{2}"#,true).contains(r#"<msqrt><mrow><mn>2</mn></mrow></msqrt>"#)
+    assert native_math(r#"
+a = b
+\\
+c
+"#,true).contains(r#"<mtable"#)
+    assert native_math(r#"x_i^2"#,false).contains(r#"<msubsup><mi>x</mi><mi>i</mi><mn>2</mn></msubsup>"#)
+    assert native_math(r#"\mathbb{R}^n"#,false).contains(r#"<msup><mrow><mi mathvariant="normal">ℝ</mi></mrow><mi>n</mi></msup>"#)
+    assert native_math(r#"\sqrt[3]{x}"#,false).contains(r#"<mroot><mrow><mi>x</mi></mrow><mrow><mn>3</mn></mrow></mroot>"#)
+    assert native_math(r#"\sum_{i=1}^{n} x_i"#,true).contains(r#"<munderover>"#)
+    assert native_math(r#"\sum_{i=1}^{n} x_i"#,false).contains(r#"<msubsup>"#)
+    assert native_math(r#"\sum\limits_{i=1}^n x_i"#,false).contains(r#"<munderover><mo movablelimits="false""#)
+    assert native_math(r#"\displaystyle\sum_{i=1}^n x_i"#,false).contains(r#"<munderover>"#)
+    assert native_math(r#"\textstyle\sum_{i=1}^n x_i"#,true).contains(r#"<msubsup>"#)
+    assert native_math(r#"\sum\nolimits_{i=1}^{n} x_i"#,true).contains(r#"<msubsup>"#)
+    assert native_math(r#"\int_0^1 x\,dx"#,true).contains(r#"<msubsup>"#)
+    assert native_math(r#"\int\limits_0^1 x\,dx"#,true).contains(r#"<munderover>"#)
+    assert native_math(r#"\binom{n}{k}"#,false).contains(r#"<mfrac linethickness="0">"#)
+    assert native_math(r#"\overline{AB}"#,false).contains(r#"<mover"#)
+    assert native_math(r#"\underline{AB}"#,false).contains(r#"<munder"#)
+    assert native_math(r#"\vec{x} + \hat{y}"#,false).contains(r#"<mo stretchy="true">→</mo>"#)
+    assert native_math(r#"\lim_{x\to 0}\frac{\sin x}{x}=1"#,true).contains(r#"<munder>"#)
+    assert native_math(r#"\overset{!}{=} \underset{n}{x}"#,false).contains(r#"<munder><mrow><mi>x</mi></mrow>"#)
+    assert native_math(r#"\mathbf{x} \mathrm{d}x"#,false).contains(r#"class="m-mathbf""#)
+    assert native_math(r#"\mathcal{L}"#,false).contains(r#"<mi mathvariant="normal">ℒ</mi>"#)
+    assert native_math(r#"\mathfrak{g}"#,false).contains(r#"<mi mathvariant="normal">𝔤</mi>"#)
+    assert native_math(r#"\sum_{\substack{i=1\\j>0}}^n x"#,true).contains(r#"<mtable"#)
+    assert native_math(r#"\underbrace{x+y}_{n}"#,false).contains(r#"<munder><munder"#)
+    assert native_math(r#"x \in \mathbb{R}"#,false).contains(r#"<mo>∈</mo>"#)
+    assert native_math(r#"x'' + y'"#,false).contains(r#"<msup><mi>x</mi><mo>′′</mo></msup>"#)
+    assert native_math(r#"\frac12"#,false).contains(r#"<mfrac><mn>1</mn><mn>2</mn></mfrac>"#)
+    assert native_math(r#"x^12"#,false).contains(r#"<msup><mi>x</mi><mn>1</mn></msup><mn>2</mn>"#)
+    assert native_math(r#"\text{<script>}"#,false).contains(r#"<mtext>&lt;script&gt;</mtext>"#)
+    assert native_math(r#"\text{if } x > 0"#,false).contains(r#"<mtext>if </mtext>"#)
+    assert native_math(r#"\text{50\% and \$5}"#,false).contains(r#"<mtext>50% and $5</mtext>"#)
+    assert native_math(r#"\left\{\frac{a}{b}\right."#,false).contains(r#"<mo stretchy="true" fence="true">{</mo>"#)
+}
+
+test "native MathML common operators fonts decorations roots arrays and relations" {
+    assert native_math(r#"\lvert x \rvert + \lVert v \rVert_2"#,false).contains(r#"<mo form="prefix" stretchy="false">|</mo><mi>x</mi><mo form="postfix" stretchy="false">|</mo><mo>+</mo><mo form="prefix" stretchy="false">‖</mo>"#)
+    assert native_math(r#"\left| x \right|"#,false).contains(r#"<mo stretchy="true" fence="true">|</mo>"#)
+    assert native_math(r#"\left\| x \right\|"#,false).contains(r#"<mo stretchy="true" fence="true">‖</mo>"#)
+    assert native_math(r#"\left< u, v \right>"#,false).contains(r#"<mo stretchy="true" fence="true">⟨</mo>"#)
+    assert native_math(r#"f'^2"#,false).contains(r#"<msup><mi>f</mi><mrow><mo>′</mo><mn>2</mn></mrow></msup>"#)
+    assert native_math(r#"A'^\top"#,false).contains(r#"<msup><mi>A</mi><mrow><mo>′</mo><mo lspace="0" rspace="0">⊤</mo></mrow></msup>"#)
+    assert native_math(r#"x = 1 \tag{1}"#,true).contains(r#"<mn>1</mn><mspace width="2em"></mspace><mtext>(1)</mtext>"#)
+    assert native_math(r#"x = 1 \nonumber \label{eq:1}"#,true).replace(r#"<annotation encoding="application/x-tex">x = 1 \nonumber \label{eq:1}</annotation>"#,"").contains(r#"<mrow><mi>x</mi><mo>=</mo><mn>1</mn></mrow></semantics>"#)
+    assert native_math(r#"\operatorname{arg\,max}_x"#,false).contains(r#"<msub><mo>arg max</mo><mi>x</mi></msub>"#)
+    assert native_math(r#"\text{a\,b}"#,false).contains(r#"<mtext>a b</mtext>"#)
+    assert native_math(r#"\cfrac{1}{x}"#,false).contains(r#"<mstyle displaystyle="true"><mfrac>"#)
+    assert native_math(r#"\boxed{x}"#,false).contains(r#"<mrow class="m-boxed">"#)
+    assert native_math(r#"\phantom{x}^2"#,false).contains(r#"<msup><mphantom>"#)
+    assert native_math(r#"a \not\subset b \not= c \not\vdash d"#,false).contains(r#"<mo>⊄</mo><mi>b</mi><mo>≠</mo><mi>c</mi><mo>⊬</mo>"#)
+    assert native_math(r#"a \not\ll b"#,false).contains(r#"<mo>≪̸</mo>"#)
+    assert native_math(r#"\nexists x, a \nmid b, a \preceq b, a \triangleq b, a \coloneqq b"#,false).contains(r#"<mo>∄</mo>"#)
+    assert native_math(r#"a \longrightarrow b \hookrightarrow c \impliedby d"#,false).contains(r#"<mo>⟶</mo><mi>b</mi><mo>↪</mo><mi>c</mi><mo>⟸</mo>"#)
+    assert native_math(r#"a^\dagger \odot b"#,false).contains(r#"<mo>†</mo></msup><mo>⊙</mo>"#)
+    assert native_math(r#"a \xrightarrow{f} b"#,false).contains(r#"<mover><mi mathvariant="normal">⟶</mi><mrow><mi>f</mi></mrow></mover>"#)
+    assert native_math(r#"a \xLeftarrow[g]{h} b"#,false).contains(r#"<munderover><mi mathvariant="normal">⟸</mi><mrow><mi>g</mi></mrow><mrow><mi>h</mi>"#)
+    assert native_math(r#"\widehat{abc}"#,false).contains(r#"<mo stretchy="true">̂</mo>"#)
+    assert native_math(r#"\overline{x+y}"#,false).contains(r#"<mo stretchy="true">‾</mo>"#)
+    assert native_math(r#"\overrightarrow{AB}"#,false).contains(r#"<mo stretchy="true">⃗</mo>"#)
+    assert native_math(r#"\mathbb{1}_A + \mathbb{R}"#,false).contains(r#"<mn>𝟙</mn>"#)
+    assert native_math(r#"\sqrt[a[0]]{x}"#,false).contains(r#"<mroot><mrow><mi>x</mi></mrow><mrow><mi>a</mi><mo stretchy="false">[</mo><mn>0</mn>"#)
+    assert native_math(r#"a \equiv b \pmod{n}"#,false).contains(r#"<mspace width=".444em"></mspace><mo>(</mo><mi>mod</mi><mspace width=".333em">"#)
+    assert native_math(r#"\begin{dcases}1&x\\2&y\end{dcases}"#,true).contains(r#"<mtd class="m-left"><mstyle displaystyle="true">"#)
+    assert native_math(r#"\begin{multline}a\\b\\c\end{multline}"#,true).contains(r#"<mtd class="m-left"><mrow><mi>a</mi></mrow></mtd></mtr><mtr><mtd class="m-center"><mrow><mi>b</mi></mrow></mtd></mtr><mtr><mtd class="m-right">"#)
+    assert native_math(r#"\begin{eqnarray}a&=&1\end{eqnarray}"#,true).contains(r#"<mtd class="m-right"><mrow><mi>a</mi></mrow></mtd><mtd class="m-center">"#)
+}
+
+test "native MathML environment row and cell alignment" {
+    for name in ["matrix","pmatrix","bmatrix","Bmatrix","vmatrix","Vmatrix","cases","aligned","align*","split","array"] {
+        let spec=if name=="array" {"{lr}"} else {""}
+        let source="\\begin{$name}${spec}a & b \\\\ c & d\\end{$name}"
+        let html=native_math(source,true)
+        assert html.contains("<math xmlns=\"http://www.w3.org/1998/Math/MathML\"")
+        assert html.contains("<annotation encoding=\"application/x-tex\">${math_escape(source)}</annotation>")
+        assert html.split("<mtr>").len()==3 && html.split("<mtd ").len()==5
+        let align=if name=="aligned" || name=="align*" || name=="split" {"right left"} else if name=="cases" {"left left"}
+            else if name=="array" {"left right"} else {"center center"}
+        assert html.contains("columnalign=\"$align\"")
+    }
+}
+
+test "native MathML scopes display style within a group" {
+    let html=native_math(r#"\sum_i^n + {\displaystyle\sum_i^n} + \sum_i^n"#,false)
+    assert html.split("<msubsup>").len()==3 && html.split("<munderover>").len()==2
+}
+
+test "native MathML row spacing and nested math in text preserve source only in the annotation" {
+    let a=native_math(r#"\begin{aligned}a &= 1 \\[6pt] b &= 2 \\* c &= 3\end{aligned}"#,true).split("<annotation")[0]
+    assert !a.contains("6pt") && a.split("<mtr>").len()==4
+    assert a.contains(r#"<mtd class="m-right"><mrow><mi>b</mi></mrow></mtd>"#)
+    let b=native_math(r#"\begin{cases} 1 & \text{if $x > 0$} \\ 0 & \text{otherwise}\end{cases}"#,true).split("<annotation")[0]
+    assert b.contains("<mtext>if </mtext><mrow><mi>x</mi><mo>&gt;</mo><mn>0</mn></mrow>")
+    assert !b.contains("$$") && b.contains("<mtext>otherwise</mtext>")
+}
+
+test "native MathML arrays apply internal and outer rules to the correct cells" {
+    let html=native_math(r#"\begin{array}{c|c}\hline 1&2\\\hline 3&4\\\hline\end{array}"#,true).split("<annotation")[0]
+    let rows=html.split("<mtd class=\"")
+    assert rows.len()==5 && rows[1].starts_with("m-center m-rule-t\"") && rows[2].starts_with("m-center m-rule-l m-rule-t\"")
+    assert rows[3].starts_with("m-center m-rule-t m-rule-b\"") && rows[4].starts_with("m-center m-rule-l m-rule-t m-rule-b\"")
+    assert !html.contains("hline") && !html.contains("|")
+    assert native_math(r#"\begin{array}{|c|}1\end{array}"#,true).contains("class=\"m-center m-rule-l m-rule-r\"")
+}
+
+test "native MathML malformed oversized or unsupported commands stay literal and cannot inject elements" {
+    for source in [r#"\unknownmacro{x}"#,r#"\frac{a}"#,"x_{","x^","x_a_b",r#"\left(x"#,r#"\begin{matrix}a&b\end{cases}"#,
+        r#"\begin{matrix}x"#,r#"\begin{document}x\end{document}"#,r#"\href{javascript:alert(1)}{x}"#,r#"\htmlClass{evil}{x}"#,
+        r#"\input{/etc/passwd}"#,r#"\newcommand{\x}{boom}\x"#,r#"\constructor{x}"#,"${"{".repeat(100)}x${"}".repeat(100)}",
+        "${"\\sqrt".repeat(100)}x","x".repeat(12001),"\\begin{matrix}${"&".repeat(100)}\\end{matrix}",
+        r#"{a \over b}"#,r#"\color{red} x"#,r#"\cancel{x}"#,r#"{\bf x}"#,r#"\not{x+y}"#,r#"\not"#,r#"\tag{\frac12}"#,
+        "f^2'",r#"\sqrt[a[0]{x}"#,r#"\begin{array}{c||x}1\end{array}"#] {
+        assert native_math(source,true).is_empty()
+        let v=web.View.new<Msg>()
+        show_formula(mut v,source,true)
+        assert v.nodes[1].kind is .Text && v.nodes[1].value==source
+    }
+    let html=native_math(r#"\text{</mtext><img src=x onerror=alert(1)>}"#,false)
+    assert !html.contains("<img") && html.contains("&lt;img")
+}

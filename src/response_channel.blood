@@ -1,0 +1,54 @@
+namespace bloodhand
+
+priv enum ResponseChannel {
+    Direct(http.WsConn)
+    Proxy(SecureProxy)
+    Empty
+}
+
+priv fn abort_channel(move c:ResponseChannel) needs {Local} {
+    match move c {
+        .Direct(channel)=>channel.abort()
+        .Proxy(channel)=>dispose_tunnel(move channel)
+        .Empty=>()
+    }
+}
+
+priv fn nested_send(mut c:SecureProxy,body:str,deadline:u64) needs {Local} fails {Problem} {
+    let mask:[u8;4]=[0u8;4]
+    dial_entropy(mut mask) catch {_=>fail interrupted_stream()}
+    c.client.send_text(body,mask) catch {_=>fail interrupted_stream()}
+    transmit_nested(mut c,deadline) catch {_=>fail interrupted_stream()}
+}
+
+priv fn channel_submit_text(mut c:ResponseChannel,body:str,deadline:u64) needs {Local} fails {Problem} {
+    match std.mem.replace(mut c,.Empty) {
+        .Direct(channel)=>{
+            let sent=try channel.send_text(body,deadline)
+            abort_channel(std.mem.replace(mut c,.Direct(move channel)))
+            if sent.is_err() {fail interrupted_stream()}
+        }
+        .Proxy(channel)=>{
+            let sent=try nested_send(mut channel,body,deadline)
+            abort_channel(std.mem.replace(mut c,.Proxy(move channel)))
+            (move sent)?
+        }
+        .Empty=>fail interrupted_stream()
+    }
+}
+
+priv fn channel_receive_event(mut c:ResponseChannel,deadline:u64) -> Option<http.WsEvent> needs {Local} fails {http.WsConnError} {
+    match std.mem.replace(mut c,.Empty) {
+        .Direct(channel)=>{
+            let received=try channel.next_event(deadline)
+            abort_channel(std.mem.replace(mut c,.Direct(move channel)))
+            (move received)?
+        }
+        .Proxy(channel)=>{
+            let received=try proxy_receive(mut channel,deadline)
+            abort_channel(std.mem.replace(mut c,.Proxy(move channel)))
+            (move received)?
+        }
+        .Empty=>.None
+    }
+}

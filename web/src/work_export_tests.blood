@@ -1,0 +1,82 @@
+namespace bloodhand_web
+
+test "one click exports preserve the selected session, unsaved document, composer and concurrent workspace requests" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.panel="file"
+    s.filename="README.md"
+    s.draft="unwritten"
+    s.last_work=4
+    s.last_save=5
+    s.menu="conversation-more"
+    click(mut s,"export-session","html",mut cmds)
+    let a=s.seq
+    assert s.downloads.pending.get(a)?=="bloodhand-a.html" && s.menu.is_empty()
+    click(mut s,"side-menu","b",mut cmds)
+    click(mut s,"side-action","export",mut cmds)
+    click(mut s,"side-action","md",mut cmds)
+    let b=s.seq
+    assert a<b && s.downloads.pending.get(b)?=="bloodhand-b.md"
+    let one=workspace_request_body(cmds,a)
+    let two=workspace_request_body(cmds,b)
+    assert one.s("op")=="export" && one.s("id")=="a" && one.yes("download") && one.yes("html")
+    assert two.s("op")=="export" && two.s("id")=="b" && two.yes("download") && !two.yes("html")
+    let left="/resource/${"a".repeat(48)}"
+    let right="/resource/${"b".repeat(48)}"
+    accept(mut s,b,obj([("url",val(right)),("filename",val("bloodhand-b.md"))]),mut cmds)
+    accept(mut s,a,obj([("url",val(left)),("filename",val("bloodhand-a.html"))]),mut cmds)
+    assert s.last_work==4 && s.last_save==5 && s.draft=="unwritten" && s.panel=="file" && s.filename=="README.md"
+    assert s.chosen=="a" && s.composer=="草稿不动" && s.menu.is_empty() && s.downloads.pending.len()==0
+    let v=web.View.new<Msg>()
+    download_target(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.split("<iframe").len()==3 && page.contains("src=\"$left\"") && page.contains("src=\"$right\"")
+    assert page.contains("referrerpolicy=\"no-referrer\"") && !page.contains("href=")
+    assert notify(mut s,.Timeout(3000+a%1000),mut cmds)
+    assert !notify(mut s,.Timeout(3000+a%1000),mut cmds)
+    assert s.downloads.frames.len()==1 && s.downloads.frames[0].url==right
+    assert notify(mut s,.Timeout(3000+b%1000),mut cmds) && s.downloads.frames.is_empty()
+}
+
+test "downloads reject invalid sources, mismatched names, malformed grants and stale completions" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"export-session","html",mut cmds)
+    export_session_file(mut s,"id","exe",mut cmds)
+    download_picture(mut s,mut cmds,"https://example.org/p.png","p.png")
+    assert s.downloads.pending.len()==0
+    let good="/resource/${"f".repeat(48)}"
+    let bad="a".repeat(47)
+    for url in ["https://example.org/file","/resource/../secrets","/resource/$bad?","javascript:alert(1)",good.clone()] {
+        s.error=""
+        export_session_file(mut s,"id","html",mut cmds)
+        let id=s.seq
+        let name=if url==good {"wrong.html"} else {"bloodhand-id.html"}
+        accept(mut s,id,obj([("url",val(url)),("filename",val(name)),("text",val("<script>bad()</script>"))]),mut cmds)
+        assert !s.error.is_empty() && s.downloads.frames.is_empty() && s.downloads.pending.len()==0
+        assert !download_reply(mut s,id,obj([("url",val(good)),("filename",val("bloodhand-id.html"))]),mut cmds)
+    }
+}
+
+test "file and picture downloads keep area, clipboard state and failures independent" {
+    let s=side_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.area="session"
+    s.panel="files"
+    download_file(mut s,mut cmds,"src/账单 1.csv","")
+    let id=s.seq
+    let payload=workspace_request_body(cmds,id)
+    assert payload.s("area").is_empty() && payload.s("path")=="src/账单 1.csv" && payload.s("op")=="download"
+    let grant="/resource/${"c".repeat(48)}"
+    accept(mut s,id,obj([("url",val(grant)),("filename",val("账单 1.csv"))]),mut cmds)
+    assert s.downloads.frames.len()==1 && s.area=="session" && s.panel=="files"
+    download_picture(mut s,mut cmds,grant,"image")
+    let pending=s.seq
+    copy_picture(mut s,mut cmds,grant)
+    let copy=s.seq
+    assert workspace_request_body(cmds,copy).s("op")=="picture-copy"
+    accept(mut s,copy,parse(r#"{"copied":true}"#),mut cmds)
+    assert !s.info.is_empty() && s.downloads.frames.len()==1
+    assert notify(mut s,.FetchErr(pending,"failure"),mut cmds)
+    assert !s.error.is_empty() && s.downloads.pending.len()==0 && s.last_work==0
+}

@@ -1,0 +1,203 @@
+namespace bloodhand_web
+
+priv fn context_access(mut s:State,tree:web.View<Msg>,source:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    for binding in tree.bindings {
+        if binding.kind==CONTEXT_MENU && binding.msg is .ContextMenu(action,target) && action==source && target==arg {
+            return on(mut s,.ContextMenu(action.clone(),target.clone()),web.Event.text(CONTEXT_MENU,""),mut cmds)
+        }
+    }
+    false
+}
+
+priv fn file_commands(s:State) -> Vec<str> {
+    let result:Vec<str>=[]
+    for entry in file_entries(s) {result.push(entry.action.clone())}
+    result
+}
+
+test "file context right click on the row name targets the same actions as more without opening it" {
+    let s=State.open("local")
+    s.ready=true
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.panel="files"
+    s.work=parse(r#"{"root":"/repo","path":"/repo","items":[{"name":"docs","directory":true,"path":"/repo/docs"},{"name":"note.md","path":"/repo/note.md"}]}"#)
+    let tree=web.View.new<Msg>()
+    workspace(s,mut tree)
+    assert context_access(mut s,tree,"folder-context","/repo/docs",mut cmds)
+    assert cmds.prevent_def && cmds.stop_prop && s.menu=="file" && s.file_info.pending==0 && s.last_work==0
+    assert trigger(s).contains("folder-context")
+    assert file_commands(s)==["folder-open","folder-editor","copy"]
+    assert context_access(mut s,tree,"file-row-context","/repo/note.md",mut cmds)
+    let request=s.file_info.pending
+    let body=workspace_request_body(cmds,request)
+    assert body.s("path")=="/repo/note.md" && body.s("op")=="file-info" && body.s("id")=="one"
+    let data=parse(r#"{"path":"/repo/note.md","can_edit":true,"can_open":true}"#)
+    accept(mut s,request,data,mut cmds)
+    let commands=file_commands(s)
+    assert commands==["file-peek","file-editor","file-open","file-reveal","file-save-as","file-feedback","download","copy"]
+    let menu=web.View.new<Msg>()
+    selector(s,mut menu)
+    let html=menu.render_html(.Static)
+    assert html.contains("role=\"menu\"") && html.contains("role=\"menuitem\"") && html.contains("session-item-7")
+    assert s.last_work==0 && s.panel=="files"
+    click(mut s,"file-row-more","/repo/note.md",mut cmds)
+    let more=s.file_info.pending
+    accept(mut s,more,data,mut cmds)
+    assert file_commands(s)==commands
+    click(mut s,"file-editor","zed",mut cmds)
+    let edit=workspace_request_body(cmds,s.seq)
+    assert edit.s("id")=="one" && edit.s("op")=="file-action" && edit.s("editor")=="zed" && edit.s("path")=="/repo/note.md"
+    assert s.menu.is_empty() && s.last_submit==0
+}
+
+test "file context keeps the targeted inactive tab separate from the current breadcrumb and PDF controls" {
+    let s=State.open("local")
+    s.ready=true
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    click(mut s,"reply-file","docs/notes.md",mut cmds)
+    let md=s.last_work
+    accept(mut s,md,obj([("text",val("hello")),("path",val("/repo/docs/notes.md"))]),mut cmds)
+    click(mut s,"reply-file","docs/guide.pdf",mut cmds)
+    let pdf=s.last_work
+    accept(mut s,pdf,parse(r#"{"url":"/resource/pdf","filename":"guide.pdf"}"#),mut cmds)
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    assert context_access(mut s,v,"tab-context","0",mut cmds)
+    assert trigger(s)=="#file-tab-0" && s.file_info.path=="docs/notes.md" && s.filename=="docs/guide.pdf"
+    let late=s.file_info.pending
+    assert context_access(mut s,v,"crumb-context","docs/guide.pdf",mut cmds)
+    let current=s.file_info.pending
+    assert s.old_reads.contains(late) && current>late && trigger(s).contains("crumb-context")
+    accept(mut s,late,obj([("path",val("wrong"))]),mut cmds)
+    assert s.file_info.pending==current && s.file_info.data.raw.is_null()
+    let data=obj([("path",val("/repo/docs/guide.pdf"))])
+    accept(mut s,current,data,mut cmds)
+    assert !file_commands(s).contains("file-pdf-controls")
+    click(mut s,"preview-more","docs/guide.pdf",mut cmds)
+    let more=s.file_info.pending
+    accept(mut s,more,data,mut cmds)
+    assert file_commands(s).contains("file-pdf-controls")
+    click(mut s,"file-pdf-controls","docs/guide.pdf",mut cmds)
+    assert s.menu.is_empty() && s.documents.tabs[1].controls
+    assert context_access(mut s,v,"tab-context","0",mut cmds)
+    let note=s.file_info.pending
+    accept(mut s,note,obj([("path",val("/repo/docs/notes.md"))]),mut cmds)
+    click(mut s,"file-peek","docs/notes.md",mut cmds)
+    assert s.panel=="markdown" && s.filename=="docs/notes.md" && s.work.s("text")=="hello" && s.last_work==0
+}
+
+test "file context protects session data and uses the reply workspace for links in the message log" {
+    let s=State.open("local")
+    s.ready=true
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.panel="files"
+    s.area="session"
+    s.work=parse(r#"{"root":"/sessions/one","path":"/sessions/one","items":[{"name":"prompt.md","path":"/sessions/one/prompt.md"}]}"#)
+    let v=web.View.new<Msg>()
+    workspace(s,mut v)
+    assert context_access(mut s,v,"file-row-context","/sessions/one/prompt.md",mut cmds)
+    let req=s.file_info.pending
+    assert workspace_request_body(cmds,req).s("area")=="session"
+    accept(mut s,req,obj([("path",val("/sessions/one/prompt.md")),("can_edit",bit(true))]),mut cmds)
+    let commands=file_commands(s)
+    assert commands.contains("download") && !commands.contains("file-editor") && !commands.contains("file-save-as")
+    let reply=web.View.new<Msg>()
+    inline_text(s,5,mut reply,"[Note](note.md) [Web](https://example.org/)")
+    assert context_access(mut s,reply,"link-context","one/5/note.md",mut cmds)
+    let id=s.file_info.pending
+    assert workspace_request_body(cmds,id).s("area").is_empty()
+    assert !context_access(mut s,reply,"link-context","one/5/https://example.org/",mut cmds)
+    accept(mut s,id,obj([("path",val("/repo/note.md"))]),mut cmds)
+    click(mut s,"file-peek","note.md",mut cmds)
+    assert s.area.is_empty() && s.filename=="note.md" && s.panel=="markdown"
+    select_session(mut s,mut cmds,"two")
+    assert context_access(mut s,reply,"link-context","one/5/note.md",mut cmds)
+    assert s.menu.is_empty() && s.chosen=="two"
+}
+
+test "file context inline reply image previews its own group and updates the active image metadata after stepping" {
+    let s=State.open("local")
+    s.ready=true
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.records=[parse(r#"{"kind":"assistant","turn":4,"text":"![first](a.png) ![second](b.png)"}"#)]
+    let _=s.media.put("one/4/a.png","/resource/a")
+    let _=s.media.put("one/4/b.png","/resource/b")
+    let reply=web.View.new<Msg>()
+    inline_text(s,4,mut reply,s.records[0].s("text"))
+    assert context_access(mut s,reply,"image-context","one/4/b.png",mut cmds)
+    assert s.pic.sources.is_empty() && s.file_info.path=="b.png"
+    let id=s.file_info.pending
+    accept(mut s,id,obj([("path",val("/repo/b.png"))]),mut cmds)
+    click(mut s,"file-peek","b.png",mut cmds)
+    assert s.pic.index==1 && s.pic.file=="b.png" && s.pic.url=="/resource/b" && picture_name(s.pic)=="b.png"
+    click(mut s,"picture-more","b.png",mut cmds)
+    let old=s.file_info.pending
+    assert picture_input(mut s,"prev",mut cmds)
+    assert s.pic.file=="a.png" && s.pic.index==0 && s.pic.url=="/resource/a" && s.menu.is_empty()
+    assert s.old_reads.contains(old)
+    accept(mut s,old,obj([("path",val("/repo/b.png"))]),mut cmds)
+    assert s.pic.file=="a.png" && s.menu.is_empty()
+}
+
+test "file context desktop image right click preserves coordinates without starting a drag and still works after a file is gone" {
+    let s=pictures()
+    s.ready=true
+    let cmds=web.Cmds.new<u32>()
+    let browser=web.View.new<Msg>()
+    picture_view(s,mut browser)
+    assert !context_access(mut s,browser,"picture-context","",mut cmds)
+    s.window_bridge.enabled=true
+    let desktop=web.View.new<Msg>()
+    picture_view(s,mut desktop)
+    let _=on(mut s,.PicturePointer("start"),web.Event.text(web.EVENT_POINTER_DOWN,"8,10,176,282,720,510,1,2,0"),mut cmds)
+    assert !s.pic.lens.a.active
+    assert context_access(mut s,desktop,"picture-context","",mut cmds)
+    assert trigger(s)=="#picture-image" && s.popup.pointer_x==176.0 && s.popup.pointer_y==282.0
+    assert file_commands(s)==["picture-copy","picture-save"] && s.file_info.pending==0
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.menu.is_empty() && !s.pic.sources.is_empty()
+    s.chosen="one"
+    s.pic.file="/repo/chart.png"
+    assert context_access(mut s,desktop,"picture-context","",mut cmds)
+    let req=s.file_info.pending
+    assert req!=0
+    accept(mut s,req,obj([("error",val("Missing"))]),mut cmds)
+    assert file_commands(s)==["picture-copy","picture-save"]
+    assert context_access(mut s,desktop,"picture-context","",mut cmds)
+    let next=s.file_info.pending
+    accept(mut s,next,parse(r#"{"path":"/repo/chart.png","can_open":true,"can_preview":true}"#),mut cmds)
+    assert file_commands(s)==["picture-copy","picture-save","file-preview","file-reveal","copy"]
+    let keys=web.Cmds.new<u32>()
+    assert global_key(mut s,web.KeyEvent.parse("c\tKeyC\t2\t0\t0"),mut keys)
+    assert keys.prevent_def && keys.stop_prop && s.menu.is_empty() && s.last_submit==0
+    assert !global_key(mut s,web.KeyEvent.parse("s\tKeyS\t3\t0\t0"),mut keys)
+    let save=web.Cmds.new<u32>()
+    assert global_key(mut s,web.KeyEvent.parse("s\tKeyS\t2\t0\t0"),mut save)
+    assert save.prevent_def && save.stop_prop && !s.pic.sources.is_empty()
+}
+
+test "thumbnail menu acts on the original unsent attachment without opening a viewer and invalidates removed rows" {
+    let s=State.open("local")
+    s.window_bridge.enabled=true
+    s.ready=true
+    s.attachments=["data:image/png;base64,Qg==","data:image/png;base64,Qw=="]
+    s.image_labels=["one.png · 2 B","two.png · 5 KB"]
+    let cmds=web.Cmds.new<u32>()
+    let v=web.View.new<Msg>()
+    photo_strip(s,mut v)
+    assert context_access(mut s,v,"draft-context","1",mut cmds)
+    assert s.pic.sources.is_empty() && file_commands(s)==["picture-copy","picture-save"]
+    assert s.file_info.data.s("name")=="two.png" && trigger(s).contains("draft-context")
+    click(mut s,"picture-save","",mut cmds)
+    let body=workspace_request_body(cmds,s.seq)
+    assert body.s("url")==s.attachments[1] && body.s("name")=="two.png" && body.yes("native") && s.menu.is_empty()
+    assert context_access(mut s,v,"draft-context","0",mut cmds)
+    let seq=s.seq
+    drop_photo(mut s,0)
+    click(mut s,"picture-copy","",mut cmds)
+    assert s.seq==seq && !s.file_info.data.has("image")
+}

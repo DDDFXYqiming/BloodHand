@@ -1,0 +1,120 @@
+namespace bloodhand_web
+
+priv fn retry_notice(mut s:State,event:Value,mut cmds:web.Cmds<u32>) {
+    s.input_flow.retry=event.clone()
+    s.input_flow.tick=5000+(s.input_flow.tick+1)%1000
+    let delay=event.get("wait_s").raw.as_f64() ?? 0.0
+    s.input_flow.left=if delay>0.0 && delay<86400.0 {(delay+0.999).to_u64()} else {0u64}
+    if s.input_flow.left>0 {cmds.timeout(s.input_flow.tick,1000)}
+}
+
+priv fn retry_tick(mut s:State,id:u32,mut cmds:web.Cmds<u32>) -> bool {
+    if s.input_flow.tick!=id || !s.input_flow.retry.raw.is_object() || s.input_flow.left==0 {return false}
+    s.input_flow.left-=1
+    if s.input_flow.left>0 {cmds.timeout(id,1000)}
+    true
+}
+
+priv fn retry_card(s:State,mut v:web.View<Msg>) {
+    let event=s.input_flow.retry
+    let left=s.input_flow.left
+    let attempt=event.n("attempt")
+    let limit=event.n("max_retries")
+    let english=s.state.get("settings").s("web_language")=="en"
+    let waiting=event.yes("waiting_for_network") || event.s("layer")=="connection"
+    let title=if waiting {if english {"Waiting for network"} else {"正在等待网络恢复"}}
+        else if english {"Retrying"} else {"正在重试"}
+    if !waiting && limit>0 {title.push(" · $attempt/$limit")}
+    let timer=if left==0 {if english {"Retrying now"} else {"正在重试"}}
+        else if english {"Retrying in $left s"} else {"$left 秒后重试"}
+    v.div {v=>
+        v.class("retry-status")
+        v.attr("role","status")
+        v.attr("style","background:var(--soft);color:var(--ink);border:0;border-radius:12px;padding:10px 14px;overflow-wrap:anywhere")
+        small_text(mut v,"mark","↻ ")
+        v.strong {v=>v.text(title)}
+        small_text(mut v,"retry-countdown"," · $timer")
+        let reason=first(event.s("diagnostic"),event.s("reason"))
+        if !reason.is_empty() {v.p {v=>v.class("diagnostic");v.text(reason)}}
+        button(mut v,"soft",binding("stop",""),"stop",if english {"Stop"} else {"停止"})
+    }
+}
+
+priv fn suggestion_consent(mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("scrim")
+        dialog_mask(mut v,"suggestion-consent")
+        v.div {v=>
+            v.class("dialog")
+            dialog_inside(mut v)
+            v.role("dialog")
+            v.strong {v=>v.text("开启下一条消息建议？")}
+            v.p {v=>v.text("此设置适用于所有对话。每次回复结束后，可能会额外请求一次模型来生成建议。")}
+            button(mut v,"soft",binding("consent","cancel"),"","取消")
+            button(mut v,"solid",binding("consent","allow"),"","开启")
+        }
+    }
+}
+
+test "input retry replaces its timer uses escaped text and restores network state without attempt count" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="running"
+    s.busy=true
+    process_events(mut s,parse(r#"{"events":[{"type":"retry","reason":"lost","wait_s":8}]}"#),mut cmds)
+    let old=s.input_flow.tick
+    process_events(mut s,parse(r#"{"events":[{"type":"retry","attempt":2,"max_retries":4,"reason":"<img>","wait_s":1}]}"#),mut cmds)
+    let next=s.input_flow.tick
+    assert !retry_tick(mut s,old,mut cmds) && retry_tick(mut s,next,mut cmds) && s.input_flow.left==0
+    let v=web.View.new<Msg>()
+    retry_card(s,mut v)
+    let text=""
+    for node in v.nodes {text.push(node.value)}
+    assert text.contains("2/4") && text.contains("<img>")
+    accept_session(mut s,parse(r#"{"info":{"id":"running"},"busy":true,"retry":{"waiting_for_network":true,"attempt":7,"max_retries":8,"wait_s":5}}"#),mut cmds)
+    let w=web.View.new<Msg>()
+    retry_card(s,mut w)
+    let notice=""
+    for node in w.nodes {notice.push(node.value)}
+    assert notice.contains("正在等待网络恢复") && !notice.contains("7/8")
+    process_events(mut s,parse(r#"{"events":[{"type":"text","delta":"ok"}]}"#),mut cmds)
+    assert s.input_flow.retry.raw.is_null()
+}
+
+test "input global suggestion consent only changes preferences after explicit confirmation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="existing"
+    s.modal="settings"
+    s.state=parse(r#"{"config":{"next_question":false}}"#)
+    click(mut s,"toggle","next_question",mut cmds)
+    assert s.modal=="suggestion-consent" && s.last_config==0
+    click(mut s,"consent","cancel",mut cmds)
+    assert s.modal=="settings" && s.last_config==0
+    click(mut s,"toggle","next_question",mut cmds)
+    click(mut s,"consent","allow",mut cmds)
+    assert s.modal=="settings" && s.last_config!=0 && s.chosen=="existing"
+}
+
+priv fn live_status(s:State) -> str {
+    if !s.tool.is_empty() {return s.tool.clone()}
+    match s.phase {
+        "retrying"=>page_label(s,"正在重试…","Retrying…")
+        "writing"=>page_label(s,"正在回复","Writing")
+        "command"=>page_label(s,"执行中","Working")
+        "compacting"=>page_label(s,"正在压缩上下文…","Compacting the context…")
+        _=>page_label(s,"正在思考","Thinking")
+    }
+}
+
+test "release 022 retry remains visible until the first event then follows the live model and tool" {
+    let s=State.open("local")
+    s.chosen="current"
+    s.busy=true
+    let cmds=web.Cmds.new<u32>()
+    for (kind,phase) in [("turn_resume","retrying"),("model_call","retrying"),("reasoning","thinking"),("text","writing"),("tool_start","command"),("tool_end","thinking")] {
+        let part=obj([("type",val(kind)),("delta",val("writing")),("name",val("bash"))])
+        process_events(mut s,parse("{\"events\":[${part.raw.encode()}]}"),mut cmds)
+        assert s.phase==phase && !live_status(s).is_empty()
+    }
+}

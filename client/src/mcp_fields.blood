@@ -1,0 +1,70 @@
+namespace handui
+
+pub fn command_words(line:str,windows:bool) -> Option<Vec<str>> {
+    let entries:Vec<str>=[]
+    let word=""
+    let quoted=0u32
+    let escape=false
+    let started=false
+    for ch:u32 in line.chars() {
+        if ch==0 {return .None}
+        if escape {
+            if quoted==34 && ch!=34 && ch!=92 {word.push("\\")}
+            word.push_char(std.text.Char(ch))
+            escape=false
+            continue
+        }
+        if !windows && quoted!=39 && ch==92 {escape=true;started=true;continue}
+        if quoted!=0 {
+            if ch==quoted {quoted=0} else {word.push_char(std.text.Char(ch))}
+            continue
+        }
+        if ch==34 || !windows && ch==39 {quoted=ch;started=true;continue}
+        if ch==32 || ch==9 || ch==10 || ch==13 {
+            if started {entries.push(std.mem.take(mut word));started=false}
+            continue
+        }
+        started=true
+        word.push_char(std.text.Char(ch))
+    }
+    if quoted!=0 || escape {return .None}
+    if started {entries.push(move word)}
+    .Some(entries)
+}
+
+priv fn mcp_fields(form:Form,mut result:Vec<Row>) {
+    result.push(heading("添加 MCP 服务"))
+    result.push(field("name","服务名称"))
+    result.push(field("command_line","服务命令与参数"))
+    result.push(field("pairs_line","环境变量（NAME=VALUE）"))
+    result.push(caption("带空格的参数或变量值可用双引号包围。Windows 路径可直接填写。"))
+    let mode=form.field("syntax")
+    result.push(buttons([action("mcp-syntax",if mode=="windows" {"✓ Windows"} else {"Windows"},"windows"),action("mcp-syntax",if mode=="posix" {"✓ POSIX"} else {"POSIX"},"posix")]))
+    result.push(multiline("args","高级参数 JSON（与服务命令二选一）"))
+    result.push(caption("远程服务可填写 [\"--url\", \"https://example.org/mcp\"]。"))
+    result.push(buttons([action("cancel","取消",""),primary("apply","保存","")]))
+}
+
+priv fn mcp_form_action(mut form:Form,op:str,key:str) -> Request {
+    if op=="mcp-syntax" {form.edit("syntax",key);return Request {}}
+    let line=form.field("command_line")
+    let pairs=form.field("pairs_line")
+    if op!="apply" || form.mode!="add" || line.trim().is_empty() && pairs.trim().is_empty() && !form.field("args").trim().is_empty() {
+        return info_act(mut form,op,key)
+    }
+    if !form.field("args").trim().is_empty() {form.notice="服务命令与高级参数 JSON 只能选择一种。";return Request {}}
+    let mode=form.field("syntax")
+    let windows=mode=="windows" || mode.is_empty() && (line.contains(":\\") || line.contains("\\\\") || pairs.contains(":\\"))
+    let .Some(command)=command_words(line,windows) else {form.notice="请检查服务命令的引号或转义。";return Request {}}
+    let .Some(values)=command_words(pairs,windows) else {form.notice="请检查环境变量的引号或转义。";return Request {}}
+    if command.is_empty() || command[0].trim().is_empty() {form.notice="请填写服务命令。";return Request {}}
+    let args:Vec<str>=[]
+    for entry in values {
+        if !entry.contains("=") || entry.starts_with("=") {form.notice="环境变量请使用 NAME=VALUE 格式。";return Request {}}
+        args.push("--env")
+        args.push(entry.clone())
+    }
+    args.push("--")
+    args.append_cloned(command)
+    Request {op:"servers",body:object([("name",text(form.field("name"))),("action",text("save")),("args",strings(args))])}
+}

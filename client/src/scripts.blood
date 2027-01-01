@@ -1,0 +1,74 @@
+namespace handui
+
+priv fn script_rows(form: Form) -> Vec<Row> {
+    let project=string(form.data,"project")
+    if project.is_empty() { return [caption("请先选择项目，独立工作区没有项目脚本。")] }
+    let result: Vec<Row>=[caption(project)]
+    if !form.mode.is_empty() {
+        if form.mode=="remove" {
+            result.push(heading("移除 ${form.field("name")}？"))
+            result.push(buttons([action("cancel","返回",""),danger("apply","移除脚本","")]))
+        } else {
+            result.push(field("name","脚本名称"))
+            result.push(field("command","在项目终端执行的单行命令"))
+            let marked=form.field("setup")=="1"
+            result.push(buttons([action("setup",if marked { "✓ 用于工作树初始化" } else { "设为工作树初始化命令" },"")]))
+            result.push(buttons([action("cancel","取消",""),primary("apply","保存脚本","")]))
+        }
+        return result
+    }
+    let scripts=rows(form.data,"items")
+    if scripts.len()<30 { result.push(buttons([action("add","添加项目脚本","")])) }
+    for i in 0..scripts.len() {
+        let row=scripts[i]
+        let name=string(row,"name")
+        result.push(heading(if yes(row,"setup") { "$name · 初始化" } else { name.clone() }))
+        result.push(Row { kind:"code",label:string(row,"command") })
+        result.push(buttons([primary("run","运行","$i"),action("edit","编辑","$i"),danger("remove","移除","$i")]))
+    }
+    result.push(buttons([action("refresh","刷新","")]))
+    result
+}
+
+priv fn script_act(mut form: Form, op: str, key: str) -> Request {
+    let scripts=rows(form.data,"items")
+    if op=="setup" {
+        let next=if form.field("setup")=="1" { "0" } else { "1" }
+        form.edit("setup",next)
+    } else if op=="cancel" { change_mode(mut form,"","") }
+    else if op=="add" { change_mode(mut form,"edit","${scripts.len()}") }
+    else if op=="edit" || op=="remove" || op=="run" {
+        let index=std.num.parse_u64(key) ?? scripts.len()
+        if index>=scripts.len() { return Request {} }
+        let row=scripts[index]
+        if op=="run" { return Request { op:"run-script",body:row.clone() } }
+        change_mode(mut form,op,key)
+        for name in ["name","command"] { form.edit(name,string(row,name)) }
+        if yes(row,"setup") { form.edit("setup","1") }
+    } else if op=="refresh" { return Request { op:"scripts" } }
+    else if op=="apply" {
+        let target=std.num.parse_u64(form.target) ?? scripts.len()
+        let edited=object([("name",text(form.field("name"))),("command",text(form.field("command"))),("setup",.Bool(form.field("setup")=="1"))])
+        let output=std.buf.new<std.json.Value>()
+        for i in 0..scripts.len() {
+            if i!=target { output.push(scripts[i].clone()) }
+            else if form.mode!="remove" { output.push(edited.clone()) }
+        }
+        if target==scripts.len() && form.mode=="edit" { output.push(edited) }
+        return Request { op:"scripts",body:object([("items",.List(output)),("hash",prop(form.data,"hash"))]) }
+    }
+    Request {}
+}
+
+test "project script form preserves the edited version and sends only explicitly selected commands" {
+    let form=panel("scripts",object([("project",text("work")),("hash",text("a1")),("items",.Null)]))
+    let _=form.act("add","")
+    form.edit("name","test")
+    form.edit("command","echo ok")
+    let _=form.act("setup","")
+    let save=form.act("apply","")
+    assert save.op=="scripts" && string(save.body,"hash")=="a1"
+    let _=form.accept(save.op,save.body)
+    let run=form.act("run","0")
+    assert run.op=="run-script" && string(run.body,"command")=="echo ok" && yes(run.body,"setup")
+}

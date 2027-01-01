@@ -1,0 +1,32 @@
+namespace bloodhand_web
+
+test "only rendered local reply images request a snapshot" {
+    let s = State.open("local")
+    s.chosen = "one"
+    let cmds = web.Cmds.new<u32>()
+    let content = "`![example](test.png)`\n```md\n![hidden](private.png)\n```\n![web](https://example.invalid/banner.png)\nfile ![a](chart.png) ![repeat](chart.png)"
+    request_media(mut s,mut cmds,content,2)
+    assert s.media.len() == 1 && s.media.contains("one/2/chart.png")
+    let seq = s.seq
+    request_media(mut s,mut cmds,"$content more",2)
+    assert s.seq == seq
+    request_media(mut s,mut cmds,"![again](chart.png)",3)
+    assert s.media.len() == 2 && s.seq != seq
+    let old = obj([("url",val("/resource/previous-request"))])
+    assert media_result(mut s,seq,old)
+    assert (s.media.get("one/2/chart.png") ?? "") == old.s("url")
+    let later = s.seq
+    select_session(mut s,mut cmds,"two")
+    assert media_result(mut s,later,old) && s.media.is_empty()
+}
+
+test "markdown includes literal code, nested parenthesis destinations and inert unsupported schemes" {
+    let parts = pieces("**title** `a` [a](path(1).md)·![local](C:\\tmp\\1.png)![remote](https://example.com/a.png)")
+    assert parts[0].kind == "strong" && parts[2].kind == "code"
+    assert parts[4].kind == "file" && parts[4].path == "path(1).md"
+    assert parts[6].kind == "image" && parts[7].kind == "link"
+    for text in ["[x](javascript:alert(1))","[x](//example.com)","![x](pending","![x](data:text/plain,bad)"] {
+        let tokens = pieces(text)
+        assert tokens.len() == 1 && tokens[0].kind == "text"
+    }
+}

@@ -1,0 +1,168 @@
+namespace bloodhand
+
+test "offline doctor protects proxy credentials with and without a URI scheme" {
+    let data=doctor_proxies(obj([("HTTP_PROXY",js("user:password@plain-proxy.example:8080")),
+        ("HTTPS_PROXY",js("http://user:password@proxy.example:8080")),("ALL_PROXY",js("socks5://proxy.example:1080"))]))
+    assert data==["HTTPS_PROXY=http://***@proxy.example:8080","HTTP_PROXY=***@plain-proxy.example:8080","ALL_PROXY=socks5://proxy.example:1080"]
+    assert !strings(data).json().contains("user:password")
+}
+
+test "offline doctor removes everything through the last delimiter in unencoded proxy passwords" {
+    for value in ["pa#ss","pa?ss","pa/ss","p@ss","pa://ss"] {
+        let url="http://user:$value@proxy.example:8080"
+        assert proxy_display(url)=="http://***@proxy.example:8080"
+        assert proxy_display("user:$value@proxy.example:8080")=="***@proxy.example:8080"
+    }
+}
+
+test "offline doctor malformed proxy authorities and bypass lists remain readable" {
+    let settings=obj([("HTTPS_PROXY",js("http://user:password@[::1:8080")),("NO_PROXY",js("localhost,127.0.0.1,.corp.example"))])
+    assert doctor_proxies(settings)==["HTTPS_PROXY=http://***@[::1:8080","NO_PROXY=localhost,127.0.0.1,.corp.example"]
+    assert !strings(doctor_proxies(settings)).json().contains("password")
+}
+
+test "offline doctor and garbage collection report stale items before cleaning only the isolated profile" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-doctor")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let old=join(app.home,"trash/old-session")
+        let trace=join(app.home,"trace/deleted-session")
+        let rotated=join(app.home,"web.log.1")
+        let missing=join(app.home,"snapshots/gone-1234")
+        mkdir(old)?
+        mkdir(trace)?
+        mkdir(missing)?
+        write(join(old,"a.txt"),"trash")?
+        write(join(trace,"blobs.jsonl"),"data")?
+        write(rotated,"old")?
+        write(join(missing,"workdir"),join(app.cwd,"absent"))?
+        age_artifact(old)?
+        age_artifact(missing)?
+        let data=runtime_doctor(app)
+        assert data.s("product")=="BloodHand" && data.has("git") && data.has("disk_free") && data.get("storage").n("bytes")>0
+        assert offline_credentials(parse(r#"{"provider":"openai-responses","api_base":"http://127.0.0.1:1/v1"}"#),J {})
+        let plan=gc_run(app,30.0,true)?
+        assert plan.get("paths").size()==4
+        let paths:Vec<str>=[old,trace,rotated,missing]
+        for path in paths {assert exists(path)}
+        let done=gc_run(app,30.0,false)?
+        assert done.get("paths").size()==4 && done.n("bytes")==plan.n("bytes")
+        for path in paths {assert !exists(path)}
+    }
+}
+
+priv fn age_artifact(path:str) needs {std.sys.Fs} fails {Problem} {
+    let old=std.time.Timestamp {ns:978307200000000000}
+    std.sys.Fs.set_times(path,.Omit,.At {value:old}) catch {e=>fail problem(e.kind.message())}
+}
+
+test "offline doctor retention starts when moved to trash independent of the session folder age" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trash-date")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for web in [false,true] {
+            let dir=new_session(app,app.cwd,true,web,J {})?
+            let id=leaf(dir)
+            let dest=join(app.home,"trash/$id")
+            move_session(app,id,false)?
+            age_artifact(dest)?
+            let _=gc_run(app,30.0,false)?
+            assert directory(dest)
+            age_artifact(join(dest,".trashed-at"))?
+            std.sys.Fs.set_times(dest,.Omit,.Now)?
+            let _=gc_run(app,30.0,false)?
+            assert !exists(dest)
+        }
+    }
+}
+
+test "offline doctor recent missing drives and traces linked to trash remain recoverable" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-unmounted")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let missing=join(app.home,"snapshots/usb-1234")
+        let alias=join(app.home,"trace/20261201-000000-abcdef")
+        let trace=join(app.home,"trace/${leaf(dir)}")
+        mkdir(missing)?
+        mkdir(alias)?
+        mkdir(trace)?
+        mkdir(join(app.home,"trash/20261201-000000-abcdef-1764547200"))?
+        write(join(missing,"workdir"),join(app.cwd,"absent"))?
+        move_session(app,leaf(dir),false)?
+        let _=gc_run(app,30.0,false)?
+        assert directory(missing) && directory(alias) && directory(trace)
+        age_artifact(missing)?
+        let _=gc_run(app,30.0,false)?
+        assert !exists(missing) && directory(alias) && directory(trace)
+    }
+}
+
+test "offline doctor session lock prevents a conflicting trash move and survives restoration" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-conflict")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for existing in [true,false] {
+            let dir=new_session(app,app.cwd,true,false,J {})?
+            let id=leaf(dir)
+            let lock=guard_path(dir,false)
+            if existing {mkdir(parent(lock))?;write(lock,"")?}
+            let held=session_lock(dir)?
+            let result=try move_session(app,id,false)
+            close_file(move held)
+            assert result.is_err() && directory(dir)
+            move_session(app,id,false)?
+            assert directory(join(app.home,"trash/$id")) && !exists(dir) && file(guard_path(join(app.home,"trash/$id"),false))
+            move_session(app,id,true)?
+            assert directory(dir) && file(lock) && !file(join(dir,".trashed-at"))
+        }
+    }
+}
+
+test "offline doctor actual loopback HTTP refuses malformed body lengths before invoking a route" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-header")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listen=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listen)
+        let port=std.sys.Net.local_port(listen)?
+        let web=WebService {host:"127.0.0.1:$port",token:random_id(32)?,ticket:random_id(24)?,port}
+        for value in ["-10","abc","","1.0","+3","2\r\nContent-Length: 2"] {
+            let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec {sec:3,nsec:0}))?
+            defer std.sys.Net.close_quiet(move fd)
+            let server=std.sys.Net.accept(listen)?
+            defer std.sys.Net.close_quiet(move server)
+            nonblock(fd)?
+            let headers="POST /api HTTP/1.1\r\nHost: ${web.host}\r\nAuthorization: Bearer ${web.token}\r\nContent-Type: application/json\r\nContent-Length: $value\r\nConnection: close\r\n\r\n"
+            transmit(fd,headers,"",Output {},3000)?
+            serve_request(mut web,mut app,server)
+            let response=receive_packet(fd,Output {},3000)?
+            assert response.status==400 && !parse(response.body).s("error").is_empty()
+        }
+        assert !file(join(app.home,"config.json"))
+    }
+}
+
+test "offline doctor shell environment policies filter inherited names before explicit assignments" {
+    provide {std.sys.Host} {
+        let scrub=parse(r#"{"inherit":"all","ignore_default_excludes":false}"#)
+        let core=parse(r#"{"inherit":"CORE","exclude":["HOME"],"set":{"CUSTOM":"1"}}"#)
+        let only=parse(r#"{"include_only":["NORMAL_*"]}"#)
+        for name in ["PATH","HOME","OPENAI_API_KEY","MY_TOKEN","AWS_SECRET_ACCESS_KEY","NORMAL_VAR"] {
+            assert inherit_env(name,J {})
+            assert inherit_env(name,scrub)==member(["PATH","HOME","NORMAL_VAR"],name)
+            assert inherit_env(name,core)==(name=="PATH")
+            assert inherit_env(name,only)==(name=="NORMAL_VAR")
+        }
+        assert child_env(core,J {}).contains("CUSTOM=1") && inherit_env("normal_var",only)
+        assert inherit_env("BLOODHAND_ASSETS",core)
+        assert !inherit_env("BLOODHAND_ASSETS",parse(r#"{"inherit":"core","exclude":["BLOODHAND_ASSETS"]}"#))
+        assert !inherit_env("BLOODHAND_ASSETS",parse(r#"{"inherit":"none"}"#))
+        assert !inherit_env("PATH",parse(r#"{"inherit":"none"}"#))
+    }
+}

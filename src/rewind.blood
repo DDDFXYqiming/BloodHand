@@ -1,0 +1,154 @@
+namespace bloodhand
+
+priv fn user_turn(event: J) -> bool {
+    handui.user_boundary(event.raw)
+}
+
+priv fn asked(dir: str) -> Vec<J> needs { std.sys.Fs } {
+    let users: Vec<J> = []
+    for event in timeline(dir) { if user_turn(event) { users.push(event.clone()) } }
+    users
+}
+
+priv fn rewind_point(items: [J], users: [J], index: u64, record: J) -> Option<u64> {
+    if index >= users.len { return .None }
+    let text = users[index].s("text").trim()
+    let probe = prefix_chars(text, 200)
+    let matches: Vec<u64> = []
+    let at = record.n("items")
+    for i in 0..items.len {
+        let item = items[i]
+        if item.s("role") != "user" { continue }
+        let body = content_text(item.get("content"))
+        let typed = if body.starts_with("<context>\n<environment>") { cut(body, "</context>\n\n").1 } else { body.clone() }
+        if !probe.is_empty() && typed.contains(probe) || probe.is_empty() && record.has("items") && i == at && has_images(item) {
+            if record.has("items") && at <= i && i - at <= 2 { return .Some(at) }
+            matches.push(i)
+        }
+    }
+    if matches.is_empty() { return .None }
+    let same: u64 = 0
+    let start = cut(text, "\n").0
+    for i in 0..index { if cut(users[i].s("text").trim(), "\n").0 == start { same += 1 } }
+    .Some(matches[std.num.min<u64>(same, matches.len() - 1)])
+}
+
+priv fn trim_messages(mut s: Session, end: u64) {
+    let n = s.items.len()
+    while n > end {
+        n -= 1
+        if !s.tail.is_empty() && s.tail[s.tail.len() - 1] == s.items[n] { s.tail.truncate(s.tail.len() - 1) }
+    }
+    s.items.truncate(end)
+    s.meta.put("suggestion_turn",J {})
+    s.meta.put("finish_summary", J {})
+    s.meta.put("status", js("idle"))
+}
+
+priv fn rewind_session(app: App, dir: str, body: J) -> J needs { Local } fails { Problem } {
+    rewind_with_listing(app,dir,body,"")?
+}
+
+priv fn rewind_with_listing(app:App,dir:str,body:J,kept:str) -> J needs {Local} fails {Problem} {
+    let lock = session_lock(dir)?
+    defer close_file(move lock)
+    if first(body.s("what"),"conversation")=="conversation" {return rewind_locked(app,dir,body,kept)?}
+    let gate = guard_session(dir,true,!body.flag("preview",false)) catch {e=>{
+        if body.flag("preview",false) {
+            return obj([("off",js("The file checkpoint is still being saved.")),("files",arr([])),("listing",js(""))])
+        }
+        fail e.clone()
+    }}
+    defer close_file(move gate)
+    rewind_locked(app,dir,body,"")?
+}
+
+priv fn rewind_locked(app:App,dir:str,body:J,kept:str) -> J needs {Local} fails {Problem} {
+    let shown = asked(dir)
+    let slot = body.n("index")
+    let what = first(body.s("what"), "conversation")
+    if body.get("index").raw.as_u64().is_none() || !member(["conversation", "code", "both"], what) || slot >= shown.len() {
+        fail invalid("conflict","There is no such message to go back to.")
+    }
+    let records = load(join(dir, "messages.json")).list()
+    let offset = if shown.len() > records.len() { shown.len() - records.len() } else { 0 }
+    let index = if slot < offset { 0 } else { slot - offset }
+    let record = if slot >= offset && index < records.len() { records[index].clone() } else { J {} }
+    let text = shown[slot].s("text")
+    if body.has("expected_text") && body.s("expected_text")!=text {fail invalid("conflict","Review the changed conversation.")}
+    let s = open_session(dir, true, Output {})?
+    let end = rewind_point(s.items, shown, slot, record)
+    let talk = what != "code"
+    let files = what != "conversation"
+    let preview = body.flag("preview", false)
+    if talk && end.is_none() { fail invalid("rewind_context","A context edit took this message out of the transcript; only the files can go back.") }
+    let found = obj([("files", arr([])), ("listing", js(""))])
+    let saved=false
+    if files && !record.s("commit").is_empty() {
+        for item in retained_entries(load(join(dir,"snapshots.json")).list(),SNAPSHOT_HISTORY,now()) {
+            if item.s("commit")==record.s("commit") {saved=true;break}
+        }
+    }
+    if files && saved {
+        let store = snapshot_store(app, dir, s.cfg.s("workdir"))?
+        let options = obj([("preview", jb(true)), ("commit", record.get("commit"))])
+        found = undo_files(store, options) catch { e => {
+            if files && !preview { fail e.clone() }
+            obj([("off", js(e.message)), ("files", arr([])), ("listing", js(""))])
+        } }
+    } else if files {
+        found.put("off", js("No saved file checkpoint for this message."))
+        if files && !preview { fail invalid("conflict",found.s("off")) }
+    }
+    let digest = fingerprint("${s.saved_hash}\0$slot\0$files\0${found.s("hash")}")
+    if preview {
+        found.put("hash", js(digest))
+        found.put("text", js(text))
+        return found
+    }
+    if body.has("hash") && body.s("hash") != digest { fail invalid("conflict", "Review the changed conversation and files.") }
+    let changed = found.get("files").size() > 0
+    if changed && files {
+        let store = snapshot_store(app, dir, s.cfg.s("workdir"))?
+        found = undo_files(store, obj([("hash", found.get("hash")), ("commit", record.get("commit")), ("force", body.get("force"))]))?
+    } else if !changed && !talk { fail invalid("conflict","The files have not changed since this message.") }
+    if talk && end is .Some(n) {
+        trim_messages(mut s, n)
+        checkpoint(mut s)?
+        journal(dir, s.meta.n("turn"), "rewind", obj([("users", jn(slot))]))?
+        truncate_boundaries(dir,index)?
+        erase_file(join(dir, ".state/workbench.json"))
+        let run = current_run(app, leaf(dir))
+        if !run.is_empty() && !job_busy(run) { erase_file(join(run, "questions.json")) }
+        if n == 0 { erase_file(join(dir, "task.md")) }
+        if !files && !kept.is_empty() {
+            queue_note(dir,"[harness] the user rewound the conversation to before one of their messages; the files kept the changes made after it: $kept.")?
+        }
+    } else if files && changed {
+        let label = prefix_chars(cut(text.trim(), "\n").0, 80)
+        queue_note(dir, "[harness] the user put the files back as they were before their message “$label”: ${found.s("listing")}.")?
+    }
+    let result=obj([("text", js(if talk { text.clone() } else { "" })), ("files", jn(if files { found.get("files").size() } else { 0 })),
+        ("overwritten",if found.has("overwritten") {found.get("overwritten")} else {arr([])}),
+        ("conversation", jb(talk))])
+    if talk {result.merge(rewind_images(dir,shown[slot]))}
+    result
+}
+
+priv fn branch_at(app: App, dir: str, index: u64) -> str needs { Local } fails { Problem } {
+    let shown = asked(dir)
+    if index >= shown.len() { fail problem("There is no such message.") }
+    let copy = fork_session(app, dir)?
+    errdefer { remove_tree(join(app.home, "sessions"), copy) ?? () }
+    if index + 1 < shown.len() {
+        let _ = rewind_session(app, copy, obj([("index", jn(index + 1)), ("what", js("conversation"))]))?
+        erase_file(join(copy, ".state/notes.json"))
+    }
+    let records = load(join(copy, "messages.json")).list()
+    let keep: Set<str> = Set.new()
+    for entry in records { if valid_oid(entry.s("commit")) { let _ = keep.insert(entry.s("commit")) } }
+    let entries: Vec<J> = []
+    for item in load(join(copy, "snapshots.json")).list() { if keep.contains(item.s("commit")) { entries.push(item.clone()) } }
+    save(join(copy, "snapshots.json"), arr(entries))?
+    copy
+}

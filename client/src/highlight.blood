@@ -1,0 +1,170 @@
+namespace handui
+
+pub struct CodeSpan {
+    pub kind:str
+    pub label:str
+}
+
+priv fn code_in(s:str,options:[str]) -> bool {
+    for option in options {if s==option {return true}}
+    false
+}
+
+priv fn letter(c:u8) -> bool {(c>='a' && c<='z') || (c>='A' && c<='Z')}
+priv fn numeral(c:u8) -> bool {c>='0' && c<='9'}
+priv fn identifier(c:u8) -> bool {letter(c) || numeral(c) || c=='_'}
+priv fn byte_at(s:str,n:u64) -> u8 {if n<s.len() {s.byte(n)} else {0u8}}
+
+priv fn next_code(s:str,n:u64) -> u8 {
+    let i=n
+    while i<s.len() && s.byte(i)<=32 {i+=1}
+    byte_at(s,i)
+}
+
+priv fn through(s:str,i:u64,end:str) -> u64 {
+    if (try s.find_from(end,i)) is .Ok(n) {n+end.len()} else {s.len()}
+}
+
+priv fn string_end(s:str,start:u64,lang:str) -> u64 {
+    let quote=s.byte(start)
+    if (lang=="python" || lang=="toml") && byte_at(s,start+1)==quote && byte_at(s,start+2)==quote {
+        return through(s,start+3,s[start..start+3])
+    }
+    let i=start+1
+    while i<s.len() {
+        let c=s.byte(i)
+        i+=1
+        if c==quote {
+            if lang=="sql" && byte_at(s,i)==quote {i+=1;continue}
+            break
+        }
+        if c=='\\' && i<s.len() {i+=1}
+    }
+    i
+}
+
+priv fn code_token(code:str,start:u64,lang:str,words:str,hash:bool) -> (str,u64) {
+    let c=code.byte(start)
+    let i=start+1
+    let next=byte_at(code,i)
+    let percent=lang=="latex" || lang=="bibtex"
+    if (hash && c=='#') || (percent && c=='%') {return ("c",code.find_from("\n",i) ?? code.len())}
+    if lang=="latex" {
+        if c=='\\' {
+            while i<code.len() && (letter(code.byte(i)) || code.byte(i)=='@') {i+=1}
+            if i==start+1 && next!=0 {i+=1;while i<code.len() && (code.byte(i)&192)==128 {i+=1}}
+            else if byte_at(code,i)=='*' {i+=1}
+            return ("k",i)
+        }
+        if c=='{' && start>0 {
+            let p=start
+            while p>0 && letter(code.byte(p-1)) {p-=1}
+            if p>0 && code.byte(p-1)=='\\' && (code_in(code[p..start],["label","ref","eqref","pageref","autoref","begin","end"]) || code[p..start].starts_with("cite")) {
+                let end=i
+                while end<code.len() && code.byte(end)!='}' && code.byte(end)!='{' && code.byte(end)!='\n' {end+=1}
+                if byte_at(code,end)=='}' {return ("ref",end+1)}
+            }
+        }
+        if c==36 || c=='{' || c=='}' || c=='[' || c==']' || c=='_' || c=='^' || c=='&' || c=='~' {return ("p",i)}
+        return ("",i)
+    }
+    if lang=="markup" {
+        if c=='<' && code[start..].starts_with("<!--") {return ("c",through(code,start+4,"-->"))}
+        if c=='<' && (letter(next) || next=='/' || next=='!') {
+            if next=='/' || next=='!' {i+=1}
+            while i<code.len() && (identifier(code.byte(i)) || code.byte(i)==':' || code.byte(i)=='.' || code.byte(i)=='-') {i+=1}
+            return ("k",i)
+        }
+        if c=='>' || (c=='/' && next=='>') {return ("p",if c=='>' {i} else {i+1})}
+        if c==34 || c==39 {return ("s",string_end(code,start,lang))}
+        if identifier(c) {
+            while i<code.len() && (identifier(code.byte(i)) || code.byte(i)==':' || code.byte(i)=='.' || code.byte(i)=='-') {i+=1}
+            if next_code(code,i)=='=' {return ("a",i)}
+        }
+        return ("",i)
+    }
+    if lang=="lua" && code[start..].starts_with("--[[") {return ("c",through(code,start+4,"]]"))}
+    if lang=="lua" && c=='[' && next=='[' {return ("s",through(code,i+1,"]]"))}
+    if (lang=="lua" || lang=="sql") && c=='-' && next=='-' {return ("c",code.find_from("\n",i) ?? code.len())}
+    if c=='/' && !hash && !code_in(lang,["json","lua","bibtex"]) {
+        if next=='/' && lang!="sql" && lang!="css" {return ("c",code.find_from("\n",i) ?? code.len())}
+        if next=='*' {return ("c",through(code,i+1,"*/"))}
+    }
+    if c==34 || c==39 || (c=='`' && code_in(lang,["javascript","typescript","bash","go"])) {
+        i=string_end(code,start,lang)
+        if (lang=="json" || lang=="jsonc") && next_code(code,i)==':' {return ("a",i)}
+        return ("s",i)
+    }
+    if (lang=="ini" || lang=="toml") && c=='[' {
+        while i<code.len() && code.byte(i)!=']' && code.byte(i)!='\n' {i+=1}
+        if byte_at(code,i)==']' {return ("a",i+1)}
+    }
+    if (c=='@' && (lang=="python" || lang=="bibtex" || lang=="css")) || (c=='#' && (lang=="c" || lang=="cpp")) {
+        while i<code.len() && (identifier(code.byte(i)) || code.byte(i)=='.') {i+=1}
+        return (if lang=="python" {"a"} else {"k"},i)
+    }
+    if c==36 && code_in(lang,["bash","php","make"]) {
+        if next=='(' || next=='{' {
+            let end=if next=='(' {')'} else {'}'}
+            i+=1
+            while i<code.len() && code.byte(i)!=end && code.byte(i)!='\n' {i+=1}
+            if byte_at(code,i)==end {i+=1}
+        } else {
+            while i<code.len() && (identifier(code.byte(i)) || code.byte(i)=='@' || code.byte(i)=='?' || code.byte(i)=='#') {i+=1}
+        }
+        return ("a",i)
+    }
+    if numeral(c) {
+        while i<code.len() && (identifier(code.byte(i)) || (code.byte(i)=='.' && numeral(byte_at(code,i+1)))) {i+=1}
+        return ("n",i)
+    }
+    if letter(c) || c=='_' || c==36 {
+        let attr=code_in(lang,["yaml","toml","ini","css","bibtex"])
+        let lower=false
+        while i<code.len() {
+            let b=code.byte(i)
+            if !identifier(b) && b!=36 && !(attr && (b=='-' || b=='.')) {break}
+            if b>='a' && b<='z' {lower=true}
+            i+=1
+        }
+        let word=code[start..i]
+        let follow=next_code(code,i)
+        if attr && (follow=='=' || follow==':') {return ("a",i)}
+        if lang=="python" && (byte_at(code,i)==34 || byte_at(code,i)==39) && word.len()<=2 &&
+            code_in(std.text.lower(word),["b","f","r","u","fr","rf","br","rb","ur","ru"]) {return ("s",string_end(code,i,lang))}
+        let name=if lang=="sql" || lang=="yaml" {std.text.lower(word)} else {word.clone()}
+        if words.contains(" $name ") {return ("k",i)}
+        if !code_in(lang,["json","jsonc","yaml","toml","ini","bibtex"]) {
+            if follow=='(' {return ("f",i)}
+            if c>='A' && c<='Z' && lower {return ("t",i)}
+        }
+    }
+    ("",i)
+}
+
+pub fn highlight(code:str,language:str) -> Vec<CodeSpan> {
+    let lang=code_language(language)
+    let words=syntax_words(lang)
+    if words.is_empty() || code.len()>60000 && std.text.char_count(code)>60000 {
+        return [CodeSpan {kind:"",label:code.clone()}]
+    }
+    let hash=code_in(lang,["python","bash","ruby","r","yaml","toml","ini","make","dockerfile","powershell","ps1"])
+    let spans:Vec<CodeSpan>=[]
+    let at=0u64
+    let plain=0u64
+    while at<code.len() {
+        let start=at
+        let (kind,end)=code_token(code,start,lang,words,hash)
+        at=end
+        if kind.is_empty() {continue}
+        if start>plain {spans.push(CodeSpan {kind:"",label:code[plain..start].clone()})}
+        if kind=="ref" {
+            spans.push(CodeSpan {kind:"p",label:"{"})
+            spans.push(CodeSpan {kind:"a",label:code[start+1..end-1].clone()})
+            spans.push(CodeSpan {kind:"p",label:"}"})
+        } else {spans.push(CodeSpan {kind,label:code[start..end].clone()})}
+        plain=end
+    }
+    if plain<code.len() {spans.push(CodeSpan {kind:"",label:code[plain..].clone()})}
+    spans
+}

@@ -1,0 +1,136 @@
+namespace bloodhand
+
+priv fn stage_import(app: App, plan: ImportPlan, stage: str, mut paths: Vec<str>) -> J needs { Local } fails { Problem } {
+    let staged = app.clone()
+    staged.home = stage.clone()
+    for folder in plan.folders {
+        let source = import_origin(plan.root,folder)?
+        let target = join(stage,folder)
+        if folder == "AGENTS.md" { write(target,text_file(source,16777216)?)? }
+        else { copy_directory(source,target,0)? }
+        paths.push(folder.clone())
+    }
+    let receipt = safe_folder(stage,"imports/${plan.batch}")?
+    for key in plan.inactive.keys() { private_write(join(receipt,"$key.json"),plan.inactive.get(key).pretty())? }
+    let outputs = obj([])
+    let workspaces = obj([])
+    let context: Vec<str> = []
+    for item in plan.sessions {
+        let name = item.s("name")
+        let source = import_origin(join(plan.root,"sessions"),name)?
+        let staged_dir = transfer_session(staged,source,true)?
+        if fingerprint(required(join(staged_dir,"transcript.json"))?) != item.s("hash") {
+            fail invalid("source_changed","Session $name changed during import. Rerun the import when it is idle.")
+        }
+        let id = leaf(staged_dir)
+        let info = read_object(join(staged_dir,"session.json"))?
+        info.put("import_identity",item.get("identity"))
+        info.put("imported_at",js(stamp()))
+        for key in ["created","updated"] { if !item.s(key).is_empty() { info.put(key,item.get(key)) } }
+        if item.flag("standalone",false) {
+            let source_workspace = item.s("workspace")
+            let shared = if source_workspace.is_empty() { "session-$name" } else { folded(source_workspace) }
+            let new_workspace = workspaces.s(shared)
+            if new_workspace.is_empty() {
+                let dest = "workspaces/$id"
+                let staging_workspace = join(stage,dest)
+                if source_workspace.is_empty() { mkdir(staging_workspace)? }
+                else { copy_directory(source_workspace,staging_workspace,0)? }
+                paths.push(dest.clone())
+                new_workspace = join(app.home,dest)
+                workspaces.put(shared,js(new_workspace))
+            }
+            info.put("cwd",js(new_workspace))
+            info.put("project",J {})
+            let cfg = read_object(join(staged_dir,"config.json"))?
+            cfg.put("workdir",js(new_workspace))
+            save(join(staged_dir,"config.json"),cfg)?
+        }
+        save(join(staged_dir,"session.json"),info)?
+        outputs.put(name,js(id))
+        context.push("sessions/$id")
+    }
+    for relative in context { paths.push(relative.clone()) }
+    let report = migration_report(plan)
+    report.put("batch",js(plan.batch))
+    report.put("imported",outputs)
+    report.put("workspaces",jn(workspaces.size()))
+    report.put("dry_run",jb(false))
+    save(join(receipt,"receipt.json"),report)?
+    paths.push("imports/${plan.batch}")
+    report
+}
+
+priv fn unpublish_import(home: str, stage: str, paths: [str], done: u64) needs { std.sys.Fs } {
+    let i = done
+    while i > 0 {
+        i -= 1
+        let from = join(home,paths[i])
+        let dest = join(stage,paths[i])
+        if !exists(dest) && folded(real(from)) == folded(join(real(home),paths[i])) {
+            std.sys.Fs.rename(from,dest) ?? ()
+        }
+    }
+}
+
+priv fn commit_import(app: App, plan: ImportPlan, stage: str, paths: [str]) needs { Local } fails { Problem } {
+    let lock = acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let config = join(app.home,"config.json")
+    let settings = read_object(config)?
+    if plan.settings.size() > 0 {
+        let receipt = join(stage,"imports/${plan.batch}")
+        let saved = settings.pick(plan.settings.keys())
+        if !imported_secret(saved,0) { private_write(join(receipt,"previous.json"),saved.pretty())? }
+        if connection_settings(plan.settings).size() > 0 && !plan.settings.has("connections") && settings.has("active_connection") {
+            let current = materialize(app,settings)?
+            let profiles = current.get("connections")
+            let key = random_id(6)?
+            profiles.put(key,obj([("name",js("Imported connection")),("config",connection_settings(plan.settings))]))
+            current.put("connections",profiles)
+            activate(mut current,key)?
+            settings = current
+        }
+        if connection_settings(plan.settings).size() > 0 { settings = settings.omit(connection_settings(settings).keys()) }
+        settings.merge(plan.settings)
+        if settings.has("connections") { let _ = materialize(app,settings)? }
+    }
+    for path in paths {
+        let folder = cut(path,"/").0
+        if path.contains("/") { let _ = safe_folder(app.home,folder)? }
+        if exists(join(app.home,path)) { fail invalid("import_collision","Import destination exists: $path") }
+    }
+    let done: u64 = 0
+    errdefer unpublish_import(app.home,stage,paths,done)
+    for path in paths {
+        let dest = join(app.home,path)
+        if exists(dest) { fail problem("Import destination appeared while staging: $path") }
+        std.sys.Fs.rename(join(stage,path),dest) catch { _ => fail problem("Cannot import $path.") }
+        done += 1
+    }
+    if plan.settings.size() > 0 { save(config,settings)? }
+}
+
+priv fn migrate_profile(app: App, args: [str]) -> J needs { Local } fails { Problem } {
+    if member(args,"--dry-run") {
+        let report = migration_report(plan_import(app,args)?)
+        report.put("dry_run",jb(true))
+        return report
+    }
+    let lock = acquire(join(app.home,".imports.lock"),true)?
+    defer close_file(move lock)
+    let plan = plan_import(app,args)?
+    if plan.sessions.is_empty() && plan.folders.is_empty() && plan.settings.size() == 0 && plan.inactive.size() == 0 {
+        let result = migration_report(plan)
+        result.put("dry_run",jb(false))
+        result.put("imported",obj([]))
+        return result
+    }
+    let root = safe_folder(app.home,"imports")?
+    let stage = safe_folder(root,"stage-${plan.batch}")?
+    defer { remove_tree(root,stage) ?? () }
+    let paths: Vec<str> = []
+    let report = stage_import(app,plan,stage,mut paths)?
+    commit_import(app,plan,stage,paths)?
+    report
+}

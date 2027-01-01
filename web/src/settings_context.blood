@@ -1,0 +1,186 @@
+namespace bloodhand_web
+
+priv struct CompactionDraft {
+    priv session:str=""
+    priv enabled:bool=false
+    priv start:str=""
+    priv reserve:str=""
+    priv recent:str=""
+    priv overrides:str=""
+    priv request:u32=0
+    priv issue:str=""
+    priv notice:str=""
+}
+
+priv fn compaction_number(cfg:Value,key:str,empty:str) -> str {
+    if cfg.get(key).raw.is_null() {empty.clone()} else {cfg.get(key).raw.encode()}
+}
+
+priv fn compaction_draft(s:State,current:bool) -> CompactionDraft {
+    let scope=if current {s.chosen.clone()} else {""}
+    let cfg=if scope.is_empty() {s.state.get("config").get("compaction")}
+        else if s.deferred.has("compaction") {s.deferred.get("compaction")}
+        else {s.active.get("config").get("compaction")}
+    let p=CompactionDraft {session:scope,enabled:cfg.yes("enabled"),start:compaction_number(cfg,"threshold_tokens",""),
+        reserve:compaction_number(cfg,"reserve_tokens","16384"),recent:compaction_number(cfg,"keep_recent_tokens","20000")}
+    if cfg.get("model_overrides").raw.is_object() {
+        let raw=cfg.get("model_overrides").raw.encode()
+        p.overrides=std.json.format_pretty(raw) ?? raw
+    }
+    p
+}
+
+priv fn compaction_input(mut s:State,key:str,value:str) -> bool {
+    if s.modal!="settings" || s.prefs.tab!="context" || !key.starts_with("settings-context-") {return false}
+    if s.prefs.compact.request!=0 {return true}
+    match key {
+        "settings-context-apply"=>s.prefs.compact=compaction_draft(s,value=="current")
+        "settings-context-start"=>s.prefs.compact.start=value.clone()
+        "settings-context-reserve"=>s.prefs.compact.reserve=value.clone()
+        "settings-context-recent"=>s.prefs.compact.recent=value.clone()
+        "settings-context-overrides"=>s.prefs.compact.overrides=value.clone()
+        _=>return false
+    }
+    s.prefs.compact.issue=""
+    s.prefs.compact.notice=""
+    true
+}
+
+priv fn compaction_values(p:CompactionDraft) -> Value {
+    let start=parse(p.start.trim())
+    let reserve=parse(first(p.reserve.trim(),"0"))
+    let recent=parse(first(p.recent.trim(),"0"))
+    if !p.start.trim().is_empty() && (start.raw.as_u64() ?? 0)==0 {return Value {}}
+    if reserve.raw.as_u64().is_none() || recent.raw.as_u64().is_none() {return Value {}}
+    let fields=obj([("enabled",bit(p.enabled)),("threshold_tokens",start),("reserve_tokens",reserve),("keep_recent_tokens",recent)])
+    if p.overrides.trim().is_empty() {return fields}
+    let overrides=parse(p.overrides)
+    if !overrides.raw.is_object() {return Value {}}
+    input_setting(fields,"model_overrides",overrides)
+}
+
+priv fn compaction_click(mut s:State,name:str,mut cmds:web.Cmds<u32>) -> bool {
+    if s.prefs.tab!="context" || (name!="compact-toggle" && name!="compact-save") {return false}
+    if s.prefs.compact.request!=0 {return true}
+    s.prefs.compact.issue=""
+    s.prefs.compact.notice=""
+    if name=="compact-toggle" {
+        s.prefs.compact.enabled=!s.prefs.compact.enabled
+        return true
+    }
+    let scope=s.prefs.compact.session.clone()
+    if !scope.is_empty() && scope!=s.chosen {
+        s.prefs.compact.issue=page_label(s,"当前会话已改变，请重新打开上下文设置。","The conversation changed. Reopen Context to continue.")
+        return true
+    }
+    let cfg=compaction_values(s.prefs.compact)
+    if cfg.raw.is_null() {
+        s.prefs.compact.issue=page_label(s,"起始阈值需留空或填写正整数。预留和保留量需为非负整数，模型覆盖需为 JSON 对象。","Enter a positive start or leave it blank, nonnegative whole token counts and a JSON object for overrides.")
+        return true
+    }
+    let payload=obj([("patch",obj([("compaction",cfg)]))])
+    let op=if scope.is_empty() {"preferences"} else {"update"}
+    let id=send_to(mut s,mut cmds,op,payload,scope)
+    s.last_config=id
+    s.prefs.compact.request=id
+    true
+}
+
+priv fn compaction_reply(mut s:State,id:u32,data:Value) -> bool {
+    if id==0 || id!=s.prefs.compact.request {return false}
+    s.prefs.compact.request=0
+    let scope=s.prefs.compact.session.clone()
+    let valid=if scope.is_empty() {data.yes("ok")} else {data.get("info").s("id")==scope && s.chosen==scope}
+    if !valid || !data.s("error").is_empty() {
+        if id==s.last_config {s.last_config=0}
+        s.prefs.compact.issue=first(data.s("error"),page_label(s,"未能保存上下文设置，请重试。","Could not save context settings. Try again."))
+        return true
+    }
+    if data.get("pending").has("compaction") {
+        s.prefs.compact.notice=page_label(s,"当前轮结束后生效。","Applies after the current turn")
+    } else {
+        let cfg=input_setting(s.state.get("config"),"compaction",compaction_values(s.prefs.compact))
+        s.state=input_setting(s.state,"config",cfg)
+        s.prefs.compact.notice=if scope.is_empty() {page_label(s,"已为新会话保存默认设置。","Defaults saved for new conversations")}
+            else {page_label(s,"已保存上下文设置。","Context settings saved")}
+    }
+    false
+}
+
+priv struct TokenField {
+    priv label:str
+    priv note:str
+    priv value:str
+}
+
+priv fn token_input(mut v:web.View<Msg>,id:str,field:TokenField,disabled:bool) {
+    v.div {v=>
+        v.class("card")
+        settings_label(mut v,field.label,field.note)
+        v.input {v=>
+            v.type_attr("number")
+            v.attr("aria-label",field.label)
+            v.attr("min",if id=="start" {"1"} else {"0"})
+            if id=="start" {v.attr("placeholder","Auto")}
+            v.disabled(disabled)
+            v.on_input(.Input("settings-context-$id"))
+            v.value_prop(field.value)
+        }
+    }
+}
+
+priv fn compaction_controls(s:State,mut v:web.View<Msg>) {
+    let p=s.prefs.compact
+    let saving=p.request!=0
+    let label=page_label(s,"自动压缩","Summarize automatically")
+    v.div {v=>
+        v.class("settings-cards")
+        v.div {v=>
+            v.class("card")
+            settings_label(mut v,label,page_label(s,"关闭时由模型自行管理上下文。开启后，上下文将满时会摘要较早的消息并归档原文。","When enabled, summarize older messages as context fills and archive the originals. When disabled, let the model manage its own context."))
+            settings_switch(mut v,label,p.enabled,"compact-toggle","")
+        }
+        if !s.chosen.is_empty() {
+            appearance_options(s,mut v,"settings-context-apply",page_label(s,"应用到","Apply to"),"",
+                [("defaults",page_label(s,"新会话","New conversations")),("current",page_label(s,"当前会话与新会话","This conversation and new ones"))],
+                if p.session.is_empty() {"defaults"} else {"current"})
+        }
+    }
+    if p.enabled {
+        v.div {v=>
+            v.class("more-settings")
+            settings_section(mut v,page_label(s,"何时生成摘要","When to summarize"),"")
+            v.div {v=>
+                v.class("settings-cards")
+                token_input(mut v,"start",TokenField {label:page_label(s,"起始阈值（令牌）","Start at (tokens)"),note:page_label(s,"留空时使用上下文窗口减去预留量。","Leave empty to use the context window minus the headroom."),value:p.start.clone()},saving)
+                token_input(mut v,"reserve",TokenField {label:page_label(s,"预留量（令牌）","Headroom (tokens)"),note:page_label(s,"为模型回复预留。","Kept free for the model's reply"),value:p.reserve.clone()},saving)
+                token_input(mut v,"recent",TokenField {label:page_label(s,"保留最近消息（令牌）","Keep recent (tokens)"),note:page_label(s,"最新消息会逐字保留。","The newest messages, kept word for word"),value:p.recent.clone()},saving)
+                v.div {v=>
+                    v.class("card")
+                    let title=page_label(s,"按模型覆盖（JSON）","Per-model overrides (JSON)")
+                    settings_label(mut v,title,page_label(s,"可选，按供应商和模型指定阈值。","Optional thresholds by provider and model."))
+                    v.textarea {v=>
+                        v.attr("aria-label",title)
+                        v.attr("placeholder",r#"{ "provider/model": { "threshold_tokens": 150000 } }"#)
+                        v.attr("rows","4")
+                        v.disabled(saving)
+                        v.on_input(.Input("settings-context-overrides"))
+                        v.value_prop(p.overrides)
+                    }
+                }
+            }
+        }
+    }
+    v.div {v=>
+        v.class("card")
+        if !p.issue.is_empty() {small_text(mut v,"preferences-error",p.issue)}
+        else {small_text(mut v,"muted",first(p.notice,page_label(s,"摘要会消耗令牌，也可能丢失细节。","A summary loses detail and costs tokens of its own.")))}
+        v.button {v=>
+            v.type_attr("button")
+            v.class("solid")
+            v.disabled(saving)
+            v.on_click(.Click("compact-save",""))
+            v.text(if saving {page_label(s,"保存中…","Saving…")} else {page_label(s,"保存","Save")})
+        }
+    }
+}

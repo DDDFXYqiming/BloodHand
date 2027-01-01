@@ -1,0 +1,84 @@
+namespace trials
+
+priv shareable extern service CounterOutput {
+    @target(os:"windows") fn handle(id:i32) -> u64 = "GetStdHandle";
+    @target(os:"windows") fn close_handle(raw:u64) -> i32 = "CloseHandle";
+    @target(os:"linux") fn close_linux(fd:i32) -> i32 = "close";
+    @target(os:"macos") fn close_mac(fd:i32) -> i32 = "close";
+}
+
+priv fn close_counter_output() -> bool needs {CounterOutput} {
+    match std.os.target() {
+        .Windows=>CounterOutput.close_handle(CounterOutput.handle(-11))!=0
+        .Linux=>CounterOutput.close_linux(1)==0
+        .MacOs=>CounterOutput.close_mac(1)==0
+        .Wasm=>false
+    }
+}
+priv fn counter_reply(id:u64,result:str) needs {std.sys.Stdio} {
+    print_line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+priv fn counter_service(mode:str) -> u8 needs {Host,CounterOutput} fails {Fault} {
+    if mode=="die" {std.sys.Stdio.eprintln("missing service setting");return 3}
+    if mode=="close" {
+        if !close_counter_output() {fail bad("Cannot close stdout")}
+        let _=read_command()?
+        return 0
+    }
+    let pid=std.sys.Process.pid().to_u64()
+    let calls=0u64
+    let page=0u64
+    let initialized=false
+    if mode=="diagnostics" {
+        for noise in ["null","[]","\"starting\"","42","true","service ready"] {print_line(noise)}
+    }
+    loop {
+        let raw=read_command()?
+        if raw.is_empty() {return 0}
+        let item=parse(raw)
+        let id=num(item,"id")
+        let method=field(item,"method")
+        let params=item.get("params") ?? .Null
+        if method=="initialize" {
+            if mode=="start" {std.sys.Clock.sleep(std.time.millis(850))}
+            counter_reply(id,r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}"#)
+            continue
+        }
+        if method=="notifications/initialized" {initialized=true;continue}
+        if !initialized {fail bad("Request before initialization.")}
+        if method=="tools/list" {
+            if mode=="close-second" && page>0 {
+                if !close_counter_output() {fail bad("Cannot close stdout")}
+                let _=read_command()?
+                return 0
+            }
+            let expected=if page==0 {""} else {"$page"}
+            if field(params,"cursor")!=expected {fail bad("Unexpected page cursor.")}
+            page+=1
+            let next=match mode {
+                "duplicate"=>",\"nextCursor\":\"1\""
+                "invalid"=>",\"nextCursor\":23"
+                "empty"=>",\"nextCursor\":false"
+                "endless" | "fifty"=>if mode=="fifty" && page==50 {""} else {",\"nextCursor\":\"$page\""}
+                _=>""
+            }
+            counter_reply(id,"{\"tools\":[{},null,{\"name\":\"counter-$page\",\"description\":\"Count requests.\",\"inputSchema\":{\"type\":\"object\"}}]$next}")
+            continue
+        }
+        if method!="tools/call" {fail bad("Wrong counter method.")}
+        let tool=field(params,"name")
+        if tool=="crash" {std.sys.Stdio.eprintln("counter crashed");return 7}
+        if tool=="no_such_tool" {
+            print_line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Unknown tool: no_such_tool\"}}")
+            continue
+        }
+        calls+=1
+        if tool=="slow" {
+            write("counter.busy","$pid")?
+            std.sys.Clock.sleep(std.time.millis(1400))
+        }
+        counter_reply(id,"{\"content\":[{\"type\":\"text\",\"text\":\"$pid/$calls\"}]}")
+        if tool=="idle" {std.sys.Clock.sleep(std.time.millis(350));return 0}
+    }
+}

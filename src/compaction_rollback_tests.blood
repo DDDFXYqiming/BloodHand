@@ -1,0 +1,139 @@
+namespace bloodhand
+
+test "garbage collection never removes an archive needed for compaction recovery" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-gc-summary")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=archived_session(app,false)?
+        pause(40)
+        let _=gc_run(app,0.0,false)?
+        assert restore_summary(mut s)? && s.items.len()==1
+    }
+}
+
+test "compaction never separates parallel tool results across native protocols" {
+    for provider in [RESPONSES,CHAT,CLAUDE] {
+        let items:Vec<J>=[user_message(provider,"x".repeat(12000),[]),assistant_message(provider,"old answer"),user_message(provider,"new task",[])]
+        for id in ["first","second"] {
+            items.push(tool_item(provider,obj([("name",js("bash")),("call_id",js(id)),("arguments",js(obj([("command",js(id))]).json()))])))
+        }
+        items.push(tool_result(provider,"first","a".repeat(4000)))
+        assert compact_split(items,200).is_none()
+        items.push(tool_result(provider,"second","b".repeat(1200)))
+        let .Some(split)=compact_split(items,200) else {assert false;return}
+        let retained=serial_context(items[split.cut..items.len()],provider)
+        assert split.cut<=3 && retained.contains("first") && retained.contains("second")
+        assert retained.contains("a".repeat(2000)) && retained.contains("b".repeat(1200))
+    }
+}
+
+test "compaction zero budget prevents a first request and an unknown cost stays unknown on restart" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-summary-budget")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let s=open_session(dir,true,Output {})?
+        s.cfg.put("max_cost_usd",jn(0))
+        assert (try check_budget(s,0)).is_err()
+        s.meta.put("cost_known",jb(false))
+        checkpoint(mut s)?
+        let resumed=open_session(dir,true,Output {})?
+        resumed.cfg.put("max_cost_usd",jn(1))
+        resumed.cfg.put("pricing_per_token",parse(r#"{"input":0.00001,"output":0.00002}"#))
+        assert (try check_budget(resumed,0)).is_err()
+        resumed.cfg=resumed.cfg.omit(["max_cost_usd"])
+        check_budget(resumed,0)?
+    }
+}
+
+test "compaction usage checkpoint rejects edits prompt tools and provider or model switches" {
+    let cfg=parse(r#"{"provider":"openai-responses","model":"a"}"#)
+    let s=Session {dir:"",cfg,info:J {},meta:obj([]),items:[user_message(RESPONSES,"first",[])]}
+    let tools=arr([])
+    let point=obj([("tokens",jn(30000)),("count",jn(1)),
+        ("prefix",js(fingerprint(frame_json(J {},s.items,false,false)))),
+        ("request",js(request_fingerprint(s.cfg,"system",tools)))])
+    s.meta.put("compaction_usage",point)
+    assert context_size(s,"system",tools)==30000
+    s.items.push(user_message(RESPONSES,"followup",[]))
+    assert context_size(s,"system",tools)==30000+token_guess(s.items[1..2])
+    assert context_size(s,"updated",tools)<30000 && context_size(s,"system",arr([js("bash")]))<30000
+    s.cfg.put("model",js("b"))
+    assert context_size(s,"system",tools)<30000
+    s.cfg.put("model",js("a"))
+    s.cfg.put("provider",js(CHAT))
+    assert context_size(s,"system",tools)<30000
+    s.cfg.put("provider",js(RESPONSES))
+    s.items[0]=user_message(RESPONSES,"edit",[])
+    assert context_size(s,"system",tools)<30000
+}
+
+priv fn archived_session(app:App,edit:bool) -> Session needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,true,J {})?
+    let s=open_session(dir,true,Output {})?
+    let provider=s.cfg.s("provider")
+    s.items=[user_message(provider,"accepted",[])]
+    checkpoint(mut s)?
+    if edit {
+        s.items.push(user_message(provider,"pending edit",[]))
+        s.pending=true
+        s.items.push(user_message(provider,"before summary",[]))
+        remember_pending_user(mut s)
+        checkpoint(mut s)?
+    }
+    let name="compaction-1-test.json"
+    write(join(dir,"log/outputs/$name"),frame_json(s.other,s.items,false,false))?
+    s.meta.put("summary_archive",js(name))
+    s.meta.put("summary_pending",jb(s.pending))
+    s.meta.put("summary_tail_count",jn(s.tail.len()))
+    s.meta.put("summary_key",js("blocked-key"))
+    s.items=[user_message(provider,"${SUMMARY_START}note$SUMMARY_END",[])]
+    s.pending=true
+    checkpoint(mut s)?
+    s
+}
+
+test "compaction refusal restores late messages exactly once across restart" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-summary-tail")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=archived_session(app,false)?
+        let late=user_message(s.cfg.s("provider"),"during forced summary",[])
+        s.items.push(late.clone())
+        remember_pending_user(mut s)
+        checkpoint(mut s)?
+        let resumed=open_session(s.dir,true,Output {})?
+        assert (try recover_rejection(mut resumed,invalid("http_400","messages.1.content: invalid type"))).is_err()
+        let after=open_session(s.dir,true,Output {})?
+        assert !after.pending && after.items.len()==2 && after.items[1]==late
+        assert after.tail.is_empty() && !after.meta.has("summary_archive") && after.meta.s("rejected_compaction")=="blocked-key"
+        assert !restore_summary(mut after)?
+    }
+}
+
+test "compaction refusal never promotes manual edits and preserves the pending user tail" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-summary-edit")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let s=archived_session(app,true)?
+        let provider=s.cfg.s("provider")
+        s.items.push(user_message(provider,"late",[]))
+        remember_pending_user(mut s)
+        checkpoint(mut s)?
+        assert !recover_rejection(mut s,invalid("http_422","invalid type"))?
+        assert s.meta.has("summary_archive")
+        assert (try recover_rejection(mut s,invalid("http_422","messages[1].content: invalid type"))).is_err()
+        let after=open_session(s.dir,true,Output {})?
+        assert after.pending && after.items.len()==4 && after.tail.len()==2
+        assert after.items[2]==after.tail[0] && after.items[3]==after.tail[1]
+        let good=load(join(s.dir,".state/transcript.last_good.json"))
+        assert good.get("items").size()==1 && !good.json().contains("pending edit")
+        assert revert_context(mut after,"validation","invalid")?
+        assert after.items[1]==user_message(provider,"before summary",[]) && after.items[2]==user_message(provider,"late",[])
+        assert !frame_json(after.other,after.items,false,false).contains("pending edit")
+    }
+}

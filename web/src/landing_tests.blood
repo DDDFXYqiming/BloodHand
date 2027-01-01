@@ -1,0 +1,87 @@
+namespace bloodhand_web
+
+test "landing keeps one draft and separates project choice from model and send actions" {
+    let s=State.open("local")
+    s.ready=true
+    s.cwd="/work/example"
+    s.standalone=false
+    s.composer="pending text"
+    s.state=parse(r#"{"ready":true,"settings":{"web_language":"en"},"projects":[{"path":"/work/example","name":"Example workspace","ids":[]}],"message_modes":["queue"]}"#)
+    let v=web.View.new<Msg>()
+    draw(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("Give the model a BloodHand!") && page.contains("Work in") && page.contains("Example workspace")
+    assert page.contains("New conversation") && page.contains("Ctrl+Enter queues")
+    assert !page.contains("setup-tiles") && page.split("<textarea").len()==2
+    let project=false
+    let model=false
+    let submit=false
+    for binding in v.bindings {
+        if binding.msg is .Click(name,arg) {
+            if name=="menu" && arg=="project" {project=true}
+            if name=="menu" && arg=="model" {model=true}
+            if name=="submit" {submit=true}
+        }
+    }
+    assert project && model && submit
+    s.standalone=true
+    let other=web.View.new<Msg>()
+    landing(s,mut other)
+    let single=other.render_html(.Static)
+    assert single.contains("Each conversation has its own local folder") && !single.contains("Example workspace")
+    assert s.composer=="pending text"
+}
+
+test "landing shows four service routes only when the server reports no model connection" {
+    let s=State.open("local")
+    s.state=parse(r#"{"ready":false}"#)
+    let v=web.View.new<Msg>()
+    landing(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("连接模型即可开始") && page.contains("setup-tiles") && !page.contains("landing-tagline")
+    let services:Vec<str>=[]
+    for binding in v.bindings {
+        if binding.msg is .Click(name,key) && name=="settings-service" {services.push(key.clone())}
+    }
+    assert services.len()==4 && services[0]=="chatgpt" && services[1]=="openai" && services[2]=="anthropic" && services[3]=="pick"
+    s.state=parse("{}")
+    let pending=web.View.new<Msg>()
+    landing(s,mut pending)
+    assert !pending.render_html(.Static).contains("setup-tiles")
+}
+
+test "landing sidebar lists pinned sessions both in their project and above standalone conversations" {
+    let s=State.open("local")
+    s.state=parse(r#"{"settings":{"web_language":"en"},"projects":[{"name":"Work A","path":"p","ids":["pin","work"]},{"name":"Empty B","path":"b","ids":[]}],"sessions":[{"id":"pin","pinned":true,"title":"Pinned work","interactive":true,"project":"p"},{"id":"work","title":"Project task","interactive":true,"project":"p","busy":true},{"id":"solo","title":"Solo task","unread":true}]}"#)
+    let v=web.View.new<Msg>()
+    session_groups(s,mut v)
+    let page=v.render_html(.Static)
+    assert page.contains("Pinned") && page.contains("Conversations") && page.contains("Projects")
+    assert page.contains("No sessions yet") && page.contains("Work A") && page.contains("Empty B")
+    assert page.contains("session running") && page.contains("session unseen")
+    let opened:Vec<str>=[]
+    for binding in v.bindings {
+        if binding.msg is .Click(name,key) && name=="open" {opened.push(key.clone())}
+    }
+    assert opened==["pin","solo","pin","work"]
+    assert page.contains(side_session_id(":pin:pin")) && page.contains(side_session_id("pin"))
+}
+
+test "conversation retains the title and stop control and moves usage into more actions" {
+    let s=State.open("local")
+    s.ready=true
+    s.state=parse(r#"{"ready":true,"settings":{"web_language":"en"}}"#)
+    s.chosen="current"
+    s.busy=true
+    s.active=parse(r#"{"info":{"id":"current","title":"Active chat"},"config":{"context_window":1024},"usage":{"last_context_tokens":48,"input_tokens":32,"output_tokens":16}}"#)
+    let v=web.View.new<Msg>()
+    draw(s,mut v)
+    let page=v.render_html(.Static)
+    assert !page.contains("landing-brand") && page.contains("Active chat") && page.contains("send stop")
+    assert !page.contains("Context 48 / 1024") && !page.contains("32 in · 16 out") && page.contains("Esc stops")
+    let menu=web.View.new<Msg>()
+    s.menu="conversation-more"
+    conversation_menu(s,mut menu)
+    assert menu.render_html(.Static).contains("48 of 1.0K tokens in context")
+    assert page.split("<textarea").len()==2
+}

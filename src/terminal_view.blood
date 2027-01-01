@@ -1,0 +1,300 @@
+namespace bloodhand
+
+priv struct TextRow {
+    priv text: str
+    priv style: terminal.Style
+    priv skip:u64=0
+    priv after:str="\n"
+    priv choice:Option<u64>=.None
+    priv page:Option<u64>=.None
+    priv source:u64=0
+    priv links:Vec<WebSpan>=[]
+    priv code:bool=false
+}
+
+priv fn style_for(kind:str,light:bool) -> terminal.Style {
+    let color=match kind {
+        "user" | "accent" | "command"=>if light {terminal.rgb(107,63,242)} else {terminal.rgb(164,139,255)}
+        "text" | "assistant"=>if light {terminal.rgb(11,11,12)} else {terminal.rgb(245,245,242)}
+        "dim" | "tool_result" | "reasoning" | "meta" | "transcript_edit"=>if light {terminal.rgb(102,102,107)} else {terminal.rgb(156,156,161)}
+        "rule"=>if light {terminal.rgb(180,180,174)} else {terminal.rgb(85,85,92)}
+        "ok"=>if light {terminal.rgb(26,127,55)} else {terminal.rgb(92,201,139)}
+        "err" | "error"=>if light {terminal.rgb(207,34,46)} else {terminal.rgb(255,107,107)}
+        "warn" | "question"=>if light {terminal.rgb(143,95,0)} else {terminal.rgb(242,184,75)}
+        "code" | "tool_call"=>if light {terminal.rgb(42,95,209)} else {terminal.rgb(143,182,255)}
+        "shell"=>if light {terminal.rgb(217,42,94)} else {terminal.rgb(255,77,141)}
+        "str"=>if light {terminal.rgb(34,114,63)} else {terminal.rgb(154,217,174)}
+        "num"=>if light {terminal.rgb(138,83,0)} else {terminal.rgb(237,194,122)}
+        "add_bg"=>if light {terminal.rgb(220,243,224)} else {terminal.rgb(20,54,31)}
+        "del_bg"=>if light {terminal.rgb(251,226,224)} else {terminal.rgb(69,26,32)}
+        "add"=>if light {terminal.rgb(26,127,55)} else {terminal.rgb(126,226,168)}
+        "del"=>if light {terminal.rgb(207,34,46)} else {terminal.rgb(255,168,180)}
+        "band"=>if light {terminal.rgb(233,233,228)} else {terminal.rgb(38,38,43)}
+        _=>return terminal.default_style()
+    }
+    let strong=kind=="user" || kind=="question" || kind=="command"
+    terminal.style_full(color,.Default,if strong {terminal.ATTR_BOLD} else {terminal.ATTR_NONE})
+}
+
+priv fn safe_terminal_text(text: str) -> str {
+    let clean = std.bytes.Bytes.new()
+    if text.contains("\t") {
+        let stripped=std.bytes.Bytes.new()
+        let pending:ansi.Pending = .None
+        ansi.strip_into(text,mut pending,.All,mut stripped)
+        let first_part=true
+        for part in stripped.into_str_lossy().split("\t") {
+            if !first_part {clean.push_byte(9)}
+            terminal.push_sanitized(mut clean,part,true)
+            first_part=false
+        }
+    } else {terminal.push_sanitized(mut clean, text, true)}
+    clean.into_str_lossy()
+}
+
+priv fn console_wrap(mut rows: Vec<TextRow>, text: str, width: u64, style: terminal.Style) {
+    let safe = safe_terminal_text(text)
+    if width>=4 && east_asian(safe) {wrap_multilingual(mut rows,safe,width,style);return}
+    let pos: u64 = 0
+    while pos <= safe.len() {
+        let run = ui.tokens.next_wrapped_line(safe, width, mut pos)
+        let after=if pos>safe.len() {"\n"} else {safe[run.end..pos].clone()}
+        rows.push(TextRow { text: safe[run.start..run.end].clone(), style,after })
+    }
+}
+
+priv fn wrap_question(mut rows:Vec<TextRow>,text:str,width:u64,style:terminal.Style) {
+    let first=true
+    for line in text.split("\n") {
+        let reply=line.starts_with("› ")
+        let indent=reply || first
+        let words=if reply {without(line,"› ")} else {line.clone()}
+        let start=rows.len()
+        console_wrap(mut rows,words,if indent && width>2 {width-2} else {width},style)
+        if indent {
+            for n in start..rows.len() {
+                let lead=if n!=start {"  "} else if reply {"› "} else {"◇ "}
+                rows[n].text="$lead${rows[n].text}"
+                rows[n].skip=lead.len()
+            }
+        }
+        first=false
+    }
+}
+
+priv fn console_rows(c: Console, width: u64) -> Vec<TextRow> {
+    let rows: Vec<TextRow> = []
+    let upper=if c.meter.active {std.num.min<u64>(c.log.len(),c.meter.visible)} else {c.log.len()}
+    let start = if c.verbose || upper <= 40 { 0 } else { upper - 40 }
+    if start>0 {
+        for i in start..upper {if c.log[i].s("kind")=="user" {start=i;break}}
+    }
+    let muted = style_for("meta", c.light)
+    if c.mode=="trust" {
+        console_wrap(mut rows,c.trust_path,width,style_for("user",c.light))
+        console_wrap(mut rows,TRUST_DETAIL,width,muted)
+        return rows
+    }
+    if start > 0 { console_wrap(mut rows, "  前面还有 $start 条记录，Ctrl+O 展开", width, muted) }
+    let through=start
+    let tagged=rows.len()
+    for i in start..upper {
+        while tagged<rows.len() {rows[tagged].source=i;tagged+=1}
+        if i>start {terminal_receipt(mut rows,c,i,width)}
+        if i<through {continue}
+        let item = c.log[i]
+        let kind = item.s("kind")
+        if kind=="interrupt" {console_wrap(mut rows,"  ╰─ Interrupted",width,style_for("error",c.light));continue}
+        if kind=="tool_call" && !c.verbose {
+            through=command_run(mut rows,c,i,upper,width)
+            if through>i {continue}
+        }
+        if kind=="reasoning" && !c.show_thinking {continue}
+        if kind=="tool_result" && !c.verbose && bash_parts(item.s("text")).1 {continue}
+        let text = item.s("text")
+        if text.is_empty() { continue }
+        if kind=="question" {wrap_question(mut rows,text,width,style_for(kind,c.light));continue}
+        if kind == "user" || kind == "assistant" { rows.push(TextRow { text: "", style: muted }) }
+        if kind=="assistant" {wrap_reply(mut rows,text,width,c.light);continue}
+        let content = match kind {
+            "tool_call" => "  ├─ ${command_header(item,c.verbose)}"
+            "tool_result" => "  │  ${if c.verbose { text.clone() } else { tail(text, 240) }}"
+            "user" => "› ${fold_input(text,c.verbose)}"
+            "shell" => own_shell_lines(text,c.verbose,c.viewport_h)
+            "reasoning"=> render_reasoning(text,"full",!item.flag("interrupted",false),true)
+            "error" => "× $text"
+            _ => "  $text"
+        }
+        let base=rows.len()
+        console_wrap(mut rows, content, width, style_for(kind, c.light))
+        rows[base].skip=match kind {
+            "tool_call"=>"  ├─ ".len()
+            "tool_result"=>"  │  ".len()
+            "user"=>"› ".len()
+            "error"=>"× ".len()
+            _=>2
+        }
+    }
+    while tagged<rows.len() {rows[tagged].source=upper;tagged+=1}
+    if c.meter.active {return rows}
+    if upper>start {terminal_receipt(mut rows,c,upper,width)}
+    if !c.thinking.is_empty() && c.show_thinking { console_wrap(mut rows, tail(render_reasoning(c.thinking,"full",false,true),1024), width, muted) }
+    if !c.live.is_empty() {wrap_reply(mut rows,c.live,width,c.light)}
+    if !c.running_command.is_empty() && !c.verbose && !c.job.is_empty() {
+        console_wrap(mut rows,command_activity(c,width,c.frame_tick),width,muted)
+    }
+    if !c.tool_output.is_empty() { console_wrap(mut rows,visible_stream(c.tool_output,c.verbose,4),width,muted) }
+    if !c.shell_live.is_empty() {console_wrap(mut rows,own_shell_lines(c.shell_live,c.verbose,c.viewport_h),width,muted)}
+    for entry in c.queue {
+        let waiting=if entry.flag("queued",false) {"下一轮"} else {"下一步"}
+        console_wrap(mut rows,"  ↳ ${console_waiting(entry)} · $waiting · ↑ 取回",width,muted)
+    }
+    rows
+}
+
+priv fn draw_row(mut screen: terminal.Screen, at: u64, text: str, style: terminal.Style) {
+    if screen.cols > 2 && at < screen.rows.to_u64() {
+        let _ = terminal.put_str_clipped(mut screen.grid, 1, at, screen.cols.to_u64() - 2, text, style)
+    }
+}
+
+priv const TRUST_DETAIL:str="无论如何选择，命令都以你的权限运行。BloodHand 没有沙箱。处理不可信代码时请使用容器。"
+
+priv fn menu_header(c: Console) -> str {
+    match c.mode {
+        "trust" => "信任这个目录中的文件吗？"
+        "signin"=>"登录 BloodHand"
+        "signin-default"=>"为新会话切换默认连接？"
+        "mcp"=>"选择 MCP 服务查看工具"
+        "signin-services"=>"选择服务"
+        "signin-storage"=>"将 GitHub 登录凭据保存在文件中？"
+        "signout"=>"选择要退出的账号或移除的密钥"
+        "signout-confirm"=>"确认修改已保存的凭据？"
+        "resume" => "选择对话    Ctrl+A ${if c.all_sessions {"当前目录"} else {"所有目录"}}    Ctrl+R 重命名    Ctrl+D 移至回收站"
+        "resume-rename" => "重命名对话"
+        "copy-code"=>"选择要复制的代码块"
+        "theme"=>"终端配色"
+        "shortcuts"=>"${c.selected+1}/3 · ↑↓ 翻页 · Esc 关闭"
+        "find"=>"搜索对话 · ${if c.find_total==0 {0u64} else {c.find_index+1}}/${c.find_total} · ↑↓ 切换"
+        "resume-delete" => "移至回收站？"
+        "recall" => "搜索已发送的内容    输入筛选，Enter 填入，Esc 返回"
+        "confirm-model" => "服务未列出此模型，请确认名称"
+        "answer" => c.question.get("questions").at(if c.terminal {c.answer_at} else {c.replies.len()}).s("title")
+        "undo" => "撤销这些文件修改？"
+        "undo-overwrite" => "还要覆盖你后来做的修改吗？"
+        "undo-backup" => "找回上次回退时覆盖的个人修改？"
+        "rewind" => "回退到哪条消息之前？"
+        "restore" => "选择要恢复的内容"
+        "overwrite" => "有后续修改，是否覆盖并保留副本？"
+        "model" => model_tab_title(c)
+        "effort" => "思考等级"
+        "thinking"=>"推理摘要"
+        _ => ""
+    }
+}
+
+priv fn console_editor(c:Console,width:u64) -> Vec<TextRow> {
+    let editor: Vec<TextRow> = []
+    let body = "${c.draft[0..c.pos]}▏${c.draft[c.pos..c.draft.len()]}"
+    let shell=c.mode.is_empty() && !c.normal && c.draft.starts_with("!")
+    if shell && body.starts_with("!") {body="! ${without(body,"!")}"}
+    let lead = if c.normal { "N " } else if shell {""} else { "› " }
+    console_wrap(mut editor, "$lead$body", width - 2, terminal.default_style())
+    editor
+}
+
+priv fn editor_height(rows:u64,height:u64) -> u64 {
+    std.num.min<u64>(rows,std.num.min<u64>(height/3,6))
+}
+
+priv fn footer_extra(c:Console,height:u64) -> u64 {
+    if !c.footer.is_empty() && c.mode.is_empty() && height>=9 {1} else {0}
+}
+
+priv fn console_view(mut screen: terminal.Screen, c: Console, stamp: u64) {
+    terminal.clear(mut screen.grid)
+    let height = screen.rows.to_u64()
+    let width = screen.cols.to_u64()
+    let accent = style_for("user",c.light)
+    let muted = style_for("meta", c.light)
+    if height < 7 || width < 19 { draw_row(mut screen, 0, "BloodHand", accent); return }
+    if c.mode=="shortcuts" {
+        let grouped=shortcut_lines(width-2)
+        let compact=grouped.len()<height && width>=54
+        let hints=if compact {grouped.clone()} else {shortcut_page(c.selected)}
+        for i in 0..std.num.min<u64>(height-1,hints.len()) {draw_row(mut screen,i,hints[i],muted)}
+        draw_row(mut screen,height-1,if compact {"? 或 Esc 关闭"} else {menu_header(c)},accent)
+        return
+    }
+    let subtitle = first(c.title, c.app.cwd)
+    let right = first(c.config.s("model"), "未选择模型")
+    let title="BloodHand  ${safe_terminal_text(subtitle)}"
+    if width>=75 && c.mode.is_empty() {
+        let keys="Ctrl+O 详情  Ctrl+F 搜索"
+        let key_width=ui.tokens.str_width_with(keys,.Unicode)
+        draw_row(mut screen,0,ui.tokens.fit(title,width-key_width-4,.Right),accent)
+        let _=terminal.put_str(mut screen.grid,width-key_width-1,0,keys,muted)
+    } else {draw_row(mut screen,0,title,accent)}
+    let effort = c.config.s("reasoning_effort")
+    draw_row(mut screen,1,"$right · $effort · ${console_usage(c)}",muted)
+    let editor=console_editor(c,width)
+    let editor_h=editor_height(editor.len(),height)
+    let footer = height - 1
+    let extra=footer_extra(c,height)
+    if extra>0 {draw_footer(mut screen,footer-1,c.footer)}
+    let bar = footer - editor_h - 1 - extra
+    let completing=completion_visible(c)
+    let picker=picker_lines(c,width-2,if bar>3 {bar-3} else {0})
+    let choices=picker.len()
+    let top = if (!c.mode.is_empty() || completing) && bar > choices + 2 { bar - choices - 1 }
+        else if c.mode.is_empty() && c.meter.active && width>=72 && bar>=6 {bar-3} else {bar}
+    if top > 2 {
+        let rows = console_rows(c, width - 2)
+        if rows.is_empty() && c.mode.is_empty() && c.job.is_empty() && !c.meter.active {
+            draw_row(mut screen, top / 2, "输入任务开始工作", style_for("user", c.light))
+            draw_row(mut screen, top / 2 + 1, "/resume 打开对话   /model 切换模型   /help 查看快捷键", muted)
+            if !c.sign_in.is_empty() && top>=9 {draw_row(mut screen,top/2+3,safe_terminal_text(c.sign_in),muted)}
+        } else {
+            let visible = top - 2
+            let offset = if rows.len() > visible { rows.len() - visible } else { 0 }
+            let from = if offset > c.page { offset - c.page } else { 0 }
+            for i in 0..std.num.min<u64>(visible, rows.len() - from) {
+                draw_selection(mut screen,2+i,rows[i+from],i+from,c.selection)
+                if !c.selection.active {draw_links(mut screen,2+i,rows[i+from],c.light,c.true_color)}
+                if rows[i+from].code && !c.selection.active {draw_code(mut screen,rows[i+from],2+i,c.light)}
+                if c.mode=="find" {highlight_hits(mut screen,c,rows[i+from],i+from,2+i)}
+            }
+        }
+    }
+    if (!c.mode.is_empty() || completing) && bar>choices {
+        let base = bar - choices
+        draw_row(mut screen, base - 1, picker_heading(c,width-2), accent)
+        for i in 0..choices {
+            draw_row(mut screen,base+i,picker[i].text,picker[i].style)
+        }
+    }
+    let warning = if c.mode=="model" {model_action_hint(c)} else if !c.info.is_empty() { c.info.clone() } else if !c.job.is_empty() {
+        let dots = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
+        let elapsed=working_seconds(c,stamp)
+        let time=terminal_duration(elapsed)
+        let message=console_activity(c,stamp)
+        let caption=if width>time.len()+8 {ui.tokens.fit(message,width-time.len()-8,.Right)} else {""}
+        "${dots[(stamp / 120) % 10]} $caption   $time"
+    } else if !c.images.is_empty() { "已附加 ${c.images.len()} 张图片" } else { "─".repeat(width - 2) }
+    draw_row(mut screen, bar, safe_terminal_text(warning), if c.info.is_empty() { muted } else { style_for("question", c.light) })
+    for i in 0..editor_h { draw_row(mut screen, bar + 1 + i, editor[editor.len() - editor_h + i].text, terminal.default_style()) }
+    let help = if (!c.mode.is_empty() || completing) && width<55 {"Esc 返回 ↑↓ 选择 Enter 确认"}
+        else if completing {"↑↓ 选择    Tab 补全    Enter 确认    Esc 收起"}
+        else if c.mode=="model" {"←→ 切换连接    ↑↓ 选择    输入搜索    Enter 确认    Esc 返回"}
+        else if c.mode=="answer" { "↑↓ 选择    Tab 切题    Enter 确认    ${c.answer_key.label} 返回草稿    Esc 跳过" }
+        else if c.question.has("id") { "${c.answer_key.label} 回答问题    未提交的消息保留在输入框中" }
+        else if !c.mode.is_empty() { "↑↓ 选择    Enter 确认    Esc 返回" }
+        else if !c.job.is_empty() { "Esc 停止    Enter 补充    Ctrl+Enter 换行    Ctrl+O 详情" }
+        else { "Enter 发送    ? 快捷键    Shift+Enter 换行    Tab 补全    Ctrl+R 历史    /help" }
+    if c.mode.is_empty() && !completing && !c.question.has("id") && !c.meter.active && (width>22 || c.footer.is_empty()) {
+        draw_terminal_status(mut screen,c,footer)
+    } else {
+        draw_row(mut screen,footer,help,muted)
+        if c.meter.active {draw_meter(mut screen,c,stamp,footer,bar)}
+    }
+}

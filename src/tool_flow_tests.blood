@@ -1,0 +1,153 @@
+namespace bloodhand
+
+test "transport fallback clears unaccepted text and restores the retry notice until progress" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-retry-output")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let root=run_folder(app,leaf(s.dir))
+        let dir=join(root,"current-run")
+        mkdir(dir)?
+        write(join(root,"current"),"current-run")?
+        save(join(dir,"run.json"),obj([("start",jf(now()))]))?
+        let out=Output {path:join(dir,"events.jsonl")}
+        emit(out,"text",parse(r#"{"delta":"discard"}"#))
+        let trace=Trace {}
+        fallback_http(mut trace,out,interrupted_stream())
+        let ui=ui_session(app,s.dir)?
+        assert ui.s("live").is_empty() && ui.s("tool").contains("HTTPS") && trace.ws_off
+        let c=terminal_fixture()
+        for event in event_batch(dir,0).get("events").list() { console_event(mut c,event) }
+        assert c.live.is_empty() && c.status.contains("HTTPS")
+        emit(out,"text",parse(r#"{"delta":"accepted"}"#))
+        let ready=ui_session(app,s.dir)?
+        assert ready.s("live")=="accepted" && ready.s("tool").is_empty()
+    }
+}
+
+test "tool flow output respects the character cap with incomplete multibyte tails" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-output-cap")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"log")
+        let out=Output {path:join(tmp.path(),"events.jsonl")}
+        write(path,"中".repeat(21000))?
+        let log=ToolTail {path,offset:0,next:0}
+        follow_output(mut log,out)
+        follow_output(mut log,out)
+        let events=read(out.path).lines()
+        assert events.len()==1 && characters(parse(events[0]).s("delta"))==20000
+        let bytes:[u8]="A🦜B"
+        for n in 1..5u64 { assert complete_output(bytes[0..n])==1 }
+        assert complete_output(bytes)==bytes.len && complete_output(bytes[0..5])==5
+    }
+}
+
+test "tool flow resuming at the event cursor keeps running output apart from the model" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-resume-output")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let root=run_folder(app,leaf(s.dir))
+        let dir=join(root,"current-run")
+        mkdir(dir)?
+        write(join(root,"current"),"current-run")?
+        save(join(dir,"run.json"),obj([("start",jf(now()))]))?
+        let out=Output {path:join(dir,"events.jsonl")}
+        emit(out,"tool_start",parse(r#"{"args":{"command":"echo ok"}}"#))
+        emit(out,"tool_output",parse(r#"{"delta":"第一行"}"#))
+        let ui=ui_session(app,s.dir)?
+        assert ui.s("tool_output")=="第一行" && ui.s("live").is_empty()
+        let c=terminal_fixture()
+        c.tool_output=ui.s("tool_output")
+        emit(out,"tool_output",parse(r#"{"delta":"第二行"}"#))
+        let batch=event_batch(dir,ui.n("cursor"))
+        for event in batch.get("events").list() { console_event(mut c,event) }
+        assert c.tool_output=="第一行第二行" && c.live.is_empty()
+        emit(out,"tool_end",parse(r#"{"result":"done"}"#))
+        for event in event_batch(dir,batch.n("next")).get("events").list() { console_event(mut c,event) }
+        assert c.tool_output.is_empty() && c.log.len()==1
+        assert ui_session(app,s.dir)?.s("tool_output").is_empty()
+    }
+}
+
+priv fn tool_session(app:App) -> Session needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,true,J {})?
+    let out=Output {control:dir.clone(),path:join(dir,"events.jsonl"),turn:1}
+    let s=open_session(dir,true,out)?
+    s.cfg.put("provider",js(RESPONSES))
+    s
+}
+
+priv fn tool_input(name:str,raw:str) -> J {
+    obj([("name",js(name)),("arguments",js(raw)),("call_id",js("first"))])
+}
+
+test "tool flow malformed JSON returns a distinct error to the originating call" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-args")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        run_call(app,mut s,tool_input("bash","{\"command\":"),1)?
+        assert s.items.len()==1 && s.items[0].s("call_id")=="first"
+        assert s.items[0].s("output").starts_with("bash: arguments are not valid JSON (")
+        assert s.meta.n("bash_calls")==0
+        let lines=read(s.out.path).lines()
+        assert lines.len()==2 && parse(lines[0]).get("args")==obj([])
+        assert parse(lines[1]).s("result")==s.items[0].s("output")
+    }
+}
+
+test "tool flow errors in question delivery are reported as tool results" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-delivery")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.out.control=join(s.dir,"ordinary-file")
+        write(s.out.control,"keep")?
+        run_call(app,mut s,tool_input("request_user_input",r#"{"questions":[{"title":"Which?"}]}"#),1)?
+        assert s.items.len()==1 && s.items[0].s("output").starts_with("request_user_input: the tool call failed (")
+        assert read(join(s.dir,"log/journal.jsonl")).contains("\"kind\":\"tool_error\"")
+        assert read(s.out.control)=="keep" && s.meta.n("tool_calls")==1
+        let events=read(s.out.path).lines()
+        assert parse(events[events.len()-1]).s("type")=="tool_end"
+    }
+}
+
+test "tool flow interrupted runs never become ordinary tool errors" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stop")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        write(join(s.dir,"interrupt"),"")?
+        let result=try run_call(app,mut s,tool_input("bash",r#"{"command":"printf never"}"#),1)
+        assert result is .Err(Problem {code:"interrupted",..})
+        assert s.items.is_empty() && !file(s.out.path)
+    }
+}
+
+test "tool flow running bash streams UTF8 output without the command and keeps a single final result" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stream-shell")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let script="printf '\\344\\270'; sleep 0.45; printf '\\255\\346\\226\\207\\n'; sleep 0.7; printf done"
+        let args=obj([("command",js(script))])
+        run_call(app,mut s,tool_input("bash",args.json()),1)?
+        let stream=""
+        let events=read(s.out.path).lines()
+        for row in events {
+            let event=parse(row)
+            if event.s("type")=="tool_output" { stream.push(event.s("delta")) }
+        }
+        assert stream.starts_with("中文\n") && !stream.contains("�") && !stream.contains("printf")
+        assert parse(events[0]).s("type")=="tool_start" && parse(events[events.len()-1]).s("type")=="tool_end"
+        assert s.items.len()==1 && s.items[0].s("output").starts_with("中文\ndone\n[exit 0,")
+    }
+}

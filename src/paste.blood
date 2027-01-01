@@ -1,0 +1,163 @@
+namespace bloodhand
+
+priv struct Paste {
+    priv bytes:Vec<u8>=[]
+    priv label:str
+    priv value:str
+    priv image:bool=false
+}
+
+priv struct InputFrame {
+    priv value:str
+    priv pos:u64
+}
+
+priv fn save_input(mut c:Console) {
+    if c.undo.len()>=100 {c.undo=c.undo.slice(1,c.undo.len())}
+    c.undo.push(InputFrame {value:c.draft.clone(),pos:c.pos})
+    c.redo.clear()
+}
+
+priv fn undo_input(mut c:Console,redo:bool) {
+    let frame=InputFrame {value:c.draft.clone(),pos:c.pos}
+    if redo {
+        if c.redo.is_empty() {return}
+        let n=c.redo.len()-1
+        c.draft=c.redo[n].value.clone()
+        c.pos=c.redo[n].pos
+        c.redo.truncate(n)
+        c.undo.push(move frame)
+    } else {
+        if c.undo.is_empty() {return}
+        let n=c.undo.len()-1
+        c.draft=c.undo[n].value.clone()
+        c.pos=c.undo[n].pos
+        c.undo.truncate(n)
+        c.redo.push(move frame)
+    }
+}
+
+priv fn clear_pastes(mut c:Console) {
+    c.undo.clear()
+    c.redo.clear()
+    c.pastes.clear()
+    c.yank=""
+    c.vi_op=""
+}
+
+priv fn token_bounds(text:str,at:u64) -> (u64,u64) {
+    if at>=text.len() {return (at,at)}
+    let left=at
+    while left>0 && at-left<80 && text.byte(left)!='[' {left-=1}
+    if text.byte(left)!='[' {return (at,at)}
+    let s=text[left..]
+    let image=s.starts_with("[Image #")
+    if !image && !s.starts_with("[Pasted text #") {return (at,at)}
+    let i=if image {8u64} else {14u64}
+    let id=i
+    while i<s.len() && s.byte(i)>='0' && s.byte(i)<='9' {i+=1}
+    if i==id {return (at,at)}
+    if !image {
+        if !s[i..].starts_with(" +") {return (at,at)}
+        i+=2
+        let count=i
+        while i<s.len() && s.byte(i)>='0' && s.byte(i)<='9' {i+=1}
+        if i==count || !s[i..].starts_with(" lines") {return (at,at)}
+        i+=6
+    }
+    if i>=s.len() || s.byte(i)!=']' || at>left+i {return (at,at)}
+    (left,left+i+1)
+}
+
+priv fn paste_label(mut c:Console,body:str,image:bool) -> str {
+    let lines=strip_linefeeds(body).split("\n").len()
+    if !image && lines<=20 && std.text.char_count(body)<=1500 {return body.clone()}
+    let n=1u64
+    for item in c.pastes {if item.image==image {n+=1}}
+    let label=if image {"[Image #$n]"} else {"[Pasted text #$n +$lines lines]"}
+    c.pastes.push(Paste {label:label.clone(),value:body.clone(),image})
+    "$label "
+}
+
+priv fn paste_input(mut c:Console,data:str) needs {Local} {
+    if c.mode=="answer" {
+        if c.answer_at<c.replies.len() {c.selected=c.values.len();insert_input(mut c,data.replace("\n"," "))}
+        return
+    }
+    if !c.mode.is_empty() {insert_input(mut c,data); return}
+    if data.is_empty() {
+        let png=clipboard_png(c.app.cwd) catch {e=>{c.info="Nothing to paste: no text on the clipboard, and no image could be read (${e.message})";return}}
+        if png.len()==0 {c.info="Nothing to paste: no text or image on the clipboard";return}
+        paste_clipboard_png(mut c,png.view_of(),false)
+        return
+    }
+    let raw=data.trim()
+    if !raw.is_empty() && raw.len()<4096 && !raw.contains("\n") {
+        let input=pasted_image_path(raw,c.app.cwd)
+        if !input.is_empty() {
+            let image=std.sys.Fs.read_regular_bounded_nofollow(input,MAX_IMAGE) ?? std.bytes.Bytes.new()
+            if complete_image(image.view_of()) {
+                let label=paste_label(mut c,input,true)
+                let n=c.pastes.len()-1
+                c.pastes[n].bytes=std.bytes.Bytes.into_vec(move image)
+                insert_input(mut c,label)
+                return
+            }
+        }
+    }
+    let label=paste_label(mut c,data,false)
+    insert_input(mut c,label)
+}
+
+priv fn expand_pastes(c:Console,text:str,history:bool) -> str {
+    let value=""
+    let pos=0u64
+    let from=0u64
+    while pos<text.len() {
+        let start=text.find_from("[",pos) ?? text.len()
+        if start==text.len() {break}
+        pos=start+1
+        let (_,end)=token_bounds(text,start)
+        if end<=start {continue}
+        for paste in c.pastes {
+            if paste.label!=text[start..end] {continue}
+            value.push(text[from..start])
+            if !paste.image || history {value.push(paste.value)} else {value.push(paste.label)}
+            from=end
+            pos=end
+            break
+        }
+    }
+    value.push(text[from..])
+    value
+}
+
+priv fn send_composer(mut c:Console,text:str,queued:bool) needs {Local} fails {Problem} {
+    let input=expand_pastes(c,text,false)
+    ensure_session(mut c)?
+    let selected=console_images(c,input)?
+    let prior=std.mem.replace(mut c.images,selected.urls)
+    console_send(mut c,input,queued,false) catch {e=>{c.images=prior;fail e.clone()}}
+    if !selected.labels.is_empty() || !selected.problems.is_empty() {
+        let info=selected.labels.clone()
+        info.append_cloned(selected.problems)
+        c.info=std.text.join(info," · ")
+    }
+    clear_pastes(mut c)
+}
+
+priv fn editor_draft(mut c:Console) needs {Local} fails {Problem} {
+    let path=join(c.app.home,".draft-${random_id(12)?}.md")
+    let body=c.draft.clone()
+    for item in c.pastes {if !item.image {body=body.replace(item.label,item.value)}}
+    private_write(path,body)?
+    c.editing=true
+    c.launch=path.clone()
+}
+
+priv fn finish_draft(mut c:Console,path:str) needs {Local} fails {Problem} {
+    defer erase_file(path)
+    let text=std.sys.Fs.read_text(path) catch {_=>fail problem("Cannot read the edited draft.")}
+    save_input(mut c)
+    fill_draft(mut c,text)
+}

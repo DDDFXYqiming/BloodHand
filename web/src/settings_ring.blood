@@ -1,0 +1,121 @@
+namespace bloodhand_web
+
+priv struct UsageSlice {
+    priv name:str=""
+    priv color:str=""
+    priv clip:str=""
+    priv share:str=""
+    priv amount:str=""
+    priv caption:str=""
+}
+
+priv fn usage_color(at:u64) -> str {
+    let colors:Vec<(u64,u64,u64)>=[(255,196,46),(255,138,42),(255,74,74),(255,77,141),(212,61,208),(122,77,255),(58,120,255),(34,195,243)]
+    let part=std.num.min<u64>(at,36000)*7
+    let i=std.num.min<u64>(part/36000,6)
+    let t=part-i*36000
+    let a=colors[i]
+    let b=colors[i+1]
+    let r=(a.0*(36000-t)+b.0*t+18000)/36000
+    let g=(a.1*(36000-t)+b.1*t+18000)/36000
+    let blue=(a.2*(36000-t)+b.2*t+18000)/36000
+    "rgb($r $g $blue)"
+}
+
+priv fn usage_clip(from:u64,to:u64) -> str {
+    if from==0 && to==36000 {return "none"}
+    let path="polygon(50% 50%,calc(50% + 80% * sin(calc($from * .01deg))) calc(50% - 80% * cos(calc($from * .01deg)))"
+    for (angle,point) in [(4500u64,"100% 0"),(13500u64,"100% 100%"),(22500u64,"0 100%"),(31500u64,"0 0")] {
+        if from<angle && angle<to {path.push(",$point")}
+    }
+    path.push(",calc(50% + 80% * sin(calc($to * .01deg))) calc(50% - 80% * cos(calc($to * .01deg))))")
+    path
+}
+
+priv fn usage_slices(s:State,report:SettingsUsage) -> Vec<UsageSlice> {
+    let rows:Vec<UsageSlice>=[]
+    let names:Map<str,u64>=Map.new()
+    let positive=0u64
+    for model in report.models {
+        let name=pretty_model(model.name)
+        let n=names.get(name) ?? 0
+        let _=names.put(name,n+1)
+        if model.cost>0.0 {positive+=1}
+    }
+    let total=0.0
+    let start=0u64
+    for model in report.models {
+        let name=if model.name.is_empty() {page_label(s,"未知模型","Unknown model")} else {pretty_model(model.name)}
+        let price=if model.priced || model.cost>0.0 {usage_dollars(model.cost)} else {page_label(s,"暂无价格","No price")}
+        let count=model.count
+        let caption=page_label(s,"$count 次会话",if count==1 {"1 conversation"} else {"$count conversations"})
+        if (names.get(name) ?? 0)>1 {caption="${model.name} · $caption"}
+        let row=UsageSlice {name,caption,amount:price,color:"var(--prefs-hair)"}
+        if model.cost>0.0 && report.cost>0.0 {
+            total+=model.cost
+            let stop=std.num.min<u64>(36000,(36000.0*total/report.cost+0.5).to_u64())
+            let gap=if positive>1 {std.num.min<u64>(125,(stop-start)/3)} else {0u64}
+            let percent=std.num.max<u64>(1,(model.cost*100.0/report.cost+0.5).to_u64())
+            row.share="$percent%"
+            row.color=usage_color((start+stop)/2)
+            if stop>start {row.clip=usage_clip(start+gap,stop-gap)}
+            start=stop
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn usage_ring(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
+    let rows=usage_slices(s,report)
+    let n=rows.len()
+    let pick=std.num.parse_u64(report.focus) ?? n
+    v.div {v=>
+        v.class("settings-cards prefs-models")
+        v.on_pointer_leave(.Click("usage-focus",""))
+        v.div {v=>
+            v.class("prefs-wheel")
+            for i in 0..n {
+                let row=rows[i]
+                if row.clip.is_empty() {continue}
+                v.div {v=>
+                    v.class(if pick<n && i!=pick {"prefs-arc faint"} else {"prefs-arc"})
+                    v.attr("style","clip-path:${row.clip}")
+                    v.attr("aria-hidden","true")
+                    v.on_pointer_enter(.Click("usage-focus","$i"))
+                }
+            }
+            v.div {v=>
+                v.class("prefs-wheel-centre")
+                v.on_pointer_enter(.Click("usage-focus",""))
+                if pick<n {
+                    v.strong {v=>v.text(rows[pick].amount)}
+                    v.span {v=>v.text(rows[pick].name)}
+                } else {
+                    v.strong {v=>v.text(usage_dollars(report.cost))}
+                    v.span {v=>v.text(page_label(s,"$n 个模型",if n==1 {"1 model"} else {"$n models"}))}
+                }
+            }
+        }
+        v.div {v=>
+            v.class("prefs-legend")
+            for i in 0..n {
+                let row=rows[i]
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class(if i==pick {"prefs-legend-row selected"} else {"prefs-legend-row"})
+                    v.attr("title",report.models[i].name)
+                    v.attr("aria-pressed",if i==pick {"true"} else {"false"})
+                    v.on_focus(.Click("usage-focus","$i"))
+                    v.on_blur(.Click("usage-focus",""))
+                    v.on_pointer_enter(.Click("usage-focus","$i"))
+                    v.on_click(.Click("usage-focus","$i"))
+                    v.span {v=>v.class("prefs-dot");v.attr("style","background:${row.color}")}
+                    settings_label(mut v,row.name,row.caption)
+                    if !row.share.is_empty() {v.span {v=>v.class("prefs-share");v.text(row.share)}}
+                    v.strong {v=>v.text(row.amount)}
+                }
+            }
+        }
+    }
+}

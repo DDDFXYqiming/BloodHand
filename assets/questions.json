@@ -1,0 +1,51 @@
+{
+  "type": "function",
+  "name": "request_user_input",
+  "strict": false,
+  "description": "Ask the user only when missing information, preferences, or genuine ambiguity cannot be resolved by exploration and would materially affect the outcome. Prefer reasonable assumptions over routine confirmation. Send one to three short, self-contained questions together; each accepts one option or free text. Set wait=true to wait for the reply now, or leave wait=false (default) to get a request_id and keep working on independent steps while replies arrive as user messages. If you later need an answer from a pending request, pass only request_id and wait=true instead of asking again. Unanswered requests without a draft expire when you finish the turn. While questions are pending, use append=true only for new, independent questions.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "wait": {
+        "type": "boolean",
+        "description": "Wait for the answers instead of continuing. Default false."
+      },
+      "request_id": {
+        "type": "string",
+        "description": "Pending request ID from an earlier wait=false call. Pass with wait=true and omit questions and append."
+      },
+      "append": {
+        "type": "boolean",
+        "description": "Ask a separate group without replacing pending questions."
+      },
+      "questions": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 3,
+        "description": "Present independent questions together in display order. Do not combine separate facts or decisions to ask fewer questions.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "description": "One clear, concise question about a single fact or decision. Include the context needed to answer it."
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 6,
+              "description": "Suggested single-select answers. Each must directly answer the question. Keep choices concise, meaningful, and mutually exclusive. Do not combine independent decisions or add assumptions. Offer common answers when useful; omit options when free text alone is more appropriate. Do not include Other or a free-text placeholder. The UI provides free-text input automatically."
+            }
+          },
+          "required": [
+            "title"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "additionalProperties": false
+  }
+}

@@ -1,0 +1,195 @@
+namespace bloodhand
+
+test "ACP a second controller cannot steal a lease and a failed setup releases the session lock for reconnection" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-editor-lease")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let lines=std.sync.Channel.new<str>(16)
+        defer lines.release()
+        let owner=EditorSession {initialized:true,port:2,lease:random_id(16)?}
+        let visitor=EditorSession {initialized:true,port:3,lease:random_id(16)?}
+        defer acp_shutdown(mut visitor)
+        let locks=safe_folder(app.home,"locks")?
+        let params=editor_params(app,arr([editor_spec("host")]))
+        let request=rpc_message(jn(1),"session/new",params)
+        let id=editor_call(app,mut owner,lines,request.json())?.get("result").s("sessionId")
+        let dir=session_dir(app,id)?
+        let original=read(acp_marker(dir))
+        params.put("sessionId",js(id))
+        let load_request=rpc_message(jn(2),"session/load",params)
+        {
+            let held=acquire(join(locks,"${owner.lease}.acp"),false)?
+            defer close_file(move held)
+            let denied=editor_call(app,mut visitor,lines,load_request.json())?
+            assert denied.get("error").s("message").contains("already connected")
+            assert read(acp_marker(dir))==original && visitor.clients.is_empty()
+            acp_shutdown(mut owner)
+        }
+        write(acp_marker(dir),"broken")?
+        let rejected=editor_call(app,mut visitor,lines,load_request.json())?
+        assert rejected.has("error") && visitor.clients.is_empty()
+        erase_file(acp_marker(dir))
+        let opened=editor_call(app,mut visitor,lines,load_request.json())?
+        assert opened.get("result")==obj([]) && visitor.clients.len()==1
+        assert load(acp_marker(dir)).s("lease")==visitor.lease
+    }
+}
+
+test "ACP a worker losing the session lock reports not sent releases the request id and leaves no user message" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-editor-busy")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,false,J {})?
+        let id=leaf(dir)
+        let run=random_id(12)?
+        let control=join(run_folder(app,id),run)
+        mkdir(control)?
+        save(join(control,"input.json"),parse(r#"{"text":"must not reach the model","mode":"acp"}"#))?
+        let lock=session_lock(dir)?
+        defer close_file(move lock)
+        assert (try session_lock_test(dir)).is_err()
+        let code=worker(app,id,run)?
+        assert code!=0
+        let lines=std.sync.Channel.new<str>(8)
+        defer lines.release()
+        let c=Conversation {id,dir:dir.clone(),servers:J {},address:J {},request:jn(3),running:control}
+        provide {EditorQueue(lines)} {acp_progress(mut c)?;acp_progress(mut c)?}
+        let .Ok(raw)=lines.try_recv() else {fail problem("No reply to the refused prompt.")}
+        let frame=parse(raw)
+        assert frame.n("id")==3 && frame.get("error").get("code")==parse("-32000")
+        assert frame.get("error").s("message").contains("not sent")
+        assert c.running.is_empty() && lines.try_recv().is_err() && timeline(dir).is_empty()
+        assert load(join(dir,"transcript.json")).get("items").size()==0
+    }
+}
+
+priv fn session_lock_test(dir:str) needs {std.sys.Fs} fails {Problem} {
+    let handle=session_lock(dir)?
+    close_file(move handle)
+}
+
+priv fn editor_receipts(root:str) -> J needs {std.sys.Fs} fails {Problem} {
+    let events=required(join(root,"wire.jsonl"))?
+    let reports=obj([])
+    let partial=obj([])
+    let tools=obj([])
+    let total=0u64
+    let users=0u64
+    let seen=0u64
+    for raw in events.lines() {
+        let row=parse(raw)
+        if row.has("error") || row.s("jsonrpc")!="2.0" {fail problem("Invalid recorded editor reply.")}
+        if row.has("id") {
+            let key=row.get("id").json()
+            if reports.has(key) {fail problem("Duplicate editor reply.")}
+            let result=row.get("result")
+            if !result.s("sessionId").is_empty() {partial.put(result.s("sessionId"),js(""))}
+            let snapshot=obj([("responses",partial.clone()),("started",jn(total)),("ended",jn(seen)),("users",jn(users)),("result",result)])
+            reports.put(key,snapshot)
+            continue
+        }
+        let params=row.get("params")
+        let sid=params.s("sessionId")
+        if !partial.has(sid) {fail problem("Unknown editor session in capture.")}
+        let update=params.get("update")
+        let id=update.s("toolCallId")
+        match update.s("sessionUpdate") {
+            "agent_message_chunk"=>partial.put(sid,js("${partial.s(sid)}${update.get("content").s("text")}"))
+            "user_message_chunk"=>users+=1
+            "tool_call"=>{
+                if id.is_empty() || tools.has(id) {fail problem("Missing or reused tool ID.")}
+                total+=1
+                tools.put(id,js(sid))
+                partial.put(sid,js(""))
+            }
+            "tool_call_update"=>{
+                if tools.s(id)!=sid {fail problem("Mismatched tool response.")}
+                if member(["completed","failed"],update.s("status")) {
+                    tools=tools.omit([id.clone()])
+                    seen+=1
+                    if update.json().contains("Cannot find BloodHand assets") {fail problem("MCP executable missing its resources.")}
+                }
+            }
+            _=>()
+        }
+    }
+    if total!=seen || tools.size()!=0 {fail problem("Dangling tool call in editor capture.")}
+    reports
+}
+
+test "ACP single session replay pairs Bash calls and allows another prompt after cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let lines=std.sync.Channel.new<str>(10)
+        defer lines.release()
+        let c=Conversation {id:"sample",dir:".",servers:J {},address:J {},request:jn(1)}
+        provide {EditorQueue(lines)} {
+            acp_event(mut c,parse(r#"{"type":"tool_start","name":"bash","args":{"command":"printf completed"}} "#))?
+            acp_event(mut c,parse(r#"{"type":"tool_output","delta":"completed"}"#))?
+            acp_event(mut c,parse(r#"{"type":"tool_end","name":"bash","result":"completed\n[exit 0, 0.1s]"}"#))?
+        }
+        let called=editor_update(lines)?
+        let progress=editor_update(lines)?
+        let done=editor_update(lines)?
+        assert called.s("kind")=="execute" && called.s("toolCallId")==done.s("toolCallId")
+        assert called.s("toolCallId")==progress.s("toolCallId") && progress.s("status")=="in_progress" && done.s("status")=="completed"
+        let root=env("BLOODHAND_EDITOR_SESSION")
+        if !root.is_empty() {
+            let report=editor_receipts(root)?
+            let sid=report.get("2").get("result").s("sessionId")
+            for id in ["3","4","5","6"] {
+                let row=report.get(id)
+                assert row.n("started")>0 && row.n("started")==row.n("ended")
+                if id=="4" {assert row.n("users")>0 && row.get("result")==obj([])}
+                else if id=="5" {assert row.get("result").s("stopReason")=="cancelled"}
+                else {assert row.get("result").s("stopReason")=="end_turn" && row.get("responses").s(sid).trim()=="75"}
+            }
+        }
+    }
+}
+
+test "ACP cancellation interrupts waiting streaming and EOF jobs before accepting subsequent prompts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-editor-cancel")?
+        defer tmp.close_quiet()
+        let job=tmp.path()
+        save(join(job,"run.json"),obj([("start",jf(now()))]))?
+        let c=Conversation {id:"isolated",dir:job.clone(),servers:J {},address:J {},running:job.clone(),request:jn(8)}
+        acp_cancel(mut c)
+        assert c.cancelled && stopped(Output {control:job}) && acp_outcome(c).get("result").s("stopReason")=="cancelled"
+        let root=env("BLOODHAND_EDITOR_CANCEL")
+        if !root.is_empty() {
+            let report=editor_receipts(root)?
+            for id in ["3","5"] {assert report.get(id).get("result").s("stopReason")=="cancelled"}
+            for id in ["4","6"] {assert report.get(id).get("result").s("stopReason")=="end_turn"}
+            let sid=report.get("2").get("result").s("sessionId")
+            let ctl=current_run(App {home:join(root,"home"),cwd:join(root,"work"),assets:"",catalog:J {},settings:J {}},sid)
+            assert !job_busy(ctl) && file(join(ctl,"interrupt"))
+            assert required(join(ctl,"events.jsonl"))?.contains("\"status\":\"interrupted\"")
+            assert read(join(root,"work/began.txt")).contains("started") && !exists(join(root,"work/after.txt"))
+        }
+    }
+}
+
+test "ACP concurrent requests keep workdirs and same-name MCP tools separate in recorded real outputs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let name="metrics"
+        assert channel_id(name,J {},"left")!=channel_id(name,J {},"right")
+        let root=env("BLOODHAND_EDITOR_PAIR")
+        if !root.is_empty() {
+            let report=editor_receipts(root)?
+            for (key,reply,path,expected) in [("2","4","work","75"),("3","5","second","43")] {
+                let sid=report.get(key).get("result").s("sessionId")
+                let row=report.get(reply)
+                let dir=join(root,"home/sessions/$sid")
+                assert row.get("result").s("stopReason")=="end_turn"
+                assert row.get("responses").s(sid).trim()==expected && read(join(root,"$path/total.txt")).trim()==expected
+                assert folded(load(join(dir,"config.json")).s("workdir"))==folded(real(join(root,path)))
+                assert load(join(dir,"session.json")).get("acp_mcp_names")==strings(["metrics"])
+                assert read(join(dir,"log/journal.jsonl")).contains("mcp call metrics total")
+                assert !file(acp_marker(dir))
+            }
+        }
+    }
+}

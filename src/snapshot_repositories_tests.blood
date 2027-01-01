@@ -1,0 +1,147 @@
+namespace bloodhand
+
+priv fn inner_commit(store:Store,rel:str,init:bool) -> str needs {Local} fails {Problem} {
+    let cwd=join(store.cwd,rel)
+    mkdir(cwd)?
+    let repo=Repo {root:cwd.clone(),program:store.git.clone()}
+    if init {let _=repo_write(repo,["init","-q"])?}
+    write(join(cwd,"tracked.txt"),if init {"original\n"} else {"local commit\n"})?
+    let _=repo_write(repo,["-c","core.autocrlf=false","add","--","tracked.txt"])?
+    let _=repo_write(repo,["-c","core.hooksPath=none","-c","commit.gpgsign=false","-c","user.name=test","-c","user.email=test@localhost","commit","-qm","saved"])?
+    if !init {
+        write(join(cwd,"tracked.txt"),"uncommitted edit\n")?
+        write(join(cwd,"draft.txt"),"untracked draft\n")?
+    }
+    repo_read(repo,["rev-parse","HEAD"])?.trim()
+}
+
+priv fn nested_fixture(store:Store,create:bool) needs {Local} fails {Problem} {
+    let path=join(store.cwd,"a.txt")
+    write(path,"original")?
+    if !create && !exists(join(store.cwd,"inner/.git")) {let _=inner_commit(store,"inner",true)?}
+    let start=snapshot_begin(store,"outer and inner","")?
+    if create {let _=inner_commit(store,"inner",true)?}
+    write(path,"changed")?
+    write(join(store.cwd,"added.txt"),"added")?
+    let tip=inner_commit(store,"inner",false)?
+    let end=snapshot_finish(store,start,true)?
+    let link=at_version(tree_at(store,end)?,"inner")
+    if link.mode!="160000" || link.hash!=tip {fail problem("Wrong nested revision: ${link.mode} ${link.hash} != $tip")}
+}
+
+test "snapshot repositories preflight new and changed nested heads before undo with and without an outer repository" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for init in [false,true] {
+            for create in [false,true] {
+                let tmp=std.r#test.TempDir.with_prefix("bh-preflight")?
+                defer tmp.close_quiet()
+                let store=example_store(tmp.path())?
+                if init {let _=git_fixture(snapshot_fixture_app(store))?}
+                nested_fixture(store,create)?
+                let before=snapshot_entries(store)?
+                let index=join(store.cwd,"inner/.git/index")
+                let bytes=std.sys.Fs.read(index)?
+                for request in [obj([("preview",jb(true))]),J {},obj([("force",jb(true))])] {
+                    let .Err(err)=try undo_files(store,request) else {assert false;return}
+                    assert err.code=="blocked" && err.message.contains("nested Git repository at inner.")
+                    assert read(join(store.cwd,"a.txt"))=="changed" && read(join(store.cwd,"added.txt"))=="added"
+                    assert read(join(store.cwd,"inner/tracked.txt"))=="uncommitted edit\n" && read(join(store.cwd,"inner/draft.txt"))=="untracked draft\n"
+                    assert std.sys.Fs.read(index)?.view_of().eq(bytes.view_of()) && before==snapshot_entries(store)?
+                }
+            }
+        }
+    }
+}
+
+test "snapshot repositories check git files worktrees and submodules without modifying uncommitted files" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for kind in ["file","worktree","submodule"] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-gitfile")?
+            defer tmp.close_quiet()
+            let store=example_store(tmp.path())?
+            let folder=join(store.cwd,"inner")
+            let extra=join(tmp.path(),"storage")
+            let root=git_fixture(snapshot_fixture_app(store))?
+            if kind=="file" {
+                let _=repo_write(root,["init","-q","--separate-git-dir=$extra",folder.clone()])?
+                let _=inner_commit(store,"inner",true)?
+            } else {
+                let source=store.clone()
+                source.cwd=tmp.path().clone()
+                let _=inner_commit(source,"storage",true)?
+                if kind=="worktree" {
+                    let _=repo_write(Repo {root:extra.clone(),program:store.git.clone()},["worktree","add","-qb","inner-work",folder.clone()])?
+                } else {let _=repo_write(root,["-c","protocol.file.allow=always","submodule","add","-q",extra.clone(),"inner"])?}
+            }
+            assert file(join(folder,".git"))
+            nested_fixture(store,false)?
+            let head=read(join(folder,".git"))
+            let .Err(e)=try undo_files(store,J {}) else {assert false;return}
+            assert e.message.contains("nested Git repository at inner.") && read(join(folder,".git"))==head
+            assert read(join(folder,"tracked.txt"))=="uncommitted edit\n" && read(join(folder,"draft.txt"))=="untracked draft\n"
+        }
+    }
+}
+
+test "snapshot repositories distinguish an unchanged nested head from a selected ordinary file" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for selected in [true,false] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-unrelated")?
+            defer tmp.close_quiet()
+            let store=example_store(tmp.path())?
+            let _=git_fixture(snapshot_fixture_app(store))?
+            let _=inner_commit(store,"inner",true)?
+            let path=join(store.cwd,"file.md")
+            write(path,"before")?
+            let start=snapshot_begin(store,"outer","")?
+            write(path,"changed")?
+            if selected {let _=inner_commit(store,"inner",false)?}
+            write(join(store.cwd,"inner/tracked.txt"),"private")?
+            write(join(store.cwd,"inner/draft.txt"),"untracked")?
+            let _=snapshot_finish(store,start,true)?
+            let result=if selected {restore_selection(store,obj([("paths",strings(["file.md"]))]))?} else {undo_files(store,J {})?}
+            assert result.get("files").size()==1 && result.s("listing")=="file.md" && read(path)=="before"
+            assert read(join(store.cwd,"inner/tracked.txt"))=="private" && read(join(store.cwd,"inner/draft.txt"))=="untracked"
+            assert snapshot_entries(store)?.is_empty()!=selected
+        }
+    }
+}
+
+test "snapshot repositories reject writing over a repository in a child folder or restoring an old path inside one" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for rel in ["container","container/old.txt"] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-replace")?
+            defer tmp.close_quiet()
+            let store=example_store(tmp.path())?
+            let path=join(store.cwd,rel)
+            mkdir(parent(path))?
+            write(path,"previous")?
+            let _=snapshot_begin(store,"replace","")?
+            erase_file(path)
+            let nested=if rel=="container" {"container/deep/inner"} else {"container"}
+            let _=inner_commit(store,nested,true)?
+            let .Err(err)=try restore_selection(store,obj([("paths",strings([rel.clone()]))])) else {assert false;return}
+            assert err.message.contains("nested Git repository at $nested.") && snapshot_entries(store)?.len()==1
+            assert read(join(store.cwd,"$nested/tracked.txt"))=="original\n"
+        }
+    }
+}
+
+test "snapshot repositories use the filesystem case rules for the git marker" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-case")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let _=inner_commit(store,"inner",true)?
+        let path=join(store.cwd,"inner/.git")
+        std.sys.Fs.rename(path,join(store.cwd,"inner/.GIT"))?
+        assert (try check_marker(store,"inner")).is_err()==exists(path)
+        if exists(path) {
+            let start=snapshot_begin(store,"case","")?
+            let _=inner_commit(store,"inner",false)?
+            let _=snapshot_finish(store,start,true)?
+            let .Err(err)=try undo_files(store,J {}) else {assert false;return}
+            assert err.message.contains("nested Git repository at inner.")
+        }
+    }
+}

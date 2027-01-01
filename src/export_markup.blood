@@ -1,0 +1,111 @@
+namespace bloodhand
+
+priv const EXPORT_STYLE:str=r#":root{color-scheme:light dark;--bg:#ffffff;--side:#f7f7f8;--ink:#18181b;--soft:#3f3f46;--muted:#5c5c65;--faint:#6e6e77;--hair:#e4e4e7;--codebg:#f6f6f7;--red:#dc2626;--ok:#16803c;--link:#007387;--syntax-keyword:#a33b75;--syntax-string:#26734d;--syntax-number:#956218;--syntax-function:#6550ad;--syntax-type:#28618b}
+@media(prefers-color-scheme:dark){:root{--bg:#0f0f11;--side:#141417;--ink:#ededef;--soft:#c9c9cf;--muted:#a4a4ad;--faint:#84848f;--hair:#27272d;--codebg:#151518;--red:#f87171;--ok:#4ade80;--link:#0096af;--syntax-keyword:#e5a0cb;--syntax-string:#8bc7a3;--syntax-number:#d7b87a;--syntax-function:#baa7ed;--syntax-type:#89bddd}}
+body{max-width:780px;margin:5vh auto 12vh;padding:0 5vw;font:16px/1.62 system-ui;background:var(--bg);color:var(--ink);overflow-wrap:anywhere}
+h1{font-size:1.5rem;margin:2em 0}h2,h3,h4{line-height:1.3}header{padding-bottom:12px;border-bottom:1px solid var(--hair)}.entry{margin:1.3rem 0}
+.mine { display:flex; flex-direction:column; align-items:flex-end; }
+.you { max-width:80%;white-space:pre-wrap;background:var(--side);border-radius:18px;padding:.65em 1em }
+a { color:var(--link);text-underline-offset:3px }
+.label,.lang,header,footer,.work>summary,.side,.t-c{color:var(--muted);font-size:.86rem}
+.lang{margin-top:1em}.t-k{color:var(--syntax-keyword)}.t-s{color:var(--syntax-string)}.t-n{color:var(--syntax-number)}.t-f{color:var(--syntax-function)}.t-t,.t-a{color:var(--syntax-type)}
+img{max-width:min(80%,480px);border-radius:12px;margin-top:6px}pre,code{font: .9em/1.6 ui-monospace,monospace;background:var(--codebg);border-radius:5px}pre{padding:1em;white-space:pre-wrap;tab-size:4}pre code{font-size:inherit}summary{cursor:pointer;color:var(--soft)}summary span+span{margin-left:.9em}.bad{color:var(--red)}
+.steps,blockquote{padding-left:1em;border-left:2px solid var(--hair);margin-left:0}.steps .entry{margin:.6em 0}.name{overflow-wrap:anywhere}.side{white-space:nowrap}footer{border-top:1px solid var(--hair);padding-top:1rem;margin-top:3rem}"#
+
+priv fn export_code(text:str,lang:str) -> str {
+    let out=""
+    for piece in handui.highlight(text,lang) {
+        let label=html_escape(piece.label)
+        if piece.kind.is_empty() {out.push(label)}
+        else {out.push("<span class=\"t-${piece.kind}\">$label</span>")}
+    }
+    out
+}
+
+priv fn export_inline(line:str,level:u64) -> str {
+    if level>=8 {return html_escape(line)}
+    let out=""
+    let i=0u64
+    let plain=0u64
+    while i<line.len() {
+        let start=i
+        let c=line.byte(i)
+        i+=1
+        if c=='[' {
+            let close=line.find_from("](",i) ?? line.len()
+            if close==line.len() {continue}
+            let end=close+2
+            let depth=1u64
+            while end<line.len() {
+                if line.byte(end)=='(' {depth+=1}
+                if line.byte(end)==')' {depth-=1; if depth==0 {break}}
+                end+=1
+            }
+            if end==line.len() {continue}
+            let url=line[close+2..end].trim()
+            let lower=std.text.lower(url)
+            let label=export_inline(line[i..close].clone(),level+1)
+            out.push(html_escape(line[plain..start].clone()))
+            if (lower.starts_with("https://") || lower.starts_with("http://")) && !url.contains("\\") {
+                out.push("<a href=\"${html_escape(url)}\">$label</a>")
+            } else {out.push(label)}
+            i=end+1
+            plain=i
+        } else if c=='`' || c=='*' || c=='~' {
+            if i<line.len() && line.byte(i)==c {i+=1}
+            if c=='~' && i==start+1 {continue}
+            let marker=line[start..i]
+            let close=line.find_from(marker,i) ?? line.len()
+            if close==line.len() || close==i {continue}
+            let tag=if c=='`' {"code"} else if c=='~' {"del"} else if marker.len()==2 {"strong"} else {"em"}
+            let value=if c=='`' {html_escape(line[i..close].clone())} else {export_inline(line[i..close].clone(),level+1)}
+            out.push(html_escape(line[plain..start].clone()))
+            out.push("<$tag>$value</$tag>")
+            i=close+marker.len()
+            plain=i
+        }
+    }
+    out.push(html_escape(line[plain..].clone()))
+    out
+}
+
+priv fn export_markup(text:str) -> str {
+    let rows=text.lines()
+    let out=""
+    let i=0u64
+    while i<rows.len() {
+        let line=rows[i].trim()
+        i+=1
+        if line.is_empty() {continue}
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let n=fence_size(line,0,line.byte(0))
+            let lang=cut(line[n..].trim()," ").0
+            let body=""
+            let count=0u64
+            while i<rows.len() {
+                let row=rows[i]
+                i+=1
+                if row.trim().starts_with(line[0..n]) {break}
+                if count>0 {body.push("\n")}
+                body.push(row)
+                count+=1
+            }
+            if !lang.is_empty() {out.push("<div class=\"lang\">${html_escape(lang)}</div>")}
+            out.push("<pre><code>${export_code(body,lang)}</code></pre>")
+        } else if line.starts_with("#") && line.contains(" ") && cut(line," ").0=="#".repeat(cut(line," ").0.len()) {
+            let (marks,body)=cut(line," ")
+            let n=std.num.min<u64>(marks.len(),6)
+            out.push("<h$n>${export_inline(body,0)}</h$n>")
+        } else if line.starts_with("> ") {
+            out.push("<blockquote>${export_inline(line[2..].clone(),0)}</blockquote>")
+        } else if line.starts_with("- ") || line.starts_with("* ") {
+            out.push("<ul><li>${export_inline(line[2..].clone(),0)}</li>")
+            while i<rows.len() && (rows[i].starts_with("- ") || rows[i].starts_with("* ")) {
+                out.push("<li>${export_inline(rows[i][2..].clone(),0)}</li>")
+                i+=1
+            }
+            out.push("</ul>")
+        } else {out.push("<p>${export_inline(line,0)}</p>")}
+    }
+    out
+}

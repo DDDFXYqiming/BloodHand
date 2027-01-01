@@ -1,0 +1,42 @@
+namespace bloodhand_web
+
+test "work titles retain exact source and streamed output and use the final status only" {
+    let command="uv run pytest -q\nprintf 'done\\n'\n<script>".repeat(400)
+    let entry=obj([("description",val("检查 <img> 回归测试")),("text",val(command))])
+    let v=web.View.new<Msg>()
+    tool_row(mut v,entry,"first\n[exit 0, 1.0s]\nfailure\n[exit 1, 2.0s]",false,false)
+    let html=v.render_html(.Static)
+    assert html.contains("command failed") && !html.contains(" open") && html.contains("检查 &lt;img&gt; 回归测试")
+    assert html.contains("Bash command") && html.contains("tool-output") && html.contains("failure")
+    assert html.split("&lt;script&gt;").len()==401 && !html.contains("<script>")
+    let live=web.View.new<Msg>()
+    tool_row(mut live,entry,"<b>stream</b>\n[exit 1, 2.0s]",true,false)
+    let streaming=live.render_html(.Static)
+    assert streaming.contains("command running") && streaming.contains("&lt;b&gt;stream&lt;/b&gt;") && !streaming.contains("command failed")
+    let legacy=web.View.new<Msg>()
+    tool_row(mut legacy,parse(r#"{"text":"git diff","status":"stopped"}"#),"",false,false)
+    let stopped=legacy.render_html(.Static)
+    assert stopped.contains("已停止") && !stopped.contains("失败") && stopped.contains("git diff")
+    assert !stopped.contains("raw-command")
+    let result=command_view("printed [exit 1, 0.1s]\n[exit 0, 1.2s]","",false)
+    assert result.0=="done" && result.1=="printed [exit 1, 0.1s]"
+}
+
+test "question rows group answers in one user message and wait without displaying internal request IDs" {
+    let s=State.open("local")
+    s.busy=true
+    s.tool="request_user_input"
+    s.questions=[parse(r#"{"id":"private-id","wait":true}"#)]
+    s.records=[parse(r#"{"kind":"question","status":"Answered","answers":[{"question":"Theme?","answer":"Dark"},{"question":"Date?","answer":"Friday"}]}"#)]
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("等待你的回答") && !html.contains("request_user_input") && !html.contains("private-id")
+    assert html.split("asked-reply").len()==2 && html.split("asked-pair").len()==3
+    assert html.contains("title=\"Theme?\"") && html.contains("Friday")
+    let late=web.View.new<Msg>()
+    s.records=[parse(r#"{"kind":"user","queued":true,"text":"Reply to internal-id:\nyes","display":"Use CSV?\n› yes"}"#)]
+    conversation(s,mut late)
+    let answer=late.render_html(.Static)
+    assert !answer.contains("internal-id") && answer.contains("Use CSV?")
+}

@@ -1,0 +1,148 @@
+namespace bloodhand
+
+priv fn model_op(id:str,models:J) -> J {
+    obj([("operation",js("models")),("id",js(id)),("models",models.clone())])
+}
+
+priv fn model_profile(name:str,cid:str,model:str) -> J {
+    let cfg=obj([("provider",js(CHAT)),("auth",js("none")),("model",js(model)),("api_base",js("http://localhost:9000/v1"))])
+    let request=obj([("name",js(name)),("config",cfg)])
+    if !cid.is_empty() {request.put("id",js(cid))}
+    request
+}
+
+test "saved models reject malformed IDs count and escaped JSON length at the same limits" {
+    for pair in [(js("abc"),"list of model IDs"),(arr([js("ok"),jn(42)]),"list of model IDs"),
+        (strings(["m".repeat(1001)]),"Each model ID is 1-1000 characters (got 1001)."),
+        (strings(["a\nb"]),"Each model ID must be a single line without control characters.")] {
+        let result=try clean_models(pair.0)
+        assert result.is_err()
+        if result is .Err(e) {assert e.message.contains(pair.1)}
+    }
+    let too_many:Vec<str>=[]
+    let huge:Vec<str>=[]
+    for i in 0..1000 {
+        let id="${1000+i}"
+        too_many.push(id.clone())
+        huge.push("$id.${"x".repeat(96)}")
+    }
+    too_many.push("extra")
+    let count=try clean_models(strings(too_many))
+    assert count.is_err()
+    if count is .Err(e) {assert e.message.contains("1000") && e.message.contains("1001")}
+    let length=try clean_models(strings(huge))
+    assert length.is_err()
+    if length is .Err(e) {assert e.message.contains("100000") && e.message.contains("105000")}
+    let wide:Vec<str>=[]
+    for i in 0..100 {wide.push("$i${"🙂".repeat(100)}")}
+    assert (try clean_models(strings(wide))).is_err()
+}
+
+test "saved models materialize current without leaking into defaults deduplicate remove and reject unknown profiles" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-list-current")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let bad=try modify_connection(app,model_op("gone",strings(["a"])))
+        assert bad.is_err()
+        if bad is .Err(e) {assert e.code=="connection_missing"}
+        let req=model_op("current",strings([" a ","b","a","","c"]))
+        let outcome=modify_connection(app,req)?
+        assert outcome.s("id")=="current" && !outcome.flag("check_required",true)
+        load_preferences(mut app)
+        let models=app.settings.get("connections").get("current").get("models")
+        assert models==strings(["a","b","c"]) && !app.settings.has("models")
+        assert public_connections(app)[0].get("models")==models
+        let _=modify_connection(app,model_op("current",arr([])))?
+        load_preferences(mut app)
+        assert !app.settings.get("connections").get("current").has("models")
+        assert public_connections(app)[0].get("models").raw.is_null()
+    }
+}
+
+test "saved models malformed hand edits are omitted from discovery overview rename and save" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-list-manual")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let cid=modify_connection(app,model_profile("Work","","live"))?.s("id")
+        for bad in [js("abc"),jn(13),arr([js("ok"),jn(7)]),strings([""])] {
+            load_preferences(mut app)
+            let profiles=app.settings.get("connections")
+            let item=profiles.get(cid)
+            item.put("models",bad.clone())
+            profiles.put(cid,item)
+            app.settings.put("connections",profiles)
+            save(join(app.home,"config.json"),app.settings)?
+            let cfg=new_config(app,app.cwd,true,obj([("connection_id",js(cid))]))?
+            assert saved_models(app,cfg).raw.is_null()
+            for row in public_connections(app) {if row.s("id")==cid {assert row.get("models").raw.is_null()}}
+            let _=modify_connection(app,model_profile("Renamed",cid,"other"))?
+            load_preferences(mut app)
+            let kept=app.settings.get("connections").get(cid)
+            assert kept.s("name")=="Renamed" && kept.get("config").s("model")=="other" && !kept.has("models")
+        }
+    }
+}
+
+test "saved models survive switches and edits without entering sessions and disappear with the profile" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-list-life")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let cid=modify_connection(app,model_profile("Work","","m1"))?.s("id")
+        let models=strings(["m1","m2"])
+        let _=modify_connection(app,model_op(cid,models))?
+        let _=modify_connection(app,model_profile("Renamed",cid,"m2"))?
+        let _=modify_connection(app,obj([("id",js(cid)),("operation",js("activate"))]))?
+        update_settings(app,obj([("reasoning_effort",js("high"))]))?
+        load_preferences(mut app)
+        let cfg=new_config(app,app.cwd,true,J {})?
+        assert cfg.s("connection_id")==cid && !cfg.has("models") && !app.settings.has("models")
+        assert available_models(app,cfg,false)?.get("models")==models
+        let other=modify_connection(app,model_profile("Other","","other"))?.s("id")
+        let _=modify_connection(app,obj([("id",js(other)),("operation",js("activate"))]))?
+        load_preferences(mut app)
+        assert saved_models(app,cfg)==models
+        let _=modify_connection(app,obj([("operation",js("delete")),("confirm",jb(true)),("id",js(cid))]))?
+        load_preferences(mut app)
+        assert !app.settings.get("connections").has(cid) && saved_models(app,cfg).raw.is_null()
+    }
+}
+
+test "saved models gateway scope spans protocols and invalidates old endpoints without exposing details" {
+    let app=sample_app()
+    let config=parse(r#"{"gateway":{"api_base":"https://gw.example/v1","api_key_env":"UPSTREAM"},"provider":"openai-responses"}"#)
+    let profile=obj([("config",config.clone()),("models",strings(["claude-opus-5-5","gpt-gw"]))])
+    app.settings=obj([("connections",obj([("work",profile)]))])
+    let cfg=config.clone()
+    cfg.put("connection_id",js("work"))
+    let before=models_scope(cfg)
+    cfg.merge(select_gateway("claude-opus-5-5",config.get("gateway")))
+    assert cfg.s("provider")==CLAUDE && saved_models(app,cfg).size()==2
+    assert models_scope(cfg)==before && before.len()==64 && !before.contains("UPSTREAM")
+    cfg.put("gateway",obj([("api_base",js("https://new.example/v1"))]))
+    assert models_scope(cfg)!=before && saved_models(app,cfg).raw.is_null()
+    let old=parse(r#"{"connection_id":"work","provider":"openai-chat","api_base":"https://old.example/v1"}"#)
+    app.settings=parse(r#"{"connections":{"work":{"config":{"provider":"openai-chat","api_base":"https://new.example/v1"},"models":["one"]}}}"#)
+    assert saved_models(app,old).raw.is_null()
+}
+
+test "saved models terminal rereads changed lists and keeps the picker scope stable" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-list-terminal")?
+        defer temp.close_quiet()
+        let c=terminal_fixture()
+        c.app=temporary_app(temp.path())?
+        let cid=modify_connection(c.app,model_profile("Work","","local"))?.s("id")
+        load_preferences(mut c.app)
+        c.config=new_config(c.app,c.app.cwd,true,obj([("connection_id",js(cid))]))?
+        let before=models_scope(c.config)
+        for alt in ["other","third"] {
+            let _=modify_connection(c.app,model_op(cid,strings(["local",alt.clone()])))?
+            console_menu(mut c,"")
+            assert slash_command(mut c,"model","")?
+            assert c.choices==["local",alt.clone()] && available_models(c.app,c.config,false)?.s("models_scope")==before
+        }
+    }
+}

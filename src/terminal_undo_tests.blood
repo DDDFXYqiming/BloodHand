@@ -1,0 +1,96 @@
+namespace bloodhand
+
+priv fn confirm_undo(mut c:Console) needs {Local} fails {Problem} {
+    console_key(mut c,terminal.KEY_DOWN,0)?
+    console_key(mut c,terminal.KEY_ENTER,0)?
+}
+
+test "terminal undo lists affected files defaults to keeping both and includes the exact note in the next model input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-terminal-undo-0")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let c=Console {app:app.clone(),dir:dir.clone(),overrides:J {}}
+        let notes=join(dir,".state/notes.json")
+        let path=join(app.cwd,"keep.txt")
+        write(path,"original\n")?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let added=join(app.cwd,"added.txt")
+        let key=snapshot_begin(store,"change files","")?
+        write(path,"changed\n")?
+        write(added,"new\n")?
+        let _=snapshot_finish(store,key,true)?
+        accept_line(mut c,"/undo")
+        assert c.mode=="undo" && c.selected==0
+        let listing=arr(c.log).json()
+        assert listing.contains("移除新增文件  added.txt") && listing.contains("还原文件  keep.txt")
+        console_key(mut c,terminal.KEY_ENTER,0)?
+        assert c.mode.is_empty() && read(path)=="changed\n" && file(added) && !exists(notes)
+        accept_line(mut c,"/undo")
+        confirm_undo(mut c)?
+        assert c.mode.is_empty() && read(path)=="original\n" && !exists(added)
+        assert c.info.contains("2") && load(notes).size()==1
+        let s=open_session(dir,true,Output {})?
+        begin_turn_input(app,mut s,"what next?",[],.None)?
+        let transcript=arr(s.items).json()
+        assert !exists(notes) && transcript.contains("the user undid the file changes made since their message") && transcript.contains("keep.txt")
+    }
+}
+
+test "terminal undo protects later edits with two default negative choices and offers them back on the next undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-terminal-undo-1")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let c=Console {app:app.clone(),dir:dir.clone(),overrides:J {}}
+        let notes=join(dir,".state/notes.json")
+        let path=join(app.cwd,"keep.txt")
+        write(path,"original\n")?
+        let _=commit_fixture(app,dir,"edit","keep.txt","changed\n")?
+        write(path,"personal\n")?
+        for accept in [false,true] {
+            accept_line(mut c,"/undo")
+            assert c.mode=="undo" && c.selected==0
+            confirm_undo(mut c)?
+            assert c.mode=="undo-overwrite" && c.selected==0 && read(path)=="personal\n" && !exists(notes)
+            if accept {confirm_undo(mut c)?} else {
+                console_key(mut c,terminal.KEY_ENTER,0)?
+                assert c.mode.is_empty() && read(path)=="personal\n" && !exists(notes)
+            }
+        }
+        assert read(path)=="original\n"
+        accept_line(mut c,"/undo")
+        assert c.mode=="undo-backup" && c.selected==0
+        confirm_undo(mut c)?
+        assert read(path)=="personal\n" && load(notes).size()==2
+        let s=open_session(dir,true,Output {})?
+        begin_turn_input(app,mut s,"what next?",[],.None)?
+        assert !file(notes) && arr(s.items).json().contains("[harness] the user put back their own changes to these files: keep.txt.")
+    }
+}
+
+test "terminal undo rejects changes made after opening the confirmation and consumes only untouched empty turns" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-terminal-undo-2")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let c=Console {app:app.clone(),dir:dir.clone(),overrides:J {}}
+        let notes=join(dir,".state/notes.json")
+        let path=join(app.cwd,"keep.txt")
+        write(path,"original\n")?
+        let store=snapshot_store(app,dir,app.cwd)?
+        let _=commit_fixture(app,dir,"edit","keep.txt","changed\n")?
+        let last=snapshot_begin(store,"no edits","")?
+        let _=snapshot_finish(store,last,false)?
+        accept_line(mut c,"/undo")
+        assert c.mode.is_empty() && snapshot_entries(store)?.len()==1 && !file(notes)
+        accept_line(mut c,"/undo")
+        assert c.mode=="undo"
+        write(path,"newest\n")?
+        assert (try confirm_undo(mut c)).is_err()
+        assert read(path)=="newest\n" && snapshot_entries(store)?.len()==1 && !file(notes)
+    }
+}

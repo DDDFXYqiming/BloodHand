@@ -1,0 +1,115 @@
+namespace bloodhand
+
+priv fn word_char(ch: u8) -> bool {
+    ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9'
+}
+
+priv fn command_chars(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if !word_char(ch) && ch != '_' && ch != '-' { return false }
+    }
+    true
+}
+
+priv fn command_name(name: str) -> bool { name.len() <= 40 && command_chars(name) && word_char(name.byte(0)) }
+
+priv fn literal_slash(input:str) -> bool {
+    !input.starts_with("/") && input.trim_start().starts_with("/")
+}
+
+priv fn command_lookup(input:str) -> bool {
+    if !input.contains("/") {return false}
+    if input.trim_start().starts_with("/") {return command_name(without(split_command(input).0,"/"))}
+    !inline_names(input).is_empty()
+}
+
+priv fn split_command(text: str) -> (str, str) {
+    let trimmed = text.trim()
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == ' ' || ch >= 9 && ch <= 13 { return (trimmed[0..i].clone(), trimmed[i..trimmed.len()].trim()) }
+    }
+    (trimmed, "")
+}
+
+priv fn inline_candidate(token: str) -> str {
+    if !token.starts_with("/") || token.len() < 2 || !word_char(token.byte(1)) { return "" }
+    let i: u64 = 2
+    while i < token.len() {
+        let byte = token.byte(i)
+        if !word_char(byte) && byte != '_' && byte != '-' {
+            if byte == '.' || byte == '/' { return "" }
+            if byte > 127 {
+                for ch: u32 in token[i..token.len()].chars() {
+                    if std.text.is_alphanumeric(std.text.Char(ch)) { return "" }
+                    break
+                }
+            }
+            break
+        }
+        i += 1
+    }
+    if i > 41 { "" } else { std.text.lower(token[1..i]) }
+}
+
+priv fn fence_size(text: str, at: u64, byte: u8) -> u64 {
+    let end = at
+    while end < text.len() && text.byte(end) == byte { end += 1 }
+    end - at
+}
+
+priv fn inline_names(input: str) -> Vec<str> {
+    inline_prose(input).0
+}
+
+priv fn inline_prose(input:str) -> (Vec<str>,bool) {
+    let names: Vec<str> = []
+    let fence: u64 = 0
+    let marker: u8 = 0
+    let ticks_n: u64 = 0
+    for row in input.lines() {
+        let start = row.trim()
+        if fence > 0 {
+            if start.len() >= fence && fence_size(start, 0, marker) == start.len() { fence = 0 }
+            continue
+        }
+        if start.starts_with("```") || start.starts_with("~~~") {
+            marker = start.byte(0)
+            fence = fence_size(start, 0, marker)
+            ticks_n = 0
+            continue
+        }
+        if !row.contains("/") && !row.contains("`") { continue }
+        let i: u64 = 0
+        let space = true
+        while i < row.len() {
+            let ch = row.byte(i)
+            if ch == '`' {
+                let n = fence_size(row, i, '`')
+                if ticks_n == n { ticks_n = 0 } else if ticks_n == 0 { ticks_n = n }
+                i += n
+                space = false
+                continue
+            }
+            if ticks_n == 0 && space && ch == '/' {
+                let name = inline_candidate(row[i..row.len()])
+                if !name.is_empty() && !names.contains(name) { names.push(name) }
+            }
+            space = ch == ' ' || ch >= 9 && ch <= 13
+            i += 1
+        }
+    }
+    (names,fence==0 && ticks_n==0)
+}
+
+priv fn configured_servers(app: App) -> J {
+    let found = app.settings.get("mcp_servers")
+    let actual = obj([])
+    for key in found.keys() {
+        let entry = found.get(key)
+        if !entry.s("command").is_empty() || !entry.s("url").is_empty() { actual.put(key, entry.clone()) }
+    }
+    actual
+}

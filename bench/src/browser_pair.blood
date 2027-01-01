@@ -1,0 +1,267 @@
+namespace trials
+
+priv struct ComparisonPage {
+    priv file:str=""
+    priv upstream:bool=false
+    priv measures:Vec<str>=[]
+    priv captures:Vec<str>=[]
+    priv observed:Vec<str>=[]
+}
+
+priv fn service_address(mut child:std.sys.IoChild) -> str needs {Host} fails {Fault} {
+    let buf=std.bytes.Bytes.new()
+    let start=std.sys.Clock.now()
+    while std.sys.Clock.now()-start<30000000000 && buf.len()<16384 {
+        let n=child.read_stdout_within(mut buf,300000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            _=>fail bad("Cannot read isolated reference server address")
+        }
+        if n==0 {break}
+        let line=buf.to_str_range(0,buf.len()) ?? ""
+        if !line.contains("\n") {continue}
+        let response=parse(before(line,"\n").trim())
+        if field(response,"version")!="0.2.2" {fail bad("Expected the locked FreeHand 0.2.2 build")}
+        return field(response,"url")
+    }
+    fail bad("FreeHand did not return a local address. Check BH_REFERENCE, FH_SOURCE and FH_LIB.")
+}
+
+priv fn paired_run(path:str,plan:ComparisonPage) needs {BrowserIO,std.sys.TlsRoots,http.HostLookup} fails {Fault} {
+    let box=surface_fixture(path)?
+    browser_records(box)?
+    let settings=read(join(box.home,"config.json")).trim()
+    if !settings.ends_with("}") {fail bad("Missing local settings")}
+    let base=settings[0..settings.len()-1]
+    write(join(box.home,"config.json"),"$base,\"web_language\":\"zh-CN\",\"web_theme\":\"system\",\"next_question\":false}")?
+    let args:Vec<str>=if plan.upstream {["web","--json","--port","0"]} else {["web","--quiet","--no-open","--idle","120"]}
+    let service=process(plan.upstream,box.home,box.work,args)?
+    let child=std.sys.spawn_io(service,std.sys.SpawnOptions.piped()) catch {e=>fail bad(e.kind.message())}
+    defer child.abort()
+    let url=""
+    if plan.upstream {url=service_address(mut child)?}
+    else {
+        let start=std.sys.Clock.now()
+        while std.sys.Clock.now()-start<30000000000 {
+            let state=parse(read(join(box.home,"web.json")))
+            if num(state,"pid")==child.pid().to_u64() {url=field(state,"url");break}
+            std.sys.Clock.sleep(std.time.millis(80))
+        }
+    }
+    if !url.starts_with("http://127.0.0.1:") {fail bad("Missing loopback address")}
+    let trial=try browser_session(path,box,url,plan)
+    if !plan.upstream {
+        let stop=process(false,box.home,box.work,["web","--stop"])?
+        let stopped=std.sys.Process.run_status(stop) catch {_=>fail bad("Cannot shut down candidate service")}
+        if !(stopped.status is .Code(0)) {fail bad("Candidate service shutdown failed")}
+    }
+    (move trial)?
+}
+
+priv fn pair_measure(mut page:BrowserPage,mut link:http.WsConn,key:str,sel:str,clip_reference:bool) needs {BrowserIO} fails {Fault} {
+    let allow=page.plan.upstream && clip_reference
+    let r=inspect_box(mut page,mut link,sel,false,allow)?
+    if r.right>page.screen_w.to_f64()+0.5 {print_line("Reference $key right edge: ${r.right} at ${page.screen_w}")}
+    let x=(r.x+0.5).to_u64()
+    let y=(r.y+0.5).to_u64()
+    let w=(r.right-r.x+0.5).to_u64()
+    let h=(r.bottom-r.y+0.5).to_u64()
+    page.plan.measures.push("$key\t$x\t$y\t$w\t$h")
+}
+
+priv fn paired_steps(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox) needs {BrowserIO} fails {Fault} {
+    let script=read(page.plan.file)
+    if script.is_empty() {fail bad("Missing paired acceptance steps")}
+    let downloads=join(page.root,"downloads")
+    make(downloads)?
+    let _=browser_request(mut page,mut link,"Browser.setDownloadBehavior","{\"behavior\":\"allow\",\"downloadPath\":${std.json.encode(downloads)}}")?
+    let i=0u64
+    for line in script.lines() {
+        i+=1
+        if line.trim().is_empty() {continue}
+        let row=line.split("\t")
+        if row.len()<2 {fail bad("Malformed scenario at line $i")}
+        let op=row[0]
+        let label=row[1]
+        let sel=if row.len()>3 && !page.plan.upstream {row[3].clone()} else if row.len()>2 {row[2].clone()} else {""}
+        let value=std.num.parse_u64(label) ?? 0
+        let result=try pair_action(mut page,mut link,box,op,label,sel,value)
+        if (move result) is .Err(e) {fail bad("Step $i ($op $label): ${e.text}")}
+    }
+    write(join(page.root,"observed.tsv"),std.text.join(page.plan.observed,"\n"))?
+    write(join(page.root,"measures.tsv"),std.text.join(page.plan.measures,"\n"))?
+    write(join(page.root,"captures.txt"),std.text.join(page.plan.captures,"\n"))?
+}
+
+priv fn pair_action(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox,op:str,label:str,sel:str,value:u64) needs {BrowserIO} fails {Fault} {
+    match op {
+        "wait"=>std.sys.Clock.sleep(std.time.millis(value.to_i64()))
+        "same"=>{
+            let node=browser_expect(mut page,mut link,sel,1)?
+            let result=browser_request(mut page,mut link,"Accessibility.getPartialAXTree","{\"nodeId\":$node,\"fetchRelatives\":false}")?
+            let entry=(result.get("nodes") ?? .Null).at(0) ?? .Null
+            let role=field(entry.get("role") ?? .Null,"value")
+            let text=field(entry.get("name") ?? .Null,"value")
+            if text.is_empty() || role.is_empty() {fail bad("Missing accessible label at $label")}
+            page.plan.observed.push("$label\t$role\t$text")
+        }
+        "draft"=>{
+            let source=if page.plan.upstream {"freehand-draft.json"} else {"bloodhand-draft.json"}
+            let file=join(join(page.root,"downloads"),source)
+            let start=std.sys.Clock.now()
+            while std.sys.Clock.now()-start<6000000000 && read(file).is_empty() {std.sys.Clock.sleep(std.time.millis(80))}
+            let saved=parse(read(file))
+            if field(saved,"text")!=label || !(saved.get("images") ?? .Null).is_array() || !(saved.get("files") ?? .Null).is_array() {fail bad("Wrong exported draft content")}
+        }
+        "check"=>{let _=browser_expect(mut page,mut link,sel,value)?}
+        "size-of"=>{
+            let start=std.sys.Clock.now()
+            loop {
+                let r=browser_bounds(mut page,mut link,sel,false)?
+                let actual="${(r.right-r.x+0.5).to_u64()}x${(r.bottom-r.y+0.5).to_u64()}"
+                if actual==label {break}
+                if std.sys.Clock.now()-start>3000000000 {fail bad("Expected box $label, got $actual")}
+                std.sys.Clock.sleep(std.time.millis(90))
+            }
+        }
+        "import-skill"=>{
+            let file=join(box.work,"SKILL.md")
+            write(file,"---\nname: trial-brief\ndescription: Compare test settings\n---\nRead the sample.\n")?
+            if !page.plan.upstream {browser_click(mut page,mut link,".import-skill")?}
+            let node=browser_expect(mut page,mut link,sel,1)?
+            let _=browser_request(mut page,mut link,"DOM.setFileInputFiles","{\"nodeId\":$node,\"files\":[${std.json.encode(file)}]}")?
+            if !page.plan.upstream {browser_click(mut page,mut link,".skill-import button[type=submit]")?}
+        }
+        "saved-skill"=>{
+            let file=join(box.home,"skills/trial-brief/SKILL.md")
+            let expected=read(join(box.work,"SKILL.md")).replace("\r\n","\n")
+            let start=std.sys.Clock.now()
+            while read(file).replace("\r\n","\n")!=expected || expected.is_empty() {
+                if std.sys.Clock.now()-start>7000000000 {fail bad("Imported skill was not persisted correctly")}
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            page.plan.observed.push("skill\ttext\t${digest(expected)}")
+        }
+        "saved-server"=>{
+            let start=std.sys.Clock.now()
+            loop {
+                let cfg=parse(read(join(box.home,"config.json")))
+                let spec=(cfg.get("mcp_servers") ?? .Null).get("orbit-tasks") ?? .Null
+                if field(spec,"url")=="http://127.0.0.1:32990/mcp" && field(spec.get("headers") ?? .Null,"X-Review")=="yes" {break}
+                if std.sys.Clock.now()-start>7000000000 {fail bad("The local MCP address or header was not persisted correctly")}
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            page.plan.observed.push("mcp\tlocal\turl-and-header")
+        }
+        "box" | "clip-reference"=>pair_measure(mut page,mut link,label,sel,op=="clip-reference")?
+        "drag-up"=>paired_drag(mut page,mut link,sel,value)?
+        "saved-image"=>downloaded_image(mut page,box)?
+        "picker"=>{
+            if !page.plan.upstream {browser_click(mut page,mut link,".compose .tools>.iconbtn:first-child")?}
+            let selector=if page.plan.upstream {"#file"} else {".upload-zone input[type=file]"}
+            let node=browser_expect(mut page,mut link,selector,1)?
+            let file=if label=="images" {
+                let wide=photo_fixture(box.work,true)?
+                let portrait=photo_fixture(box.work,false)?
+                "$wide,$portrait"
+            } else {std.json.encode(join(box.work,"notes.md"))}
+            let _=browser_request(mut page,mut link,"DOM.setFileInputFiles","{\"nodeId\":$node,\"files\":[$file]}")?
+            if !page.plan.upstream {browser_click(mut page,mut link,".upload-form button[type=submit]")?}
+        }
+        "click"=>browser_click(mut page,mut link,sel)?
+        "input"=>browser_type(mut page,mut link,label)?
+        "value"=>browser_value(mut page,mut link,sel,label)?
+        "size"=>browser_size(mut page,mut link,value,std.num.parse_u64(sel) ?? 760)?
+        "key"=>{
+            let code=std.num.parse_u64(before(sel,",")) ?? 0
+            let mods=std.num.parse_u64(after(sel,",")) ?? 0
+            browser_key(mut page,mut link,label,code,mods)?
+        }
+        "scheme"=>{
+            let mode=std.json.encode(label)
+            let _=browser_request(mut page,mut link,"Emulation.setEmulatedMedia","{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":$mode},{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}")?
+        }
+        "reload"=>{let _=browser_request(mut page,mut link,"Page.reload",r#"{"ignoreCache":true}"#)?}
+        "snap"=>{
+            if label.contains("/") || label.contains("\\") || label.contains(":") || page.plan.captures.contains(label) {fail bad("Invalid capture name")}
+            browser_width(mut page,mut link)?
+            std.sys.Clock.sleep(std.time.millis(220))
+            browser_snapshot(mut page,mut link,label)?
+            page.plan.captures.push(label.clone())
+        }
+        "pass"=>browser_pass(mut page,label)?
+        _=>fail bad("Unknown assertion")
+    }
+}
+
+priv fn paired_browser(root:str,file:str) needs {BrowserIO,std.sys.TlsRoots,http.HostLookup} fails {Fault} {
+    if std.sys.Fs.exists(root) ?? false {fail bad("Use a new comparison directory")}
+    let script=read(file)
+    if script.trim().is_empty() {fail bad("No browser steps")}
+    let left=join(root,"FreeHand")
+    let right=join(root,"BloodHand")
+    paired_run(left,ComparisonPage {file:file.clone(),upstream:true})?
+    paired_run(right,ComparisonPage {file:file.clone()})?
+    if read(join(left,"passed.json"))!=read(join(right,"passed.json")) {fail bad("Different completed workflows")}
+    let observed=read(join(left,"observed.tsv"))
+    let reference=read(join(left,"passed.json"))
+    if reference.is_empty() || read(file)!=script {fail bad("Missing or modified acceptance plan")}
+    write(join(root,"passed.json"),reference)?
+    write(join(root,"observed.tsv"),observed)?
+    let shots=read(join(left,"captures.txt"))
+    if shots!=read(join(right,"captures.txt")) || shots.is_empty() {fail bad("Unmatched visual states")}
+    let report="state\tpixels\tdelta_above_24\tmax_channel_delta\n"
+    for name in shots.lines() {
+        let a=pair_image(left,name)?
+        let b=pair_image(right,name)?
+        let delta=image.diff(a,b,image.DiffOptions.within(24)) catch {_=>fail bad("Different viewport sizes for $name")}
+        report.push("$name\t${delta.total_pixels()}\t${delta.mismatched}\t${delta.max_delta}\n")
+    }
+    write(join(root,"pixels.tsv"),report)?
+    let a=read(join(left,"measures.tsv")).lines()
+    let b=read(join(right,"measures.tsv")).lines()
+    if a.len()!=b.len() {fail bad("Difference in measured controls")}
+    let rows="control\trefX\trefY\trefW\trefH\tbhX\tbhY\tbhW\tbhH\tdX\tdY\tdW\tdH\n"
+    for i in 0..a.len() {
+        let x=a[i].split("\t")
+        let y=b[i].split("\t")
+        if x.len()!=5 || y.len()!=5 || x[0]!=y[0] {fail bad("Unmatched measured control")}
+        rows.push(a[i]);rows.push("\t");rows.push(after(b[i],"\t"))
+        for n in 1..5 {let diff=(std.num.parse_u64(y[n]) ?? 0).to_i64()-(std.num.parse_u64(x[n]) ?? 0).to_i64();rows.push("\t$diff")}
+        rows.push("\n")
+    }
+    write(join(root,"geometry.tsv"),rows)?
+    if observed!=read(join(right,"observed.tsv")) {fail bad("Accessible roles or text differ. Compare observed.tsv for both releases.")}
+    write(join(root,"complete.json"),"{\"steps\":${script.lines().len()},\"plan_sha256\":\"${digest(script)}\"}")?
+}
+
+priv fn pair_image(dir:str,name:str) -> image.Image needs {Host} fails {Fault} {
+    let raw=std.sys.Fs.read(join(dir,"$name.png")) catch {_=>fail bad("Missing screenshot $name")}
+    image.decode(raw.view_of(),image.Caps {}) catch {_=>fail bad("Invalid PNG $name")}
+}
+
+priv fn paired_drag(mut page:BrowserPage,mut link:http.WsConn,selector:str,height:u64) needs {BrowserIO} fails {Fault} {
+    let bounds=browser_bounds(mut page,mut link,selector,false)?
+    let initial=browser_bounds(mut page,mut link,"#termdock",false)?
+    let x=(bounds.x+bounds.right)*0.5
+    let y=(bounds.y+bounds.bottom)*0.5
+    for (kind,delta,buttons) in [("mousePressed",0u64,1u64),("mouseMoved",height/2,1u64),("mouseMoved",height,1u64),("mouseReleased",height,0u64)] {
+        let position=y-delta.to_f64()
+        let body="{\"type\":\"$kind\",\"x\":$x,\"y\":$position,\"buttons\":$buttons,\"button\":\"left\",\"clickCount\":1}"
+        let _=browser_request(mut page,mut link,"Input.dispatchMouseEvent",body)?
+        std.sys.Clock.sleep(std.time.millis(70))
+    }
+    let resized=browser_bounds(mut page,mut link,"#termdock",false)?
+    if (initial.y-resized.y+0.5).to_i64()!=height.to_i64() {fail bad("Terminal height did not follow the drag")}
+}
+
+priv fn downloaded_image(mut page:BrowserPage,box:Sandbox) needs {Host} fails {Fault} {
+    let folder=join(page.root,"downloads")
+    let start=std.sys.Clock.now()
+    let filename=join(folder,"portrait.png")
+    while std.sys.Clock.now()-start<6000000000 && !(std.sys.Fs.exists(filename) ?? false) {std.sys.Clock.sleep(std.time.millis(80))}
+    let a=pair_image(box.work,"portrait")?
+    let b=pair_image(folder,"portrait")?
+    let diff=image.diff(a,b,image.DiffOptions.within(0)) catch {_=>fail bad("Unexpected saved image size")}
+    if diff.mismatched!=0 {fail bad("The downloaded image is not the selected attachment")}
+    page.plan.observed.push("saved-image\tpng\t${b.w}x${b.h}")
+}

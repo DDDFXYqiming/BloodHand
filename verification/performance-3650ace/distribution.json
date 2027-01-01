@@ -1,0 +1,602 @@
+[
+  {
+    "task": "all",
+    "harness": "FreeHand",
+    "attempts": 12,
+    "timed": 12,
+    "verified": 12,
+    "passed": 12,
+    "intact": 12,
+    "requests": 72,
+    "tools": 63,
+    "failed_tools": 1,
+    "elapsed_ms": {
+      "mean": 45951.58333333333,
+      "median": 47323.0,
+      "sample_sd": 16097.562839015744,
+      "min": 20699,
+      "max": 77699
+    },
+    "model_ms": {
+      "mean": 23266.666666666664,
+      "median": 21050.0,
+      "sample_sd": 7637.150031658447,
+      "min": 13700,
+      "max": 39300
+    },
+    "tools_ms": {
+      "mean": 16258.333333333336,
+      "median": 10900.0,
+      "sample_sd": 15275.438296543742,
+      "min": 2700,
+      "max": 53400
+    },
+    "remaining_ms": {
+      "mean": 6426.583333333333,
+      "median": 5401.0,
+      "sample_sd": 2818.8758706694452,
+      "min": 3060,
+      "max": 12332
+    }
+  },
+  {
+    "task": "all",
+    "harness": "BloodHand-before",
+    "attempts": 12,
+    "timed": 12,
+    "verified": 12,
+    "passed": 12,
+    "intact": 12,
+    "requests": 70,
+    "tools": 62,
+    "failed_tools": 4,
+    "elapsed_ms": {
+      "mean": 37256.833333333336,
+      "median": 29879.0,
+      "sample_sd": 16268.338311709726,
+      "min": 18739,
+      "max": 72033
+    },
+    "model_ms": {
+      "mean": 20797.166666666664,
+      "median": 16671.0,
+      "sample_sd": 12338.257544824726,
+      "min": 9588,
+      "max": 52177
+    },
+    "tools_ms": {
+      "mean": 12564.666666666668,
+      "median": 10131.0,
+      "sample_sd": 11478.450048466975,
+      "min": 3238,
+      "max": 46285
+    },
+    "remaining_ms": {
+      "mean": 3895.0,
+      "median": 3445.0,
+      "sample_sd": 1541.6510040154415,
+      "min": 2000,
+      "max": 6264
+    }
+  },
+  {
+    "task": "all",
+    "harness": "BloodHand",
+    "attempts": 12,
+    "timed": 12,
+    "verified": 12,
+    "passed": 12,
+    "intact": 12,
+    "requests": 73,
+    "tools": 65,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 39722.333333333336,
+      "median": 40915.5,
+      "sample_sd": 12642.478477759258,
+      "min": 20562,
+      "max": 60687
+    },
+    "model_ms": {
+      "mean": 22049.333333333332,
+      "median": 20243.0,
+      "sample_sd": 8336.054367879473,
+      "min": 11431,
+      "max": 37508
+    },
+    "tools_ms": {
+      "mean": 14066.333333333332,
+      "median": 11478.0,
+      "sample_sd": 11584.53361036589,
+      "min": 3171,
+      "max": 42914
+    },
+    "remaining_ms": {
+      "mean": 3606.666666666667,
+      "median": 2989.5,
+      "sample_sd": 1425.3350695910278,
+      "min": 2082,
+      "max": 6933
+    }
+  },
+  {
+    "task": "fix-git",
+    "harness": "FreeHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 24,
+    "tools": 24,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 45575.333333333336,
+      "median": 45914.0,
+      "sample_sd": 15523.770879954822,
+      "min": 29885,
+      "max": 60927
+    },
+    "model_ms": {
+      "mean": 23666.666666666668,
+      "median": 27500.0,
+      "sample_sd": 7076.957915187381,
+      "min": 15500,
+      "max": 28000
+    },
+    "tools_ms": {
+      "mean": 15600.0,
+      "median": 13300.0,
+      "sample_sd": 7615.116545398369,
+      "min": 9400,
+      "max": 24100
+    },
+    "remaining_ms": {
+      "mean": 6308.666666666667,
+      "median": 5114.0,
+      "sample_sd": 2181.89420764008,
+      "min": 4985,
+      "max": 8827
+    }
+  },
+  {
+    "task": "fix-git",
+    "harness": "BloodHand-before",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 23,
+    "tools": 21,
+    "failed_tools": 1,
+    "elapsed_ms": {
+      "mean": 32509.0,
+      "median": 29174.0,
+      "sample_sd": 7193.747354473884,
+      "min": 27588,
+      "max": 40765
+    },
+    "model_ms": {
+      "mean": 15741.0,
+      "median": 15929.0,
+      "sample_sd": 1295.2733302280255,
+      "min": 14362,
+      "max": 16932
+    },
+    "tools_ms": {
+      "mean": 12757.0,
+      "median": 10692.0,
+      "sample_sd": 4582.831984701163,
+      "min": 9570,
+      "max": 18009
+    },
+    "remaining_ms": {
+      "mean": 4011.0,
+      "median": 3675.0,
+      "sample_sd": 1670.5379373124097,
+      "min": 2534,
+      "max": 5824
+    }
+  },
+  {
+    "task": "fix-git",
+    "harness": "BloodHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 26,
+    "tools": 26,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 41168.333333333336,
+      "median": 31571.0,
+      "sample_sd": 16904.437445041858,
+      "min": 31247,
+      "max": 60687
+    },
+    "model_ms": {
+      "mean": 21487.333333333332,
+      "median": 17839.0,
+      "sample_sd": 7626.7407411903905,
+      "min": 16370,
+      "max": 30253
+    },
+    "tools_ms": {
+      "mean": 16275.333333333332,
+      "median": 12077.0,
+      "sample_sd": 8330.787617826621,
+      "min": 10879,
+      "max": 25870
+    },
+    "remaining_ms": {
+      "mean": 3405.6666666666665,
+      "median": 2853.0,
+      "sample_sd": 1003.4960554647604,
+      "min": 2800,
+      "max": 4564
+    }
+  },
+  {
+    "task": "log-summary-date-ranges",
+    "harness": "FreeHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 19,
+    "tools": 16,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 62239.666666666664,
+      "median": 60288.0,
+      "sample_sd": 14581.787419014629,
+      "min": 48732,
+      "max": 77699
+    },
+    "model_ms": {
+      "mean": 18500.0,
+      "median": 17600.0,
+      "sample_sd": 2762.245463386627,
+      "min": 16300,
+      "max": 21600
+    },
+    "tools_ms": {
+      "mean": 35500.0,
+      "median": 38300.0,
+      "sample_sd": 19451.735141112735,
+      "min": 14800,
+      "max": 53400
+    },
+    "remaining_ms": {
+      "mean": 8239.666666666666,
+      "median": 6699.0,
+      "sample_sd": 3579.9335654915913,
+      "min": 5688,
+      "max": 12332
+    }
+  },
+  {
+    "task": "log-summary-date-ranges",
+    "harness": "BloodHand-before",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 14,
+    "tools": 11,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 36832.0,
+      "median": 29840.0,
+      "sample_sd": 22422.108932926003,
+      "min": 18739,
+      "max": 61917
+    },
+    "model_ms": {
+      "mean": 10953.666666666666,
+      "median": 10767.0,
+      "sample_sd": 1467.9285859105455,
+      "min": 9588,
+      "max": 12506
+    },
+    "tools_ms": {
+      "mean": 21097.0,
+      "median": 11070.0,
+      "sample_sd": 21963.970428863722,
+      "min": 5936,
+      "max": 46285
+    },
+    "remaining_ms": {
+      "mean": 4781.333333333333,
+      "median": 4865.0,
+      "sample_sd": 1526.2209320191275,
+      "min": 3215,
+      "max": 6264
+    }
+  },
+  {
+    "task": "log-summary-date-ranges",
+    "harness": "BloodHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 16,
+    "tools": 14,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 41702.0,
+      "median": 46129.0,
+      "sample_sd": 19310.907513630737,
+      "min": 20562,
+      "max": 58415
+    },
+    "model_ms": {
+      "mean": 13010.666666666666,
+      "median": 12094.0,
+      "sample_sd": 2187.1562206055,
+      "min": 11431,
+      "max": 15507
+    },
+    "tools_ms": {
+      "mean": 24202.666666666668,
+      "median": 23689.0,
+      "sample_sd": 18459.86078856862,
+      "min": 6005,
+      "max": 42914
+    },
+    "remaining_ms": {
+      "mean": 4488.666666666667,
+      "median": 3407.0,
+      "sample_sd": 2121.512275084293,
+      "min": 3126,
+      "max": 6933
+    }
+  },
+  {
+    "task": "constraints-scheduling",
+    "harness": "FreeHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 11,
+    "tools": 8,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 28351.333333333332,
+      "median": 26160.0,
+      "sample_sd": 8951.478108856289,
+      "min": 20699,
+      "max": 38195
+    },
+    "model_ms": {
+      "mean": 18000.0,
+      "median": 19800.0,
+      "sample_sd": 3740.320841853009,
+      "min": 13700,
+      "max": 20500
+    },
+    "tools_ms": {
+      "mean": 4800.0,
+      "median": 3300.0,
+      "sample_sd": 3132.091952673165,
+      "min": 2700,
+      "max": 8400
+    },
+    "remaining_ms": {
+      "mean": 5551.333333333333,
+      "median": 4299.0,
+      "sample_sd": 3300.7666281234324,
+      "min": 3060,
+      "max": 9295
+    }
+  },
+  {
+    "task": "constraints-scheduling",
+    "harness": "BloodHand-before",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 12,
+    "tools": 9,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 25932.333333333332,
+      "median": 25102.0,
+      "sample_sd": 3642.19169365553,
+      "min": 22777,
+      "max": 29918
+    },
+    "model_ms": {
+      "mean": 17483.666666666668,
+      "median": 17539.0,
+      "sample_sd": 1047.0970983310642,
+      "min": 16410,
+      "max": 18502
+    },
+    "tools_ms": {
+      "mean": 5139.666666666667,
+      "median": 4167.0,
+      "sample_sd": 2532.2133269796473,
+      "min": 3238,
+      "max": 8014
+    },
+    "remaining_ms": {
+      "mean": 3309.0,
+      "median": 2433.0,
+      "sample_sd": 1904.6104588602889,
+      "min": 2000,
+      "max": 5494
+    }
+  },
+  {
+    "task": "constraints-scheduling",
+    "harness": "BloodHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 15,
+    "tools": 12,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 31599.333333333332,
+      "median": 30163.0,
+      "sample_sd": 8435.714690133453,
+      "min": 23974,
+      "max": 40661
+    },
+    "model_ms": {
+      "mean": 21266.0,
+      "median": 21765.0,
+      "sample_sd": 2335.823409421183,
+      "min": 18721,
+      "max": 23312
+    },
+    "tools_ms": {
+      "mean": 7153.333333333334,
+      "median": 5548.0,
+      "sample_sd": 4982.875307825125,
+      "min": 3171,
+      "max": 12741
+    },
+    "remaining_ms": {
+      "mean": 3180.0,
+      "median": 2850.0,
+      "sample_sd": 1294.930113944378,
+      "min": 2082,
+      "max": 4608
+    }
+  },
+  {
+    "task": "sqlite-db-truncate",
+    "harness": "FreeHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 18,
+    "tools": 15,
+    "failed_tools": 1,
+    "elapsed_ms": {
+      "mean": 47640.0,
+      "median": 49132.0,
+      "sample_sd": 4938.046577342097,
+      "min": 42128,
+      "max": 51660
+    },
+    "model_ms": {
+      "mean": 32900.0,
+      "median": 31500.0,
+      "sample_sd": 5827.520913733386,
+      "min": 27900,
+      "max": 39300
+    },
+    "tools_ms": {
+      "mean": 9133.333333333334,
+      "median": 7800.0,
+      "sample_sd": 2844.8784391135823,
+      "min": 7200,
+      "max": 12400
+    },
+    "remaining_ms": {
+      "mean": 5606.666666666667,
+      "median": 4560.0,
+      "sample_sd": 2849.9890058267474,
+      "min": 3428,
+      "max": 8832
+    }
+  },
+  {
+    "task": "sqlite-db-truncate",
+    "harness": "BloodHand-before",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 21,
+    "tools": 21,
+    "failed_tools": 3,
+    "elapsed_ms": {
+      "mean": 53754.0,
+      "median": 46221.0,
+      "sample_sd": 15911.386583198839,
+      "min": 43008,
+      "max": 72033
+    },
+    "model_ms": {
+      "mean": 39010.333333333336,
+      "median": 34570.0,
+      "sample_sd": 11602.296424989896,
+      "min": 30284,
+      "max": 52177
+    },
+    "tools_ms": {
+      "mean": 11265.0,
+      "median": 13004.0,
+      "sample_sd": 4509.416924614534,
+      "min": 6145,
+      "max": 14646
+    },
+    "remaining_ms": {
+      "mean": 3478.6666666666665,
+      "median": 2933.0,
+      "sample_sd": 1533.1458943405657,
+      "min": 2293,
+      "max": 5210
+    }
+  },
+  {
+    "task": "sqlite-db-truncate",
+    "harness": "BloodHand",
+    "attempts": 3,
+    "timed": 3,
+    "verified": 3,
+    "passed": 3,
+    "intact": 3,
+    "requests": 16,
+    "tools": 13,
+    "failed_tools": 0,
+    "elapsed_ms": {
+      "mean": 44419.666666666664,
+      "median": 45557.0,
+      "sample_sd": 2856.204882940532,
+      "min": 41170,
+      "max": 46532
+    },
+    "model_ms": {
+      "mean": 32433.333333333332,
+      "median": 32861.0,
+      "sample_sd": 5301.453228439664,
+      "min": 26931,
+      "max": 37508
+    },
+    "tools_ms": {
+      "mean": 8634.0,
+      "median": 6042.0,
+      "sample_sd": 5071.799680586764,
+      "min": 5382,
+      "max": 14478
+    },
+    "remaining_ms": {
+      "mean": 3352.3333333333335,
+      "median": 2667.0,
+      "sample_sd": 1546.4298669300633,
+      "min": 2267,
+      "max": 5123
+    }
+  }
+]

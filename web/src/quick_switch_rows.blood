@@ -1,0 +1,131 @@
+namespace bloodhand_web
+
+priv struct QuickRow {
+    priv action:str
+    priv arg:str=""
+    priv label:str
+    priv detail:str=""
+    priv line:str=""
+    priv hint:str=""
+}
+
+priv fn quick_commands() -> Vec<(str,str,str)> {
+    [
+        ("new","在当前文件夹新建会话","start a new session in this folder"),
+        ("model","切换模型","switch the model"),
+        ("effort","思考等级","reasoning effort"),
+        ("diff","查看上次发送消息后的文件变更","what the files changed since your last message"),
+        ("undo","撤销上次发送消息后的文件变更","put the files back as they were before your last message"),
+        ("rewind","回到之前的消息","go back to before one of your messages"),
+        ("context","查看模型上下文","look inside the model's context"),
+        ("rename","重命名会话","give this session a title"),
+        ("export","将会话导出为网页","save this session as a web page"),
+        ("copy","复制模型的最后一条回复","copy the model's last reply"),
+        ("pin","置顶或取消置顶会话","pin this session to the top of its project, or unpin it"),
+        ("archive","归档会话，仍可搜索","archive this session (search still finds it)"),
+        ("mcp","MCP 服务","MCP servers"),
+        ("skills","查看当前会话可用的技能","the skills a session here is told about"),
+        ("add-dir","为 @ 文件补全添加文件夹","add a folder to @ file completion"),
+        ("remove-dir","从 @ 文件补全移除附加文件夹","remove an additional folder from @ file completion"),
+        ("login","登录或添加 API 密钥","sign in, or add an API key"),
+        ("settings","主题、通知和其他设置","theme, notifications and the rest"),
+        ("help","快捷键和命令","keys and commands")
+    ]
+}
+
+priv fn quick_matches(q:str,source:str,translated:str) -> bool {
+    q.is_empty() || std.text.lower(source).contains(q) || std.text.lower(translated).contains(q)
+}
+
+priv fn quick_actions(s:State,overview:Value,q:str,mut rows:Vec<QuickRow>) {
+    let filter=page_label(s,"筛选会话","Filter sessions")
+    if quick_matches(q,"Filter sessions",filter) {
+        rows.push(QuickRow {action:"filter-sessions",label:filter,detail:page_label(s,"在侧栏搜索","Search in the sidebar")})
+    }
+    let archived=overview.get("no_project").n("archived")
+    let archive=page_label(s,"已归档的对话","Archived conversations")
+    if archived!=0 && quick_matches(q,"Archived conversations",archive) {
+        rows.push(QuickRow {action:"standalone-archive",label:archive,detail:"$archived"})
+    }
+    let create=page_label(s,"新建对话","New conversation")
+    let separate=page_label(s,"不关联项目","Start without a project")
+    if quick_matches(q,"New conversation Start without a project","$create $separate") {
+        rows.push(QuickRow {action:"new-conversation",label:create,detail:separate})
+    }
+    let panels=page_label(s,"侧面板","Side panel")
+    let settings=page_label(s,"设置","Settings")
+    for (action,arg,zh,en) in [
+        ("panel","files","文件","Files"),("panel","status","Git","Git"),
+        ("terminal","","终端","Terminal"),("dev-preview","","网页预览","Web preview"),("panel","tasks","活动","Activity"),
+        ("settings-tab","workspaces","工作区","Workspaces"),("settings-tab","usage","用量","Usage"),
+        ("settings-tab","trash","回收站","Trash"),("settings-tab","skills","技能","Skills"),
+        ("settings-tab","appearance","外观","Appearance"),("settings-tab","about","关于","About"),
+        ("settings-tab","context","上下文","Context"),("settings-tab","shortcuts","快捷键","Shortcuts")
+    ] {
+        let label=page_label(s,zh,en)
+        let detail=if action=="settings-tab" {settings.clone()} else {panels.clone()}
+        let raw=if action=="settings-tab" {"Settings"} else {"Side panel"}
+        if quick_matches(q,"$en $raw","$label $detail") {
+            rows.push(QuickRow {action:action.clone(),arg:arg.clone(),label,detail})
+        }
+    }
+    for (name,zh,en) in quick_commands() {
+        let detail=page_label(s,zh,en)
+        if quick_matches(q,"/$name $en","/$name $detail") {
+            let hint=if name=="new" {key_label(s,"new","n")} else {""}
+            rows.push(QuickRow {action:"builtin",arg:name.clone(),label:"/$name",detail,hint})
+        }
+    }
+}
+
+priv fn quick_rows(s:State,overview:Value,found:Value) -> Vec<QuickRow> {
+    let rows:Vec<QuickRow>=[]
+    let q=std.text.lower(s.input.trim())
+    let remote=found.has("sessions")
+    let archived=s.input_flow.quick.archived
+    let projects=overview.children("projects")
+    let shown:Set<str>=Set.new()
+    for item in projects {let _=shown.insert(item.s("path"))}
+    if remote {
+        for item in found.children("projects") {
+            if shown.insert(item.s("path")) {projects.push(item.clone())}
+        }
+    }
+    let sessions=if remote {found.children("sessions")} else {overview.children("sessions")}
+    if !remote {sessions.sort_by_key(|row| -((row.get("updated").raw.as_f64() ?? 0.0)*1000000.0).to_i64())}
+    for item in sessions {
+        if rows.len()>=40 && !archived {break}
+        let id=item.s("id")
+        if id.is_empty() {continue}
+        let folder=item.s("project")
+        let title=item.s("title")
+        if !remote {
+            if item.yes("archived")!=archived || item.has("interactive") && !item.yes("interactive") {continue}
+            if archived && folder!=s.input_flow.quick.archive_path {continue}
+            if !archived && !folder.is_empty() && !shown.contains(folder) {continue}
+            if !q.is_empty() && !std.text.lower(title).contains(q) {continue}
+        }
+        let label=first(title,page_label(s,"（无标题）","(no title)"))
+        let project=item.s("project_name")
+        let detail=if folder.is_empty() && (project.is_empty() || project=="No project") {page_label(s,"无项目","No project")} else {first(project,basename(folder))}
+        let line=if remote {item.s("line")} else {""}
+        rows.push(QuickRow {action:"open",arg:id,label,detail,line})
+    }
+    if archived {return rows}
+    let count=0u64
+    let home=overview.s("home")
+    for item in projects {
+        let path=item.s("path")
+        let name=first(item.s("name"),basename(path))
+        if path.is_empty() || item.yes("missing") || !quick_matches(q,name,basename(path)) {continue}
+        let detail=if !home.is_empty() && path.starts_with(home) {
+            let suffix=path[home.len()..].clone()
+            "~$suffix"
+        } else {path.clone()}
+        rows.push(QuickRow {action:"project",arg:path,label:name,detail})
+        count+=1
+        if count>=20 || remote && count>=10 {break}
+    }
+    quick_actions(s,overview,q,mut rows)
+    rows
+}

@@ -1,0 +1,76 @@
+namespace bloodhand_desktop
+
+test "complete quit from the tray asks before closing web terminals and never reuses an answer" {
+    for accept in [false,true] {
+        let s=Model {web_host:true,ready:true,client:"test",tray_ready:true}
+        begin_quit(mut s)
+        let check=s.requests[0].clone()
+        assert decode(check.body).yes("web_host")
+        let result=decode(r#"{"ok":true,"terminals":[{"id":"first","owner":"session"}]}"#)
+        receive(mut s,check,result)
+        assert s.quitting is .Terminals(_) && s.requests.len()==1
+        begin_quit(mut s)
+        answer_terminal_quit(mut s,accept)
+        answer_terminal_quit(mut s,true)
+        if accept {
+            assert s.quitting is .Confirming && s.requests.len()==2
+            let req=s.requests[1].clone()
+            let body=decode(req.body)
+            assert body.get("close_terminals")==result.get("terminals") && body.yes("only_if_idle")
+            receive(mut s,req,decode(r#"{"error":"终端已改变"}"#))
+            assert s.quitting is .Open && s.error=="终端已改变"
+        } else {
+            assert s.requests.len()==1 && s.quitting is .Open && s.error.is_empty() && s.show_requested
+        }
+        begin_quit(mut s)
+        let next=decode(s.requests[s.requests.len()-1].body)
+        assert next.s("action")=="prepare-quit" && next.get("close_terminals").raw.is_null()
+    }
+}
+
+test "complete quit flushes a draft before the final independent check and cannot repeat or skip a step" {
+    let s=Model {ready:true,client:"test",draft:"尚未发送",chosen:"dialog",tray_ready:true}
+    click(mut s,"tray-hide","")
+    assert s.hide_requested && s.quitting is .Open
+    click(mut s,"quit-fully","")
+    begin_quit(mut s)
+    assert s.quitting is .Checking && !s.hide_requested && s.requests.len()==1
+    let check=s.requests[0].clone()
+    assert decode(check.body).s("action")=="prepare-quit"
+    let ok=decode(r#"{"ok":true}"#)
+    receive(mut s,check,ok)
+    assert s.quitting is .Saving && s.requests.len()==2
+    let save=s.requests[1].clone()
+    let patch=decode(save.body).get("patch").get("bloodhand.drafts")
+    assert patch.get("dialog").s("text")=="尚未发送" && save.name=="ui_state"
+    receive(mut s,save,ok)
+    assert s.quitting is .Confirming && s.requests.len()==3
+    let final=s.requests[2].clone()
+    assert decode(final.body).yes("only_if_idle") && decode(final.body).s("action")=="quit"
+    receive(mut s,final,decode(r#"{"ok":true,"quit":true}"#))
+    assert s.quitting is .Done && s.requests.len()==3
+}
+
+test "complete quit keeps the window and draft on service failure rejected writes and busy terminals" {
+    for stop in 0..3u64 {
+        let s=Model {ready:true,client:"test",chosen:"chat",draft:"retain"}
+        begin_quit(mut s)
+        for i in 0..stop+1 {
+            let task=s.requests[i].clone()
+            let reply=if i==stop {decode(r#"{"error":"busy"}"#)} else {decode(r#"{"ok":true}"#)}
+            receive(mut s,task,reply)
+        }
+        assert s.draft=="retain" && s.quitting is .Open && s.show_requested && s.error=="busy"
+    }
+    let s=Model {ready:true,client:"test",busy:true}
+    begin_quit(mut s)
+    assert s.requests.is_empty() && !s.error.is_empty()
+    s.busy=false
+    s.maintenance_pending=true
+    begin_quit(mut s)
+    assert s.requests.is_empty()
+    s.maintenance_pending=false
+    begin_quit(mut s)
+    connection_lost(mut s,"closed")
+    assert s.quitting is .Open && s.show_requested && s.disconnected
+}

@@ -1,0 +1,125 @@
+namespace bloodhand
+
+priv bundle PtyHost = { Local, pty.PtySys, std.os.Libc }
+
+priv struct ShellView {
+    priv screen: vt.Terminal
+    priv state: J
+    priv cursor: u64 = 1
+    priv exited: bool = false
+    priv closed: bool = false
+}
+
+priv fn win_size(req: J) -> pty.WinSize {
+    let rows = std.num.min<u64>(200,std.num.max<u64>(2,or_num(req.n("rows"),30)))
+    let cols = std.num.min<u64>(500,std.num.max<u64>(10,or_num(req.n("cols"),100)))
+    pty.WinSize.new(rows.to_u16(),cols.to_u16())
+}
+
+priv fn user_shell() -> (str,Vec<str>) needs { std.sys.Fs,std.sys.Env } {
+    let shell = env("SHELL")
+    if !absolute(shell) || !file(shell) {
+        if !windows() { shell = "/bin/bash" }
+        else {
+            for name in ["pwsh","powershell"] {
+                let path = std.sys.which(name,.BinaryOnly) ?? ""
+                if !path.is_empty() { return (path,["-NoLogo"]) }
+            }
+            return (first(env("COMSPEC"),"cmd.exe"),[])
+        }
+    }
+    if member(["bash","sh","zsh"],untrail(std.text.lower(leaf(shell)),".exe")) {
+        return (shell,["--login","-i"])
+    }
+    (shell,[])
+}
+
+priv fn pty_start(data: J) -> pty.Pty needs { PtyHost } fails { Problem } {
+    let (program,args) = user_shell()
+    let settings: Vec<(str,str)> = [("TERM","xterm-256color"),("COLORTERM","truecolor"),("CHERE_INVOKING","1")]
+    let options = pty.SpawnOptions { cwd:data.s("cwd"),env:.Overlay { set:settings },size:win_size(data) }
+    pty.Pty.spawn(program,args,options) catch { e => fail problem("Could not start the terminal: ${e.kind.message()}.") }
+}
+
+priv fn pty_input(mut p: pty.Pty, data: [u8]) needs { PtyHost } fails { Problem } {
+    if data.len > 65536 { fail problem("Terminal input is limited to 64 KB.") }
+    let from: u64 = 0
+    let start = ticks()
+    while from < data.len {
+        if ticks() - start >= 2000 { fail problem("Terminal input blocked. Only part of the paste may have been accepted.") }
+        let count = p.write_some(data[from..data.len]) catch {
+            std.sys.IoError {kind:.WouldBlock,..} => 0
+            _ => fail problem("This terminal has closed.")
+        }
+        if count == 0 { pause(10) }
+        from += count
+    }
+}
+
+priv fn pty_pump(mut t: ShellView, mut p: pty.Pty) needs { PtyHost } {
+    if t.exited { return }
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..8u64 {
+        let n = p.read_within(mut bytes,std.time.millis(0)) ?? 0
+        if n == 0 { break }
+        t.screen.feed(bytes.view_of())
+        t.cursor += n
+        bytes.clear()
+    }
+    let events: Vec<vt.Event> = []
+    t.screen.drain_events(mut events)
+    for event in events {
+        if event is .Reply(reply) { pty_input(mut p,reply.view_of()) ?? () }
+    }
+    if p.try_wait() is .Some(status) {
+        let output = std.bytes.Bytes.new()
+        let _ = p.read_within(mut output,std.time.millis(10)) ?? 0
+        if output.len() > 0 { t.screen.feed(output.view_of()) }
+        let code = if status.code() is .Some(value) { value.to_u64() } else { 128 + (status.signal() ?? 0).to_u64() }
+        t.state.put("exit",jn(code))
+        t.exited = true
+        t.cursor += 1
+    }
+}
+
+priv fn pty_snapshot(t: ShellView, req: J) -> J {
+    let result = t.state.pick(["id","owner","started","cwd","name","exit"])
+    result.put("cursor",jn(t.cursor))
+    if req.n("cursor") == t.cursor { return result }
+    let point = t.screen.cursor()
+    let history = t.screen.scrollback_len()
+    let scroll = std.num.min<u64>(history,or_num(req.n("scroll"),250))
+    let lines: Vec<str> = []
+    for i in history-scroll..history { lines.push(t.screen.scrollback_row_text(i).trim_end()) }
+    for i in 0..t.screen.rows() { lines.push(t.screen.row_text(i).trim_end()) }
+    result.put("output",js(std.text.join(lines,"\n")))
+    result.put("row",jn(point.row+scroll))
+    result.put("col",jn(point.col))
+    result.put("visible",jb(point.visible && !t.exited))
+    result.put("cols",jn(t.screen.cols()))
+    result.put("rows",jn(t.screen.rows()))
+    result.put("scrollback",jn(history))
+    terminal_colors(t.screen,scroll,mut result)
+    result.put("title",js(t.screen.title()))
+    result.put("reset",jb(true))
+    result
+}
+
+priv fn pty_command(mut t: ShellView, mut p: pty.Pty, req: J) -> J needs { PtyHost } fails { Problem } {
+    let action = req.s("action")
+    if action == "close" { t.closed = true; return obj([("ok",jb(true))]) }
+    if action == "read" { return pty_snapshot(t,req) }
+    if t.exited { fail problem("This terminal has exited. Start a new terminal.") }
+    if action == "input" {
+        if !req.get("text").raw.is_str() { fail problem("Terminal input must be text.") }
+        pty_input(mut p,req.s("text"))?
+    } else if action == "interrupt" {
+        p.signal(.Interrupt) catch { _ => fail problem("Cannot interrupt the active terminal.") }
+    } else if action == "resize" {
+        let size = win_size(req)
+        p.resize(size) catch { _ => fail problem("Cannot resize the terminal.") }
+        t.screen.resize(size.rows.to_u64(),size.cols.to_u64())
+        t.cursor += 1
+    } else { fail problem("Unknown terminal operation.") }
+    obj([("ok",jb(true))])
+}

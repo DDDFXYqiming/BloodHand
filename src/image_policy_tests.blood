@@ -1,0 +1,8 @@
+namespace bloodhand
+
+test "site icons policy permits only the favicon origin and redirect images on the main document" {
+    let policy=image_policy("text/html; charset=utf-8","http://127.0.0.1:8282")
+    assert policy=="img-src 'self' data: blob: https://www.google.com/s2/favicons https://*.gstatic.com;"
+    assert !image_policy("application/json","http://127.0.0.1:8282").contains("https")
+    assert !image_policy("text/html","'none'").contains("https")
+}

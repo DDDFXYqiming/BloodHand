@@ -1,0 +1,60 @@
+namespace bloodhand
+
+test "picture history new deliveries never refill a gap and mixed extensions share one sequence" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pictures")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let png=std.enc.base64_decode_vec(PHOTO_PNG,.Standard)?
+        let folder=join(s.dir,"images")
+        let ref=store_image(s.dir,png)?
+        let event=obj([("images",strings([ref.clone(),ref.clone(),ref.clone()]))])
+        keep_pictures(s.dir,mut event)?
+        assert event.get("pictures")==strings(["0001.png","0002.png","0003.png"])
+        erase_file(join(folder,"0002.png"))
+        submit(app,mut s,"inspect",["data:image/png;base64,$TINY_PNG"])?
+        assert std.sys.Fs.read(join(folder,"0001.png"))?.view_of().eq(png)
+        assert std.sys.Fs.read(join(folder,"0003.png"))?.view_of().eq(png)
+        assert !file(join(folder,"0002.png"))
+        assert std.sys.Fs.read(join(folder,"0004.png"))?.view_of().eq(std.enc.base64_decode_vec(TINY_PNG,.Standard)?)
+        assert timeline(s.dir)[0].get("pictures")==strings(["0004.png"])
+        write(join(folder,"0007.jpg"),"saved jpeg")?
+        write(join(folder,"copy.0099.jpg"),"other")?
+        let next=obj([("images",strings([ref]))])
+        keep_pictures(s.dir,mut next)?
+        assert next.get("pictures")==strings(["0008.png"])
+        assert read(join(folder,"0007.jpg"))=="saved jpeg" && read(join(folder,"copy.0099.jpg"))=="other"
+        let stale=7u64
+        assert write_picture(folder,mut stale,png)?=="0009.png"
+        assert std.sys.Fs.read(join(folder,"0008.png"))?.view_of().eq(png)
+    }
+}
+
+test "picture history queued and withdrawn attachments are recorded only when actually delivered" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-pictures-queue")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let dir=s.dir.clone()
+        let folder=join(dir,"images")
+        let job=join(run_folder(app,leaf(dir)),"job")
+        mkdir(job)?
+        s.out.control=job.clone()
+        let body=obj([("text",js("wait")),("images",strings(["data:image/png;base64,$PHOTO_PNG"])),("queued",jb(true))])
+        let _=queue_message(job,body)?
+        let id=inbox(job)[0].s("id")
+        assert !deliver_inbox(mut s)? && entries(folder).is_empty()
+        let _=change_queue(job,id,"remove",J {})?
+        let steer=obj([("text",js("at the next call")),("images",strings(["data:image/jpeg;base64,$PHOTO_JPEG","data:image/webp;base64,$PHOTO_WEBP"]))])
+        let _=queue_message(job,steer)?
+        assert entries(folder).is_empty() && deliver_inbox(mut s)?
+        assert !deliver_inbox(mut s)? && entries(folder).len()==2
+        let log=timeline(dir)
+        assert log.len()==1 && log[0].s("text")=="at the next call" && log[0].get("pictures")==strings(["0001.jpg","0002.webp"])
+        assert log[0].get("images").size()==2 && !read(join(dir,"transcript.json")).contains("base64")
+        let msg=request_with_images(dir,s.cfg,"",s.items,arr([]),"",false)
+        assert msg.contains(PHOTO_JPEG) && msg.contains(PHOTO_WEBP) && !msg.contains(PHOTO_PNG)
+    }
+}

@@ -1,0 +1,133 @@
+namespace bloodhand
+
+priv fn opening_session(app:App) -> Session needs {Local} fails {Problem} {
+    let s=tool_session(app)?
+    let job=boundary_job(app,s.dir)?
+    s.out.control=job.clone()
+    s.out.path=join(job,"events.jsonl")
+    s.out.turn=1
+    journal(s.dir,0,"user",obj([("text",js("question"))]))?
+    begin_stream(mut s)
+    s
+}
+
+test "opening history preserves a live prefix until the journal owns it and replays only complete new lines" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-history-live")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for mode in ["","recent"] {
+            let s=opening_session(app)?
+            let req=obj([("history",js(mode))])
+            emit(s.out,"text",obj([("delta",js("discarded reply"))]))
+            emit(s.out,"retry",obj([("reason",js("transport"))]))
+            emit(s.out,"text",obj([("delta",js("先写一半"))]))
+            let data=read(s.out.path)
+            append(s.out.path,"{\"type\":\"text\",\"delta\":\"另一")?
+            let first=ui_session_window(app,s.dir,req)?
+            assert first.flag("busy",false) && first.n("said_turn")==1 && first.s("live")=="先写一半"
+            assert first.n("cursor")==data.len()
+            assert event_batch(s.out.control,first.n("cursor")).get("events").size()==0
+            append(s.out.path,"半\"}\n")?
+            let rest=event_batch(s.out.control,first.n("cursor"))
+            assert rest.get("events").size()==1 && rest.get("events").at(0).s("delta")=="另一半"
+            let text="先写一半另一半"
+            s.items.push(assistant_message(RESPONSES,text))
+            checkpoint(mut s)?
+            let mid=ui_session_window(app,s.dir,req)?
+            assert mid.s("live")==text && mid.get("messages").size()==1
+            journal(s.dir,1,"assistant",obj([("text",js(text))]))?
+            let stored=ui_session_window(app,s.dir,req)?
+            assert stored.s("live").is_empty() && stored.get("messages").size()==2 && stored.get("messages").at(1).s("text")==text
+            assert event_batch(s.out.control,stored.n("cursor")).get("events").size()==0
+            begin_stream(mut s)
+            emit(s.out,"text",obj([("delta",js("cut off"))]))
+            assert ui_session_window(app,s.dir,req)?.s("live")=="cut off"
+            emit(s.out,"result",obj([("status",js("error")),("summary",js("offline"))]))
+            assert ui_session_window(app,s.dir,req)?.s("live").is_empty()
+        }
+    }
+}
+
+priv layer FinishAtHistoryRead(events:str,journal:str):std.sys.Fs needs {std.sys.Fs} {
+    fn read(path:str) -> Vec<u8> fails {std.sys.IoError} {
+        if path==events {
+            let existing=std.sys.Fs.read_text(journal) catch {_=>fail std.sys.io(.Other {code:1},"journal")}
+            if !existing.contains("Complete answer") {
+                std.sys.Fs.write_atomic(journal,"$existing{\"kind\":\"assistant\",\"text\":\"Complete answer\",\"turn\":1}\n")?
+                let old=std.sys.Fs.read_text(events) catch {_=>fail std.sys.io(.Other {code:1},"stream")}
+                std.sys.Fs.write_atomic(events,"$old{\"type\":\"result\",\"turn\":1,\"status\":\"replied\"}\n")?
+            }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "opening history a completion between the page read and stream read appears exactly once in both modes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-history-race")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for mode in ["","recent"] {
+            let s=opening_session(app)?
+            emit(s.out,"text",obj([("delta",js("Complete answer"))]))
+            let path=join(s.dir,"log/journal.jsonl")
+            let payload=provide {FinishAtHistoryRead(s.out.path,path)} {ui_session_window(app,s.dir,obj([("history",js(mode))]))?}
+            let replay=event_batch(s.out.control,payload.n("cursor"))
+            assert read(path).contains("Complete answer") && payload.s("live").is_empty()
+            assert payload.get("messages").at(1).s("text")=="Complete answer"
+            assert payload.get("messages").size()==2 && replay.get("events").size()==0
+        }
+    }
+}
+
+test "opening history a branch drops a partial final record without changing the source or joining the next reply" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-history-branch")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for partial in [true,false] {
+            let s=tool_session(app)?
+            submit(app,mut s,"first",[])?
+            s.meta.put("status",js("idle"))
+            s.items.push(assistant_message(RESPONSES,"One."))
+            checkpoint(mut s)?
+            let path=join(s.dir,"log/journal.jsonl")
+            append(path,r#"{"kind":"assistant","turn":1,"text":"One."}"#)?
+            if partial {append(path,"\n{\"kind\":\"assistant\",\"text\":\"half a record")?}
+            let before=required(path)?
+            let branch=branch_at(app,s.dir,0)?
+            journal(branch,2,"user",obj([("text",js("another way"))]))?
+            journal(branch,2,"assistant",obj([("text",js("Another answer."))]))?
+            let copy=read(join(branch,"log/journal.jsonl"))
+            assert required(path)?==before && !copy.contains("half a record")
+            for row in copy.lines() {assert parse(row).raw.is_object()}
+            let shown=timeline(branch)
+            assert shown.len()==4 && shown[1].s("text")=="One." && shown[2].s("text")=="another way" && shown[3].s("text")=="Another answer."
+        }
+    }
+}
+
+test "opening history exposes both message modes rejects unknown modes before creation and preserves ids in delivery order" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-history-mode")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        assert api(app,parse(r#"{"op":"state"}"#))?.get("message_modes")==strings(["steer","queue"])
+        let .Err(err)=try api(app,parse(r#"{"op":"send","text":"no change","mode":"unknown"}"#)) else {fail problem("unknown mode accepted")}
+        assert err.code=="invalid_mode" && session_ids(join(app.home,"sessions")).is_empty()
+        let s=opening_session(app)?
+        let req=obj([("op",js("send")),("id",js(leaf(s.dir))),("text",js("identical"))])
+        req.put("mode",js("queue"))
+        let later=api(app,req)?
+        req.put("mode",js("steer"))
+        let first=api(app,req)?
+        let next=api(app,req)?
+        assert later.flag("queued",false) && !first.flag("queued",true) && first.s("id")!=next.s("id")
+        assert deliver_inbox(mut s)? && !deliver_inbox(mut s)?
+        let messages=ui_session(app,s.dir)?
+        assert messages.get("queue").size()==1 && messages.get("queue").at(0).s("id")==later.s("id")
+        assert messages.get("messages").at(1).s("id")==first.s("id") && messages.get("messages").at(2).s("id")==next.s("id")
+    }
+}

@@ -1,0 +1,58 @@
+{
+  "date": "2026-12-31",
+  "platform": "Windows 11 x64",
+  "reference": {
+    "repository": "https://github.com/microsoft/FreeHand",
+    "branch": "main",
+    "version": "0.2.2",
+    "checked": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+    "ported": null,
+    "verified": null
+  },
+  "compiler": "Blood 0.0.26",
+  "verdict_cache": false,
+  "engine": "native",
+  "suites": {
+    "core_and_trials": {
+      "picked": 1046,
+      "executed": 1046,
+      "passed": 1046,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "web_and_shared": {
+      "picked": 368,
+      "executed": 368,
+      "passed": 368,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "desktop": {
+      "picked": 70,
+      "executed": 70,
+      "passed": 70,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    }
+  },
+  "total_passed": 1484,
+  "check_exit": 0,
+  "lint_exit": 0,
+  "lint_advice": 61,
+  "version": "bloodhand 0.1.0",
+  "sha256": {
+    "bloodhand.exe": "d12d313ce804c91d1a804849e9b541c2d29cbf5f07f2b9ad8a48e876337ae5c0",
+    "bloodhand-desktop.exe": "c3d96c2d741dfbade3827080c1b80a88f5cb6c494b8dca1ddfc82fbe137abd08",
+    "app.wasm": "432699d48c0c402e5d968cf96207e7cdc69b8ef4223655f1db43e78779f7b684"
+  },
+  "live": {
+    "handoff": 0,
+    "live": 0,
+    "terminal": 0,
+    "mcp": 0
+  },
+  "limitations": "See rebase-3650ace.md for conditional paths and untested devices."
+}

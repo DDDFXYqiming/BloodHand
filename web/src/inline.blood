@@ -1,0 +1,216 @@
+namespace bloodhand_web
+
+priv struct Piece {
+    priv kind: str
+    priv label: str
+    priv path: str = ""
+}
+
+priv fn web_link(url: str) -> bool {
+    let s = std.text.lower(url)
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+priv fn local_link(url: str) -> bool {
+    if url.is_empty() || url.starts_with("//") || url.starts_with("\\") || url.starts_with("#") || url.starts_with("?") { return false }
+    !url.contains(":") || url.starts_with("file:///") || (url.len() > 3 && url.byte(1) == ':' && (url.byte(2) == '/' || url.byte(2) == '\\'))
+}
+
+priv fn pieces(text: str) -> Vec<Piece> {
+    for i in 0..text.len() {
+        if text.byte(i)<=3 {
+            let clean=""
+            let from=0u64
+            for j in i..text.len() {
+                if text.byte(j)<=3 {clean.push(text[from..j].clone());from=j+1}
+            }
+            clean.push(text[from..].clone())
+            return parse_inline(clean,false)
+        }
+    }
+    parse_inline(text,false)
+}
+
+priv fn parse_inline(text:str,linked:bool) -> Vec<Piece> {
+    let parts: Vec<Piece> = []
+    let i: u64 = 0
+    let base: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let image = c == '!' && i + 1 < text.len() && text.byte(i+1) == '['
+        let start = i
+        i += 1
+        if c==36 || c=='\\' {
+            let (end,width)=math_end(text,start)
+            if end>0 {
+                if start>base {parts.push(Piece {kind:"text",label:text[base..start].clone()})}
+                let display=c==36 && width==2 || c=='\\' && text.byte(start+1)=='['
+                parts.push(Piece {kind:"math",label:text[start+width..end-width].clone(),path:if display {"block"} else {""}})
+                i=end
+                base=end
+                continue
+            }
+        }
+        if c == '\\' && i < text.len() { i += 1; continue }
+        if !linked && (c=='h' || c=='H' || c=='<') {
+            let from=if c=='<' {i} else {start}
+            let end=bare_address(text,from)
+            if end>from {
+                let wrapped=c=='<' && end<text.len() && text.byte(end)=='>'
+                let before=if wrapped {start} else {from}
+                if before>base {parts.push(Piece {kind:"text",label:text[base..before].clone()})}
+                let url=text[from..end].clone()
+                parts.push(Piece {kind:"link",label:url.clone(),path:url})
+                i=if wrapped {end+1} else {end}
+                base=i
+                continue
+            }
+        }
+        if c=='*' || c=='_' || c=='~' {
+            let (kind,label,end)=emphasis(text,start)
+            if end==0 {continue}
+            if start>base {parts.push(Piece {kind:"text",label:text[base..start].clone()})}
+            if !linked && web_link(label) && bare_address(label,0)==label.len() {parts.push(Piece {kind:"link",label:label.clone(),path:label})}
+            else {parts.push(Piece {kind,label})}
+            i=end
+            base=i
+        } else if c == '`' {
+            let mark = "`"
+            let from = start + mark.len()
+            let end = text.find_from(mark,from) ?? text.len()
+            if end == text.len() { continue }
+            if start > base { parts.push(Piece { kind:"text",label:text[base..start].clone() }) }
+            let label=text[from..end].clone()
+            parts.push(Piece {kind:"code",label})
+            i = end + mark.len()
+            base = i
+        } else if c == '[' && !linked || image {
+            let from = if image { i + 1 } else { i }
+            let j=label_end(text,from,image)
+            if j + 1 >= text.len() || text.byte(j) != ']' || text.byte(j+1) != '(' { continue }
+            let dest = j+2
+            let end=destination_end(text,dest)
+            if end==text.len() {continue}
+            let url = text[dest..end].trim()
+            if url.ends_with("\"") && (try url.find(" \"")) is .Ok(at) {url=url[0..at].trim()}
+            if url.starts_with("<") && url.ends_with(">") { url = url[1..url.len()-1].clone() }
+            if url.contains("\0") || !web_link(url) && !local_link(url) { continue }
+            if start > base { parts.push(Piece { kind:"text",label:text[base..start].clone() }) }
+            let label = first(text[from..j].clone(), if web_link(url) { url.clone() } else { basename(url) })
+            if linked && web_link(url) {parts.push(Piece {kind:"text",label})}
+            else {parts.push(Piece { kind:if web_link(url) { "link" } else if image { "image" } else { "file" }, label, path:url })}
+            i = end + 1
+            base = i
+        }
+    }
+    if base < text.len() { parts.push(Piece { kind:"text",label:text[base..text.len()].clone() }) }
+    parts
+}
+
+priv fn media_key(session: str, turn: u64, path: str) -> str { "$session/$turn/$path" }
+
+priv fn document_number(s:State,turn:u64) -> Option<u64> {
+    let slot=std.u64.MAX-turn
+    if slot<s.documents.tabs.len() && s.documents.tabs[slot].mode=="markdown" {.Some(slot)} else {.None}
+}
+
+priv fn markdown_target(s:State,turn:u64,path:str) -> str {
+    let .Some(index)=document_number(s,turn) else {return path.clone()}
+    if path.starts_with("/") || path.starts_with("~") || path.contains(":") {return path.clone()}
+    let base=parent_folder(s.documents.tabs[index].path)
+    if base.is_empty() || base=="." {return path.clone()}
+    "${base.replace("\\","/")}/$path"
+}
+
+priv fn markdown_media(s:State,turn:u64,path:str) -> str {
+    let .Some(i)=document_number(s,turn) else {return media_key(s.chosen,turn,path)}
+    let tag=if s.documents.tabs[i].area=="session" {"session"} else {"project"}
+    "${s.chosen}/$tag/${markdown_target(s,turn,path)}"
+}
+
+priv fn request_media(mut s: State, mut cmds: web.Cmds<u32>, text: str, turn: u64) {
+    if !text.contains("![") || s.chosen.is_empty() { return }
+    let fence = ""
+    for row in text.lines() {
+        if !fence.is_empty() {
+            if row.trim().starts_with(fence) { fence="" }
+            continue
+        }
+        fence=fence_marker(row.trim())
+        if !fence.is_empty() || !row.contains("![") { continue }
+        let images:Vec<Piece>=[]
+        for part in pieces(row) {
+            if part.kind=="image" {images.push(part.clone())}
+            if (part.kind=="link" || part.kind=="file") && part.label.contains("![") {
+                for nested in linked_parts(part) {if nested.kind=="image" {images.push(nested.clone())}}
+            }
+        }
+        for piece in images {
+            if piece.kind != "image" { continue }
+            let key=markdown_media(s,turn,piece.path)
+            let scope=document_number(s,turn)
+            if s.media.get_view(key) is .Some(cached) && (scope.is_none() || cached!="unavailable") {continue}
+            let req=if scope is .Some(i) {obj([("path",val(markdown_target(s,turn,piece.path))),("area",val(s.documents.tabs[i].area))])}
+                else {obj([("path",val(piece.path)),("reply",num(turn))])}
+            let id = send(mut s,mut cmds,"image",req)
+            let _ = s.media.put(key.clone(),"")
+            let _ = s.pending_media.put(id,key)
+        }
+    }
+}
+
+priv fn media_result(mut s: State, id: u32, data: Value) -> bool {
+    let key = s.pending_media.get(id) ?? ""
+    if key.is_empty() { return false }
+    let _ = s.pending_media.remove(id)
+    if key.starts_with("${s.chosen}/") && s.media.contains(key) {
+        let url = data.s("url")
+        let _ = s.media.put(key,if url.starts_with("/resource/") { url } else { "unavailable" })
+    }
+    true
+}
+
+priv fn inline_text(s: State, turn: u64, mut v: web.View<Msg>, text: str) {
+    inline_range(s,turn,mut v,text,MatchLine {row:0,line:"",start:0,end:0})
+}
+
+priv fn inline_range(s:State,turn:u64,mut v:web.View<Msg>,text:str,hit:MatchLine) {
+    let offset=0u64
+    let parts=pieces(text)
+    if !hit.line.is_empty() {
+        let plain=""
+        for part in parts {plain.push(part.label)}
+        offset=hit.line.find(plain) ?? hit.end
+    }
+    for part in parts {
+        let start=offset
+        offset+=part.label.len()
+        match part.kind {
+            "math" => show_formula(mut v,part.label,part.path=="block")
+            "code" => v.code { v => mark_fragment(mut v,part.label,start,hit) }
+            "strong" => v.strong { v => mark_fragment(mut v,part.label,start,hit) }
+            "em" | "del"=>{let _=v.open(part.kind);mark_fragment(mut v,part.label,start,hit);v.close()}
+            "link" => render_link(s,turn,mut v,part)
+            "file" => {
+                let entry=part.clone()
+                entry.path=markdown_target(s,turn,part.path)
+                inline_file(s,turn,mut v,entry)
+            }
+            "image" => {
+                let key=markdown_media(s,turn,part.path)
+                let src = s.media.get(key) ?? ""
+                if src.starts_with("/resource/") {
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("md-picture")
+                        v.attr("aria-label",page_label(s,"预览图片 · ${part.label}","Preview ${part.label}"))
+                        v.on_click(.Click("reply-media",key.clone()))
+                        file_context_trigger(mut v,"image-context",key)
+                        v.img(src,part.label) { v => v.class("md-img") }
+                    }
+                } else { small_text(mut v,"muted",if src.is_empty() { "图片载入中" } else { "图片不可用 · ${part.label}" }) }
+            }
+            _ => mark_fragment(mut v,part.label,start,hit)
+        }
+    }
+}

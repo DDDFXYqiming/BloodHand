@@ -1,0 +1,254 @@
+namespace bloodhand_web
+
+priv struct QuestionPages {
+    priv collapsed:bool=false
+    priv selected:str=""
+    priv index:u64=0
+    priv order:Vec<str>=[]
+    priv custom:Set<str>=Set.new()
+}
+
+priv fn answer_complete(s:State) -> bool {
+    if s.questions.is_empty() || s.last_answer!=0 || s.answers.len()!=s.questions[0].get("questions").raw.len() {return false}
+    for answer in s.answers {if answer.trim().is_empty() {return false}}
+    !s.answers.is_empty()
+}
+
+priv fn answer_key(s:State,index:u64) -> str {
+    if s.questions.is_empty() {return ""}
+    let id=s.questions[0].s("id")
+    "$id/$index"
+}
+
+priv fn select_question_group(mut s:State,move incoming:Vec<Value>) -> Vec<Value> {
+    if incoming.is_empty() {
+        s.question_pages=QuestionPages {}
+        return []
+    }
+    if s.questions.is_empty() {s.question_pages.collapsed=s.input_flow.phone}
+    let ids:Vec<str>=[]
+    for item in incoming {ids.push(item.s("id"))}
+    s.question_pages.order=ids
+    if !s.question_pages.order.contains(s.question_pages.selected) {
+        s.question_pages.selected=""
+        if s.questions.is_empty() || incoming[0].s("id")!=s.questions[0].s("id") {s.question_pages.index=0}
+        return move incoming
+    }
+    let current=s.question_pages.selected.clone()
+    let list:Vec<Value>=[]
+    for group in incoming {if group.s("id")==current {list.push(group.clone());break}}
+    for group in move incoming {if group.s("id")!=current {list.push(move group)}}
+    list
+}
+
+priv fn question_position(s:State) -> (u64,u64) {
+    if s.questions.is_empty() {return (0,0)}
+    let pos=0u64
+    let count=0u64
+    for id in s.question_pages.order {
+        for group in s.questions {
+            if group.s("id")!=id {continue}
+            if id==s.questions[0].s("id") {pos=count+s.question_pages.index}
+            count+=group.get("questions").raw.len()
+            break
+        }
+    }
+    (pos,count)
+}
+
+priv fn move_question(mut s:State,forward:bool,mut cmds:web.Cmds<u32>) {
+    if s.questions.is_empty() || s.last_answer!=0 {return}
+    let (pos,count)=question_position(s)
+    if forward && pos+1>=count || !forward && pos==0 {return}
+    let target=if forward {pos+1} else {pos-1}
+    let ordered:Vec<Value>=[]
+    for id in s.question_pages.order {
+        for group in s.questions {if group.s("id")==id {ordered.push(group.clone());break}}
+    }
+    for group in ordered {
+        let n=group.get("questions").raw.len()
+        if target<n {
+            s.question_pages.index=target
+            s.question_pages.selected=group.s("id")
+            break
+        }
+        target-=n
+    }
+    set_groups(mut s,move ordered)
+    cmds.focus_sel("#question-title")
+}
+
+priv fn question_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if !name.starts_with("question-") {return false}
+    if s.questions.is_empty() {return true}
+    if name=="question-toggle" {
+        s.question_pages.collapsed=!s.question_pages.collapsed
+        if s.question_pages.collapsed {cmds.focus_sel("#question-toggle")}
+        else {cmds.focus_sel("#question-title")}
+        return true
+    }
+    if s.last_answer!=0 || s.question_pages.collapsed {return true}
+    let index=s.question_pages.index
+    if index>=s.answers.len() {return true}
+    if name=="question-pick" {
+        let options=s.questions[0].get("questions").entries()
+        if index<options.len() && options[index].get("options").texts().contains(arg) {
+            let key=answer_key(s,index)
+            let _=s.question_pages.custom.remove(key)
+            edit_answer(mut s,index,arg,mut cmds)
+        }
+    } else if name=="question-page" {move_question(mut s,arg=="next",mut cmds)}
+    else if name=="question-submit" {
+        if index+1<s.answers.len() {
+            if !s.answers[index].trim().is_empty() {move_question(mut s,true,mut cmds)}
+        } else if answer_complete(s) {post_answer(mut s,mut cmds,false)}
+    }
+    true
+}
+
+priv fn question_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || key.repeat || s.question_pages.collapsed || s.questions.is_empty() {return false}
+    if key.key=="Enter" {let _=question_click(mut s,"question-submit","",mut cmds)}
+    else if key.key=="Escape" {let _=question_click(mut s,"question-toggle","",mut cmds)}
+    else {return false}
+    cmds.prevent_default()
+    true
+}
+
+priv fn question_note(s:State,pos:u64) -> str {
+    let start=pos-s.question_pages.index+1
+    let end=start+s.answers.len()-1
+    let separate=s.questions.len()>1 && s.answers.len()>1
+    if s.questions[0].yes("wait") {
+        if separate {return page_label(s,"等待回答第 $start 至 $end 题","Waiting for answers $start–$end")}
+        return page_label(s,"正在等待你的回答。","Waiting for your answer.")
+    }
+    let prefix=if separate {page_label(s,"第 $start 至 $end 题 · ","Questions $start–$end · ")} else {""}
+    let at=1u64
+    let count=question_position(s).1
+    for id in s.question_pages.order {
+        for group in s.questions {
+            if group.s("id")!=id {continue}
+            let amount=group.get("questions").raw.len()
+            if group.yes("wait") {
+                let last=at+amount-1
+                if amount>1 {return "$prefix${page_label(s,"等待回答第 $at 至 $last 题","Waiting for answers $at–$last")}"}
+                return "$prefix${page_label(s,"等待你的回答 ($at / $count)","Waiting for your answer ($at / $count)")}"
+            }
+            at+=amount
+        }
+    }
+    if s.busy {"$prefix${page_label(s,"任务仍在进行，可稍后回答。","Still working. Answer when you can.")}"}
+    else {"$prefix${page_label(s,"回答后从这里继续。","Answer to continue from here.")}"}
+}
+
+priv fn question(s:State,mut v:web.View<Msg>) {
+    if s.questions.is_empty() {return}
+    let page=s.question_pages.index
+    let group=s.questions[0]
+    let questions=group.get("questions").entries()
+    if page>=questions.len() || page>=s.answers.len() {return}
+    let item=questions[page]
+    let title=item.s("title")
+    let options=item.get("options").texts()
+    let answer=s.answers[page].clone()
+    let key=answer_key(s,page)
+    let from_option=!s.question_pages.custom.contains(key) && options.contains(answer)
+    let (pos,count)=question_position(s)
+    let last=page+1==questions.len()
+    let separate=s.questions.len()>1
+    let blocked=s.last_answer!=0
+    let open=!s.question_pages.collapsed
+    v.div {v=>
+        v.id("questions")
+        v.class(if open {"question-card"} else {"question-card collapsed"})
+        v.div {v=>
+            v.class("question-head")
+            if open {
+                small_text(mut v,"question-kicker",page_label(s,"问题","Question"))
+                if count>1 {
+                    let now=pos+1
+                    small_text(mut v,"question-count","$now / $count")
+                    for (dir,label) in [("prev",page_label(s,"上一题","Previous question")),("next",page_label(s,"下一题","Go to next question"))] {
+                        v.button {v=>
+                            v.type_attr("button")
+                            v.attr("aria-label",label)
+                            v.on_click(.Click("question-page",dir.clone()))
+                            v.disabled(blocked || if dir=="prev" {pos==0} else {now==count})
+                            v.text(if dir=="prev" {"‹"} else {"›"})
+                        }
+                    }
+                }
+            }
+            if open {small_text(mut v,"question-label",question_note(s,pos))}
+            v.button {v=>
+                v.id("question-toggle")
+                v.class("question-toggle")
+                v.type_attr("button")
+                v.attr("aria-expanded",if open {"true"} else {"false"})
+                v.attr("aria-label",if open {page_label(s,"收起问题","Hide question")} else {page_label(s,"展开问题","Show question")})
+                v.on_click(.Click("question-toggle",""))
+                if !open {
+                    small_text(mut v,"question-brief",title)
+                    if !answer.trim().is_empty() {small_text(mut v,"answer-preview",answer)}
+                }
+                icon(mut v,if open {"down"} else {"up"})
+            }
+        }
+        v.div {v=>
+            v.key(key)
+            v.class("question-body")
+            if !open {v.attr("hidden","")}
+            v.div {v=>v.id("question-title");v.attr("role","heading");v.attr("tabindex","-1");v.text(title)}
+            for i in 0..options.len() {
+                let label=options[i]
+                let picked=from_option && label==answer
+                v.button {v=>
+                    v.class(if picked {"answer-choice picked"} else {"answer-choice"})
+                    v.type_attr("button")
+                    v.attr("aria-pressed",if picked {"true"} else {"false"})
+                    v.attr("title",label)
+                    v.disabled(blocked)
+                    v.on_click(.Click("question-pick",label.clone()))
+                    let n=i+1
+                    small_text(mut v,"answer-number",if picked {"✓"} else {"$n"})
+                    small_text(mut v,"answer-text",label)
+                }
+            }
+            v.label {v=>
+                v.class(if from_option || answer.trim().is_empty() {"answer-choice custom"} else {"answer-choice custom picked"})
+                v.span {v=>v.class("answer-number");icon(mut v,if from_option || answer.trim().is_empty() {"compose"} else {"check"})}
+                v.input {v=>
+                v.class("custom-answer")
+                v.attr("placeholder",if options.is_empty() {page_label(s,"输入回答…","Type your answer…")} else {page_label(s,"其他回答…","Something else…")})
+                v.attr("aria-label",title)
+                v.on_input(.Answer(page))
+                v.on_keydown(.QuestionKey)
+                v.on_focus(.Writing(true))
+                v.on_blur(.Writing(false))
+                v.disabled(blocked)
+                v.value_prop(if from_option {""} else {answer.clone()})
+                }
+            }
+        }
+        if open {
+            v.div {v=>
+                v.class("question-actions")
+                v.button {v=>
+                    v.class("quiet")
+                    v.type_attr("button")
+                    v.disabled(blocked)
+                    v.on_click(.Click("answer","skip"))
+                    v.text(if questions.len()==1 {page_label(s,"跳过","Skip")} else if separate {page_label(s,"跳过此组","Skip group")} else {page_label(s,"全部跳过","Skip all")})
+                }
+                v.button {v=>
+                    v.class("solid")
+                    v.type_attr("button")
+                    v.disabled(blocked || if last {!answer_complete(s)} else {answer.trim().is_empty()})
+                    v.on_click(.Click("question-submit",""))
+                    v.text(if !last {page_label(s,"下一题","Go to next question")} else if separate && questions.len()>1 {page_label(s,"提交此组","Send group")} else {page_label(s,"提交回答","Send answer")})
+                }
+            }
+        }
+    }
+}

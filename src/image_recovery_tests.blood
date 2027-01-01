@@ -1,0 +1,116 @@
+namespace bloodhand
+
+test "image wire stream error and response failed strip once without a backoff and allow a new valid attachment" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-stream")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let message="input_image image_url normalization error: expected normalized InputImageContentCore.image_url to contain an inline base64 image data URL"
+        let err=obj([("code",js("unknown_error")),("message",js(message))])
+        let frames=[obj([("type",js("response.failed")),("response",obj([("status",js("failed")),("error",err.clone())]))]),
+            obj([("type",js("error")),("error",err.clone())]),parse(r#"{"error":{"type":"invalid_request_error","message":"Could not process image"}}"#)]
+        for frame in frames {
+            let protocol=if frame.has("type") {RESPONSES} else {CHAT}
+            for edited in [true,false] {
+                let s=tool_session(app)?
+                s.cfg.put("provider",js(protocol))
+                save(join(s.dir,"config.json"),s.cfg)?
+                let path=join(s.dir,"transcript.json")
+                let input=user_message(protocol,"Keep the completed investigation.",["https://example.invalid/diagnostic-image.png"])
+                if edited {
+                    write(path,frame_json(obj([]),[input],false,false))?
+                    reload_context(mut s,"mid-turn")?
+                    assert s.pending
+                } else {s.items.push(input.clone())}
+                checkpoint(mut s)?
+                s=open_session(s.dir,true,Output {})?
+                assert request_with_images(s.dir,s.cfg,"",s.items,arr([]),"",false).contains("diagnostic-image")
+                let reply=Reply {status:200,headers:http_headers(["Content-Type: text/event-stream"]),body:response_events([frame.clone()])}
+                let .Err(error)=try response_payload(s.cfg,reply,true) else {fail problem("image error was ignored")}
+                let state=RetryState {}
+                assert next_retry(mut state,s.cfg,error,1.0).is_none() && state.waited==0
+                recover_failure(app,mut s,"",arr([]),error)?
+                assert !recover_rejection(mut s,error)?
+                let after=open_session(s.dir,true,Output {})?
+                let wire=request_with_images(after.dir,after.cfg,"",after.items,arr([]),"",false)
+                assert !wire.contains("diagnostic-image") && wire.contains("Keep the completed investigation.")
+                assert wire.contains("removed because the API rejected it as invalid image data")
+                let log=read(join(s.dir,"log/journal.jsonl"))
+                assert log.split("image_strip").len()==2 && !log.contains("transcript_revert")
+                after.items.push(user_message(protocol,"replacement",["data:image/png;base64,$PHOTO_PNG"]))
+                checkpoint(mut after)?
+                assert !freeze_history(after.dir,after.cfg,mut after.items)
+                let accepted=request_with_images(after.dir,after.cfg,"",after.items,arr([]),"",false)
+                assert accepted.contains(PHOTO_PNG) && !accepted.contains("diagnostic-image")
+            }
+        }
+    }
+}
+
+test "image wire Claude HTTP errors remove rejected nested images exactly once and ignore unrelated validation errors" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-422")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for (status,description) in [(400u64,"invalid image data"),(422u64,"invalid image data"),(422u64,"tools[0]: missing field `name`"),
+            (422u64,"messages[1].content: missing field `source`")] {
+            for nested in [false,true] {
+                for present in [false,true] {
+                    let s=tool_session(app)?
+                    s.cfg.put("provider",js(CLAUDE))
+                    save(join(s.dir,"config.json"),s.cfg)?
+                    let content:Vec<J>=[text_part("text","keep")]
+                    if present {content.push(image_part(CLAUDE,"data:image/png;base64,invalid-payload"))}
+                    if nested {content=[obj([("type",js("tool_result")),("tool_use_id",js("toolu_1")),("content",arr(content))])]}
+                    s.items=[message("user",arr(content))]
+                    checkpoint(mut s)?
+                    let before=request_with_images(s.dir,s.cfg,"",s.items,arr([]),"",false)
+                    assert before.contains("invalid-payload")==present
+                    let raw=obj([("error",obj([("message",js(description))]))])
+                    let error=service_problem(Reply {status,body:raw.json()},Credential {})
+                    let stripped=present && description=="invalid image data"
+                    assert recover_rejection(mut s,error)?==stripped
+                    assert !recover_rejection(mut s,error)?
+                    let restored=open_session(s.dir,true,Output {})?
+                    let after=request_with_images(restored.dir,restored.cfg,"",restored.items,arr([]),"",false)
+                    assert after.contains("keep") && after.contains("invalid-payload")== (present && !stripped)
+                    if stripped {assert after.contains("HTTP $status") && !has_images(restored.items[0])}
+                    else {assert before==after}
+                    assert read(join(s.dir,"log/journal.jsonl")).split("image_strip").len()==if stripped {2} else {1}
+                }
+            }
+        }
+    }
+}
+
+test "image snapshot fork replays the same bytes after deletion across all four protocol adapters" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-img-fork")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.cfg.put("provider",js(CHAT))
+        save(join(s.dir,"config.json"),s.cfg)?
+        let file=join(app.cwd,"plot.png")
+        std.sys.Fs.write_atomic(file,std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        s.items=[user_message(CHAT,"plot",["plot.png"])]
+        assert freeze_history(s.dir,s.cfg,mut s.items)
+        checkpoint(mut s)?
+        erase_file(file)
+        let branch=fork_session(app,s.dir)?
+        let other=open_session(branch,true,Output {})?
+        for protocol in [RESPONSES,CLAUDE,CHAT,COPILOT] {
+            other.items=convert_items(other.items,other.cfg.s("provider"),protocol)
+            other.cfg.put("provider",js(protocol))
+            checkpoint(mut other)?
+            let wire=request_with_images(branch,other.cfg,"",other.items,arr([]),"",false)
+            assert wire.contains(TINY_PNG) && !wire.contains(BLOB)
+            assert !read(join(branch,"transcript.json")).contains("base64") && read(join(branch,"transcript.json")).contains(BLOB)
+            if protocol==COPILOT {
+                let imported=sdk_history(parse(wire).get("items"))?
+                let image=imported.at(0).get("data").get("attachments").at(0)
+                assert image.s("data")==TINY_PNG && image.s("mimeType")=="image/png"
+            }
+        }
+    }
+}

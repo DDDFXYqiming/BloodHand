@@ -1,0 +1,131 @@
+namespace bloodhand
+
+test "project overview uses the same repository root and trust decision for nested paths and leaves standalone mode unscoped" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-overview-git")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let _=git_fixture(app)?
+        let inner=join(app.cwd,"nested/code")
+        let ordinary=join(tmp.path(),"plain")
+        mkdir(inner)?
+        mkdir(ordinary)?
+        set_trust(app,app.cwd,true)?
+        set_trust(app,ordinary,false)?
+        load_preferences(mut app)
+        let request=obj([("op",js("state")),("cwd",js(inner))])
+        let nested=api(app,request)?
+        assert nested.s("launch_cwd")==app.cwd && nested.s("cwd")==real(inner)
+        assert nested.s("trust")=="trusted" && nested.s("project")==real(app.cwd) && nested.flag("git",false)
+        request.put("cwd",js(ordinary))
+        let plain=api(app,request)?
+        assert plain.s("project")==real(ordinary) && !plain.flag("git",true) && plain.s("trust")=="untrusted"
+        request.put("standalone",jb(true))
+        let solo=api(app,request)?
+        assert solo.get("project").raw.is_null() && solo.get("trust").raw.is_null() && !solo.flag("git",true)
+        assert solo.s("project_name")=="No project"
+    }
+}
+
+test "project overview duplicate names aliases search pinned and hidden conversations keep the underlying session unchanged" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-overview-alias")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let first_path=join(tmp.path(),"alpha/src/code")
+        let second_path=join(tmp.path(),"beta/src/code")
+        mkdir(first_path)?
+        mkdir(second_path)?
+        let a=real(first_path)
+        let b=real(second_path)
+        let d=new_session(app,a,true,true,J {})?
+        update_session_info(d,parse(r#"{"title":"Zebra","pinned":true}"#))?
+        save(join(d,"messages.json"),parse(r#"[{"time":1}]"#))?
+        let original=required(join(d,"session.json"))?
+        let _=project_settings(app,obj([("action",js("add")),("path",js(b))]))?
+        let change=obj([("action",js("rename")),("path",js(join(a,"../code"))),("name",js("  Atlas  "))])
+        let _=project_settings(app,change)?
+        load_preferences(mut app)
+        let selected=obj([("cwd",js(a))])
+        let state=ui_state(app,selected)?
+        assert state.s("cwd")==a && state.s("project_name")=="Atlas"
+        let listed=state.get("sessions").at(0)
+        assert listed.flag("pinned",false) && listed.s("project_name")=="Atlas" && listed.s("project")==a
+        assert state.get("projects").at(1).s("name")=="beta/src/code"
+        for query in ["atlas","CODE"] {
+            let hits=search_history(app,query,40,false)
+            assert hits.len()==1 && hits[0].s("id")==leaf(d) && hits[0].s("project_name")=="Atlas"
+            let result=list_page(obj([("kind",js("projects")),("q",js(query))]),state.get("projects"),[])?
+            assert result.get("rows").at(0).s("name")=="Atlas"
+        }
+        let _=project_settings(app,obj([("action",js("hide")),("path",js(a))]))?
+        load_preferences(mut app)
+        let hidden=ui_state(app,parse(r#"{"standalone":true,"query":"atlas"}"#))?
+        assert hidden.get("sessions").at(0).s("id")==leaf(d) && hidden.get("sessions").at(0).s("project_name")=="Atlas"
+        for item in hidden.get("projects").list() {assert item.s("path")!=a}
+        let .Err(e)=try create_workspace_session(app,selected) else {fail problem("Expected an undecided project")}
+        assert e.code=="needs_trust"
+        set_trust(app,a,true)?
+        load_preferences(mut app)
+        let _=create_workspace_session(app,selected)?
+        load_preferences(mut app)
+        assert app.settings.get("web_projects").get("names").s(a)=="Atlas"
+        assert app.settings.get("web_projects").get("hidden").size()==0
+        change.put("name",J {})
+        assert (try project_settings(app,change)).is_err()
+        change.put("name",js("   "))
+        let _=project_settings(app,change)?
+        load_preferences(mut app)
+        assert ui_state(app,selected)?.s("project_name")=="alpha/src/code"
+        assert directory(a) && required(join(d,"session.json"))?==original
+    }
+}
+
+test "project overview a mention reached through two nested roots is offered once and other projects exclude it" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-overview-folders")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let a=join(tmp.path(),"shared")
+        let b=join(a,"inner")
+        mkdir(b)?
+        write(join(b,"only-note.md"),"public")?
+        for path in [a,b] {
+            let _=search_dirs(app,obj([("action",js("add")),("path",js(path))]))?
+        }
+        let query=parse(r#"{"op":"mentions","q":"only-note"}"#)
+        assert api(app,query)?.get("files").size()==1
+        let other=join(tmp.path(),"other")
+        mkdir(other)?
+        query.put("cwd",js(other))
+        assert api(app,query)?.get("files").size()==0
+    }
+}
+
+test "project overview retries reject missing malformed stale or duplicate turns without queueing or appending input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-overview-resume")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        submit(app,mut s,"check this",[])?
+        s.meta.put("turn",jn(7))
+        s.out.turn=7
+        finish(mut s,"error","transport failed")?
+        let original=read(join(s.dir,"transcript.json"))
+        let req=obj([("id",js(leaf(s.dir))),("op",js("retry"))])
+        for invalid_turn in [J {},js("7"),jf(1.5),jb(false)] {
+            req.put("turn",invalid_turn.clone())
+            let .Err(error)=try api(app,req) else {fail problem("Invalid retry accepted")}
+            assert request_status(error.code)=="400 Bad Request"
+        }
+        req.put("turn",jn(6))
+        let .Err(stale)=try api(app,req) else {fail problem("Old retry accepted")}
+        assert request_status(stale.code)=="409 Conflict"
+        let job=boundary_job(app,s.dir)?
+        req.put("turn",jn(7))
+        let .Err(busy)=try api(app,req) else {fail problem("Duplicate retry queued")}
+        assert request_status(busy.code)=="409 Conflict" && inbox(job).is_empty()
+        assert asked_count(s.dir)==1 && read(join(s.dir,"transcript.json"))==original
+    }
+}

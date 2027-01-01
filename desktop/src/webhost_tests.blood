@@ -1,0 +1,39 @@
+namespace bloodhand_desktop
+
+test "the first native frame reveals the host without covering the WebView2 child" {
+    let host=ui.Window.headless(.Dark)
+    let scene=ui.Scene.open<Msg>(1024,1120.0,760.0)
+    scene.prefer(.Instant)
+    let s=Model {web_host:true,first_frame:true}
+    let _=scene.step_with(s,mut host,ui.OutlineText {},paint_window)
+    let .Some(mark)=scene.rect_of(ui.key("webview").child("reveal")) else {assert false;return}
+    assert mark.w>0.0 && mark.h>0.0 && mark.w<=1.0 && mark.h<=1.0
+}
+
+test "the shared Web UI owns drafts and selection while the shell checks for running tasks before quitting" {
+    let s=Model {web_host:true}
+    request(mut s,"state",object([("desktop",flag(true))]))
+    let state=s.requests[0].clone()
+    s.requests.clear()
+    receive(mut s,state,decode(r#"{"ok":true,"saved":{"client":"window"},"desktop":{"session":"previous"},"sessions":[{"id":"previous"}]}"#))
+    assert s.ready && s.client=="window" && s.chosen.is_empty() && s.requests.is_empty()
+    begin_quit(mut s)
+    assert s.quitting is .Checking && s.requests.len()==1
+    let check=s.requests[0].clone()
+    receive(mut s,check,decode(r#"{"ok":true}"#))
+    assert s.quitting is .Confirming && s.requests.len()==2
+    let final=s.requests[1].clone()
+    assert final.name=="desktop-maintenance" && decode(final.body).yes("only_if_idle")
+    receive(mut s,final,decode(r#"{"error":"busy"}"#))
+    assert s.quitting is .Open && s.show_requested && s.error=="busy"
+}
+
+test "desktop webview navigation checks the port separator and forbids non-loopback origins" {
+    let origin=web_origin(8080)
+    assert "http://127.0.0.1:8080/".starts_with(origin)
+    for target in ["http://127.0.0.1:80801/","http://127.0.0.1:8080@remote/","https://127.0.0.1:8080/","file:///"] {
+        assert !target.starts_with(origin)
+    }
+    assert wv_id(VIEW_READY)!=wv_id(ENV_READY)
+    assert wv_id(LOADED)!=wv_id(NAVIGATING)
+}

@@ -1,0 +1,183 @@
+namespace bloodhand_web
+
+test "terminal lifecycle deduplicates open preserves hidden focus retries and rejects results after navigation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="old"
+    s.composer="keep"
+    terminal_action(mut s,"tty-toggle","",mut cmds)
+    let id=s.term.listing
+    terminal_action(mut s,"tty-toggle","",mut cmds)
+    terminal_action(mut s,"tty-toggle","",mut cmds)
+    assert s.term.listing==id && id>0 && s.term.creating==0
+    assert terminal_received(mut s,id,parse(r#"{"items":[]}"#),mut cmds)
+    let launch=s.term.creating
+    assert launch>id
+    terminal_action(mut s,"tty-toggle","",mut cmds)
+    assert terminal_received(mut s,launch,parse(r#"{"id":"shell"}"#),mut cmds)
+    assert !s.term.open && s.term.listing==0 && s.composer=="keep"
+    terminal_action(mut s,"tty-toggle","",mut cmds)
+    let fail_id=s.term.listing
+    terminal_error(mut s,fail_id)
+    assert s.term.failed && s.composer=="keep"
+    terminal_action(mut s,"tty-retry","",mut cmds)
+    let retry=s.term.listing
+    assert retry>fail_id && !s.term.failed
+    select_session(mut s,mut cmds,"new")
+    assert s.old_reads.contains(retry)
+    accept(mut s,retry,parse(r#"{"items":[{"id":"late"}]}"#),mut cmds)
+    assert s.chosen=="new" && !s.term.open && s.term.tabs.is_empty()
+}
+
+test "input keyboard respects overlays and phone navigation preserves the project draft" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let _=notify(mut s,.Media(13,true),mut cmds)
+    click(mut s,"nav","",mut cmds)
+    s.home="root"
+    s.cwd="project"
+    s.standalone=false
+    s.composer="project draft"
+    assert s.collapsed
+    click(mut s,"new-conversation","",mut cmds)
+    assert !s.collapsed && s.standalone && s.composer.is_empty()
+    assert (s.unsent.get("new/project") ?? Value {}).s("text")=="project draft"
+    assert global_key(mut s,web.KeyEvent.parse("/\tSlash\t2\t0\t0"),mut cmds)
+    assert s.modal=="help" && !global_key(mut s,web.KeyEvent.parse("b\tKeyB\t2\t0\t0"),mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.modal.is_empty() && !s.collapsed
+}
+
+test "input shell escape while launching cancels the acknowledged job without a second run" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="same"
+    s.composer="!! anywhere"
+    submit(mut s,mut cmds,false)
+    let launch=s.last_submit
+    assert launch!=0 && starting_shell(s)
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.input_flow.shell_stop && s.shell_id==0
+    accept(mut s,launch,parse(r#"{"id":"same","job":"shell-job"}"#),mut cmds)
+    assert s.shell_id>launch && !s.input_flow.shell_stop && s.shell_job=="shell-job"
+}
+
+test "input cross tab restore rereads attachments once and rejects stale reads after local edits" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    s.client="browser"
+    s.chosen="same"
+    s.composer="old"
+    save_draft(mut s)
+    reread_draft(mut s,mut cmds)
+    let id=s.input_flow.draft_read
+    let data=obj([("data",obj([(DRAFTS,val(r#"{"same":{"text":"latest","images":["a"],"returned_run":"ret-1"}}"#))]))])
+    accept(mut s,id,data,mut cmds)
+    assert id!=0 && s.attachments==["a"] && s.composer=="latest" && s.returned.contains("ret-1")
+    reread_draft(mut s,mut cmds)
+    let late=s.input_flow.draft_read
+    s.composer="changed"
+    s.attachments.clear()
+    draft_changed(mut s,mut cmds,false)
+    accept(mut s,late,data,mut cmds)
+    assert s.composer=="changed" && s.attachments.is_empty() && s.client=="browser"
+}
+
+test "input busy polling survives failure and ignores stale stop and stream events after switching" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="old"
+    s.busy=true
+    poll(mut s,mut cmds)
+    let read=s.last_poll
+    poll(mut s,mut cmds)
+    assert s.last_poll==read && read>0
+    assert flow_failed(mut s,read,Value {},mut cmds)
+    assert s.busy && s.last_poll==0
+    poll(mut s,mut cmds)
+    let probe=s.last_poll
+    click(mut s,"stop","",mut cmds)
+    let stop=s.last_action
+    click(mut s,"stop","",mut cmds)
+    assert stop==s.last_action && s.input_flow.stopping
+    select_session(mut s,mut cmds,"other")
+    assert s.old_reads.contains(probe) && s.old_reads.contains(stop)
+    s.busy=true
+    accept(mut s,probe,parse(r#"{"done":true}"#),mut cmds)
+    assert s.busy && !s.input_flow.stopping && s.error.is_empty()
+}
+
+test "input suggestions survive typing and navigation only until attachment or turn change" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="same"
+    s.hint=handui.Suggestion {turn:"one",text:"Add tests",status:"ready"}
+    take_hint(mut s,mut cmds)
+    assert s.composer=="Add tests" && !can_suggest(s)
+    s.composer=""
+    draft_changed(mut s,mut cmds,false)
+    assert can_suggest(s) && s.hint.text=="Add tests" && s.hint_id==0
+    leave_hint(mut s,mut cmds)
+    restore_hint(mut s,"one")
+    assert s.hint.text=="Add tests" && s.hint_id==0
+    s.input_flow.composing=true
+    assert !can_suggest(s)
+    s.input_flow.composing=false
+    s.attachments=["image"]
+    draft_changed(mut s,mut cmds,false)
+    assert s.hint.text.is_empty()
+    restore_hint(mut s,"two")
+    assert s.hint.text.is_empty() && s.hint.watching()
+}
+
+test "input rewind cannot confirm after switching and enter only confirms the conversation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="old"
+    s.error="old warning"
+    click(mut s,"rewind","1",mut cmds)
+    browse_session(mut s,"next",mut cmds)
+    click(mut s,"apply-history","",mut cmds)
+    assert s.last_apply==0 && s.modal.is_empty() && s.error.is_empty()
+    cancel_history(mut s,mut cmds)
+    click(mut s,"rewind","1",mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("Enter\tEnter\t0\t0\t0"),mut cmds)
+    assert s.last_apply!=0 && s.strategy=="conversation"
+}
+
+test "input delayed queue acknowledgements and repeated delivery cannot revive identical deferred messages" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="same"
+    s.busy=true
+    let event=parse(r#"{"queue":[{"id":"a","text":"duplicate"},{"id":"b","text":"duplicate"}],"events":[{"type":"delivered","id":"a","text":"duplicate"}]}"#)
+    process_events(mut s,event,mut cmds)
+    assert s.queue.len()==1 && s.queue[0].s("id")=="b" && s.records.len()==1
+    s.last_submit=12
+    submitted(mut s,parse(r#"{"id":"a","queued":true,"text":"duplicate"}"#),mut cmds)
+    process_events(mut s,event,mut cmds)
+    assert s.queue.len()==1 && s.queue[0].s("id")=="b" && s.records.len()==1
+    select_session(mut s,mut cmds,"new")
+    assert !s.input_flow.retired.contains("a")
+}
+
+test "input queued messages use stable ids for identical bodies and authoritative reload" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="current"
+    s.busy=true
+    s.queue=[parse(r#"{"id":"a","text":"same","queued":true}"#)]
+    s.last_submit=4
+    submitted(mut s,parse(r#"{"id":"b","text":"same","queued":true}"#),mut cmds)
+    assert s.queue.len()==2
+    click(mut s,"expand-message","b",mut cmds)
+    assert s.input_flow.queue_item=="b"
+    click(mut s,"dequeue","a",mut cmds)
+    let id=s.input_flow.queue_action
+    assert id!=0
+    accept(mut s,id,parse(r#"{"id":"current","queue":[{"id":"b","text":"same"}],"taken":[{"text":"same"}],"token":"remove-a"}"#),mut cmds)
+    assert s.queue.len()==1 && s.queue[0].s("id")=="b" && s.composer=="same"
+    accept(mut s,id,parse(r#"{"id":"current","queue":[],"taken":[{"text":"same"}],"token":"remove-a"}"#),mut cmds)
+    assert s.queue.len()==1 && s.composer=="same"
+}

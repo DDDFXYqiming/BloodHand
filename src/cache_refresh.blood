@@ -1,0 +1,169 @@
+namespace bloodhand
+
+priv struct CacheRefresh {
+    priv body: str = ""
+    priv started: u64 = 0
+    priv tokens: u64 = 0
+    priv disabled: bool = false
+    priv charges: Vec<J> = []
+}
+
+priv fn refresh_interval(cfg: J) -> u64 {
+    let seconds=if cfg.has("cache_keepalive_s") { cfg.num("cache_keepalive_s") } else { 240.0 }
+    if cfg.s("provider")!=CLAUDE || seconds<=0.0 || seconds>=300.0 { return 0 }
+    std.num.max<u64>(1,(seconds*1000.0).to_u64())
+}
+
+priv fn refresh_body(wire: str) -> str fails { Problem } {
+    let body=decode_object(wire,"Cached request")?.omit(["stream"])
+    if !body.get("messages").raw.is_array() { fail problem("Missing cached input.") }
+    body.put("max_tokens",jn(0))
+    body.json()
+}
+
+priv fn refresh_worker(app: App) -> J needs { Local } fails { Problem } {
+    let data=decode_object(read_all()?,"Cache request")?
+    let cfg=data.get("config")
+    if refresh_interval(cfg)==0 { fail problem("Cache refresh disabled.") }
+    verify_endpoint(cfg)?
+    let cred=credentials(app,cfg,false)?
+    if cred.token.is_empty() { fail problem("Missing provider credentials.") }
+    let headers=model_headers(cfg,cred.token,"")
+    let wire=refresh_body(data.s("wire"))?
+    let out=Output {deadline:ticks()+30000}
+    let response=http(app,"POST",request_url(cfg),headers,wire,out,30000)?
+    if response.status!=200 { return obj([("ok",jb(false)),("status",jn(response.status))]) }
+    let raw=parse(response.body).get("usage")
+    if !raw.raw.is_object() { fail problem("No usage for cache refresh.") }
+    obj([("ok",jb(true)),("usage",normalize_usage(raw,CLAUDE))])
+}
+
+priv fn request_refresh(mut child: std.sys.IoChild, cfg: J, wire: str, out: Output, deadline: u64,mut log:ToolTail)
+    -> J needs { Local } fails { Problem } {
+    let program=std.sys.Process.self_path() catch { _ => fail problem("Cache refresh unavailable.") }
+    let cmd=command(program,["cache-refresh"],"",30)
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stderr=.Null
+    opts.detached=windows()
+    let job=std.sys.spawn_io(cmd,opts) catch { e => fail problem(e.kind.message()) }
+    defer job.abort()
+    let input=obj([("config",cfg.clone()),("wire",js(wire))])
+    job.write_all(input.json()) catch { e => fail problem(e.kind.message()) }
+    job.close_stdin()
+    await_refresh(mut child,mut job,out,deadline,mut log)?
+}
+
+priv fn await_refresh(mut child:std.sys.IoChild,mut job:std.sys.IoChild,out:Output,deadline:u64,mut log:ToolTail)
+    -> J needs {Local} fails {Problem} {
+    let bytes=std.bytes.Bytes.new()
+    let start=ticks()
+    while ticks()<deadline && !stopped(out) && ticks()-start<30000 {
+        if (child.try_wait() ?? .None).is_some() { return J {} }
+        follow_output(mut log,out)
+        let n=job.read_stdout_within(mut bytes,50000000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => continue
+            e => fail problem(e.kind.message())
+        }
+        if n==0 || bytes.len()>0 && bytes.view_of()[bytes.len()-1]=='\n' {
+            return decode_object(bytes.into_str_lossy(),"Refresh usage")?
+        }
+    }
+    J {}
+}
+
+priv fn cache_price(cfg: J, context: u64) -> J {
+    let rate=cfg.get("pricing_per_token")
+    if rate.get("long").raw.is_object() && context>or_num(rate.n("long_above"),272000) { return rate.get("long") }
+    rate
+}
+
+priv fn refresh_allowed(rate: J, tokens: u64, spent: f64, budget: f64, total: f64) -> bool {
+    let read=rate.num("cached_input")
+    let write=if rate.has("cache_write") { rate.num("cache_write") } else { rate.num("input") }
+    if tokens==0 || read<=0.0 || read>=write { return false }
+    let next=read*tokens.to_f64()
+    spent+next<tokens.to_f64()*(write-read) && (budget<=0.0 || total+spent+next<=budget)
+}
+
+priv fn cache_charge(usage: J, rate: J) -> f64 {
+    let uncached=std.num.max<f64>(0.0,usage.num("input_tokens")-usage.num("cached_tokens")-usage.num("cache_write_tokens"))
+    let write=if rate.has("cache_write") { rate.num("cache_write") } else { rate.num("input") }
+    uncached*rate.num("input")+usage.num("cached_tokens")*rate.num("cached_input")+
+        usage.num("cache_write_tokens")*write+usage.num("output_tokens")*rate.num("output")
+}
+
+priv fn refresh_due(state:CacheRefresh,interval:u64,at:u64,deadline:u64) -> Option<u64> {
+    if interval==0 || state.disabled || state.body.is_empty() || state.tokens==0 || at>=deadline ||
+        at>=state.started && at-state.started>=300000 || state.started>std.u64.MAX-interval {return .None}
+    let due=state.started+interval
+    if due>=deadline {return .None}
+    .Some(due)
+}
+
+priv fn refresh_result(mut state:CacheRefresh,cfg:J,response:J) -> f64 {
+    if !response.flag("ok",false) {
+        state.body=""
+        let status=response.n("status")
+        state.disabled=status==400 || status==404 || status==422
+        if response.has("ok") {state.charges.push(response.pick(["ok","status"]))}
+        return 0.0
+    }
+    let usage=response.get("usage")
+    let hit=usage.n("cached_tokens")>=state.tokens && usage.n("cache_write_tokens")==0 && usage.n("output_tokens")==0
+    let cost=cache_charge(usage,cache_price(cfg,usage.n("input_tokens")))
+    usage.merge(obj([("ok",jb(true)),("hit",jb(hit)),("cost_usd",usd(cost))]))
+    state.charges.push(usage)
+    if !hit {state.body=""}
+    cost
+}
+
+priv fn refresh_command(mut child: std.sys.IoChild, mut state: CacheRefresh, cfg: J, meta: J, out: Output, deadline: u64,mut log:ToolTail)
+    needs { Local } fails { Problem } {
+    let every=refresh_interval(cfg)
+    if every==0 || state.body.is_empty() || state.disabled { return }
+    let cap=if cfg.get("cache_keepalive_max").raw.as_u64().is_some() { cfg.n("cache_keepalive_max") } else { 200 }
+    let rate=cache_price(cfg,meta.n("last_context_tokens"))
+    let amount=cfg.get("max_cost_usd")
+    let budget=if amount.raw.is_null() {0.0} else {cost_limit(amount)?}
+    let spent:f64=0.0
+    for _ in 0..cap {
+        if !refresh_allowed(rate,state.tokens,spent,budget,meta.num("cost_usd")) { break }
+        let .Some(due)=refresh_due(state,every,ticks(),deadline) else {break}
+        while ticks()<due {
+            if stopped(out) { fail interrupted() }
+            follow_output(mut log,out)
+            let done=child.wait_within(50000000) catch { e => fail problem(e.kind.message()) }
+            if done.is_some() { return }
+        }
+        if ticks()>=deadline || ticks()-state.started>=300000 || stopped(out) || (child.try_wait() ?? .None).is_some() { break }
+        state.started=ticks()
+        let response=request_refresh(mut child,cfg,state.body,out,deadline,mut log) ?? obj([("ok",jb(false))])
+        spent+=refresh_result(mut state,cfg,response)
+        if state.body.is_empty() {break}
+    }
+}
+
+priv fn apply_refresh(mut s: Session) needs { Local } {
+    for item in s.cache.charges {
+        if item.flag("ok",false) {
+            s.meta.bump("cache_keepalives",1)
+            for key in ["input_tokens","cached_tokens","cache_write_tokens","output_tokens","reasoning_tokens"] { s.meta.bump(key,item.n(key)) }
+            for key in ["cost_usd","cache_keepalive_cost_usd"] { s.meta.put(key,usd(s.meta.num(key)+item.num("cost_usd"))) }
+        }
+        journal(s.dir,s.out.turn,"cache_keepalive",item) ?? ()
+    }
+    s.cache.charges.clear()
+}
+
+test "cache refresh is zero-output, bounded by savings and budget, and only applies to Messages" {
+    let rate=obj([("cached_input",jf(0.1)),("input",jf(1.0)),("cache_write",jf(1.25))])
+    assert refresh_allowed(rate,100,0.0,0.0,0.0)
+    assert !refresh_allowed(rate,100,110.0,0.0,0.0)
+    assert !refresh_allowed(rate,100,0.0,14.0,5.0)
+    assert refresh_interval(obj([("provider",js(RESPONSES))]))==0
+    assert refresh_interval(obj([("provider",js(CLAUDE))]))==240000
+    assert refresh_interval(obj([("provider",js(CLAUDE)),("cache_keepalive_s",jn(300))]))==0
+    let body=parse(refresh_body(r#"{"stream":true,"max_tokens":128,"messages":[{"role":"user"}],"tools":[]}"#) ?? "")
+    assert body.has("max_tokens") && body.n("max_tokens")==0 && !body.has("stream")
+    assert body.get("messages").at(0).s("role")=="user" && body.has("tools")
+}

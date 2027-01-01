@@ -1,0 +1,43 @@
+namespace handui
+
+test "MCP command form preserves double quotes empty arguments and assigned values without a shell" {
+    let form=panel("servers",.Null)
+    let _=form.act("add","")
+    let _=form.act("mcp-syntax","posix")
+    form.edit("name","space")
+    form.edit("command_line",r#""/path with spaces/server" "one two" """#)
+    form.edit("pairs_line",r#"HOME="a b" ARG="a=b""#)
+    let req=form.act("apply","")
+    assert req.op=="servers" && string(req.body,"name")=="space"
+    assert prop(req.body,"args")==strings(["--env","HOME=a b","--env","ARG=a=b","--","/path with spaces/server","one two",""])
+    assert command_words(r#"app 'single quoted' unquoted\ value "'x'""#,false)==.Some(["app","single quoted","unquoted value","'x'"])
+}
+
+test "MCP command form preserves Windows backslashes Unicode paths and quoted assignments and rejects broken quotes" {
+    let form=panel("servers",.Null)
+    let _=form.act("add","")
+    form.edit("name","win")
+    form.edit("command_line",r#"C:\Demo\tool.exe "C:\Demo Project\测试.js" """#)
+    form.edit("pairs_line",r#"ROOT="C:\Demo Project" OUT=C:\temp\out"#)
+    let req=form.act("apply","")
+    assert req.op=="servers"
+    assert prop(req.body,"args")==strings(["--env",r#"ROOT=C:\Demo Project"#,"--env",r#"OUT=C:\temp\out"#,"--",r#"C:\Demo\tool.exe"#,r#"C:\Demo Project\测试.js"#,""])
+    form.waiting=false
+    for entry in [r#"OUT="missing"#,"MISSING","=bad"] {
+        form.edit("pairs_line",entry)
+        assert form.act("apply","").op.is_empty() && !form.notice.is_empty() && !form.waiting
+    }
+    form.edit("pairs_line","")
+    form.edit("command_line","\"unterminated")
+    assert form.act("apply","").op.is_empty() && !form.notice.is_empty()
+    form.edit("command_line","")
+    form.edit("args",r#"["--url","https://example.org/mcp"]"#)
+    assert prop(form.act("apply","").body,"args")==strings(["--url","https://example.org/mcp"])
+}
+
+test "editor argv keeps Windows paths and empty and quoted options without a shell" {
+    assert command_words(r#""C:\Program Files\VS Code\code.exe" --wait "a b" """#,true)==.Some([r#"C:\Program Files\VS Code\code.exe"#,"--wait","a b",""])
+    assert command_words(r#"C:\tools\vim.exe"#,true)==.Some([r#"C:\tools\vim.exe"#])
+    assert command_words("'editor path' --name 'b c'",false)==.Some(["editor path","--name","b c"])
+    assert command_words("\"unfinished",true).is_none()
+}

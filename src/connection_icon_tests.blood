@@ -1,0 +1,68 @@
+namespace bloodhand
+
+test "connection icon rejects invalid and missing fields before writing and survives a profile edit without changing the model" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-icon")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let id=change_profile(mut app,model_profile("LLM Proxy","","shared"))?
+        let settings=join(app.home,"config.json")
+        let before=read(settings)
+        let keys=read(join(app.home,"auth.json"))
+        let change=obj([("id",js(id)),("operation",js("icon"))])
+        assert (try modify_connection(app,change)).is_err()
+        for data in [js("name"),arr([]),obj([]),parse(r#"{"text":"LP","color":"url(example)"}"#),
+            obj([("text",js("LP")),("color",js("#112233")),("other",jn(1))]),obj([("text",jn(1)),("color",js("#112233"))])] {
+            change.put("icon",data.clone())
+            assert (try modify_connection(app,change)).is_err()
+        }
+        for label in ["","ABC","\n"," A","A ","\u{200b}","\u{202e}"] {
+            change.put("icon",obj([("text",js(label)),("color",js("#ffee88"))]))
+            assert (try modify_connection(app,change)).is_err()
+        }
+        assert read(settings)==before
+        for label in ["LP","代理","🔬"] {
+            let icon=obj([("text",js(label)),("color",js("#7744eE"))])
+            change.put("icon",icon.clone())
+            assert !modify_connection(app,change)?.flag("check_required",true)
+            load_preferences(mut app)
+            let row=profile_row(app,id)?
+            assert row.get("icon")==icon && row.get("config").s("model")=="shared"
+            let _=change_profile(mut app,model_profile("Renamed",id,"shared"))?
+            assert profile_row(app,id)?.get("icon")==icon
+        }
+        change.put("icon",J {})
+        let _=change_profile(mut app,change)?
+        assert !app.settings.get("connections").get(id).has("icon") && read(join(app.home,"auth.json"))==keys
+    }
+}
+
+test "session listing clock uses last user time even when metadata is touched later" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-clock")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let c=Console {app:app.clone(),overrides:J {}}
+        let clock=now()
+        let ids:Vec<str>=[]
+        let lines:Vec<str>=[]
+        for seconds in [612.0f64,7212.0f64] {
+            let dir=new_session(app,app.cwd,true,false,J {})?
+            let asked=clock-seconds
+            save(join(dir,"messages.json"),arr([obj([("time",jf(asked)),("text",js("hello"))])]))?
+            ids.push(leaf(dir))
+            let time=std.time.Timestamp {ns:(asked*1000000000.0).to_i64()}
+            let day=std.time.local(time)?
+            lines.push("${leaf(dir)}  ${std.time.format_civil(day,"%F %H:%M")}")
+        }
+        for all in [true,false] {
+            menu_sessions(mut c,all)
+            assert c.values==ids && c.choices[0].contains("10m ago") && c.choices[1].contains("2h ago")
+        }
+        if !env("BLOODHAND_TEST_ENGINE").is_empty() {
+            let out=trial_cli(app,["sessions","list","--all"],J {})?
+            let rows=std.text.from_utf8_lossy(out.stdout).lines()
+            assert rows.len()>=2 && rows[0].starts_with(lines[0]) && rows[1].starts_with(lines[1])
+        }
+    }
+}

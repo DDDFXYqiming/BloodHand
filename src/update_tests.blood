@@ -1,0 +1,115 @@
+namespace bloodhand
+
+test "release ordering and daily checks do not update on prereleases, future timestamps or ties" {
+    assert newer_version("0.10.0","0.9.7") && newer_version("0.2.1","0.2")
+    for input in ["","1.0-beta","1","1.-1",".2","2..1"," 1.2","2.1/../x","2.3#x","2.3."] { assert release_parts(input).is_empty() }
+    assert !newer_version("2.3","2.3.0") && !newer_version("1.1","1.1.0.0")
+    provide { std.sys.Host } {
+        assert checked_today(obj([("checked",jf(now()-3600.0))]))
+        assert !checked_today(obj([("checked",jf(now()+3600.0))]))
+        assert !checked_today(obj([("checked",jf(now()-86410.0))]))
+    }
+}
+
+priv fn test_catalog(folder: str, seed: [u8;32]) -> str needs { Local } fails { Problem } {
+    mkdir(join(folder,"assets/vendor"))?
+    for name in release_paths() { write(join(folder,name),"declared content for $name")? }
+    let raw = make_release(folder,"1.0.1",seed)?.json()
+    write(join(folder,"release.json"),raw)?
+    raw
+}
+
+test "signed update data rejects wrong keys, platform mismatches, omissions and extra paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-signed")?
+        defer tmp.close_quiet()
+        let seed: [u8;32] = [1u8;32]
+        let other: [u8;32] = [9u8;32]
+        let public_key = std.enc.hex_32(std.crypto.ed25519_public(seed))
+        let raw = test_catalog(tmp.path(),seed)?
+        let data = release_payload(raw,public_key)?
+        assert data.s("version") == "1.0.1"
+        assert (try release_payload(raw,std.enc.hex_32(std.crypto.ed25519_public(other)))).is_err()
+        assert (try release_payload(raw.replace("1.0.1","1.0.2"),public_key)).is_err()
+        for bad in ["target","omit","path"] {
+            let changes = data.clone()
+            if bad == "target" { changes.put("target",js("foreign")) }
+            else {
+                let files = changes.get("files").omit(["assets/prompt.md"])
+                if bad == "path" { files.put("../../outside",js(fingerprint("extra"))) }
+                changes.put("files",files)
+            }
+            let payload = changes.json()
+            let wrapped = obj([("manifest",js(payload)),("signature",js(std.enc.hex_str(std.crypto.ed25519_sign_bytes(seed,payload))))])
+            assert (try release_payload(wrapped.json(),public_key)).is_err()
+        }
+    }
+}
+
+test "a damaged release cannot change the current pointer or leave a partial version" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-update")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let prefix = safe_folder(app.cwd,"installation")?
+        let source = safe_folder(app.cwd,"signed")?
+        let seed: [u8;32] = [7u8;32]
+        let key = std.enc.hex_32(std.crypto.ed25519_public(seed))
+        let raw = test_catalog(source,seed)?
+        let marker = join(prefix,INSTALL_MARKER)
+        let original = obj([("active",js(fingerprint("running"))),("format",js(UPDATE_FORMAT)),("key",js(key))])
+        save(marker,original)?
+        write(join(source,"assets/prompt.md"),"changed")?
+        assert (try stage_install(app,prefix,ReleaseSource {url:source,key:key},raw)).is_err()
+        assert load(marker) == original && std.sys.Fs.list(join(prefix,"versions"))?.is_empty()
+        write(join(source,"assets/prompt.md"),"declared content for assets/prompt.md")?
+        let tag = stage_install(app,prefix,ReleaseSource {url:source,key:key},raw)?
+        let root = version_folder(prefix,tag)?
+        assert verify_install(root,tag,key)?.s("version") == "1.0.1"
+        write(join(root,"assets/catalog.json"),"damaged")?
+        assert (try publish_version(prefix,original,tag)).is_err()
+        assert (try stage_install(app,prefix,ReleaseSource {url:source,key:key},raw)).is_err()
+        assert (try version_folder(prefix,"../work")).is_err() && load(marker) == original
+    }
+}
+
+test "managed launcher preserves the previous running core and rolls back after a failed health check" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let exe = env("BLOODHAND_TEST_ENGINE")
+        let envs=version_env("staged")
+        assert envs.s("BLOODHAND_DESKTOP")==join("staged",client_name()) && envs.s("BLOODHAND_ASSETS")==join("staged","assets")
+        assert exe.is_empty() || file(exe)
+        if !exe.is_empty() {
+            let tmp = std.r#test.TempDir.with_prefix("bh-switch")?
+            defer tmp.close_quiet()
+            let app = temporary_app(tmp.path())?
+            let prefix = safe_folder(app.cwd,"prefix")?
+            let source = safe_folder(app.cwd,"fixture")?
+            let seed: [u8;32] = [63u8;32]
+            let key = std.enc.hex_32(std.crypto.ed25519_public(seed))
+            let _ = test_catalog(source,seed)?
+            let core = release_read(exe)?
+            install_file(join(source,native_name()),core.view_of(),true)?
+            write(join(source,"assets/catalog.json"),"{}")?
+            let state = obj([("format",js(UPDATE_FORMAT)),("key",js(key)),("source",js(source))])
+            let original = stage_install(app,prefix,ReleaseSource {url:source,key:key},make_release(source,VERSION,seed)?.json())?
+            let first = publish_version(prefix,state,original)?
+            let launcher = join(prefix,native_name())
+            install_file(launcher,core.view_of(),true)?
+            assert stdout(launcher,["--version"],app.cwd) == "bloodhand $VERSION"
+            let bad = stage_install(app,prefix,ReleaseSource {url:source,key:key},make_release(source,"99.99.1",seed)?.json())?
+            assert (try publish_version(prefix,first,bad)).is_err()
+            assert load(join(prefix,INSTALL_MARKER)).s("active") == original
+            write(join(source,"assets/style.css"),"body{}")?
+            let changed = stage_install(app,prefix,ReleaseSource {url:source,key:key},make_release(source,VERSION,seed)?.json())?
+            let next = publish_version(prefix,first,changed)?
+            assert next.s("previous") == original && next.s("active") == changed
+            let cmd = command(launcher,["rollback"],app.cwd,25)
+            cmd.env = .Some(child_env(J {},obj([("BLOODHAND_HOME",js(app.home))])))
+            let out = std.sys.Process.run_status(cmd)?
+            assert out.status is .Code(0)
+            assert load(join(prefix,INSTALL_MARKER)).s("active") == original
+            assert file(join(version_folder(prefix,changed)?,native_name()))
+        }
+    }
+}

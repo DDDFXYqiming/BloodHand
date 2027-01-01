@@ -1,0 +1,366 @@
+namespace bloodhand
+
+priv struct Request {
+    priv binary:std.bytes.Bytes=std.bytes.Bytes.new()
+    priv verb: str
+    priv path: str
+    priv query: J
+    priv headers: J
+    priv body: str
+}
+
+priv struct WebService {
+    priv signins:J=obj([])
+    priv summaries:SummaryIndex=SummaryIndex {}
+    priv build:str=""
+    priv art:ModelIcons=ModelIcons {}
+    priv uploads:Vec<Upload>=[]
+    priv pictures:Vec<PictureDownload>=[]
+    priv docs: Documents = Documents {}
+    priv media: Map<str,J> = Map.new()
+    priv issued: Vec<str> = []
+    priv host: str
+    priv token: str
+    priv ticket: str
+    priv port: u16
+    priv stop: bool = false
+    priv last: u64 = 0
+}
+
+priv fn header_data(raw: str) -> (Request, u64) fails { Problem } {
+    let parts = raw.split("\r\n")
+    let words = parts[0].split(" ")
+    if words.len() != 3 || !words[1].starts_with("/") || !member(["HTTP/1.1", "HTTP/1.0"], words[2]) { fail problem("Malformed request") }
+    let (path, raw_query) = cut(words[1], "?")
+    let fields = obj([])
+    for i in 1..parts.len() {
+        let (name, value) = cut(parts[i], ":")
+        let key = std.text.lower(name)
+        if key.is_empty() || key.contains(" ") || key.contains("\t") || !parts[i].contains(":") ||
+            fields.has(key) && member(["content-length", "origin", "host", "authorization", "transfer-encoding"], key) {
+            fail problem("Invalid or duplicate HTTP header.")
+        }
+        fields.put(key, js(value.trim()))
+    }
+    if fields.has("transfer-encoding") { fail problem("Transfer encoding is not supported.") }
+    let length=if fields.has("content-length") {fields.s("content-length")} else {"0"}
+    if length.is_empty() {fail problem("Invalid content length.")}
+    for i in 0..length.len() {
+        if length.byte(i)<'0' || length.byte(i)>'9' {fail problem("Invalid content length.")}
+    }
+    let size = std.num.parse_u64(length) catch { _ => fail problem("Invalid content length.") }
+    if size > 33554432 { fail problem("Request exceeds 32 MiB") }
+    (Request { verb: words[0].clone(), path, query: parse_form(raw_query), headers: fields, body: "" }, size)
+}
+
+priv fn read_request(fd: std.os.Fd) -> Request needs { Local } fails { Problem } {
+    read_guarded_request(fd,"","")?
+}
+
+priv fn read_guarded_request(fd:std.os.Fd,host:str,token:str) -> Request needs {Local} fails {Problem} {
+    nonblock(fd)?
+    let poll = watch(fd, false)?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let input = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let started = ticks()
+    let req = Request { verb: "", path: "", query: J {}, headers: J {}, body: "" }
+    let size: u64 = 0
+    loop {
+        if ticks() - started > 10000 || !ready(mut poll, if input.len() == 0 { 200 } else { 2000 })? { fail problem("Incomplete request") }
+        let count = std.sys.Net.recv_upto(fd, mut input, 65536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail network(e)
+        }
+        if count == 0 { fail problem("Closed request") }
+        if offset == 0 {
+            let end = find_bytes(input.view_of(), 0, b"\r\n\r\n")
+            if end > HEADER_LIMIT { fail problem("Invalid request header") }
+            if end == input.len() { continue }
+            let (header, length) = header_data(std.text.from_utf8_lossy(input.view_range(0, end)))?
+            req = header
+            size = length
+            offset = end + 4
+            if !host.is_empty() && !authorized_headers(req,host,token) {
+                let remaining=size-std.num.min<u64>(input.len()-offset,size)
+                forbidden_request(fd)?
+                discard_body(fd,mut poll,remaining)
+                fail invalid("forbidden","Request refused.")
+            }
+        }
+        if input.len() >= offset + size {
+            if req.verb=="POST" && req.path.starts_with("/upload/") {
+                req.binary.push_bytes(input.view_range(offset,offset+size))
+                return req
+            }
+            req.body = input.to_str_range(offset, offset + size) catch { _ => fail problem("Invalid UTF-8.") }
+            return req
+        }
+    }
+}
+
+priv fn raw_response(fd: std.os.Fd, status: str, content_type: str, content: [u8], extra: str)
+    needs { Local } fails { Problem } {
+    response_from(fd,status,content_type,content,extra,"'none'")?
+}
+
+priv fn image_policy(content_type:str,frames:str) -> str {
+    if content_type.starts_with("text/html") && frames!="'none'" {
+        return "img-src 'self' data: blob: https://www.google.com/s2/favicons https://*.gstatic.com;"
+    }
+    "img-src 'self' data: blob:;"
+}
+
+priv fn response_from(fd: std.os.Fd, status: str, content_type: str, content: [u8], extra: str, frames: str)
+    needs { Local } fails { Problem } {
+    let header = "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${content.len}\r\nConnection: close\r\nCache-Control: no-store\r\n"
+    header.push("X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\n")
+    header.push("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; frame-src $frames; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; ${image_policy(content_type,frames)} media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'\r\n")
+    header.push("$extra\r\n")
+    transmit(fd, header, content, Output {}, 10000)?
+}
+
+priv fn json_response(fd: std.os.Fd, status: str, value: J) needs { Local } fails { Problem } {
+    raw_response(fd, status, "application/json; charset=utf-8", value.json(), "")?
+}
+
+priv fn origin_ok(host: str, request: Request) -> bool {
+    let headers = request.headers
+    if headers.s("host") != host || headers.has("origin") && headers.s("origin") != "http://$host" { return false }
+    if request.verb == "GET" && member(["/", "/index.html"], request.path) &&
+        headers.s("sec-fetch-mode") == "navigate" && headers.s("sec-fetch-dest") == "document" { return true }
+    if headers.has("sec-fetch-site") && !member(["none", "same-origin"], headers.s("sec-fetch-site")) { return false }
+    true
+}
+
+priv fn request_status(code:str) -> str {
+    match code {
+        "history_changed" | "blocked" | "busy" | "conflict" | "overlap" | "active_connection" | "connection_login" | "session_busy" | "stale_retry"=>"409 Conflict"
+        "needs_trust" | "credentials" | "copilot_unavailable" | "checkpoint_read"=>"409 Conflict"
+        "connection_missing" | "session_not_found" | "outside_root"=>"404 Not Found"
+        "image_too_large" | "preview_size"=>"413 Payload Too Large"
+        "unsupported_file"=>"415 Unsupported Media Type"
+        "missing_bash"=>"409 Conflict"
+        "connection_storage"=>"500 Internal Server Error"
+        _=>if code.starts_with("discovery_") {"502 Bad Gateway"} else {"400 Bad Request"}
+    }
+}
+
+priv fn web_request(mut web: WebService, mut app: App, fd: std.os.Fd, request: Request) needs { Local } fails { Problem } {
+    if !authorized_headers(request,web.host,web.token) {forbidden_request(fd)?;return}
+    let path = request.path
+    if request.verb=="POST" && path.starts_with("/upload/") {
+        if !receive_upload(mut web,request) && request.headers.s("origin")!="http://${web.host}" {
+            raw_response(fd,"403 Forbidden","text/plain",b"Invalid upload origin","")?
+        } else {raw_response(fd,"204 No Content","text/plain",b"","")?}
+        return
+    }
+    if request.verb == "POST" && path == "/api" {
+        web.last = ticks()
+        let body = decode_object(request.body, "Request")?
+        if body.s("op")=="server-info" {
+            if web.ticket.is_empty() {web.ticket=random_id(24)?}
+            let info=obj([("ok",jb(true)),("version",js(VERSION)),("pid",jn(std.sys.Process.pid().to_u64())),
+                ("build",js(web.build)),("busy",jb(!can_shutdown(app,true))),("url",js("http://${web.host}/?connect=${web.ticket}"))])
+            json_response(fd,"200 OK",info)?
+            return
+        }
+        if body.s("op") == "shutdown" {
+            if !can_shutdown(app,body.flag("only_if_idle",false)) {
+                json_response(fd,"409 Conflict",obj([("code",js("busy")),("error",js("Something is running here."))]))?
+                return
+            }
+            web.stop = true
+            json_response(fd, "200 OK", obj([("ok", jb(true))]))?
+            return
+        }
+        let _=refresh_directory(mut app)
+        load_preferences(mut app)
+        let reply = if body.s("op")=="model-icons" {
+                load_art(mut web.art,app.assets)
+                obj([("icons",model_marks(web.art,body.get("models")))])
+            } else if member(["upload-begin","upload-read","upload-cancel"],body.s("op")) {web_upload(mut web,body)?}
+            else if body.s("op")=="preview" { preview_link(mut web.docs,app,body)? }
+            else if body.s("op")=="file-action" && body.s("action")=="browser" {
+                let url=preview_link(mut web.docs,app,body)?.s("url")
+                open_link(url)?
+                obj([("ok",jb(true))])
+            }
+            else if body.s("op")=="renew-resources" {renew_resources(mut web,body,ticks())?}
+            else if member(["signin","signin-status","signin-update"],body.s("op")) {web_signin(mut web,app,body)?}
+            else if body.s("op")=="draft-export" {draft_download(mut web,body)?}
+            else if member(["picture-save","picture-copy"],body.s("op")) {picture_transfer(mut web,app,body)?}
+            else if member(["image","pdf","download"],body.s("op")) || body.s("op")=="export" && body.flag("download",false) { web_resource(mut web,app,body)? }
+            else { indexed_request(app,body,mut web.summaries)? }
+        if body.s("op")=="state" {
+            reply.put("service_port",jn(web.port.to_u64()))
+            reply.put("browser_language",js(preferred_language(request.headers.s("accept-language"))))
+        }
+        if body.s("op")=="connections" {
+            load_art(mut web.art,app.assets)
+            let items=reply.get("items").list()
+            for item in mut items {
+                let model=first(item.get("config").s("model"),item.s("default_model"))
+                if !model.is_empty() {item.put("model_icon",js(model_mark(web.art,model)))}
+            }
+            reply.put("items",arr(items))
+        }
+        if body.s("op")=="models" {
+            load_art(mut web.art,app.assets)
+            reply.put("icons",model_marks(web.art,reply.get("models")))
+        }
+        json_response(fd, "200 OK", reply)?
+        return
+    }
+    if request.verb != "GET" { fail problem("Unknown method.") }
+    if path.starts_with("/api/model-icons/") && path.ends_with(".svg") {
+        load_art(mut web.art,app.assets)
+        let name=untrail(without(path,"/api/model-icons/"),".svg")
+        let svg=icon_svg(web.art,name)
+        if svg.is_empty() {raw_response(fd,"404 Not Found","text/plain",b"No such icon.\n","")?;return}
+        let head="HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: ${svg.len()}\r\nConnection: close\r\nCache-Control: max-age=604800\r\nContent-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\r\n"
+        transmit(fd,head,svg,Output {},10000)?
+        return
+    }
+    if path.starts_with("/resource/") { serve_resource(web,app,fd,without(path,"/resource/"))?; return }
+    if path == "/" || path == "/index.html" {
+        let linked = !web.ticket.is_empty() && std.crypto.ct_eq(request.query.s("connect"),web.ticket)
+        if request.query.has("token") || request.query.has("connect") && !linked {forbidden_request(fd)?;return}
+        let token=if !linked {""} else if request.query.s("desktop")=="1" {"desktop:${web.token}"} else {web.token.clone()}
+        let html = initial_page(app,token)?
+        response_from(fd,"200 OK","text/html; charset=utf-8",html,"","http://${web.docs.host} http://${web.host}/resource/ http://localhost:* https://localhost:*")?
+        if linked { web.ticket = "" }
+        return
+    }
+    let name = without(path, "/")
+    let mime = match name {
+        "app.wasm" => "application/wasm"
+        "vendor/blood-dom.min.js" => "text/javascript; charset=utf-8"
+        "style.css" | "settings.css" => "text/css; charset=utf-8"
+        "mark.svg" => "image/svg+xml"
+        _ => ""
+    }
+    if mime.is_empty() { raw_response(fd, "404 Not Found", "text/plain", b"Not found", "")?; return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(join(app.assets, name), 32000000) catch { _ => fail problem("Missing web asset: $name") }
+    if name=="vendor/blood-dom.min.js" {
+        let bridge=browser_events(bytes.to_str() ?? "")?
+        raw_response(fd,"200 OK",mime,bridge,"")?
+        return
+    }
+    raw_response(fd, "200 OK", mime, bytes.view_of(), "")?
+}
+
+priv fn open_link(url: str) needs { Local } fails { Problem } {
+    if !starts(url, ["https://", "http://127.0.0.1:"]) || !safe_header(url) || url.contains("\"") {
+        fail problem("Cannot open invalid URL.")
+    }
+    let cmd = if windows() {
+        command(join(env("SYSTEMROOT"), "System32/rundll32.exe"), ["url.dll,FileProtocolHandler", url.clone()], "", 0)
+    } else { command(if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, [url.clone()], "", 0) }
+    let _ = launch_detached(cmd, "")?
+}
+
+priv fn web_client(app: App, data: J) -> J needs { Local } fails { Problem } {
+    web_call(app,web_state(join(app.home,"web.json"))?,data,30000)?
+}
+
+priv fn guarded_web_request(web:WebService,fd:std.os.Fd) -> Option<Request> needs {Local} {
+    let req=read_guarded_request(fd,web.host,web.token) catch {e=>{
+        if e.code!="forbidden" && e.message!="Closed request" {json_response(fd,"400 Bad Request",obj([("error",js(e.message))])) ?? ()}
+        return .None
+    }}
+    .Some(req)
+}
+
+priv fn serve_request(mut web:WebService,mut instance:App,fd:std.os.Fd) needs {Local} {
+    let .Some(req)=guarded_web_request(web,fd) else {return}
+    dispatch_request(mut web,mut instance,fd,req)
+}
+
+priv fn dispatch_request(mut web:WebService,mut instance:App,fd:std.os.Fd,req:Request) needs {Local} {
+    web_request(mut web,mut instance,fd,req) catch {e=>{
+        let value=controller_failure(e)
+        if e.code=="needs_trust" {value.put("project",js(project_key(first(parse(req.body).s("cwd"),instance.cwd))))}
+        json_response(fd,request_status(e.code),value) ?? ()
+    }}
+}
+
+priv fn serve(app: App, args: [str]) needs { Local } fails { Problem } {
+    if member(args, "--stop") { let _ = web_client(app, obj([("op", js("shutdown"))]))?; line("Web service stopped."); return }
+    if member(args, "--status") { line(web_client(app, obj([("op", js("health"))]))?.pretty()); return }
+    if !file(join(app.assets, "app.wasm")) { fail problem("Compile the Blood Web client first. The app.wasm asset is missing.") }
+    let exe=std.sys.Process.self_path() catch {_=>fail problem("Cannot resolve the BloodHand executable.")}
+    let daemon=member(args,"--daemon")
+    if !daemon && member(args,"--background") {line(background_web(app,exe)?.json());return}
+    let lock = acquire(join(app.home, "web.lock"), false)?
+    defer close_file(move lock)
+    let requested = std.num.parse_u64(first(flag_value(args, "--port"), "0")) ?? 65536
+    if requested > 65535 { fail problem("Port must be in 0..65535.") }
+    let listen = std.sys.Net.listen(std.sys.SocketAddr.localhost(requested.to_u16()), std.sys.ListenOptions { backlog: 128 }) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move listen)
+    let port = std.sys.Net.local_port(listen) catch { e => fail network(e) }
+    let preview=Vec.new_linear<std.os.Fd>()
+    defer close_attempts(move preview)
+    let preview_port=document_port()?
+    let web = WebService { host: "127.0.0.1:$port", token: random_id(32)?, ticket: random_id(24)?, port, build:web_build(app,exe)?, last: ticks() }
+    web.docs.host="127.0.0.1:$preview_port"
+    let url = "http://${web.host}/?connect=${web.ticket}"
+    let info = obj([("port", jn(port.to_u64())), ("token", js(web.token)), ("url", js(url)), ("version", js(VERSION))])
+    let pid=std.sys.Process.pid().to_u64()
+    info.merge(obj([("pid",jn(pid)),("build",js(web.build)),("started",jf(now()))]))
+    let file = join(app.home, "web.json")
+    let instance = app.clone()
+    instance.owner = random_id(16)?
+    let lease = join(safe_folder(app.home,"locks")?,"${instance.owner}.controller")
+    let parent_lock = acquire(lease,false)?
+    defer { close_file(move parent_lock); erase_file(lease) }
+    private_write(file, info.pretty())?
+    defer {retire_web(file,pid,web.token,windows()) catch {e=>warn(e.message)}}
+    if !daemon {
+        if member(args,"--json") {line(info.pick(["url","version"]).json())}
+        else {
+            if !member(args,"--quiet") {line(url)}
+            if !member(args,"--no-open") {open_link(url) catch {e=>warn(e.message)}}
+        }
+    }
+    let timeout=if daemon {std.num.parse_u64(env("BLOODHAND_WEB_IDLE_S")) ?? 600} else {std.num.parse_u64(flag_value(args,"--idle")) ?? 0}
+    let idle=std.num.min<u64>(8640000,timeout)
+    let poll = watch(listen, false)?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    while !web.stop {
+        if idle > 0 && ticks() - web.last > idle * 1000 {
+            if can_shutdown(instance,true) {break}
+            web.last=ticks()
+        }
+        let events:Vec<std.sys.PollEvent>=[]
+        let n=std.sys.Poll.wait(mut poll,mut events,.Some(250000000)) catch { e => fail network(e) }
+        if n==0 { continue }
+        if events[0].token.raw==2 {
+            let socket=std.sys.Net.accept(preview[0]) catch {
+                std.sys.IoError {kind:.WouldBlock,..} => continue
+                e => fail network(e)
+            }
+            defer std.sys.Net.close_quiet(move socket)
+            if (try read_request(socket)) is .Ok(req) {
+                if (try preview_request(web.docs,socket,req)) is .Err(err) && err.code=="preview_size" {
+                    raw_response(socket,"413 Payload Too Large","text/plain",b"Unavailable","") ?? ()
+                }
+            }
+            continue
+        }
+        let fd = std.sys.Net.accept(listen) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail network(e)
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(req)=guarded_web_request(web,fd) else {continue}
+        if preview.is_empty() && needs_document_server(req) {
+            let server=start_documents(mut poll,preview_port) catch {e=>{
+                json_response(fd,"409 Conflict",obj([("code",js(e.code)),("error",js("The preview port is unavailable. Restart the local service to choose another port."))])) ?? ()
+                continue
+            }}
+            preview.push_linear(move server)
+        }
+        dispatch_request(mut web,mut instance,fd,req)
+    }
+}

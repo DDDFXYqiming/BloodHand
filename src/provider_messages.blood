@@ -1,0 +1,112 @@
+namespace bloodhand
+
+priv struct CallNames {
+    priv assigned:J=J {}
+    priv used:Set<str>=Set.new()
+}
+
+priv fn mapped_id(mut names:CallNames,raw:str,mistral:bool) -> str {
+    if names.assigned.has(raw) {return names.assigned.s(raw)}
+    let name=""
+    for ch:u32 in raw.chars() {
+        let letter=std.text.is_alphanumeric(std.text.Char(ch))
+        if mistral {
+            if letter {name.push_char(std.text.Char(ch))}
+        } else if ch<128 && (letter || ch==45 || ch==95) {name.push_char(std.text.Char(ch))}
+        else {name.push("_")}
+    }
+    if mistral {
+        name=prefix_chars("$name${fingerprint(raw)}",9)
+        while names.used.contains(name) {name=prefix_chars(fingerprint("${name}x"),9)}
+    } else if name.is_empty() || name!=raw || name.len()>64 || names.used.contains(name) {
+        name=prefix_chars(name,48)
+        while name.starts_with("_") {name=without(name,"_")}
+        while name.ends_with("_") {name=untrail(name,"_")}
+        name="${first(name,"call")}_${prefix_chars(fingerprint(raw),12)}"
+    }
+    let _=names.used.insert(name.clone())
+    names.assigned.put(raw,js(name))
+    name
+}
+
+priv fn only_results(row:J) -> bool {
+    if row.s("role")!="user" || !row.get("content").raw.is_array() || row.get("content").size()==0 {return false}
+    for part in row.get("content").list() {if part.s("type")!="tool_result" {return false}}
+    true
+}
+
+priv fn append_converted(mut rows:Vec<J>,item:J,provider:str) {
+    if provider==CLAUDE && item.s("role")=="assistant" && !rows.is_empty() && rows[rows.len()-1].s("role")=="assistant" {
+        let last=rows.len()-1
+        let parts=rows[last].get("content").list()
+        for block in item.get("content").list() {parts.push(block.clone())}
+        rows[last].put("content",arr(parts))
+    } else {rows.push(item.clone())}
+}
+
+priv fn merge_details(mut details:Vec<J>,entry:J) {
+    if !entry.raw.is_object() {return}
+    let index=entry.n("index")
+    if !entry.get("index").raw.is_number() || entry.num("index")!=index.to_f64() ||
+        index>=details.len() || details[index].s("type")!=entry.s("type") {details.push(entry.clone());return}
+    for key in entry.keys() {
+        let value=entry.get(key)
+        if member(["text","summary","data","signature"],key) && value.raw.is_str() {
+            details[index].put(key,js("${details[index].s(key)}${value.text()}"))
+        } else if !value.raw.is_null() {details[index].put(key,value)}
+    }
+}
+
+priv fn merge_tool_metadata(mut tool:J,fragment:J) {
+    for key in fragment.keys() {
+        if member(["index","type","id","function"],key) {continue}
+        let value=fragment.get(key)
+        if value.raw.is_null() {continue}
+        let previous=tool.get(key)
+        if value.raw.is_object() && previous.raw.is_object() {
+            previous.merge(value)
+            tool.put(key,previous)
+        } else {tool.put(key,value)}
+    }
+}
+
+priv fn numbered_model(slug:str,prefix:str,minimum:u8) -> bool {
+    if !slug.starts_with(prefix) || slug.len()<=prefix.len() {return false}
+    let ch=slug.byte(prefix.len())
+    ch>=minimum && ch<='9'
+}
+
+priv fn chat_reasoning(cfg:J,host:str,slug:str,items:[J]) -> (bool,bool) {
+    let mode=cfg.s("send_reasoning")
+    let fill=slug.starts_with("deepseek-reasoner") || numbered_model(slug,"deepseek-r",'0') ||
+        numbered_model(slug,"deepseek-v",'4') || numbered_model(slug,"kimi-k",'2')
+    let auto=fill || starts(slug,["deepseek-v3.2","deepseek-flash","qwq"]) || numbered_model(slug,"glm-4.",'5') ||
+        numbered_model(slug,"glm-",'5') || numbered_model(slug,"minimax-m",'2') || numbered_model(slug,"qwen",'3') || host.contains("openrouter.ai")
+    fill=fill || slug.starts_with("glm-")
+    for suffix in ["deepseek.com","moonshot.ai","moonshot.cn","kimi.ai","kimi.com","bigmodel.cn","z.ai"] {
+        if host.ends_with(suffix) {fill=true;auto=true}
+    }
+    for suffix in ["minimax.io","minimax.cn","minimaxi.com","aliyuncs.com","qwencloud.com"] {
+        if host.ends_with(suffix) {auto=true}
+    }
+    for item in items {if item.get("reasoning_details").size()>0 {auto=true;break}}
+    let send=cfg.flag("send_reasoning",if member(["off","false","never"],mode) {false} else {auto || member(["on","true","always"],mode)})
+    (send,send && fill)
+}
+
+priv fn mark_chat_cache(mut row:J) {
+    let cache=obj([("type",js("ephemeral"))])
+    let content=row.get("content")
+    if !content.text().is_empty() {
+        let value=text_part("text",content.text())
+        value.put("cache_control",cache)
+        row.put("content",arr([value]))
+    } else if content.raw.is_array() && content.size()>0 {
+        let parts=content.list()
+        let end=parts.len()-1
+        if parts[end].raw.is_object() && !parts[end].has("cache_control") {
+            parts[end].put("cache_control",cache)
+            row.put("content",arr(parts))
+        }
+    }
+}

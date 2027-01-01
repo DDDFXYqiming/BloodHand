@@ -1,0 +1,58 @@
+namespace bloodhand_web
+
+test "input draft sync combines edits until latest save succeeds and ignores earlier failed receipts" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.client="A"
+    s.chosen="chat"
+    s.composer="草稿"
+    draft_changed(mut s,mut cmds,true)
+    let first_id=s.seq
+    assert draft_update(s,"chat").n("changed_parts")==1
+    s.attachments=["first"]
+    s.image_labels=["photo"]
+    draft_changed(mut s,mut cmds,true)
+    let next_id=s.seq
+    assert next_id>first_id && draft_update(s,"chat").n("changed_parts")==3
+    assert saved_drafts(mut s,next_id) && draft_error(mut s,first_id)
+    assert s.dirty.is_empty() && s.error.is_empty()
+    s.files=["notes"]
+    draft_changed(mut s,mut cmds,false)
+    assert draft_update(s,"chat").n("changed_parts")==4
+    let _=notify(mut s,.Visibility(false),mut cmds)
+    assert s.dirty.is_empty() && s.saving_draft.len()==1
+}
+
+test "input draft sync preserves returned duplicates and ignores stale replay in another window before save" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="chat"
+    let draft=parse(r#"{"text":"follow up\n\nfollow up","returned_run":"r1","images":["pic"],"image_labels":["name"]}"#)
+    let data=obj([("client",val("B")),("data",obj([(DRAFTS,val(obj([("chat",draft)]).raw.encode()))]))])
+    ui_loaded(mut s,data,mut cmds)
+    process_events(mut s,parse(r#"{"events":[{"type":"returned","run":"r1","messages":[{"text":"follow up","images":["pic"]}]}]}"#),mut cmds)
+    assert s.composer=="follow up\n\nfollow up" && s.attachments==["pic"] && s.image_labels==["name"]
+    s.composer="edited"
+    draft_changed(mut s,mut cmds,false)
+    let delta=draft_update(s,"chat")
+    assert delta.n("changed_parts")==1 && delta.s("observed_return")=="r1"
+    assert delta.get("replacement").s("text")=="edited"
+}
+
+test "input draft sync large Chinese edits flush before hiding and focus refresh cannot overwrite local input" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.client="writer"
+    s.ready=true
+    s.chosen="chat"
+    let _=notify(mut s,.Visibility(true),mut cmds)
+    let read=s.input_flow.draft_read
+    assert read!=0
+    for _ in 0..30000 {s.composer.push("草")}
+    draft_changed(mut s,mut cmds,false)
+    accept(mut s,read,parse(r#"{"data":{}}"#),mut cmds)
+    assert s.composer.len()==90000
+    let _=notify(mut s,.Visibility(false),mut cmds)
+    assert s.dirty.is_empty() && s.saving_draft.len()==1
+    assert draft_update(s,"chat").get("replacement").s("text").len()==90000
+}

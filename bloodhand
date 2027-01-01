@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project="$(cd "$(dirname "$0")" && pwd -P)"
+here="$(pwd -P)"
+if command -v cygpath >/dev/null 2>&1; then
+    here="$(cygpath -am "$here")"
+    export BLOODHAND_ASSETS="$(cygpath -am "$project/assets")"
+    export BLOODHAND_BASH="${BLOODHAND_BASH:-$(cygpath -am /)/bin/bash.exe}"
+    export MSYS2_ARG_CONV_EXCL='*'
+else
+    export BLOODHAND_ASSETS="$project/assets"
+fi
+cd "$project"
+if [[ -f .local/toolchain ]]; then source .local/toolchain; fi
+if ! command -v blood >/dev/null 2>&1; then
+    printf 'Blood 0.0.26 is required. See README.md.\n' >&2
+    exit 127
+fi
+if [[ "${1:-}" == web || "${1:-}" == build-web || "${1:-}" == desktop && " $* " != *" --native "* ]]; then
+    if [[ "${1:-}" == build-web || ! -s assets/app.wasm || -n "$(find web/src client/src web/package.blood client/package.blood workspace.blood package.lock -newer assets/app.wasm -print -quit)" ]]; then
+        (cd web && blood build bloodhand_web.root -o ../assets/app.wasm --emit cdylib --target wasm32-unknown-unknown --opt 3)
+    fi
+    if [[ "${1:-}" == build-web ]]; then exit 0; fi
+fi
+if [[ -n "${WINDIR:-}" ]] && command -v cygpath >/dev/null 2>&1; then
+    mode="${BLOODHAND_BUILD:-release}"
+    case "$mode" in
+        release) build_flags=(--release --opt 3 --lto thin) ;;
+        dev) build_flags=(--dev) ;;
+        *) printf 'BLOODHAND_BUILD must be release or dev.\n' >&2; exit 2 ;;
+    esac
+    windows_build_key() {
+        { printf '%s\0' 'blood-0.0.26' "${BLOOD_CPU:-default}" "${build_flags[@]}"; sha256sum "$@"; } | sha256sum
+    }
+    build_windows_entry() {
+        local entry="$1" output="$2" folder="$3"
+        if [[ ! -s "$output" ]]; then
+            local staged="$output.$$.exe"
+            (cd "$folder" && blood build "$entry" "${build_flags[@]}" -o "$(cygpath -am "$staged")" >&2)
+            mv -n -- "$staged" "$output"
+        fi
+    }
+    shared=(workspace.blood package.lock client/package.blood client/src/*.blood)
+    core_key="$(windows_build_key "${shared[@]}" package.blood src/*.blood assets/bloodhand.ico)"
+    runtime="$project/.local/bin/${core_key:0:64}"
+    mkdir -p "$runtime"
+    build_windows_entry bloodhand.main "$runtime/bloodhand.exe" "$project"
+    if [[ "${1:-}" == desktop && -z "${BLOODHAND_DESKTOP:-}" ]]; then
+        shell_key="$(windows_build_key "${shared[@]}" desktop/package.blood desktop/src/*.blood desktop/src/vendor/*.blood desktop/vendor/ui-desktop/win/* desktop/vendor/ui-desktop/*.h desktop/bloodhand.ico)"
+        window="$project/.local/bin/${shell_key:0:64}/bloodhand-desktop.exe"
+        mkdir -p "$(dirname "$window")"
+        BLOOD_CC="${BLOODHAND_DESKTOP_CC:-${BLOOD_CC:-}}" build_windows_entry bloodhand_desktop.main "$window" "$project/desktop"
+        export BLOODHAND_DESKTOP="$(cygpath -am "$window")"
+    fi
+    exec "$runtime/bloodhand.exe" --cwd "$here" "$@"
+fi
+exec blood run bloodhand.main -- --cwd "$here" "$@"

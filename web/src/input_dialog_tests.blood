@@ -1,0 +1,49 @@
+namespace bloodhand_web
+
+test "input preview drag stays open and tapping empty space closes only the preview over the current dialog" {
+    let s=pictures()
+    let cmds=web.Cmds.new<u32>()
+    s.modal="project"
+    assert !blank_press(mut s,"blank",touch(12,22,1))
+    assert !blank_press(mut s,"move",touch(30,30,1))
+    assert !blank_press(mut s,"end",touch(12,22,1))
+    assert !blank_press(mut s,"start",touch(12,22,1))
+    assert !blank_press(mut s,"end",touch(12,22,1))
+    assert !blank_press(mut s,"blank",touch(12,22,1))
+    assert blank_press(mut s,"end",touch(12,22,1))
+    assert picture_input(mut s,"Escape",mut cmds)
+    assert s.modal=="project" && s.pic.sources.is_empty() && s.attachments.len()==3 && s.composer=="draft"
+}
+
+test "input modal outside releases cancel only the same layer and ignore drags padding and replacements" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.modal="rename"
+    let down=web.PointerEvent.parse("0,0,30,25,800,600,1,1,0")
+    let up=web.PointerEvent.parse("0,0,30,25,800,600,1,0,0")
+    let drag=web.PointerEvent.parse("0,0,55,25,800,600,1,1,0")
+    assert !dialog_pointer(mut s,"start","rename",down,mut cmds)
+    assert !dialog_pointer(mut s,"move","rename",drag,mut cmds)
+    assert !dialog_pointer(mut s,"end","rename",up,mut cmds)
+    assert !dialog_pointer(mut s,"start","rename",down,mut cmds)
+    assert !dialog_pointer(mut s,"cancel","",up,mut cmds)
+    assert !dialog_pointer(mut s,"end","rename",up,mut cmds)
+    assert s.modal=="rename"
+    assert !dialog_pointer(mut s,"start","rename",down,mut cmds)
+    s.modal="settings"
+    assert !dialog_pointer(mut s,"end","settings",up,mut cmds)
+    assert !dialog_pointer(mut s,"start","settings",down,mut cmds)
+    assert dialog_pointer(mut s,"end","settings",up,mut cmds)
+    assert s.modal.is_empty()
+}
+
+test "input modal closing settings cancels nested consent and rejects stale parent close" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.modal="suggestion-consent"
+    close_layers(mut s,"settings",mut cmds)
+    assert s.modal.is_empty() && s.last_config==0
+    s.modal="search"
+    close_layers(mut s,"settings",mut cmds)
+    assert s.modal=="search" && s.last_config==0
+}

@@ -1,0 +1,97 @@
+namespace bloodhand
+
+test "source inventory records added, changed and deleted Git blobs" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let before = reference_files("100644 blob $a\tone\n100644 blob $a\ttwo\n100644 blob $a\tthree") ?? J {}
+    let after = reference_files("100644 blob $a\tone\n100644 blob $a\tfour\n100644 blob $b\tthree") ?? J {}
+    let diff = reference_changes(before,after)
+    assert diff.get("added") == strings(["four"]) && diff.get("removed") == strings(["two"])
+    assert diff.get("changed") == strings(["three"])
+    assert (try reference_files("missing path")).is_err()
+}
+
+test "official Astra caches only the outgoing prefix without a new session setting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-prefix")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        app.settings = parse(r#"{"model":"gpt-6.3-astra","provider":"openai-responses"}"#)
+        let items = [user_message(RESPONSES,"hello",[]),note(RESPONSES,"[harness] turn 1")]
+        let before = arr(items)
+        for interactive in [true,false] {
+            app.settings.put("cache_instructions",jb(false))
+            let base = new_config(app,app.cwd,interactive,J {})?
+            app.settings.put("cache_instructions",jb(true))
+            let cfg = new_config(app,app.cwd,interactive,J {})?
+            assert !cfg.has("cache_instructions") && base==cfg
+            let external=cfg.clone()
+            external.put("api_base",js("https://gateway.example/v1"))
+            cfg.put("api_base",js("$OPENAI_URL/"))
+            cfg.put("cache_instructions",jb(false))
+            for plan in [true,false,true] {
+                let a = parse(request_body(external,"fixed",items,arr([]),"same",plan))
+                let b = parse(request_body(cfg,"fixed",items,arr([]),"same",plan))
+                assert b==parse(request_body(base,"fixed",items,arr([]),"same",plan))
+                assert a.s("instructions") == "fixed" && a.get("input") == before
+                assert b.s("instructions").is_empty() && b.get("input") == arr([note(RESPONSES,"fixed"),items[0].clone(),items[1].clone()])
+                assert a.omit(["input","instructions"]) == b.omit(["input","instructions"])
+                assert arr(items) == before
+            }
+        }
+    }
+}
+
+test "instructions caching leaves non-Astra gateways persistent and summary requests unchanged" {
+    for overrides in [obj([("api_base",js("$OPENAI_URL/custom"))]),obj([("api_base",js("https://gateway.example/v1"))]),
+        obj([("gateway",obj([("api_base",js(OPENAI_URL))]))])] {
+        let cfg=obj([("model",js("gpt-6.3-astra")),("provider",js(RESPONSES)),("cache_instructions",jb(true))])
+        cfg.merge(overrides)
+        let body=parse(request_body(cfg,"fixed",[],arr([]),"test",false))
+        assert body.s("instructions")=="fixed" && body.get("input").size()==0
+    }
+    for model in ["gpt-6.2-astra","gpt-6.2-sol","gpt-5","custom/gpt-6.3-astra","group/deepseek-v4.1-flash","gpt-6.3-astra"] {
+        for reason in ["high","persistent"] {
+            for compact in [true,false] {
+                let cfg = obj([("provider",js(RESPONSES)),("model",js(model)),("reasoning_effort",js(reason)),("_compacting",jb(compact))])
+                let prompt = if model == "gpt-6.3-astra" && reason == "high" && !compact { "" } else { "fixed" }
+                let a = request_body(cfg,prompt,[],arr([]),"test",false)
+                assert parse(a).s("instructions")==prompt
+                cfg.put("cache_instructions",jb(true))
+                assert a == request_body(cfg,prompt,[],arr([]),"test",false)
+            }
+        }
+    }
+}
+
+test "inline reply images survive path reuse, source removal and branching without leaking into file previews" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-reply")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app,app.cwd,true,true,J {})?
+        let other = new_session(app,app.cwd,true,true,J {})?
+        let gif = std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",.Standard)?
+        let png = std.enc.base64_decode_vec(TINY_PNG,.Standard)?
+        let source = join(app.cwd,"chart.gif")
+        let original = fingerprint(gif)
+        std.sys.Fs.write_atomic(source,gif)?
+        assert fingerprint(reply_image(dir,app.cwd,source,1)?.view_of()) == original
+        std.sys.Fs.write_atomic(source,png)?
+        assert fingerprint(reply_image(dir,app.cwd,source,1)?.view_of()) == original
+        assert fingerprint(reply_image(dir,app.cwd,source,2)?.view_of()) == fingerprint(png)
+        assert fingerprint(reply_image(dir,app.cwd,source,0)?.view_of()) == fingerprint(png)
+        erase_file(source)
+        assert (try reply_image(dir,app.cwd,source,0)).is_err()
+        assert (try reply_image(other,app.cwd,source,1)).is_err()
+        let branch = fork_session(app,dir)?
+        assert fingerprint(reply_image(branch,app.cwd,source,1)?.view_of()) == original
+        assert entries(join(branch,"images")).is_empty()
+        write(source,"not an image")?
+        assert (try reply_image(other,app.cwd,source,1)).is_err()
+        assert !directory(join(other,"image-blobs"))
+        write(join(other,"image-blobs"),"blocked")?
+        std.sys.Fs.write_atomic(source,gif)?
+        assert fingerprint(reply_image(other,app.cwd,source,1)?.view_of()) == original
+    }
+}

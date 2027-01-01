@@ -1,0 +1,275 @@
+namespace bloodhand_web
+
+priv struct InputConnections {
+    priv change:ProfileWrite=ProfileWrite {}
+    priv remembered:Map<str,Value>=Map.new()
+    priv order:Map<str,Value>=Map.new()
+    priv choosing:Set<str>=Set.new()
+    priv discovering:Map<u32,Value>=Map.new()
+    priv attempted:Set<str>=Set.new()
+    priv checks:Map<u32,str>=Map.new()
+    priv active:Map<str,u32>=Map.new()
+    priv statuses:Map<str,str>=Map.new()
+    priv results:Map<str,Value>=Map.new()
+    priv edits:Map<str,Value>=Map.new()
+    priv prior:Map<str,Value>=Map.new()
+    priv saves:Map<u32,str>=Map.new()
+    priv saving:Map<str,u32>=Map.new()
+    priv query:str=""
+    priv source:str=""
+    priv lookup:u32=0
+    priv snapshot:str=""
+    priv ignored:Map<str,bool>=Map.new()
+    priv invalid:Set<str>=Set.new()
+    priv legacy_favorites:Vec<str>=[]
+}
+
+priv fn invalidate_form(mut s:State) {
+    reset_git_review(mut s)
+    for id in [s.form_id,s.last_work,s.connections.lookup] {
+        if id!=0 {let _=s.old_reads.insert(id)}
+    }
+    s.form_id=0
+    s.last_work=0
+    s.connections.lookup=0
+    s.connections.snapshot=""
+    s.connections.source=""
+    s.connections.query=""
+    s.connections.ignored=Map.new()
+    s.connections.invalid=Set.new()
+    s.input_flow.form_key=""
+}
+
+priv fn connection_item(s:State,key:str) -> Value {
+    let values=Value {raw:s.form.data.clone()}
+    Value {raw:values.get("items").raw.at(std.num.parse_u64(key) ?? std.u64.MAX) ?? .Null}
+}
+
+priv fn probe_connection(mut s:State,cid:str,mut cmds:web.Cmds<u32>) {
+    if cid.is_empty() || s.connections.active.contains(cid) {return}
+    let data=obj([("connection_id",val(cid))])
+    let id=send_to(mut s,mut cmds,"connection-models",data,"")
+    let _=s.connections.checks.put(id,cid.clone())
+    let _=s.connections.active.put(cid.clone(),id)
+    let _=s.connections.statuses.put(cid.clone(),"正在检查连接…")
+    cmds.timeout(id+10000,15000)
+}
+
+priv fn finish_probe(mut s:State,id:u32,data:Value,timeout:bool) -> bool {
+    let .Some(cid)=s.connections.checks.remove(id) else {return false}
+    if (s.connections.active.get(cid) ?? 0)!=id {return true}
+    let _=s.connections.active.remove(cid)
+    let count=data.get("models").raw.len()
+    let status=if timeout {"连接检查超时，可重试或手动输入模型。"}
+        else if data.get("models").raw.is_array() {"已连接，读取到 $count 个模型"}
+        else {"未能读取模型列表，仍可手动输入模型。"}
+    let _=s.connections.statuses.put(cid.clone(),status)
+    if data.get("models").raw.is_array() {let _=s.connections.results.put(cid.clone(),data.clone())}
+    true
+}
+
+priv fn connection_saved(mut s:State,data:Value,mut cmds:web.Cmds<u32>) {
+    let cid=data.s("id")
+    if cid.is_empty() {return}
+    let _=s.input_flow.cached_models.remove(cid)
+    if !data.yes("check_required") {return}
+    if s.connections.active.remove(cid) is .Some(id) {
+        let _=s.connections.checks.remove(id)
+        let _=s.old_reads.insert(id)
+    }
+    let _=s.connections.results.remove(cid)
+    let _=s.connections.edits.remove(cid)
+    let _=s.connections.remembered.remove(cid)
+    let _=s.connections.order.remove(cid)
+    let _=s.connections.choosing.remove(cid)
+    probe_connection(mut s,cid,mut cmds)
+}
+
+priv fn check_view(s:State,mut v:web.View<Msg>,id:str) {
+    let status=s.connections.statuses.get(id) ?? ""
+    if !status.is_empty() {
+        let count=(s.connections.results.get(id) ?? Value {}).get("models").raw.len()
+        let detail=if status.starts_with("已连接") {page_label(s,status,"Connected · $count models")}
+            else if s.connections.active.contains(id) {page_label(s,status,"Checking connection…")} else {locale_text(s,status)}
+        small_text(mut v,"muted",detail)
+    }
+    if !s.connections.active.contains(id) {button(mut v,"soft",binding("probe",id),"",if status.is_empty() {page_label(s,"检查连接","Check connection")} else {page_label(s,"重新检查","Check again")})}
+}
+
+priv fn effective_choices(s:State,item:Value) -> Vec<str> {
+    (s.connections.edits.get(item.s("id")) ?? item.get("models")).texts()
+}
+
+priv fn current_card_model(s:State,item:Value) -> str {
+    if s.modal=="settings" && s.prefs.tab=="account" {return profile_value(item,"model")}
+    if item.s("id")==current_connection(s) && !s.model.is_empty() {return s.model.clone()}
+    first(item.s("model"),item.s("default_model"))
+}
+
+priv fn card_rows(s:State,item:Value) -> Vec<str> {
+    let cid=item.s("id")
+    let live=s.connections.results.get(cid) ?? Value {}
+    let rows:Vec<str>=[]
+    let current=current_card_model(s,item)
+    if !current.is_empty() {rows.push(current)}
+    for name in (s.connections.order.get(cid) ?? Value {}).texts() {if !rows.contains(name) {rows.push(name.clone())}}
+    for name in effective_choices(s,item) {if !rows.contains(name) {rows.push(name.clone())}}
+    for name in live.get("models").texts() {if !name.is_empty() && !rows.contains(name) {rows.push(name.clone())}}
+    rows
+}
+
+priv fn change_choices(mut s:State,mode:str,model:str,mut cmds:web.Cmds<u32>) {
+    if s.form.screen!="connections" || s.form.mode!="models" && !profile_visible(s) {return}
+    let item=if profile_visible(s) {profile_item(s,s.prefs.open_connection)} else {connection_item(s,s.form.target)}
+    let cid=item.s("id")
+    if cid.is_empty() || s.connections.saving.contains(cid) {return}
+    let prior=effective_choices(s,item)
+    let next:Vec<str>=[]
+    let current=current_card_model(s,item)
+    if mode=="choose" {
+        if !prior.is_empty() {return}
+        if !current.is_empty() {next.push(current.clone())}
+        for name in (s.connections.remembered.get(cid) ?? Value {}).texts() {if !next.contains(name) {next.push(name.clone())}}
+        if !s.connections.results.contains(cid) && (!profile_visible(s) || item.get("credential").yes("ready")) {probe_connection(mut s,cid,mut cmds)}
+        if next.is_empty() {let _=s.connections.choosing.insert(cid.clone());return}
+    } else if mode=="toggle" {
+        if model==current || model.is_empty() || model.contains("\n") || model.contains("\r") {return}
+        let rows=card_rows(s,item)
+        if !rows.contains(model) {rows.push(model.clone())}
+        let _=s.connections.order.put(cid.clone(),strings(rows))
+        for row in rows {
+            if row==current || prior.contains(row)!=(model==row) {next.push(row.clone())}
+        }
+        if next.is_empty() {let _=s.connections.choosing.insert(cid.clone())}
+    } else if mode=="all" {
+        if !prior.is_empty() {let _=s.connections.remembered.put(cid.clone(),strings(prior))}
+        let _=s.connections.choosing.remove(cid)
+    } else {return}
+    if next==prior {return}
+    let req=obj([("operation",val("models")),("id",val(cid)),("models",strings(next))])
+    let id=send_to(mut s,mut cmds,"connection",obj([("request",req)]),"")
+    let _=s.connections.saves.put(id,cid.clone())
+    let _=s.connections.saving.put(cid.clone(),id)
+    let _=s.connections.prior.put(cid.clone(),strings(prior))
+    let _=s.connections.edits.put(cid.clone(),strings(next))
+    if cid==s.picker_connection {
+        if s.last_model!=0 {let _=s.old_reads.insert(s.last_model);s.last_model=0}
+        let _=s.input_flow.cached_models.remove(cid)
+        s.models.clear()
+    }
+    s.form.notice=""
+}
+
+priv fn choices_response(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    let .Some(cid)=s.connections.saves.remove(id) else {return false}
+    if (s.connections.saving.get(cid) ?? 0)!=id {return true}
+    let _=s.connections.saving.remove(cid)
+    let prior=s.connections.prior.remove(cid) ?? Value {}
+    if !data.yes("ok") {
+        let _=s.connections.edits.put(cid.clone(),prior)
+        if cid==s.connections.source || profile_visible(s) && s.prefs.open_connection==cid {s.form.notice=first(data.s("error"),"列表保存失败，已恢复原来的选择。")}
+        if s.picker_connection==cid && s.menu=="model" {browse_models(mut s,cid,mut cmds)}
+        return true
+    }
+    let picked=s.connections.edits.get(cid) ?? Value {}
+    if !picked.texts().is_empty() {let _=s.connections.choosing.remove(cid)}
+    if (cid==s.connections.source || profile_visible(s) && s.prefs.open_connection==cid) && picked.texts().contains(s.connections.query.trim()) && !prior.texts().contains(s.connections.query.trim()) {s.connections.query=""}
+    let _=s.input_flow.cached_models.remove(cid)
+    if s.picker_connection==cid {
+        if s.last_model!=0 {let _=s.old_reads.insert(s.last_model);s.last_model=0}
+        s.models=picked.texts()
+        if s.models.is_empty() && s.menu=="model" {browse_models(mut s,cid,mut cmds)}
+    }
+    refresh(mut s,mut cmds)
+    true
+}
+
+priv fn model_card(s:State,mut v:web.View<Msg>) {
+    let item=connection_item(s,s.form.target)
+    model_choices(s,item,false,mut v)
+    button(mut v,"soft",binding("form-cancel",""),"",page_label(s,"返回","Back"))
+}
+
+priv fn model_choices(s:State,item:Value,embedded:bool,mut v:web.View<Msg>) {
+    let id=item.s("id")
+    let selected=effective_choices(s,item)
+    let pending=s.connections.saving.contains(id) || profile_busy(s)
+    let name=item.s("name")
+    let only=!selected.is_empty() || s.connections.choosing.contains(id)
+    v.div {v=>
+        v.class("model-list-card")
+        v.div {v=>
+            v.class("model-list-head")
+            v.div {v=>
+                v.class("what")
+                v.strong {v=>v.text(page_label(s,"选择器中的模型","Models in the picker"))}
+                let count=selected.len()
+                let status=if pending {page_label(s,"正在保存…","Saving…")}
+                    else if only && count==0 {page_label(s,"开启下方模型即可限制列表。","Turn on the models to list.")}
+                    else if only {page_label(s,"$name · 已选 $count 个模型","$name · $count models selected")}
+                    else {page_label(s,"$name · 服务提供的全部模型","$name · All models from the service")}
+                small_text(mut v,"model-list-status",status)
+            }
+            v.div {v=>
+                v.class("model-list-mode")
+                for (mode,title) in [("all",page_label(s,"服务提供的全部","All from the service")),("choose",page_label(s,"只显示选中的","Only chosen"))] {
+                    let on=only==(mode=="choose")
+                    v.button {v=>
+                        v.type_attr("button")
+                        v.class(if on {"on"} else {"off"})
+                        v.disabled(pending)
+                        v.attr("aria-pressed",if on {"true"} else {"false"})
+                        v.on_click(.Click("choices",mode.clone()))
+                        v.text(title)
+                    }
+                }
+            }
+        }
+        if !embedded && !s.form.notice.is_empty() {small_text(mut v,"muted",locale_text(s,s.form.notice))}
+        if only {
+            if !embedded {v.div {v=>v.class("tools");check_view(s,mut v,id)}}
+            let all=card_rows(s,item)
+            let typed=s.connections.query.trim()
+            let new_name=!typed.is_empty() && !all.contains(typed)
+            v.form {v=>
+                v.class("profile-search")
+                v.on_submit(.Click("choice-toggle",if new_name {typed.clone()} else {""}))
+                v.input {v=>
+                    v.id("models-filter")
+                    v.attr("aria-label",page_label(s,"搜索或添加模型 ID","Search or add a model ID"))
+                    v.attr("placeholder",page_label(s,"搜索或添加模型 ID","Search or add a model ID"))
+                    v.value_prop(s.connections.query)
+                    v.on_input(.Input("model-query"))
+                }
+                if new_name {
+                    v.button {v=>v.type_attr("submit");v.class("soft");v.disabled(pending);v.text(page_label(s,"添加","Add"))}
+                }
+            }
+            let query=std.text.lower(s.connections.query.trim())
+            let current=current_card_model(s,item)
+            v.div {v=>
+                v.class("model-list")
+                for row in all {
+                    if !std.text.lower(row).contains(query) {continue}
+                    let enabled=selected.contains(row) || row==current
+                    v.div {v=>
+                        v.key(row)
+                        v.class("model-row card")
+                        v.attr("data-name",row)
+                        small_text(mut v,"model-name",row)
+                        if row==current {small_text(mut v,"model-row-mark",page_label(s,"使用中","in use"))}
+                        v.button {v=>
+                            v.type_attr("button")
+                            v.class("switch")
+                            v.role("switch")
+                            v.attr("aria-label",row)
+                            v.attr("aria-checked",if enabled {"true"} else {"false"})
+                            v.disabled(pending || row==current)
+                            v.on_click(.Click("choice-toggle",row.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

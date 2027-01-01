@@ -1,0 +1,142 @@
+namespace bloodhand
+
+priv fn access_web(listener:std.os.Fd) -> WebService needs {std.sys.Net,std.sys.Random} fails {Problem} {
+    let port=std.sys.Net.local_port(listener) catch {e=>fail network(e)}
+    WebService {host:"127.0.0.1:$port",token:random_id(32)?,ticket:random_id(24)?,port}
+}
+
+priv fn web_packet(listener:std.os.Fd,mut web:WebService,mut app:App,head:str,body:str) -> Reply needs {Local} fails {Problem} {
+    let client=std.sys.Net.connect(std.sys.SocketAddr.localhost(web.port),.Some(std.os.Timespec {sec:3,nsec:0})) catch {e=>fail network(e)}
+    defer std.sys.Net.close_quiet(move client)
+    let fd=editor_accept(listener)?
+    nonblock(client) catch {e=>{std.sys.Net.close_quiet(move fd);fail e.clone()}}
+    transmit(client,head,body,Output {},3000) catch {e=>{std.sys.Net.close_quiet(move fd);fail e.clone()}}
+    serve_request(mut web,mut app,fd)
+    std.sys.Net.close_quiet(move fd)
+    receive_packet(client,Output {},3000)?
+}
+
+priv fn web_post_headers(web:WebService,token:str) -> J {
+    obj([("Content-Type",js("application/json; charset=UTF-8")),("Authorization",js("Bearer $token")),("Origin",js("http://${web.host}"))])
+}
+
+test "web access two server tokens are independent and Host Origin method content type and cookie do not substitute for the token" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-web-access")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let a=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:10})?
+        defer std.sys.Net.close_quiet(move a)
+        let b=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:10})?
+        defer std.sys.Net.close_quiet(move b)
+        let first=access_web(a)?
+        let second=access_web(b)?
+        let raw=r#"{"op":"shutdown"}"#
+        let trusted=web_post_headers(first,first.token)
+        for headers in [obj([]),web_post_headers(first,second.token),obj([("Cookie",js("session=${first.token}"))]),
+            trusted.omit(["Authorization"]),trusted.omit(["Content-Type"])] {
+            let head=local_headers("POST",first.host,"api",headers,raw.len())?
+            let reply=web_packet(a,mut first,mut app,head,raw)?
+            assert reply.status==403 && parse(reply.body).s("code")=="forbidden" && reply.headers.s("connection")=="close" && !first.stop
+        }
+        for (name,value) in [("Content-Type","text/plain"),("Origin","https://example.invalid"),("Sec-Fetch-Site","cross-site")] {
+            let fields=trusted.clone()
+            fields.put(name,js(value))
+            let head=local_headers("POST",first.host,"api",fields,raw.len())?
+            assert web_packet(a,mut first,mut app,head,raw)?.status==403 && !first.stop
+        }
+        let wrong=local_headers("POST","invalid.local:1","api",trusted,raw.len())?
+        assert web_packet(a,mut first,mut app,wrong,raw)?.status==403 && !first.stop
+        let head=local_headers("POST",second.host,"api",web_post_headers(second,second.token),raw.len())?
+        assert web_packet(b,mut second,mut app,head,raw)?.status==200 && second.stop && !first.stop
+        let live=local_headers("POST",first.host,"api",trusted,raw.len())?
+        assert web_packet(a,mut first,mut app,live,raw)?.status==200 && first.stop
+    }
+}
+
+test "web access a refused incomplete post is answered before the body timeout and subsequent connections still work" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-web-discard")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let headers=obj([("Content-Type",js("application/json"))])
+        for size in [4u64,33554432u64] {
+            let head=local_headers("POST",web.host,"api",headers,size)?
+            let start=ticks()
+            let reply=web_packet(listener,mut web,mut app,head,"")?
+            assert ticks()-start<1500 && reply.status==403 && reply.headers.s("connection")=="close"
+            assert parse(reply.body).s("code")=="forbidden"
+            let next=local_headers("GET",web.host,"mark.svg",obj([]),0)?
+            let icon=web_packet(listener,mut web,mut app,next,"")?
+            assert icon.status==200 && icon.body.contains("<svg")
+        }
+    }
+}
+
+test "web access the initial page consumes one connection grant and static files check Host independently" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-web-static")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+        defer std.sys.Net.close_quiet(move listener)
+        let web=access_web(listener)?
+        let head=local_headers("GET",web.host,"?connect=${web.ticket}",obj([]),0)?
+        let page=web_packet(listener,mut web,mut app,head,"")?
+        assert page.status==200 && page.body.contains(web.token) && web.ticket.is_empty()
+        let policy=page.headers.s("content-security-policy")
+        assert policy.contains("http://${web.host}/resource/") && policy.contains("frame-ancestors 'none'") && page.headers.s("x-frame-options")=="DENY"
+        assert policy.contains("default-src 'none'") && policy.contains("script-src 'self' 'wasm-unsafe-eval'") && !page.headers.has("set-cookie")
+        assert web_packet(listener,mut web,mut app,head,"")?.status==403
+        let unlinked=local_headers("GET",web.host,"",obj([]),0)?
+        assert !web_packet(listener,mut web,mut app,unlinked,"")?.body.contains(web.token)
+        for name in ["app.wasm","mark.svg","style.css","settings.css","vendor/blood-dom.min.js","api/model-icons/anthropic.svg"] {
+            if !name.starts_with("api/") {assert page.body.contains("/$name")}
+            let get=local_headers("GET",web.host,name,obj([]),0)?
+            let wrong=local_headers("GET","example.invalid:90",name,obj([]),0)?
+            assert web_packet(listener,mut web,mut app,wrong,"")?.status==403
+            if name=="app.wasm" {
+                assert std.sys.Fs.stat(join(app.assets,name))?.len>0
+            } else {
+                let bytes=web_packet(listener,mut web,mut app,get,"")?
+                assert bytes.status==200 && !bytes.body.is_empty()
+                if name=="vendor/blood-dom.min.js" {
+                    assert bytes.body.contains(r#"19:"select",20:"contextmenu"}"#)
+                    assert bytes.body.split(r#"20:"contextmenu""#).len()==2
+                    let original=required(join(app.assets,name))?
+                    let native=r#"else if(n==="popstate")te("popstate",()=>"#
+                    let delivered=r#"else if(n==="popstate")((h)=>{if(h)queueMicrotask(()=>{if(!m)e(je,g,"/"+h)});return te})(s?.location?.hash)("popstate",()=>"#
+                    assert bytes.body.split(delivered).len()==2
+                    assert bytes.body.replace(r#",20:"contextmenu""#,"").replace(delivered,native)==original
+                }
+            }
+        }
+    }
+}
+
+test "release 022 pending sign-ins are service specific and reusable with no secret in status or stale update after completion" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-022-signin")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let web=WebService {host:"",token:"",ticket:"",port:0}
+        let state=obj([("attempt",js("one")),("service",js("chatgpt")),("flow",js("internal")),("until",jn(ticks()+60000))])
+        web.signins.put("chatgpt",state.clone())
+        let begin=parse(r#"{"op":"signin","service":"chatgpt"}"#)
+        assert web_signin(mut web,app,begin)?==state.pick(["service","attempt"])
+        begin.put("service",js("copilot"))
+        assert web_signin(mut web,app,begin)?.has("consent")
+        let update=parse(r#"{"op":"signin-update","service":"copilot","flow":"internal","update":{"done":true}}"#)
+        assert (try web_signin(mut web,app,update)).is_err()
+        update.put("service",js("chatgpt"))
+        assert web_signin(mut web,app,update)?.flag("ok",false)
+        assert (try web_signin(mut web,app,update)).is_err()
+        let poll=parse(r#"{"op":"signin-status","service":"chatgpt","attempt":"one"}"#)
+        assert web_signin(mut web,app,poll)?.flag("done",false)
+        poll.put("attempt",js("other"))
+        assert (try web_signin(mut web,app,poll)).is_err()
+    }
+}

@@ -1,0 +1,163 @@
+namespace bloodhand
+
+test "context meter pull back impact settling and the last frame match the edit clock" {
+    assert meter_edge(78.0,16.0,0.0)==78.0 && meter_edge(78.0,16.0,30.0)>78.0
+    assert meter_edge(78.0,16.0,44.0)==16.0 && meter_edge(78.0,16.0,90.0)>15.7 && meter_edge(78.0,16.0,90.0)<16.3
+    let c=terminal_fixture()
+    c.meter.active=true
+    assert meter_tick(mut c,1000)
+    assert meter_tick(mut c,8166) && c.meter.active
+    assert meter_tick(mut c,8167) && !c.meter.active
+}
+
+test "context meter footer yields to an edit then releases held text in order and real usage wins" {
+    let c=terminal_fixture()
+    c.config.put("context_window",jn(10000))
+    c.usage.put("last_context_tokens",jn(7800))
+    let screen=sample_screen(80,24)
+    assert meter_width(70,"line")==0 && meter_width(110,"line")==24
+    console_view(mut screen,c,1)
+    assert terminal.cell_text(screen.grid,62,23)=="━"
+    console_event(mut c,parse(r#"{"type":"context_edit","when":"mid-turn","before":8,"after":2,"tokens_before":7800,"tokens_after_est":1560}"#))
+    assert c.meter.active && c.meter.note=="7.8K → ≈1.6K tokens (-80%)"
+    console_event(mut c,parse(r#"{"type":"text","delta":"held back"}"#))
+    assert meter_tick(mut c,1) && console_rows(c,78).is_empty()
+    console_view(mut screen,c,2001)
+    assert terminal.cell_text(screen.grid,62,23)!="━" && terminal.cell_text(screen.grid,10,19)=="━"
+    assert terminal.cell_text(screen.grid,2,19)=="c"
+    assert context_level(c)==0.156
+    console_view(mut screen,c,3802)
+    assert terminal.cell_text(screen.grid,1,18)=="↺"
+    assert meter_tick(mut c,8000)
+    let rows=console_rows(c,78)
+    assert rows[0].text.contains("7.8K") && rows[1].text.contains("held back")
+    console_event(mut c,parse(r#"{"type":"context_usage","last_context_tokens":2000}"#))
+    assert context_level(c)==0.2
+}
+
+test "context meter image estimates scale by counts and viewing images updates without a stage" {
+    let c=terminal_fixture()
+    c.config.put("context_window",jn(1000000))
+    c.usage.put("last_context_tokens",jn(5232))
+    let edit=parse(r#"{"type":"context_edit","bytes_before":13317,"bytes_after":1248446,"tokens_before":5232,"tokens_after_est":8280,"images_before":0,"images_after":2}"#)
+    console_event(mut c,edit)
+    assert context_level(c)==0.00828 && !c.meter.active
+    assert edit_note(edit)=="5.2K → ≈8.3K tokens (+58%) · +2 images"
+    c.config.put("context_window",jn(100000))
+    edit.put("viewed",parse(r#"[{"w":1400,"h":954},{"w":1400,"h":954}]"#))
+    edit.put("tokens_after_est",jn(22000))
+    edit.put("tokens_before",jn(5200))
+    console_event(mut c,edit)
+    assert context_level(c)==0.22 && !c.meter.active
+    assert c.log[1].s("text")=="◉ Viewed 2 images · 1400×954, 1400×954 · ≈+16.8K tokens"
+}
+
+test "context meter bars show any use and reserve a percentage at the end" {
+    let screen=sample_screen(80,16)
+    meter_bar(mut screen,0,0,20,25.0,false,false)
+    for i in 0..20 {assert terminal.cell_text(screen.grid,i,0)=="━"}
+    assert terminal.cell_style(screen.grid,4,0).fg==terminal.rgb(164,139,255)
+    assert terminal.cell_style(screen.grid,5,0).fg==terminal.rgb(85,85,92)
+    assert terminal.cell_text(screen.grid,22,0)=="2" && terminal.cell_text(screen.grid,23,0)=="5" && terminal.cell_text(screen.grid,24,0)=="%"
+    meter_bar(mut screen,0,1,20,1.0,false,false)
+    assert terminal.cell_style(screen.grid,0,1).fg==terminal.rgb(164,139,255)
+}
+
+test "context meter transcript estimates ignore encoded bytes and chain until the next request" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-estimates")?
+        defer temp.close_quiet()
+        let s=tool_session(temporary_app(temp.path())?)?
+        let text=user_message(RESPONSES,"x".repeat(4000),[])
+        let image=user_message(RESPONSES,"",["data:image/png;base64,${"A".repeat(200000)}"])
+        s.items=[text.clone()]
+        s.meta.put("last_context_tokens",jn(10000))
+        checkpoint(mut s)?
+        let grown=[text.clone(),image.clone(),image.clone()]
+        assert edit_measure(grown).chars<5000 && edit_measure(grown).images==2
+        write(join(s.dir,"transcript.json"),frame_json(J {},grown,false,false))?
+        reload_context(mut s,"between turns")?
+        let first=s.context_estimate
+        assert first>=13000 && first<13650 && s.items.len()==3
+        checkpoint(mut s)?
+        write(join(s.dir,"transcript.json"),frame_json(J {},[text.clone()],false,false))?
+        reload_context(mut s,"between turns")?
+        assert s.context_estimate>9950 && s.context_estimate<10050 && s.items.len()==1
+        assert s.notes.len()==2 && s.meta.n("last_context_tokens")==10000
+        flush_notes(mut s)
+        assert s.notes.is_empty()
+    }
+}
+
+test "context meter image viewing detects new swapped repeated and removed pictures with caption length independent of order" {
+    let first=message("user",js("look at my screenshots"))
+    let next=message("assistant",arr([obj([("type",js("text")),("text",js("ok"))])]))
+    let old=user_message(CLAUDE,"earlier",["data:image/png;base64,AAAA"])
+    let url="data:image/png;base64,$TINY_PNG"
+    let before=[first.clone(),next.clone(),old.clone()]
+    let after=[user_message(CLAUDE,"look at my screenshots",[url.clone(),url.clone()]),next.clone(),old.clone()]
+    let views=viewed_images(before,after)
+    assert views.size()==2 && views.at(0).n("w")==1 && views.at(0).n("h")==1
+    let swap=[first.clone(),next.clone(),user_message(CLAUDE,"earlier",[url.clone()])]
+    assert viewed_images(before,swap).size()==1
+    assert viewed_images(after,before).raw.is_null() && viewed_images(before,before).raw.is_null()
+    let rewritten=[message("user",js("changed")),next.clone(),old.clone(),user_message(RESPONSES,"",[url.clone()])]
+    assert viewed_images(before,rewritten).raw.is_null()
+    for size in [400u64,401u64] {
+        let added=user_message(RESPONSES,"x".repeat(size),[url.clone()])
+        assert only_image_message(added)
+        assert (viewed_images([first.clone()],[first.clone(),added]).size()==1)==(size==400)
+    }
+}
+
+test "context meter a midturn append follows unsaved calls but a mixed edit keeps the tail last" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-edit-order")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for mixed in [false,true] {
+            let s=tool_session(app)?
+            let first=message("user",js("first"))
+            let tail=parse(r#"{"type":"reasoning","id":"rs_1"}"#)
+            let image=user_message(RESPONSES,"x".repeat(401),["data:image/png;base64,$TINY_PNG"])
+            s.items=[first.clone()]
+            checkpoint(mut s)?
+            let bytes=s.saved_bytes
+            s.items.push(tail.clone())
+            let edited:Vec<J>=[first.clone()]
+            if mixed {edited.push(message("user",js("separate message")))}
+            edited.push(image.clone())
+            write(join(s.dir,"transcript.json"),frame_json(J {},edited,false,false))?
+            reload_context(mut s,"mid-turn")?
+            if mixed {assert s.items.len()==4 && s.items[2]==image && s.items[3]==tail}
+            else {assert s.items.len()==3 && s.items[1]==tail && s.items[2]==image && s.saved_count==1 && s.saved_bytes==bytes}
+        }
+    }
+}
+
+test "context meter subsequent edits preserve unsaved tool pairs once after shortening and extending a transcript" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-edit-tail")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        for grow in [true,false] {
+            let s=tool_session(app)?
+            let first=message("user",js("one"))
+            let last=message("assistant",js("two"))
+            let call=parse(r#"{"type":"function_call","call_id":"t","name":"bash","arguments":"{}"}"#)
+            let output=parse(r#"{"type":"function_call_output","call_id":"t","output":"ok"}"#)
+            s.items=[first.clone(),last.clone()]
+            checkpoint(mut s)?
+            let stage:Vec<J>=[first.clone()]
+            if grow {stage.push(last.clone());stage.push(message("user",js("more")))}
+            write(join(s.dir,"transcript.json"),frame_json(J {},stage,false,false))?
+            reload_context(mut s,"mid-turn")?
+            s.items.push(call.clone())
+            s.items.push(output.clone())
+            let edited=message("user",js("revised"))
+            write(join(s.dir,"transcript.json"),frame_json(J {},[edited.clone()],false,false))?
+            reload_context(mut s,"mid-turn")?
+            assert s.items.len()==3 && s.items[0]==edited && s.items[1]==call && s.items[2]==output
+        }
+    }
+}

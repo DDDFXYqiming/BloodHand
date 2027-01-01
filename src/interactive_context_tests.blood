@@ -1,0 +1,170 @@
+namespace bloodhand
+
+test "interactive parity prompts and run defaults are chosen independently for terminal browser and headless" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-layout")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        update_settings(app,parse(r#"{"model":"gpt-6.1-sol","reasoning_effort":"medium"}"#))?
+        load_preferences(mut app)
+        let base=required(join(app.assets,"prompt.md"))?
+        assert !base.contains("## Displaying images")
+        for (interactive,web) in [(true,false),(true,true),(false,false)] {
+            let dir=new_session(app,app.cwd,interactive,web,J {})?
+            let cfg=read_object(join(dir,"config.json"))?
+            assert cfg.s("model")=="gpt-6.1-sol" && cfg.s("reasoning_effort")=="medium"
+            assert cfg.s("workdir")==real(app.cwd)
+            let expected=base.clone()
+            if web {expected.push(app.catalog.s("display"))}
+            if interactive {
+                expected.push(app.catalog.s("interactive"))
+                assert cfg.has("max_turns") && cfg.get("max_turns").raw.is_null() && cfg.s("reasoning_summary")=="auto"
+            } else {assert !cfg.has("max_turns")}
+            assert read(join(dir,"prompt.md"))==expected
+        }
+    }
+}
+
+test "interactive parity nested repository instructions run from outer to inner with one visible file per folder" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-tree")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let pkg=join(app.cwd,"pkg")
+        let sub=join(pkg,"mod")
+        mkdir(sub)?
+        mkdir(join(app.cwd,".git"))?
+        write(join(tmp.path(),"AGENTS.md"),"outside root")?
+        write(join(app.cwd,"AGENTS.md"),"root rules")?
+        write(join(pkg,"CLAUDE.md"),"pkg rules")?
+        write(join(sub,"AGENTS.md"),"mod rules")?
+        write(join(sub,"CLAUDE.md"),"ignored")?
+        let paths=instruction_paths(app,sub)
+        assert paths.len()==3 && read(paths[0])=="root rules" && read(paths[1])=="pkg rules" && read(paths[2])=="mod rules"
+        let context=context_block(app,sub,true)
+        assert context.starts_with("<context>\n<environment>\ncwd: ") && context.contains("git repository: ")
+        assert !context.contains("ignored") && !context.contains("outside root")
+        assert (context.find("root rules") ?? context.len())<(context.find("pkg rules") ?? 0)
+        assert (context.find("pkg rules") ?? context.len())<(context.find("mod rules") ?? 0)
+    }
+}
+
+test "interactive parity an empty fallback disables optional files and changed settings do not override AGENTS" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-fallback")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        write(join(app.cwd,"CLAUDE.md"),"default")?
+        assert read(instruction_paths(app,app.cwd)[0])=="default"
+        app.settings.put("instruction_fallbacks",arr([]))
+        assert instruction_paths(app,app.cwd).is_empty()
+        write(join(app.cwd,"RULES.md"),"chosen")?
+        app.settings.put("instruction_fallbacks",strings(["RULES.md"]))
+        assert read(instruction_paths(app,app.cwd)[0])=="chosen"
+        write(join(app.cwd,"AGENTS.md"),"wins")?
+        let paths=instruction_paths(app,app.cwd)
+        assert paths.len()==1 && read(paths[0])=="wins"
+    }
+}
+
+test "interactive parity fallback names reject directories hidden files numbers and duplicate candidates" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-hidden")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let sub=join(app.cwd,"sub")
+        mkdir(sub)?
+        write(join(app.cwd,"OUTSIDE.md"),"outside")?
+        write(join(sub,".hidden.md"),"hidden")?
+        write(join(sub,"3"),"number")?
+        write(join(sub,"RULES.md"),"allowed")?
+        let bad=strings(["../OUTSIDE.md","sub/RULES.md",join(app.cwd,"OUTSIDE.md"),"..",".",".hidden.md","a\\b.md",""]).list()
+        bad.push(jn(3))
+        app.settings.put("instruction_fallbacks",arr(bad))
+        assert instruction_paths(app,sub).is_empty()
+        bad.push(js("RULES.md"))
+        bad.push(js("RULES.md"))
+        app.settings.put("instruction_fallbacks",arr(bad))
+        let paths=instruction_paths(app,sub)
+        assert paths.len()==1 && read(paths[0])=="allowed"
+    }
+}
+
+test "interactive parity terminal already open keeps trusted AGENTS but drops optional files on broken preferences" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-broken")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=app.cwd.clone()
+        choose_trust(mut app,path,true)?
+        update_settings(app,parse(r#"{"instruction_fallbacks":[]}"#))?
+        load_preferences(mut app)
+        let original=app.clone()
+        let task=obj([("mode",js("terminal")),("trusted_root",js(project_key(path)))])
+        let elsewhere=join(tmp.path(),"elsewhere")
+        mkdir(elsewhere)?
+        write(join(path,"CLAUDE.md"),"claude rules")?
+        for with_agents in [false,true] {
+            let dir=new_session(original,path,true,false,J {})?
+            if with_agents {write(join(path,"AGENTS.md"),"project rules")?}
+            write(join(app.home,"config.json"),"{\"model\":")?
+            load_preferences(mut app)
+            assert !app.config_error.is_empty()
+            let active=job_preferences(app,dir,task)?
+            let s=open_session(dir,true,Output {mode:"terminal-worker"})?
+            submit(active,mut s,"hello there",[])?
+            let input=content_text(s.items[0].get("content"))
+            assert input.ends_with("hello there") && !input.contains("claude rules")
+            assert input.contains("project rules")==with_agents
+            assert (try job_preferences(app,dir,obj([]))).is_err()
+            let foreign=task.clone()
+            foreign.put("trusted_root",js(elsewhere))
+            assert trust(job_preferences(app,dir,foreign)?,path)!="trusted"
+            let revoked=original.clone()
+            revoked.settings.put("projects",obj([(project_key(path),js("untrusted"))]))
+            assert trust(job_preferences(revoked,dir,task)?,path)=="untrusted"
+            assert read(join(app.home,"config.json"))=="{\"model\":"
+        }
+    }
+}
+
+test "interactive parity Bash description resolves the account using the system variable order" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-user")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let patch=std.sys.EnvPatch.new().set("LOGNAME","operator")?.set("USER","lower-priority")?
+        provide {std.sys.Env.Overlay(move patch)} {
+            for active in [true,false] {
+                let tool=model_tools(app,RESPONSES,active,false).at(0)
+                assert tool.s("description").contains("as operator in the workdir")
+                assert !tool.s("description").contains("{user}")
+            }
+        }
+    }
+}
+
+test "interactive parity directory history lists recent used sessions first and never displays an unopened conversation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-interactive-history")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let other=join(tmp.path(),"other")
+        mkdir(other)?
+        let dirs:Vec<str>=[]
+        for (cwd,text) in [(app.cwd.clone(),"first task"),(app.cwd.clone(),"second task"),(other,"other task")] {
+            let dir=new_session(app,cwd,true,false,J {})?
+            let s=open_session(dir,true,Output {})?
+            submit(app,mut s,text,[])?
+            finish(mut s,"replied","")?
+            dirs.push(leaf(dir))
+            pause(12)
+        }
+        let _=new_session(app,app.cwd,true,false,J {})?
+        let c=Console {app,overrides:J {}}
+        menu_sessions(mut c,false)
+        assert c.values==[dirs[1].clone(),dirs[0].clone()] && c.choices[1].contains("first task")
+        menu_sessions(mut c,true)
+        assert c.values==[dirs[2].clone(),dirs[1].clone(),dirs[0].clone()]
+    }
+}

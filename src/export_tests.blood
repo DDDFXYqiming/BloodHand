@@ -1,0 +1,144 @@
+namespace bloodhand
+
+priv fn export_trace(dir:str,kind:str,text:str,stamp:u64) needs {Local} fails {Problem} {
+    journal(dir,1,kind,obj([("text",js(text)),("ts",jn(stamp))]))?
+}
+
+priv fn export_command(dir:str,command:str,desc:str,stamp:u64) needs {Local} fails {Problem} {
+    let args=obj([("command",js(command)),("description",js(desc))])
+    journal(dir,1,"tool_call",obj([("tool",js("bash")),("args",js(args.json())),("ts",jn(stamp))]))?
+}
+
+test "export closes an unfinished console before the totals or a later reply" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-export-interrupt")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        mkdir(join(d,".state"))?
+        save(join(d,".state/meta.json"),obj([("model_calls",jn(1))]))?
+        export_command(d,"sleep 10","",0)?
+        for resumed in [false,true] {
+            if resumed {
+                export_trace(d,"interrupt","",0)?
+                export_trace(d,"assistant","The command was stopped.",0)?
+            }
+            let text=export_conversation(d,false)
+            let (before,after)=cut(text,"````console\n$$ sleep 10\n````\n")
+            assert !before.contains("model calls") && after.contains("1 model calls")
+            if resumed {assert after.contains("## Model\n\nThe command was stopped.")}
+        }
+        export_command(d,"echo '````'","",0)?
+        assert export_conversation(d,false).contains("`````console\n$$ echo '````'\n`````")
+    }
+}
+
+test "export HTML folds successful and failed commands and leaves the final answer outside" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-export-steps")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        export_trace(d,"user","Fix it",100)?
+        export_trace(d,"assistant","Looking first.",101)?
+        export_command(d,"cat a.py","Read the module",102)?
+        journal(d,1,"tool_result",parse(r#"{"tool":"bash","exit_code":0,"duration_s":0.2,"ts":110}"#))?
+        export_command(d,"false","",115)?
+        journal(d,1,"tool_result",parse(r#"{"tool":"bash","exit_code":1,"duration_s":0.1,"ts":120}"#))?
+        export_trace(d,"assistant","Done.",165)?
+        let page=export_conversation(d,true)
+        assert page.contains(r#"<details class="entry work"><summary><span>Worked for 1m 05s</span><span>2 steps</span><span>1 failed</span></summary>"#)
+        assert page.contains(r#"<span class="name">Read the module</span><span class="side">0.2s</span>"#)
+        assert page.contains(r#"<span class="name"><code>false</code></span><span class="side bad">exit 1 · 0.1s</span>"#)
+        assert page.contains("Looking first.") && page.contains("</details>\n<div class=\"entry reply\"><p>Done.</p>")
+    }
+}
+
+test "export HTML leaves interrupted work open without classifying it as failed" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-export-sleep")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        export_trace(d,"user","Fix it",0)?
+        export_command(d,"sleep 9","",0)?
+        export_trace(d,"interrupt","",0)?
+        let page=export_conversation(d,true)
+        assert page.contains(r#"<details class="entry work" open><summary><span>Worked</span><span>1 step</span></summary>"#)
+        assert page.contains(r#"<span class="side">interrupted</span>"#) && !page.contains("failed")
+    }
+}
+
+test "export HTML escapes bubbles shows the queue and uses light and dark link palettes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-export-queue")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        export_trace(d,"user","Convert <this> file",0)?
+        export_trace(d,"assistant","See [docs](https://x.dev)",0)?
+        journal(d,1,"user",obj([("queued",jb(true)),("text",js("And the tests"))]))?
+        let page=export_conversation(d,true)
+        assert page.contains(r#"<div class="entry mine"><div class="you">Convert &lt;this&gt; file</div></div>"#)
+        assert page.contains(r#"<div class="label">Sent while the model worked</div>"#)
+        assert page.contains(".mine { display:flex; flex-direction:column; align-items:flex-end; }") && page.contains(".you { max-width:80%")
+        assert page.contains("a { color:var(--link);") && page.contains("--link:#007387") && page.contains("--link:#0096af")
+        assert page.contains("--bg:#ffffff") && page.contains("--bg:#0f0f11") && page.contains("--ink:#18181b") && page.contains("--ink:#ededef")
+    }
+}
+
+test "export HTML preserves safe link labels and highlights code without injecting markup or local paths" {
+    let page=export_markup("In [`app.py`](/Users/me/app.py), see [docs](https://x.dev):\n\n```python\nreturn '<b>'  # why\n```\n\n```nonsense\na < b\n```\n")
+    assert page.contains(r#"In <code>app.py</code>, see <a href="https://x.dev">docs</a>"#) && !page.contains("/Users/me")
+    assert page.contains(r#"<div class="lang">python</div>"#) && page.contains(r#"<span class="t-k">return</span>"#)
+    assert page.contains(r#"<span class="t-s">&#39;&lt;b&gt;&#39;</span>"#) && page.contains(r#"<span class="t-c"># why</span>"#)
+    assert page.contains("<code>a &lt; b</code>")
+    assert export_markup("[safe](javascript:alert(1)) <script>bad</script>")=="<p>safe &lt;script&gt;bad&lt;/script&gt;</p>"
+}
+
+test "export rewind preserves queued and shared records with Unicode separators then removes all previous turns at zero" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-export-rewind")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        export_trace(d,"user","First",0)?
+        journal(d,1,"user",obj([("queued",jb(true)),("text",js("Kept follow-up"))]))?
+        journal(d,1,"user",obj([("context_only",jb(true)),("text",js("Kept context"))]))?
+        for sep in [" "," "," ",""] {
+            export_trace(d,"user","Discard${sep}this",0)?
+            export_trace(d,"assistant","Discarded answer",0)?
+            export_command(d,"echo Discarded","",0)?
+            journal(d,1,"rewind",obj([("users",jn(1))]))?
+        }
+        export_trace(d,"user","Final version",0)?
+        let text=export_conversation(d,false)
+        assert text.contains("Kept follow-up") && text.contains("Kept context") && text.contains("Final version")
+        assert !text.contains("Discard") && !text.contains("````console")
+        journal(d,1,"rewind",obj([("users",jn(0))]))?
+        export_trace(d,"user","New conversation",0)?
+        for html in [false,true] {
+            let result=export_conversation(d,html)
+            assert result.contains("New conversation") && !result.contains("Final version") && !result.contains("Kept") && !result.contains("First")
+        }
+    }
+}
+
+test "export image identity survives equal timestamps and rewind and unavailable blobs are skipped" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("bh-export-image")?
+        defer temp.close_quiet()
+        let d=temp.path()
+        mkdir(join(d,"log"))?
+        let ref=store_image(d,std.enc.base64_decode_vec(TINY_PNG,.Standard)?)?
+        let missing="$BLOB${"a".repeat(64)}"
+        journal(d,1,"user",obj([("text",js("First")),("ts",jn(1)),("images",strings([missing.clone()]))]))?
+        journal(d,1,"user",obj([("text",js("Discarded")),("ts",jn(1)),("images",strings([ref.clone(),ref.clone()]))]))?
+        journal(d,1,"rewind",obj([("users",jn(1))]))?
+        journal(d,1,"user",obj([("text",js("Replacement")),("ts",jn(1)),("images",strings([ref.clone()]))]))?
+        let page=export_conversation(d,true)
+        assert !page.contains("Discarded") && !page.contains(missing) && page.contains("Replacement")
+        assert page.split(TINY_PNG).len()==2 && page.contains("src=\"data:image/png;base64,$TINY_PNG\"")
+        assert timeline(d)[1].get("images").at(0).text()==ref
+    }
+}

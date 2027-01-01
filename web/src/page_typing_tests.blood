@@ -1,0 +1,75 @@
+namespace bloodhand_web
+
+test "closing the workbench leaves Ctrl K available even if focus falls back to the browser body" {
+    let s=State.open("local")
+    s.ready=true
+    s.auth=false
+    s.composer="草稿"
+    s.panel="dev-preview"
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"close","",mut cmds)
+    assert s.panel.is_empty()
+    let key="k\tKeyK\t2\t0\t0"
+    assert notify(mut s,.WindowKey(15,web.KeyEvent.parse(key)),mut cmds) && s.modal=="search"
+    assert notify(mut s,.WindowKey(15,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0")),mut cmds)
+    assert s.modal.is_empty() && s.composer=="草稿"
+    let local=web.Cmds.new<u32>()
+    assert on(mut s,.GlobalKey,web.Event.text(web.EVENT_KEYDOWN,key),mut local)
+    assert local.stop_prop && local.prevent_def && s.modal=="search" && s.last_submit==0
+}
+
+test "page typing routes a printable key to the composer without capturing edits hotkeys or composition" {
+    let s=State.open("local")
+    s.ready=true
+    s.auth=false
+    let cmds=web.Cmds.new<u32>()
+    let key=web.KeyEvent.parse("x\tKeyX\t0\t0\t0")
+    assert notify(mut s,.WindowKey(15,key.clone()),mut cmds) && s.composer=="x"
+    s.writing_focus=true
+    assert !type_on_page(mut s,key,mut cmds)
+    s.writing_focus=false
+    for key_text in ["x\tKeyX\t2\t0\t0","中\tKeyX\t0\t0\t1","Enter\tEnter\t0\t0\t0"] {
+        assert !type_on_page(mut s,web.KeyEvent.parse(key_text),mut cmds)
+    }
+    s.modal="search"
+    assert !type_on_page(mut s,key,mut cmds)
+    s.modal=""
+    s.reading.open=true
+    assert !type_on_page(mut s,key,mut cmds) && s.composer=="x" && s.last_submit==0
+}
+
+test "progress settings use confirmed global values and omit unsupported switches on older services" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.state=parse(r#"{"config":{"progress_updates":true}}"#)
+    s.chosen="existing"
+    s.active=parse(r#"{"config":{"progress_updates":false}}"#)
+    click(mut s,"toggle","progress_updates",mut cmds)
+    assert s.last_config!=0 && s.modal.is_empty()
+    let pending=web.View.new<Msg>()
+    settings(s,mut pending)
+    assert pending.render_html(.Static).contains("aria-label=\"进度汇报\" aria-checked=\"true\"")
+    s.state=parse(r#"{"config":{"progress_updates":false}}"#)
+    let confirmed=web.View.new<Msg>()
+    settings(s,mut confirmed)
+    assert confirmed.render_html(.Static).contains("aria-label=\"进度汇报\" aria-checked=\"false\"")
+    s.state=parse(r#"{"config":{}}"#)
+    let older=web.View.new<Msg>()
+    settings(s,mut older)
+    let html=older.render_html(.Static)
+    assert html.contains("重启本地服务") && html.contains("bloodhand web") && !html.contains("aria-label=\"进度汇报\"")
+}
+
+test "the session menu trigger accepts global shortcuts immediately after Escape" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    s.auth=false
+    s.chosen="selected"
+    click(mut s,"menu","conversation",mut cmds)
+    assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+    assert s.menu.is_empty()
+    let key=web.Event.text(web.EVENT_KEYDOWN,"k\tKeyK\t2\t0\t0")
+    assert on(mut s,.OpenMenuKey("menu","conversation"),key,mut cmds)
+    assert s.modal=="search" && s.chosen=="selected"
+}

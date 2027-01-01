@@ -1,0 +1,39 @@
+namespace bloodhand
+
+priv fn dial_entropy(mut bytes:[u8]) needs {std.sys.Random} fails {Problem} {
+    let raw=std.sys.Random.bytes(bytes.len) catch {_=>fail dial_failure()}
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len()!=bytes.len {fail dial_failure()}
+    for i in 0..bytes.len {bytes[i]=raw[i]}
+}
+
+priv fn dial_channel(url:http.Url,options:http.WsDialConfig,out:Output,deadline:u64) -> http.Socket
+    needs {Local,http.HostLookup,std.sys.TlsRoots} fails {Problem} {
+    let name=tls.ServerName.parse(url.host) catch {_=>fail dial_failure()}
+    if url.scheme is .Http {
+        if !options.allow_insecure {fail dial_failure()}
+        let fd=socket_path(url,options.allow_private_ips,out,deadline)?
+        return http.Socket.from_fd(move fd) catch {_=>fail dial_failure()}
+    }
+    let roots=tls.TrustStore.system() catch {_=>fail dial_failure()}
+    let config=tls.ClientConfig {server_name:name,roots,alpn:["http/1.1"]}
+    let seed:[u8;32]=[0u8;32]
+    defer std.mem.volatile_zero(mut seed)
+    dial_entropy(mut seed)?
+    let fd=socket_path(url,options.allow_private_ips,out,deadline)?
+    let handshake=tls.io.Handshake.client_manual(move config,move fd,seed,std.sys.Clock.wall())
+    http.Socket.handshake(move handshake,deadline) catch {_=>fail dial_failure()}
+}
+
+priv fn dial_websocket(endpoint:str,fields:[(str,str)],options:http.WsDialConfig,out:Output,cred:Credential) -> http.WsConn
+    needs {Local,http.HostLookup,std.sys.TlsRoots} fails {Problem} {
+    let url=http.ws_parse_url(endpoint) catch {_=>fail dial_failure()}
+    let name=if url.port==http.default_port(url.scheme) {url.host.clone()} else {dial_authority(url.host,url.port)}
+    let nonce:[u8;16]=[0u8;16]
+    defer std.mem.volatile_zero(mut nonce)
+    dial_entropy(mut nonce)?
+    let client=http.WsClient.connect(name,url.target,nonce,fields,.None,options.client) catch {_=>fail dial_failure()}
+    let deadline=http.read_deadline(std.sys.Clock.now(),options.connect_timeout_ms)
+    let socket=dial_channel(url,options,out,deadline)?
+    http.WsConn.from_socket(move socket,move client,deadline) catch {e=>fail ws_open_failure(e,cred)}
+}

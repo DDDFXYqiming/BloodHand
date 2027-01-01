@@ -1,0 +1,297 @@
+namespace bloodhand_web
+
+priv fn tool_row(mut v:web.View<Msg>,entry:Value,result:str,live:bool,selected:bool) {
+    let empty=MatchLine {row:0,line:"",start:0,end:0}
+    tool_matches(mut v,entry,result,live,selected,empty,empty)
+}
+
+priv fn tool_matches(mut v:web.View<Msg>,entry:Value,result:str,live:bool,selected:bool,source:MatchLine,answer:MatchLine) {
+    let text=first(entry.s("text"),"Bash")
+    let args=obj([("description",entry.get("description")),("command",val(text))])
+    let label=first(handui.step_title(args.raw),"Bash")
+    let (state,output)=command_view(result,entry.s("status"),live)
+    v.details {v=>
+        v.class(if state.is_empty() {"command"} else {"command $state"})
+        v.attr("data-kind","tool")
+        if selected {v.attr("open","")}
+        v.summary {v=>
+            v.attr("title",label)
+            icon(mut v,"terminal")
+            small_text(mut v,"ellipsis cmd",label)
+            if state=="failed" {small_text(mut v,"failed","失败")}
+            else if state=="stopped" {small_text(mut v,"muted","已停止")}
+            else if state=="done" {icon(mut v,"check")}
+        }
+        if label!=text || !entry.s("description").is_empty() || !source.line.is_empty() {
+            v.pre {v=>v.class("raw-command");v.attr("aria-label","Bash command");found_text(mut v,text,source)}
+        }
+        if !answer.line.is_empty() {v.pre {v=>v.class("tool-output");found_text(mut v,result,answer)}}
+        else if !output.is_empty() {v.pre {v=>v.class("tool-output");v.text(output)}}
+        if answer.line.is_empty() && result!=output && !result.is_empty() && state!="stopped" {
+            let raw=result.trim_end()
+            let at=raw.rfind("\n") ?? raw.len()
+            small_text(mut v,"muted",if at==raw.len() {raw.clone()} else {raw[at+1..].clone()})
+        }
+    }
+}
+
+priv fn fence_tools(s:State,mut v:web.View<Msg>,preview:bool,code:str,key:str) {
+    if preview {
+        let source=s.markdown_sources.contains(key)
+        for (mode,label) in [("preview",page_label(s,"预览","Preview")),("source",page_label(s,"源码","Source"))] {
+            v.button {v=>
+                v.type_attr("button")
+                v.attr("data-md-view",mode)
+                v.attr("aria-pressed",if source==(mode=="source") {"true"} else {"false"})
+                v.on_click(.Click(if mode=="source" {"md-source"} else {"md-rendered"},key.clone()))
+                v.text(label)
+            }
+        }
+    }
+    v.button {v=>
+        v.class("code-wrap")
+        v.type_attr("button")
+        let wrapped=preview!=s.wrap_changes.contains(key)
+        let label=if wrapped {page_label(s,"取消换行","Unwrap lines")} else {page_label(s,"自动换行","Wrap lines")}
+        v.attr("title",label)
+        v.attr("aria-label",label)
+        v.attr("aria-pressed",if wrapped {"true"} else {"false"})
+        v.attr("data-wrap","")
+        if preview && !s.markdown_sources.contains(key) {v.attr("hidden","")}
+        v.on_click(.Click("toggle-code-wrap",key.clone()))
+        icon(mut v,"wrap")
+    }
+    action(mut v,binding("copy",code),"copy",if preview {page_label(s,"复制 Markdown","Copy Markdown")} else {locale_text(s,"复制代码")})
+}
+
+priv fn fenced(s:State,turn:u64,mut v:web.View<Msg>,code:str,lang:str,outer:bool) {
+    fenced_at(s,turn,mut v,code,lang,outer,0)
+}
+
+priv fn fenced_at(s:State,turn:u64,mut v:web.View<Msg>,code:str,lang:str,outer:bool,offset:u64) {
+    let kind=std.text.lower(lang)
+    let preview=outer && (kind=="markdown" || kind=="md")
+    let key=if turn==0 {"${s.chosen}/${s.filename}/$offset"} else {"$turn/$offset"}
+    v.div { v =>
+        v.class(if preview {"codebox markdown-code"} else {"codebox"})
+        v.header { v =>
+            small_text(mut v,"ellipsis",lang)
+            fence_tools(s,mut v,preview,code,key)
+        }
+        if preview {
+            v.div {v=>v.class("md-preview");if s.markdown_sources.contains(key) {v.attr("hidden","")};markdown_level(s,turn,mut v,code,1)}
+        }
+        v.pre { v =>
+            if preview && !s.markdown_sources.contains(key) {v.attr("hidden","")}
+            v.code { v =>
+            for piece in color_code(code,lang) {
+                if piece.kind.is_empty() { v.text(piece.label) }
+                else { small_text(mut v,"t-${piece.kind}",piece.label) }
+            }
+        } }
+    }
+}
+
+priv fn markdown(s: State, turn: u64, mut v: web.View<Msg>, text: str) {
+    markdown_level(s,turn,mut v,text,0)
+}
+
+priv fn markdown_level(s:State,turn:u64,mut v:web.View<Msg>,text:str,depth:u64) {
+    markdown_hit(s,turn,mut v,text,depth,MatchLine {row:0,line:"",start:0,end:0})
+}
+
+priv fn markdown_hit(s:State,turn:u64,mut v:web.View<Msg>,text:str,depth:u64,hit:MatchLine) {
+    if depth>=16 {v.p { v => v.text(text) };return}
+    let rows=text.lines()
+    let i=0u64
+    while i<rows.len() {
+        let row=rows[i].clone()
+        i+=1
+        let line = row.trim()
+        let marker=fence_marker(line)
+        if !marker.is_empty() {
+            let lang=line[marker.len()..line.len()].trim()
+            let start=i
+            while i<rows.len() && !rows[i].trim().starts_with(marker) { i+=1 }
+            fenced_at(s,turn,mut v,std.text.join(rows.slice(start,i),"\n"),lang,depth==0,start)
+            if i<rows.len() {i+=1}
+            continue
+        }
+        if list_marker(row).offset>0 {
+            i-=1
+            markdown_list(s,turn,mut v,rows,mut i,depth)
+            continue
+        }
+        let block=math_block(rows,i-1)
+        if block.next>0 {
+            render_math_block(mut v,block)
+            i=block.next
+            continue
+        }
+        if line.starts_with("|") && line.ends_with("|") && i<rows.len() && divider(rows[i]) {
+            let head=columns(line)
+            i+=1
+            let start=i
+            while i<rows.len() && rows[i].contains("|") {
+                let row=rows[i].trim()
+                if !(row.starts_with("|") && row.ends_with("|")) && columns(row).len()==1 {break}
+                i+=1
+            }
+            let end=i
+            v.div { v =>
+                v.class("tabular md-table")
+                v.table { v =>
+                    v.custom("thead") {v=>
+                        v.tr { v => for label in head { v.th { v =>v.attr("scope","col");inline_text(s,turn,mut v,label) } } }
+                    }
+                    v.tbody { v =>
+                        for index in start..end {
+                            v.tr { v => for cell in columns(rows[index]) { v.td { v => inline_text(s,turn,mut v,cell) } } }
+                        }
+                    }
+                }
+            }
+        }
+        else if line.starts_with("### ") { v.h3 { v => inline_text(s, turn, mut v, line[4..line.len()].clone()) } }
+        else if line.starts_with("## ") { v.h2 { v => inline_text(s, turn, mut v, line[3..line.len()].clone()) } }
+        else if line.starts_with("# ") { v.h1 { v => inline_text(s, turn, mut v, line[2..line.len()].clone()) } }
+        else if line.starts_with("> ") { v.blockquote { v => inline_text(s, turn, mut v, line[2..line.len()].clone()) } }
+        else if line=="---" || line=="***" || line=="___" { v.div { v => v.class("md-rule"); v.attr("role","separator") } }
+        else if !line.is_empty() {
+            let value=row.clone()
+            if row.contains("\\(") && !row.contains("\\)") && !row.contains("`") {
+                let j=i
+                while j<rows.len() && !rows[j].trim().is_empty() && !rows[j].contains("`") &&
+                    list_marker(rows[j]).offset==0 && fence_marker(rows[j].trim()).is_empty() {
+                    if rows[j].contains("\\)") {
+                        value=std.text.join(rows.slice(i-1,j+1),"\n")
+                        i=j+1
+                        break
+                    }
+                    j+=1
+                }
+            }
+            v.p {v=>
+                if i-1==hit.ordinal && !hit.line.is_empty() {inline_range(s,turn,mut v,value,hit)}
+                else {inline_text(s,turn,mut v,value)}
+            }
+        }
+    }
+}
+
+
+
+priv fn reply(s: State, turn: u64, mut v: web.View<Msg>, text: str) {
+    v.article { v =>
+        v.class("assistant live-answer")
+        v.div { v => v.class("prose"); markdown(s, turn, mut v, text) }
+        action(mut v,binding("copy",text),"copy",locale_text(s,"复制回复"))
+    }
+}
+
+priv fn conversation(s: State, mut v: web.View<Msg>) {
+    reading_controls(s,mut v)
+    v.div { v =>
+        v.class("scroll")
+        v.id("conversation-log")
+        v.on_wheel(.LogWheel)
+        v.on_scroll(.LogScroll)
+        v.div { v =>
+            v.class("thread")
+            if !s.older.is_empty() {
+                if s.earlier_request==0 {button(mut v,"soft",binding("earlier",""),"history",locale_text(s,"加载更早消息"))}
+                else {small_text(mut v,"muted",locale_text(s,"正在加载更早消息…"))}
+            }
+            let turn_id: u64 = s.first_turn
+            let skip=0u64
+            for i in 0..s.records.len() {
+                if i<skip {continue}
+                let item = s.records[i]
+                let kind = item.s("kind")
+                let text = item.s("text")
+                if kind=="tool_call" || kind=="assistant" {
+                    skip=group_end(s.records,i)
+                    if skip>i {work_section(s,mut v,i,skip);continue}
+                }
+                if handui.user_boundary(item.raw) || s.reading.open {
+                    v.div {v=>v.id("entry-$i");v.class("entry-anchor")}
+                }
+                if kind == "user" {
+                    if !item.s("display").is_empty() {
+                        v.article {v=>v.class("user asked-reply");v.text(item.s("display"))}
+                    } else {sent_article(s,mut v,item,i)}
+                    let boundary=handui.user_boundary(item.raw)
+                    if !text.is_empty() || boundary {
+                        v.div { v =>
+                            v.class("turn-actions")
+                            if !text.is_empty() {message_copy(s,mut v,i,true)}
+                            if boundary && (!s.busy || s.input_flow.stopping) && !s.sending {
+                                action(mut v,binding("rewind","$turn_id"),"history",page_label(s,"回到这条消息之前","Go back to before this message"))
+                            }
+                        }
+                    }
+                    if boundary {turn_id+=1}
+                } else if kind == "assistant" {final_answer(s,mut v,i,turn_id)}
+                else if kind == "changes" {
+                    let n = item.get("files").raw.len()
+                    if n > 0 { button(mut v,"chip",binding("view_changes","$i"),"branch",page_label(s,"$n 个文件有变更",if n==1 {"1 file changed"} else {"$n files changed"})) }
+                } else if kind == "shared" || kind == "shell" {
+                    v.details { v =>
+                        v.class("command")
+                        let hit=active_line(s.reading,i)
+                        if !hit.line.is_empty() {v.attr("open","")}
+                        v.summary { v => icon(mut v, "terminal"); v.text(if kind == "shared" { "已共享命令输出" } else { "本地命令输出" }) }
+                        v.pre { v => found_text(mut v,text,hit) }
+                    }
+                }
+                else if kind == "question" {
+                    question_row(mut v,item)
+                } else if kind == "error" {
+                    if i+1<s.records.len() && s.records[i+1].s("kind")=="turn_resume" || s.busy && i+1==s.records.len() {continue}
+                    let retry = !s.busy && i + 1 == s.records.len() && item.s("status") == "error" && s.active.get("usage").s("status") == "error"
+                    v.div { v =>
+                        v.class("warning")
+                        if item.s("status")=="interrupted" {v.text(locale_text(s,"已停止"))}
+                        else {error_links(s,mut v,text)}
+                        if retry {
+                            v.button {v=>
+                                v.type_attr("button")
+                                v.class("soft retry")
+                                v.disabled(s.sending)
+                                v.on_click(.Click("retry",""))
+                                icon(mut v,"history")
+                                v.text(if s.input_flow.resubmitting {page_label(s,"正在重试…","Retrying…")} else {page_label(s,"重试","Try again")})
+                            }
+                        }
+                    }
+                } else if kind=="transcript_edit" {small_text(mut v,"muted","上下文已更新 $text")}
+                else if kind=="compaction" {small_text(mut v,"muted",text)}
+                else if kind=="snapshot_warning" {
+                    v.div {v=>v.class("warning snapshot-warning");v.role("status");v.text(text)}
+                }
+            }
+            if s.busy {
+                if s.reading.open {v.div {v=>v.id("entry-${s.records.len()}");v.class("entry-anchor")}}
+                if !s.live.is_empty() {
+                    let visible=visible_reply(s)
+                    if !visible.is_empty() {reply(s,s.turn,mut v,visible)}
+                }
+                if !s.tool_output.is_empty() && (s.records.is_empty() || s.records[s.records.len()-1].s("kind")!="tool_call") {
+                    v.pre { v => v.class("tool-output"); v.text(s.tool_output) }
+                }
+                let waiting=for item in s.questions {if item.yes("wait") {break true}} else {false}
+                if !waiting && s.input_flow.retry.raw.is_object() && !s.input_flow.stopping {retry_card(s,mut v)}
+                else {
+                    v.div { v =>
+                        v.class("working")
+                        v.attr("role","status")
+                        small_text(mut v, "pulse", "")
+                        let label=if s.input_flow.stopping {page_label(s,"正在停止…","Stopping…")} else if waiting {page_label(s,"等待你的回答","Waiting for your answer")} else {live_status(s)}
+                        v.span {v=>v.class("ellipsis");v.attr("title",label);v.text(label)}
+                    }
+                }
+            }
+            v.div { v => v.id("end") }
+        }
+    }
+}

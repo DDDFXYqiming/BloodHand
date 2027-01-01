@@ -1,0 +1,160 @@
+namespace trials
+
+priv fn local_document(url: str) -> str needs { Host } fails { Fault } {
+    let base=before(after(url,"http://127.0.0.1:"),"/")
+    let port=std.num.parse_u64(base) ?? 0
+    if !url.starts_with("http://127.0.0.1:") || port==0 || port>65535 { fail bad("Expected an isolated loopback origin.") }
+    let exe=std.sys.which("curl",.BinaryOnly) ?? ""
+    let cmd=program(exe,["-q","--noproxy","*","--max-time","10","--silent","--include","--globoff","--url",url.clone()],"",12)
+    cmd.env=.Some(shell_env())
+    let got=std.sys.Process.run_status(cmd) catch { e => fail bad(e.kind.message()) }
+    if !(got.status is .Code(0)) { fail bad("Could not read local response.") }
+    got.stdout
+}
+
+priv fn document_trial(root: str) needs { Host } fails { Fault } {
+    let box=surface_fixture(root)?
+    let path=join(box.work,"page")
+    make(path)?
+    make(join(path,".hidden"))?
+    write(join(path,"report 1.html"),"<link href='table.css' rel='stylesheet'><h1>金额</h1>")?
+    write(join(path,"table.css"),"table { color: navy }")?
+    write(join(path,".hidden/data.json"),"{}")?
+    write(join(path,"info.txt"),"金额")?
+    let cmd=process(false,box.home,box.work,["web","--no-open","--idle","60"])?
+    let opts=std.sys.SpawnOptions.piped()
+    opts.detached=std.os.target() is .Windows
+    let child=std.sys.spawn_io(cmd,opts) catch { e => fail bad(e.kind.message()) }
+    defer child.abort()
+    let bytes=std.bytes.Bytes.new()
+    let _=child.read_stdout_within(mut bytes,15000000000) catch { e => fail bad(e.kind.message()) }
+    let status=parse(read(join(box.home,"web.json")))
+    let base="http://127.0.0.1:${num(status,"port")}"
+    let url="$base/?token=${field(status,"token")}"
+    let created=local_post(url,"","{\"op\":\"new\",\"cwd\":${std.json.encode(box.work)}}")?
+    let id=field(created.get("info") ?? .Null,"id")
+    let key="\"id\":${std.json.encode(id)}"
+    upload_roundtrip(box,url,base)?
+    let grant=local_post(url,"","{\"op\":\"preview\",$key,\"path\":\"page/report 1.html\"}")?
+    let link=field(grant,"url")
+    if link.starts_with("$base/") || !link.ends_with("/report%201.html") { fail bad("Preview is on the wrong origin or has an invalid URL.") }
+    let root_url=before(link,"report%201.html")
+    let doc=local_document(link)?
+    if !doc.starts_with("HTTP/1.1 200") || !doc.contains("sandbox allow-scripts") || !doc.contains("金额") || doc.contains(field(status,"token")) {
+        fail bad("Invalid document response.")
+    }
+    if !local_document("${root_url}table.css")?.contains("color: navy") { fail bad("Missing stylesheet.") }
+    for name in [".hidden/data.json","info.txt"] {
+        if !local_document("$root_url$name")?.starts_with("HTTP/1.1 404") { fail bad("Unlisted resource served.") }
+    }
+    let origin=before(root_url[7..].clone(),"/")
+    if !local_document("http://$origin/api")?.starts_with("HTTP/1.1 404") { fail bad("Unexpected application route.") }
+    let text=local_post(url,"","{\"op\":\"attach-text\",$key,\"path\":\"page/info.txt\"}")?
+    if field(text,"text")!="金额" { fail bad("Text file did not round trip.") }
+    let csv=local_post(url,"","{\"op\":\"csv\",$key,\"path\":\"input.csv\"}")?
+    if (csv.get("rows") ?? .Null).len()!=5 { fail bad("Missing CSV rows.") }
+    let download=local_post(url,"","{\"op\":\"download\",$key,\"path\":\"input.csv\"}")?
+    let file="$base${field(download,"url")}"
+    if !local_document(file)?.contains("Content-Disposition: attachment") { fail bad("No download header.") }
+    write(join(box.work,"input.csv"),"updated\n")?
+    if !local_document(file)?.starts_with("HTTP/1.1 409") { fail bad("Stale grant accepted a changed file.") }
+    let _=local_post(url,"",r#"{"op":"shutdown"}"#)?
+    print_line("Passed isolated document, assets, origin, attachment, CSV, download and changed-file checks.")
+    desktop_documents(box,key)?
+}
+
+priv fn upload_roundtrip(box:Sandbox,url:str,base:str) needs {Host} fails {Fault} {
+    let ticket=field(local_post(url,"",r#"{"op":"upload-begin"}"#)?,"key")
+    if ticket.len()!=48 || !std.enc.is_lower_hex(ticket) {fail bad("No one-time upload ticket.")}
+    let poll="{\"op\":\"upload-read\",\"key\":${std.json.encode(ticket)}}"
+    let curl=std.sys.which("curl",.BinaryOnly) ?? ""
+    for origin in ["http://127.0.0.1:1",base.clone()] {
+        let valid=origin==base
+        let cmd=program(curl,["-q","--noproxy","*","--max-time","12","--silent","--include","-H","Origin: $origin",
+            "-F","files=@input.csv","-F","files=@page/info.txt","--url","$base/upload/$ticket"],box.work,15)
+        cmd.env=.Some(shell_env())
+        let got=std.sys.Process.run_status(cmd) catch {e=>fail bad(e.kind.message())}
+        let expected=if valid {"HTTP/1.1 204"} else {"HTTP/1.1 403"}
+        if !(got.status is .Code(0)) || !got.stdout.starts_with(expected) {fail bad("Unexpected upload status.")}
+        let reply=local_post(url,"",poll)?
+        if !valid {
+            if !((reply.get("waiting") ?? .Null).as_bool() ?? false) {fail bad("Wrong-origin submission consumed the ticket.")}
+        } else {
+            let items=reply.get("items") ?? .Null
+            if items.len()!=2 || field(items.at(0) ?? .Null,"text")!=read(join(box.work,"input.csv")) || field(items.at(1) ?? .Null,"text")!="金额" {
+                fail bad("Multipart attachment transfer changed a file: ${field(reply,"problem")}")
+            }
+        }
+    }
+    if local_post(url,"",poll)?.get_view("problem").is_none() {fail bad("The upload could be replayed.")}
+    print_line("Real multipart form upload passed, including two files, origin check and one-time retrieval.")
+}
+
+priv fn page_pair() -> str {
+    let data="%PDF-1.4\n"
+    let xref="xref\n0 8\n0000000000 65535 f \n"
+    let pages:Vec<str>=[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 320 400] /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for title in ["East 48","West 27"] {
+        let stream="BT /F1 24 Tf 40 300 Td ($title) Tj ET\n"
+        pages.push("<< /Length ${stream.len()} >>\nstream\n${stream}endstream")
+    }
+    for i in 0..pages.len() {
+        let offset="${data.len()}"
+        while offset.len()<10 { offset="0$offset" }
+        xref.push("$offset 00000 n \n")
+        data.push("${i+1} 0 obj\n${pages[i]}\nendobj\n")
+    }
+    "$data${xref}trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${data.len()}\n%%EOF\n"
+}
+
+priv fn desktop_documents(box: Sandbox, key: str) needs { Host } fails { Fault } {
+    let cmd=process(false,box.home,box.work,["control"])?
+    let opts=std.sys.SpawnOptions.piped()
+    opts.detached=std.os.target() is .Windows
+    let child=std.sys.spawn_io(cmd,opts) catch { e => fail bad(e.kind.message()) }
+    defer child.abort()
+    let req="\"op\":\"desktop-preview\",\"open\":false,$key"
+    let page=probe_line(mut child,"{$req,\"path\":\"page/report 1.html\"}")?
+    if page.get_view("error").is_some() { fail bad(field(page,"error")) }
+    let url=field(page,"url")
+    let html=local_document(url)?
+    if !html.contains("sandbox allow-scripts") || !html.contains("金额") { fail bad("Invalid desktop preview.") }
+    let pdf=join(box.work,"page/report.pdf")
+    write(pdf,page_pair())?
+    let reader="\"op\":\"desktop-document\",$key"
+    let article=probe_line(mut child,"{$reader,\"path\":\"page/report 1.html\"}")?
+    if field(article,"text")!="金额" { fail bad("Native HTML: ${field(article,"error")}") }
+    let first_page=probe_line(mut child,"{$reader,\"path\":\"page/report.pdf\",\"page\":1}")?
+    let hash=field(first_page,"hash")
+    let requested="$reader,\"path\":\"page/report.pdf\",\"hash\":\"$hash\""
+    let second=probe_line(mut child,"{$requested,\"page\":2}")?
+    if num(first_page,"pages")!=2 || field(first_page,"text")!="East 48" || field(second,"text")!="West 27" || hash.is_empty() {
+        fail bad("Native PDF page mismatch: ${field(first_page,"error")} ${field(second,"error")}")
+    }
+    if !(std.sys.which("pdftoppm",.BinaryOnly) ?? "").is_empty() {
+        if num(second,"width")==0 || num(second,"height")==0 || field(first_page,"rgba")==field(second,"rgba") { fail bad("Missing or duplicated PDF image.") }
+    }
+    if !probe_line(mut child,"{$requested,\"page\":3}")?.get_view("error").is_some() { fail bad("Out of range page accepted.") }
+    print_line("Native HTML and two PDF pages passed: ${num(second,"width")} x ${num(second,"height")}")
+    let doc=probe_line(mut child,"{$req,\"path\":\"page/report.pdf\"}")?
+    if doc.get_view("error").is_some() { fail bad(field(doc,"error")) }
+    let pdf_url=field(doc,"url")
+    let bytes=local_document(pdf_url)?
+    if !bytes.contains("Content-Type: application/pdf") || !bytes.contains("Content-Disposition: inline") || !bytes.contains("%PDF-1.4") { fail bad("Missing desktop PDF response.") }
+    write(pdf,"%PDF-1.5\n%%EOF\n")?
+    if field(probe_line(mut child,"{$requested,\"page\":1}")?,"code")!="conflict" { fail bad("Native reader accepted a stale PDF.") }
+    if !local_document(pdf_url)?.starts_with("HTTP/1.1 409") { fail bad("Changed PDF remained visible.") }
+    let blocked=probe_line(mut child,"{$req,\"path\":\"page/info.txt\"}")?
+    if !blocked.get_view("error").is_some() { fail bad("Unsupported file received a preview.") }
+    child.close_stdin()
+    let ended=child.wait_within(5000000000) catch { _ => fail bad("Could not close the controller.") }
+    if ended.is_none() { fail bad("Document controller did not exit.") }
+    std.sys.Clock.sleep(std.time.millis(700))
+    if (try local_document(url)).is_ok() || (try local_document(pdf_url)).is_ok() { fail bad("A preview outlived the controller.") }
+    print_line("Desktop HTML and PDF previews, stale content, denied files and controller shutdown passed.")
+}

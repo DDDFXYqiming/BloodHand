@@ -1,0 +1,87 @@
+namespace bloodhand
+
+test "interactive parity command summary recognizes writes and keeps harmless redirections as reads" {
+    for (raw,kind) in [("cat > calc.py << 'EOF'\ndef add(a, b):\n    return a + b\nEOF\n","run"),
+        ("cat a >> b","run"),("echo x | tee out.txt","run"),("sed -i '' 's/a/b/' f.py","run"),
+        ("find . -name '*.pyc' -delete","run"),("cat a.txt 2>/dev/null","read"),("head -5 f > /dev/null","read"),
+        ("grep -n x f 2>&1","search"),("sed -n 1,5p f.py","run"),("ls -la","list"),("rg -n foo src","search"),
+        ("python3 x.py","run"),("pushd .; export K=1 && git grep foo","search"),("ls -l || cat f","list"),
+        ("cd dir && find . -exec echo {} \\;","run"),("cat a | sed -e -i 's/a/b/' f","run"),
+        ("nl data.txt 2>&1 | tee log","run"),("less a >> /dev/null","read"),("head -3 a > /dev/null2","run")] {
+        assert command_kind(raw)==kind
+    }
+    assert command_counts(["git grep a","ls","find .","eza","tree","cat a","wc -c b","true"],true)==
+        "Searching for 2 patterns, reading 2 files, listing 3 directories, running 1 shell command…"
+}
+
+priv fn example_shell(mut c:Console,command:str,result:str) {
+    let args=obj([("command",js(command))])
+    console_event(mut c,obj([("type",js("tool_start")),("name",js("bash")),("args",args)]))
+    if !result.is_empty() {console_event(mut c,obj([("type",js("tool_end")),("name",js("bash")),("result",js(result))]))}
+}
+
+priv fn command_screen(c:Console,width:u64) -> str {
+    let lines:Vec<str>=[]
+    for row in console_rows(c,width) {lines.push(row.text.clone())}
+    std.text.join(lines,"\n")
+}
+
+test "interactive parity live terminal groups adjacent commands and keeps failures in order before the next message" {
+    let c=terminal_fixture()
+    console_event(mut c,parse(r#"{"type":"reasoning","delta":"**Looking around**\n\nI will list."}"#))
+    example_shell(mut c,"cd /x && ls -la","a\n[exit 0, 0.1s]")
+    example_shell(mut c,"cat a.txt","hi\n[exit 0, 0.1s]")
+    example_shell(mut c,"pytest -q","boom\n[exit 1, 2.0s]")
+    console_event(mut c,parse(r#"{"type":"text","delta":"Done."}"#))
+    let visible=command_screen(c,100)
+    assert !visible.contains("Looking") && !visible.contains("cat a.txt") && !visible.contains("ls -la")
+    assert visible.contains("├─ Read 1 file, listed 1 directory, ran 1 shell command · 1 failed")
+    assert visible.contains("│    $$ pytest -q") && visible.contains("exit 1 · 2.0s") && visible.contains("│      boom")
+    assert (visible.find("ran 1 shell command") ?? visible.len())<(visible.find("Done.") ?? 0)
+    c.verbose=true
+    let expanded=command_screen(c,100)
+    assert expanded.contains("cat a.txt") && expanded.contains("ls -la") && expanded.contains("hi") && expanded.contains("boom")
+    c.verbose=false
+    assert command_screen(c,100)==visible
+}
+
+test "interactive parity nonlive command output shows the head tail time limit exit and edit notice" {
+    let c=terminal_fixture()
+    console_event(mut c,parse(r#"{"type":"text","delta":"Checking "}"#))
+    console_event(mut c,parse(r#"{"type":"text","delta":"the tests."}"#))
+    console_event(mut c,parse(r#"{"type":"tool_start","name":"bash","args":{"command":"pytest -q","timeout_s":600}}"#))
+    let text=""
+    for i in 0..20 {text.push("line $i\n")}
+    text.push("[exit 1, 2.0s]")
+    console_event(mut c,obj([("type",js("tool_end")),("name",js("bash")),("result",js(text))]))
+    console_event(mut c,parse(r#"{"type":"context_edit","when":"mid-turn","before":40,"after":12}"#))
+    let output=""
+    for event in c.log {
+        for line in terminal_lines(event,false,false) {output.push("$line\n")}
+    }
+    assert output.contains(" ├─ Checking the tests.") && output.contains(" ├─ $$ pytest -q · timeout 10m 00s")
+    assert output.contains(" │    line 0") && output.contains("… +15 lines") && output.contains("line 19")
+    assert !output.contains("line 12") && output.contains("exit 1 · 2.0s")
+    assert output.contains(" ◆ The model edited its own context · 40 → 12 items")
+}
+
+test "interactive parity failed commands use the last status show three tails and expand without data loss" {
+    let c=terminal_fixture()
+    let text="unrelated [exit 0, 0.1s]\n"
+    for i in 0..11 {text.push("line $i\n")}
+    text.push("[exit 127, 1.2s]")
+    for i in 1..6 {example_shell(mut c,"bad-command $i",text)}
+    let display=command_screen(c,100)
+    assert display.contains("Ran 5 shell commands · 5 failed") && display.contains("… and 2 more failed")
+    assert display.contains("exit 127 · 1.2s") && display.contains("… +5 earlier lines")
+    assert display.contains("line 10") && !display.contains("unrelated") && !display.contains("bad-command 5")
+    c.verbose=true
+    let all=command_screen(c,100)
+    assert all.contains("bad-command 5") && all.contains("unrelated") && all.contains("line 4")
+    c.verbose=false
+    c.job="active"
+    example_shell(mut c,"cat in","")
+    assert command_screen(c,100).contains("Reading 1 file, running 5 shell commands…")
+    c.job=""
+    assert command_screen(c,100).contains(" · stopped")
+}

@@ -1,0 +1,52 @@
+namespace bloodhand_desktop
+
+priv fn web_port(url:str) -> u64 {
+    let prefix="http://127.0.0.1:"
+    if !url.starts_with(prefix) || url.len()>96 {return 0}
+    let cut=url.find("/?connect=") ?? 0
+    if cut<=prefix.len() || cut>prefix.len()+5 || cut+10+48!=url.len() {return 0}
+    let port=std.num.parse_u64(url[prefix.len()..cut]) ?? 0
+    if port==0 || port>65535 || "$prefix$port"!=url[0..cut] || !std.enc.is_lower_hex(url[cut+10..]) {return 0}
+    port
+}
+
+priv fn desktop_url(core:str,cwd:str) -> (str,bool) needs {Native} fails {Failure} {
+    if !std.path.is_abs_in(std.path.host_flavor(),core) || !(std.sys.Fs.exists(core) ?? false) {fail failed("Start with bloodhand desktop.")}
+    let cmd=std.sys.command(core)
+    cmd.cwd=cwd.clone()
+    cmd.args=["web","--background"]
+    let options=std.sys.SpawnOptions.piped()
+    options.own_group=false
+    options.stdin=.Null
+    options.stderr=.Inherit
+    let child=std.sys.spawn_io(cmd,options) catch {_=>fail failed("Cannot start BloodHand web.")}
+    let buffer=std.bytes.Bytes.new()
+    let start=std.sys.Clock.now()
+    let complete=false
+    while std.sys.Clock.now()-start<62000000000 && buffer.len()<4096 {
+        let n=child.read_stdout_within(mut buffer,250000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            e=>{child.abort();fail failed("Cannot read BloodHand web startup response. ${e.kind}")}
+        }
+        if n==0 {complete=true;break}
+    }
+    if !complete {child.abort();fail failed("No complete reply from BloodHand web.")}
+    let status=child.close_exit() ?? .Unknown
+    if !(status is .Code(0)) {fail failed("The local web service did not start. Check web.log in BLOODHAND_HOME.")}
+    let info=decode(buffer.into_str_lossy().trim())
+    let url=info.s("url")
+    if web_port(url)==0 {fail failed("Invalid local web service address.")}
+    (url,info.yes("stale"))
+}
+
+test "desktop only hands the local one-time launch URL to its WebView" {
+    let ticket="0123456789abcdef0123456789abcdef0123456789abcdef"
+    let path="/?connect=$ticket"
+    assert web_port("http://127.0.0.1:65535$path")==65535
+    for bad in ["http://localhost:80","https://127.0.0.1:80","http://127.0.0.1:0","http://127.0.0.1:0080","http://127.0.0.1:65536","http://127.0.0.1:80@remote","file:///"] {
+        assert web_port("$bad$path")==0
+    }
+    for extra in ["","/?token=$ticket","$path#","$path&other=1","/?connect=invalid","/?connect=0123456789abcdef0123456789abcdef0123456789abcdeg"] {
+        assert web_port("http://127.0.0.1:80$extra")==0
+    }
+}

@@ -1,0 +1,37 @@
+namespace bloodhand
+
+test "daily update invalid state and failed checks allow one claimant until tomorrow" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-daily")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"update.json")
+        app.settings.put("update_check",jb(true))
+        for invalid in ["{","[]","null","bad",r#"{"checked":"now"}"#] {
+            write(path,invalid)?
+            assert version_notice(load(path)).is_empty()
+            assert claim_update(app)?==update_enabled(app)
+            assert !claim_update(app)?
+            assert version_notice(load(path)).is_empty()
+        }
+        app.settings.put("update_check",jb(false))
+        write(path,"{}")?
+        assert !claim_update(app)? && read(path)=="{}"
+        assert update_notice(app).is_empty()
+    }
+}
+
+test "daily update notification and explicit install are independent of background publication" {
+    let settings=obj([])
+    assert permit_install(true,settings)
+    let version="999.0.1"
+    for name in ["auto_update","update_check"] {
+        settings.put(name,jb(false))
+        assert !permit_install(true,settings) && permit_install(false,settings)
+    }
+    assert version_notice(obj([("latest",js(version))]))=="BloodHand $version is available: bloodhand update"
+    assert version_notice(obj([("latest",js(VERSION))])).is_empty()
+    let huge="1"
+    for _ in 0..14 {huge="${huge}$huge"}
+    assert version_notice(obj([("latest",js("$huge.0.0"))])).is_empty()
+}

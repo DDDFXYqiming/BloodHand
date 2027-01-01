@@ -1,0 +1,303 @@
+namespace bloodhand_web
+
+priv fn review_modal(name: str) -> bool {
+    name == "rewind" || name == "undo" || name == "recover" || name == "revert"
+}
+
+priv fn review_data(s: State, preview: bool, force: bool) -> Value {
+    let props = std.json.object()
+    props.push("preview", bit(preview).raw)
+    if !preview && !(s.modal=="rewind" && s.strategy=="conversation") {
+        props.push("hash", val(s.review.s("hash")).raw)
+        props.push("force", bit(force).raw)
+    }
+    if s.modal == "rewind" {
+        props.push("index", num(std.num.parse_u64(s.target) ?? std.u64.MAX).raw)
+        props.push("what", val(s.strategy).raw)
+        if !preview && s.strategy=="conversation" && !s.review_text.is_empty() {props.push("expected_text",val(s.review_text).raw)}
+    } else if s.modal == "revert" {
+        props.push("paths", strings([s.target.clone()]).raw)
+        props.push("commit", val(s.work.s("commit")).raw)
+        props.push("to", val(s.work.s("to")).raw)
+    } else if s.modal == "recover" { props.push("recovery", val(s.recovery).raw) }
+    Value { raw: props.finish() }
+}
+
+priv fn request_review(mut s: State, mut cmds: web.Cmds<u32>) {
+    s.error = ""
+    s.info = ""
+    s.menu = ""
+    s.review = Value {}
+    let request = review_data(s, true, false)
+    let op = s.modal.clone()
+    s.last_review = send(mut s, mut cmds, op, request)
+}
+
+priv fn view_changes(mut s: State, mut cmds: web.Cmds<u32>, item: Value, all: bool) {
+    let same=s.panel=="changes" && s.all_turns==all && s.diff_ui.commit==item.s("commit") && s.diff_ui.to==item.s("to")
+    if !same {
+        s.diff_ui=DiffView {split:s.diff_ui.split,wrap:s.diff_ui.wrap,commit:item.s("commit"),to:item.s("to")}
+        s.work=Value {}
+    }
+    if s.last_work!=0 {let _=s.old_reads.insert(s.last_work)}
+    s.panel = "changes"
+    s.menu = ""
+    s.past = !item.s("commit").is_empty()
+    s.all_turns = all
+    s.last_save = 0
+    s.diff_ui.pending=false
+    let params = obj([("commit", item.get("commit")), ("to", item.get("to")), ("all", bit(all))])
+    s.last_work = send(mut s, mut cmds, "changes", params)
+}
+
+priv fn can_apply(s: State) -> bool {
+    if s.recovering || s.sending || s.busy || s.navigation.history!=0 || !review_modal(s.modal) { return false }
+    if s.modal == "rewind" && s.strategy == "conversation" { return true }
+    if s.last_review != 0 || s.review.s("hash").is_empty() {return false}
+    if s.review.yes("blocked") || !s.review.s("off").is_empty() { return false }
+    s.review.get("files").raw.len() > 0
+}
+
+priv fn history_click(mut s: State, name: str, arg: str, mut cmds: web.Cmds<u32>) -> bool {
+    if name == "view_changes" {
+        let n = std.num.parse_u64(arg) ?? s.records.len()
+        if n < s.records.len() {
+            let item = s.records[n].clone()
+            view_changes(mut s, mut cmds, item, false)
+        }
+    } else if name == "scope" { view_changes(mut s, mut cmds, Value {}, arg == "all") }
+    else if name == "branch" {
+        if s.busy || s.sending || s.last_action!=0 { return true }
+        let data = obj([("index", num(std.num.parse_u64(arg) ?? std.u64.MAX))])
+        s.last_action = send(mut s, mut cmds, "branch", data)
+    } else if name == "review" || name == "rewind" || name == "revert" {
+        if name=="rewind" && s.busy && s.input_flow.stopping {recheck_stopped(mut s,arg,mut cmds);return true}
+        if s.busy || s.sending { return true }
+        s.modal = if name == "review" { arg.clone() } else { name.clone() }
+        s.strategy = "conversation"
+        s.target = arg.clone()
+        s.review_text=""
+        s.review=Value {}
+        s.error=""
+        s.menu=""
+        if s.last_review!=0 {let _=s.old_reads.insert(s.last_review);s.last_review=0}
+        if s.modal=="rewind" {
+            let n=s.first_turn
+            for item in s.records {
+                if !handui.user_boundary(item.raw) {continue}
+                if arg=="$n" {s.review_text=item.s("text");break}
+                n+=1
+            }
+        } else {request_review(mut s, mut cmds)}
+    } else if name == "strategy" {
+        if s.modal!="rewind" || s.recovering {return true}
+        s.strategy = arg.clone()
+        s.error=""
+        if arg!="conversation" && s.last_review==0 && s.review.raw.is_null() {request_review(mut s, mut cmds)}
+    } else if name == "apply-history" {
+        if !can_apply(s) { return true }
+        if s.last_review!=0 {let _=s.old_reads.insert(s.last_review);s.last_review=0}
+        let data = review_data(s, false, arg == "force")
+        s.recovering = true
+        let op = s.modal.clone()
+        s.last_apply = send(mut s, mut cmds, op, data)
+    } else { return false }
+    true
+}
+
+priv fn applied(mut s: State, result: Value, mut cmds: web.Cmds<u32>) {
+    s.last_apply = 0
+    s.recovering = false
+    s.recovery = result.s("recovery")
+    let note = match s.modal {
+        "undo" => "已撤销本轮文件变更"
+        "recover" => "已找回覆盖的文件"
+        "revert" => "已还原文件"
+        _ => if result.yes("conversation") { "已回到所选消息之前" } else { "已还原文件，对话保留" }
+    }
+    let draft = result.s("text")
+    if !draft.is_empty() || result.get("images").raw.len()>0 {
+        let batch=std.buf.new<std.json.Value>()
+        batch.push(result.raw.clone())
+        restore_messages(mut s,Value {raw:.List(batch)})
+        draft_changed(mut s,mut cmds,true)
+    }
+    dismiss(mut s)
+    s.panel = ""
+    s.work = Value {}
+    s.last_work = 0
+    s.info = locale_text(s,note)
+    let id = s.chosen.clone()
+    select_session(mut s, mut cmds, id)
+    refresh(mut s, mut cmds)
+    if !draft.is_empty() { cmds.focus_sel("#composer") }
+    cmds.timeout(3, 2200)
+}
+
+priv fn review_dialog(s: State, mut v: web.View<Msg>) {
+    let rewind = s.modal == "rewind"
+    let data = s.review
+    let talk = rewind && s.strategy == "conversation"
+    let force = data.yes("conflict") && !talk
+    let files = data.get("files").entries()
+    v.div { v =>
+        v.class("scrim")
+        dialog_mask(mut v,s.modal)
+        v.div { v =>
+            v.class("dialog history-dialog")
+            dialog_inside(mut v)
+            v.attr("tabindex","-1")
+            v.role("dialog")
+            v.attr("aria-label",locale_text(s,heading(s.modal)))
+            v.header { v =>
+                v.h2 { v => v.text(locale_text(s,heading(s.modal))) }
+                action(mut v,binding("dismiss",""),"close",locale_text(s,"关闭"))
+            }
+            if rewind {
+                v.div { v =>
+                    v.class("switcher")
+                    for (key, label) in [("conversation","仅对话"),("code","仅文件"),("both","对话和文件")] {
+                        button(mut v,if key == s.strategy { "tab selected" } else { "tab" },binding("strategy",key),"",locale_text(s,label))
+                    }
+                }
+            }
+            if !talk && s.last_review != 0 { small_text(mut v, "muted", locale_text(s,"正在核对文件…")) }
+            else if !s.error.is_empty() { v.p { v => v.class("danger"); v.text(s.error) } }
+            else {
+                let selected=first(s.review_text,data.s("text"))
+                if !selected.is_empty() { v.p { v => v.class("excerpt"); v.text(snippet(selected, 220)) } }
+                let explanation = if talk { "此消息及之后的对话会被移除，文件保持原样。原消息将放回输入框。" }
+                    else if rewind && s.strategy == "code" { "恢复到发送这条消息之前的文件状态，对话保持原样。" }
+                    else if rewind { "恢复以下文件，同时移除此消息及之后的对话。" }
+                    else if s.modal == "recover" { "找回时会使用完整的已保存文件，可能覆盖之后的编辑。" }
+                    else if s.modal == "revert" { "还原整个文件，包括本轮结束后所做的编辑。还原后可以找回。" }
+                    else { "撤销最近一轮所做的修改，保留之后能单独合并的编辑。" }
+                v.p { v => v.text(locale_text(s,explanation)) }
+                if !data.s("off").is_empty() { small_text(mut v, "muted", data.s("off")) }
+                else if !data.raw.is_null() && files.is_empty() { small_text(mut v, "muted", locale_text(s,"没有文件需要还原")) }
+                else if !files.is_empty() {
+                    small_text(mut v, "section-label", if talk {page_label(s,"将保留 ${files.len()} 个文件的变更","Keeping changes in ${files.len()} files")} else {page_label(s,"涉及 ${files.len()} 个文件","Files affected · ${files.len()}")})
+                    v.div { v =>
+                        v.class("affected")
+                        for file in files {
+                            let note=if talk {""} else {handui.restore_action(file.raw)}
+                            v.div { v =>
+                                v.class("row")
+                                icon(mut v, "doc")
+                                let path=file.s("path")
+                                let name=basename(path)
+                                v.span {v=>
+                                    v.attr("title",path)
+                                    v.attr("style","display:flex;min-width:0;flex:1;white-space:nowrap")
+                                    if name.len()<path.len() {small_text(mut v,"ellipsis",path[0..path.len()-name.len()].clone())}
+                                    small_text(mut v,"ellipsis",name)
+                                }
+                                if !talk && file.has("added") {
+                                    small_text(mut v,"muted",handui.restore_delta(file.raw))
+                                }
+                                v.span {v=>
+                                    v.class(if file.yes("conflict") && !talk {"danger"} else {"muted"})
+                                    v.attr("style","min-width:6em;white-space:nowrap;text-align:right")
+                                    v.text(locale_text(s,note))
+                                }
+                            }
+                        }
+                    }
+                }
+                if force { v.p { v => v.class("danger"); v.text(locale_text(s,"部分文件的后续修改发生冲突。继续会覆盖这些内容并保留可找回的副本。")) } }
+            }
+            v.div { v =>
+                v.class("tools")
+                small_text(mut v, "space", "")
+                button(mut v,"soft",binding("dismiss",""),"",locale_text(s,"取消"))
+                v.button { v =>
+                    v.class("solid")
+                    v.disabled(!can_apply(s))
+                    v.on_click(.Click("apply-history", if force { "force" } else { "" }))
+                    v.text(locale_text(s,if s.recovering { "正在处理…" } else if force { "覆盖并保留副本" } else if rewind { "确认回退" }
+                        else if s.modal == "recover" { "确认找回" } else if s.modal == "undo" { "确认撤销" } else { "确认还原" }))
+                }
+            }
+        }
+    }
+}
+
+priv fn patch_preview(mut v:web.View<Msg>,patch:str) {
+    if patch.is_empty() {return}
+    let state=DiffLine {}
+    v.pre {v=>
+        v.class("patch")
+        for line in patch.lines() {
+            let number=advance_diff(mut state,line)
+            if number==0 {small_text(mut v,"chunk","$line\n");continue}
+            let tone=if line.starts_with("+") {"addition"} else if line.starts_with("-") {"deletion"} else {"d-ctx"}
+            v.span {v=>
+                v.class(tone)
+                v.attr("data-path",state.path)
+                v.button {v=>
+                    v.type_attr("button")
+                    v.class("d-num")
+                    v.attr("data-line","$number")
+                    let label="${state.path}:$number"
+                    v.attr("aria-label","引用 $label")
+                    v.on_click(.Click("insert-path",label))
+                    v.text("$number")
+                }
+                v.text(line[0..1].clone())
+                for piece in color_code(line[1..].clone(),state.language) {
+                    if piece.kind.is_empty() {v.text(piece.label)}
+                    else {small_text(mut v,"t-${piece.kind}",piece.label)}
+                }
+                v.text("\n")
+            }
+        }
+    }
+}
+
+priv fn change_panel(s: State, mut v: web.View<Msg>) {
+    let data = s.work
+    let files = data.get("files").entries()
+    let can_restore = !s.past && !s.all_turns && !s.busy && !s.sending
+    v.div { v =>
+        v.class("tools")
+        button(mut v,if !s.past && !s.all_turns { "tab selected" } else { "tab" },binding("scope","latest"),"","最近一轮")
+        button(mut v,if s.all_turns { "tab selected" } else { "tab" },binding("scope","all"),"","全部轮次")
+        if can_restore && !files.is_empty() { button(mut v,"soft",binding("review","undo"),"history","撤销本轮") }
+    }
+    if !files.is_empty() {diff_toolbar(s,mut v)}
+    if s.active.yes("can_recover") && !s.busy { button(mut v,"choice",binding("review","recover"),"history","找回覆盖的文件") }
+    if !data.s("label").is_empty() { v.p { v => v.class("excerpt"); v.text(data.s("label")) } }
+    if files.is_empty() {
+        let disabled=data.s("off")
+        let title=if !disabled.is_empty() {page_label(s,"这里不跟踪改动","Changes are not tracked here")}
+            else if s.past {page_label(s,"没有改动","Nothing changed")} else {page_label(s,"还没有改动","No changes yet")}
+        let detail=if !disabled.is_empty() {disabled.clone()} else if s.past {page_label(s,"该轮没有改动文件。","No file has changed in that turn.")}
+            else {page_label(s,"模型对文件的改动会显示在这里，供你检查后决定是否保留。","What the model edits shows up here, to review before you keep it.")}
+        v.div {v=>v.class("panel-empty");empty_panel_text(mut v,"pencil",title,detail)}
+    }
+    for i in 0..files.len() {
+        let f=files[i]
+        let path = f.s("path")
+        v.div { v =>
+            v.class("change-file d-list")
+            v.button {v=>
+                v.type_attr("button")
+                v.class("filename")
+                v.attr("title",path)
+                v.attr("data-path",path)
+                if path==s.diff_ui.focus || s.diff_ui.focus.is_empty() && i==0 {v.attr("aria-current","true")}
+                v.on_click(.Click("diff-focus","$i"))
+                v.span {v=>v.text(path)}
+            }
+            action(mut v,binding("file",path),"doc","打开文件")
+            if f.yes("binary") { small_text(mut v, "muted", "二进制") }
+            else {
+                small_text(mut v, "plus", "+${f.n("added")}")
+                small_text(mut v, "minus", "−${f.n("deleted")}")
+            }
+            if can_restore { button(mut v,"soft",binding("revert",path),"","还原") }
+        }
+    }
+    if data.yes("truncated") { small_text(mut v, "muted", "差异较长，仅显示前半部分。") }
+    diff_content(s,mut v,data.s("patch"),files)
+}

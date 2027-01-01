@@ -1,0 +1,137 @@
+namespace bloodhand
+
+priv fn mcp_rpc(app: App, mut client: Mcp, mut io: Option<std.sys.IoChild>, method: str, params: J) -> J needs { Local } fails { Problem } {
+    client.seq += 1
+    let id = jn(client.seq)
+    let request = rpc_message(id,method,params)
+    if params.size() == 0 { request = request.omit(["params"]) }
+    mcp_send(app, mut client, mut io, request)?
+    loop {
+        let reply = mcp_take(mut client, mut io)?
+        if reply.has("method") {
+            if reply.has("id") {
+                let response = if reply.s("method") == "ping" { rpc_reply(reply.get("id"), obj([])) }
+                    else { rpc_failed(reply.get("id"),rpc_error(-32601,"not supported by this client")) }
+                mcp_send(app, mut client, mut io, response)?
+            }
+            continue
+        }
+        if reply.get("id") != id { continue }
+        if !reply.get("error").raw.is_null() {
+            let e = reply.get("error")
+            fail invalid("mcp",first(e.s("message"),first(e.text(),"The MCP server returned an error.")))
+        }
+        let result = reply.get("result")
+        return if result.raw.is_object() { result } else { obj([]) }
+    }
+}
+
+priv fn mcp_initialize(app: App, mut client: Mcp, mut io: Option<std.sys.IoChild>) needs { Local } fails { Problem } {
+    let info = obj([("name",js("bloodhand")),("version",js(VERSION))])
+    let params = obj([("protocolVersion",js(MCP_VERSION)),("capabilities",obj([])),("clientInfo",info)])
+    let hello = mcp_rpc(app,mut client,mut io,"initialize",params)?
+    client.version = first(hello.s("protocolVersion"),MCP_VERSION)
+    mcp_send(app,mut client,mut io,obj([("jsonrpc",js("2.0")),("method",js("notifications/initialized"))]))?
+}
+
+priv fn mcp_execute(app: App, mut client: Mcp, mut io: Option<std.sys.IoChild>, payload: J) -> J needs { Local } fails { Problem } {
+    client.timeout = std.num.min<u64>(3600000, or_num(payload.n("timeout_ms"),120000))
+    if client.version.is_empty() { mcp_initialize(app, mut client, mut io)? }
+    if payload.s("op") == "call" {
+        let args = payload.get("arguments")
+        if payload.s("tool").is_empty() || !args.raw.is_object() { fail problem("The arguments must be a JSON object.") }
+        let params = obj([("name", payload.get("tool")), ("arguments", args)])
+        let response = mcp_rpc(app, mut client, mut io, "tools/call", params)?
+        return obj([("result",response)])
+    }
+    if payload.s("op") != "tools" { fail problem("Expected tools or call.") }
+    let tools: Vec<J> = []
+    let seen: Vec<str> = []
+    let cursor = ""
+    for _ in 0..50 {
+        let args = if cursor.is_empty() { obj([]) } else { obj([("cursor",js(cursor))]) }
+        let page = mcp_rpc(app, mut client, mut io, "tools/list", args)?
+        for tool in page.get("tools").list() { if !tool.s("name").is_empty() { tools.push(tool.clone()) } }
+        cursor = page.s("nextCursor")
+        let next=page.get("nextCursor")
+        if next.raw.is_null() || next.raw.is_str() && cursor.is_empty() || !page.flag("nextCursor",true) ||
+            next.raw.is_number() && page.num("nextCursor")==0.0 || (next.raw.is_object() || next.raw.is_array()) && next.size()==0 {
+            return obj([("tools",take_rows(move tools))])
+        }
+        if cursor.is_empty() || seen.contains(cursor) { fail problem("The server returned an invalid or repeated tools/list cursor.") }
+        seen.push(cursor.clone())
+    }
+    fail problem("The server's tool list exceeded 50 pages; the list is incomplete.")
+}
+
+priv fn scoped_server(cwd:str,spec:J) -> J needs {std.sys.Fs,std.sys.Env} {
+    let next=spec.clone()
+    let folder=spec.s("cwd")
+    let path=if folder.is_empty() {project_key(cwd)} else if absolute(folder) {folder.clone()} else {join(cwd,folder)}
+    next.put("cwd",js(first(real(path),normal(path))))
+    next.put("env",expanded(spec,"env"))
+    next.put("_literal",jb(true))
+    next
+}
+
+priv fn mcp_local(app: App, name: str, spec: J, payload: J) -> J needs { Local } fails { Problem } {
+    if spec.flag("_acp_removed", false) { fail problem("This MCP server was removed from the ACP connection.") }
+    if !windows() && !spec.flag("_acp",false) && spec.flag("persistent",false) && spec.s("url").is_empty() {
+        return mcp_remote(app,name,scoped_server(app.cwd,spec),payload,payload.n("timeout_ms"))?
+    }
+    if spec.flag("_acp", false) {
+        return mcp_remote(app, name, spec, payload, payload.n("timeout_ms"))?
+    }
+    let client = Mcp { name: name.clone(), spec: spec.clone() }
+    let io = mcp_transport(app, client)?
+    defer mcp_close(move io)
+    mcp_execute(app, mut client, mut io, payload)?
+}
+
+priv fn mcp_extension(mime: str) -> str {
+    let kind = if mime.contains("/") { cut(mime,"/").1 } else { mime.clone() }
+    let ext = std.text.lower(cut(cut(kind,"+").0,";").0.trim())
+    if ext.is_empty() || ext.len() > 10 { return "bin" }
+    for i in 0..ext.len() { if !word_char(ext.byte(i)) { return "bin" } }
+    ext
+}
+
+priv fn mcp_media(app: App, item: J, position: u64, folder:str) -> str needs { Local } fails { Problem } {
+    let kind = item.s("type")
+    if !member(["image","audio"],kind) { fail problem("Invalid content type.") }
+    let mime = first(item.s("mimeType"),"application/octet-stream")
+    let temporary = first(env("TMPDIR"),first(env("TEMP"),first(env("TMP"),if windows() { app.home.clone() } else { "/tmp" })))
+    let dir = if folder.is_empty() {safe_folder(temporary,"bloodhand-mcp-${random_id(10)?}")?} else {folder.clone()}
+    let path = join(dir, "$kind-$position.${mcp_extension(mime)}")
+    let bytes = std.enc.base64_decode_vec(item.s("data"), .Standard) catch { _ => fail problem("Invalid base64") }
+    std.sys.Fs.write_atomic(path,bytes) catch { e => fail problem(e.kind.message()) }
+    "[$kind ($mime) saved to $path]"
+}
+
+priv fn mcp_pretty(value:J) -> str {
+    let text=value.json()
+    std.json.format_pretty_with(text,std.json.PrettyOptions {indent:1}) ?? text
+}
+
+priv fn mcp_text(app: App, value: J) -> str needs { Local } {
+    mcp_content(app,value,"")
+}
+
+priv fn mcp_content(app: App, value: J, folder:str) -> str needs { Local } {
+    let output: Vec<str> = []
+    for part in value.get("content").list() {
+        if !part.raw.is_object() { continue }
+        let kind = part.s("type")
+        if kind == "text" { output.push(part.s("text")) }
+        else if (kind == "image" || kind == "audio") && !part.s("data").is_empty() {
+            let media = mcp_media(app,part,output.len() + 1,folder) catch { e => "[$kind (${part.s("mimeType")}) could not be saved: ${e.message}]" }
+            output.push(media)
+        } else if kind == "resource" && part.get("resource").raw.is_object() {
+            let res = part.get("resource")
+            output.push(if !res.get("text").raw.is_null() { res.s("text") } else { "[resource ${res.s("uri")}]" })
+        } else if kind == "resource_link" { output.push("[resource ${part.s("uri")}]") }
+        else { output.push(part.json()) }
+    }
+    if output.is_empty() && !value.get("structuredContent").raw.is_null() { output.push(mcp_pretty(value.get("structuredContent"))) }
+    std.text.join(output,"\n")
+}

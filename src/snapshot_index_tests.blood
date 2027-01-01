@@ -1,0 +1,114 @@
+namespace bloodhand
+
+priv layer ObserveCheckpoint(path:str,marker:str,kind:str,lock:str):std.sys.Fs needs {std.sys.Fs} {
+    fn rename(from:str,to:str) fails {std.sys.IoError} {
+        if to==path {
+            if kind=="held" {
+                if (try acquire(lock,false)) is .Ok(fd) {
+                    close_file(move fd)
+                    fail std.sys.io(.Denied,"unlocked")
+                }
+                std.sys.Fs.write_atomic(marker,"${read(marker)}1")?
+            } else if kind=="busy" {
+                if !exists(marker) {
+                    std.sys.Fs.write_atomic(marker,read(to))?
+                    fail std.sys.io(.Denied,"busy")
+                }
+            } else {
+                std.sys.Fs.write_atomic(marker,read(to))?
+                if kind=="partial" {std.sys.Fs.write_atomic(from,"[")?}
+                fail std.sys.io(.Other {code:1},"no space")
+            }
+        }
+        std.sys.Fs.rename(from,to)?
+    }
+    ..
+}
+
+test "snapshot index keeps the session private store and does not disturb other sessions using a shared directory" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-snapshot-index-0")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=sample_app()
+        app.home=parent(parent(store.dir))
+        let own=join(store.dir,"snapshots.git")
+        mkdir(own)?
+        let legacy=snapshot_store(app,store.dir,store.cwd)?
+        assert legacy.repo==own && store.repo!=own
+        let _=snapshot_git(legacy,["init","--quiet"])?
+        let file=join(store.cwd,"file")
+        write(file,"1")?
+        let first=snapshot_begin(legacy,"one","")?
+        write(file,"2")?
+        let _=snapshot_finish(legacy,first,true)?
+        let again=snapshot_store(app,store.dir,store.cwd)?
+        assert again.repo==own
+        let _=undo_files(again,J {})?
+        assert read(file)=="1"
+        let next=join(parent(store.dir),"fresh")
+        create_layout(next)?
+        assert snapshot_store(app,next,store.cwd)?.repo==store.repo
+    }
+}
+
+test "snapshot index publishes once after a transient sharing violation and never exposes a short file" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-snapshot-index-1")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.dir,"snapshots.json")
+        let key=snapshot_begin(store,"first","")?
+        let original=required(path)?
+        let marker=join(store.dir,"marker")
+        let updated="$original \n"
+        provide {ObserveCheckpoint(path,marker,"busy","")} {publish_entries(path,updated,true)?}
+        assert read(path)==updated && read(marker)==original
+        assert snapshot_entries(store)?[0].s("commit")==key
+        for item in entries(store.dir) {assert !item.name.ends_with(".tmp")}
+    }
+}
+
+test "snapshot index keeps the old checkpoint during failed replacement and rolls back any applied file changes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-snapshot-index-2")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.dir,"snapshots.json")
+        let file=join(store.cwd,"notes")
+        write(file,"before")?
+        let first=snapshot_begin(store,"first","")?
+        write(file,"after")?
+        let _=snapshot_finish(store,first,true)?
+        let original=required(path)?
+        for failure in ["partial","replace"] {
+            let marker=join(store.dir,failure)
+            provide {ObserveCheckpoint(path,marker,failure,"")} {assert (try undo_files(store,J {})).is_err()}
+            assert read(marker)==original && read(path)==original && read(file)=="after"
+            assert snapshot_entries(store)?.len()==1
+            for item in entries(store.dir) {assert !item.name.ends_with(".tmp")}
+        }
+        let _=undo_files(store,J {})?
+        assert read(file)=="before"
+    }
+}
+
+test "snapshot index holds the store lock while publishing the begin end and undo records" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-snapshot-index-3")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let path=join(store.dir,"snapshots.json")
+        let lock=join(store.repo,"bloodhand.lock")
+        let marker=join(store.dir,"probe")
+        provide {ObserveCheckpoint(path,marker,"held",lock)} {
+            let first=snapshot_begin(store,"first","")?
+            write(join(store.cwd,"a"),"new")?
+            let _=snapshot_finish(store,first,true)?
+            let _=undo_files(store,J {})?
+        }
+        assert read(marker)=="111" && snapshot_entries(store)?.is_empty()
+        let available=acquire(lock,false)?
+        close_file(move available)
+    }
+}

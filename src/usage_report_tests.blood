@@ -1,0 +1,24 @@
+namespace bloodhand
+
+test "cli parity local statistics use cumulative totals and de-duplicate Claude message ids" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stats")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let codex=join(tmp.path(),".codex/sessions/2026/12")
+        let claude=join(tmp.path(),".claude/projects/test")
+        mkdir(codex)?
+        mkdir(claude)?
+        let usage=r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":5}}}}"#
+        let header=r#"{"type":"turn_context","payload":{"model":"example"}}"#
+        write(join(codex,"rollout-case.jsonl"),"$header\n$usage\n$usage\n")?
+        let msg=r#"{"requestId":"r","type":"assistant","message":{"id":"1","model":"example","usage":{"input_tokens":2,"cache_read_input_tokens":4,"cache_creation_input_tokens":8,"output_tokens":5}}}"#
+        write(join(claude,"session.jsonl"),"$msg\n$msg\n")?
+        let report=local_usage(app,tmp.path(),0.5,true)
+        let cx=report.get("Codex · example")
+        let cc=report.get("Claude Code · example")
+        assert cx.n("input_tokens")==100 && cx.n("model_calls")==2 && cx.n("sessions")==1 && cx.n("cached_tokens")==80
+        assert cc.n("input_tokens")==14 && cc.n("model_calls")==1 && cc.n("cache_write_tokens")==8
+        assert !report.json().contains("requestId")
+    }
+}

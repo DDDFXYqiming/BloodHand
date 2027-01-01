@@ -1,0 +1,231 @@
+namespace bloodhand_desktop
+
+priv fn heading(name: str) -> str {
+    if !handui.title(name).is_empty() { return handui.title(name) }
+    match name {
+        "trust-choice" => "信任这个项目的文件吗？"
+        "tree" => "在独立工作树中开始"
+        "project" => "选择项目"
+        "project-label" => "项目显示名称"
+        "editor" => "选择编辑器"
+        "attach" => "添加附件"
+        "session" => "会话操作"
+        "rename" => "重命名对话"
+        "trash" => "移入回收站"
+        "work" => "工作台"
+        "terminal" => "集成终端"
+        "picture" => "图片预览"
+        "model" => "模型与连接"
+        "effort" => "思考等级"
+        "settings" => "设置"
+        "shortcuts" => "快捷键"
+        "maintenance" => "更新与本地服务"
+        "confirm-update" => "安装更新"
+        "help" => "命令与快捷键"
+        "rewind-pick" => "选择要回到的消息"
+        "files" => "项目文件"
+        "csv" => "数据预览"
+        "markdown" => "Markdown 预览"
+        "destination" => "选择保存位置"
+        "file" => "编辑文件"
+        "context" => "上下文"
+        "browse" => "本地目录"
+        "changes" => "文件变更"
+        "status" => "Git 状态"
+        "scripts" => "项目脚本"
+        "diff" => "Git 差异"
+        "branches" => "本地分支"
+        "undo" => "撤销本轮变更"
+        "recover" => "找回覆盖的文件"
+        "rewind" => "回到此消息之前"
+        "revert" => "还原文件"
+        "stats" => "最近七天"
+        "document" => "文档预览"
+        "export" => "导出对话"
+        "commands" => "命令和技能"
+        _ => name.clone()
+    }
+}
+
+priv fn project_dialog(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    field(mut v, "input", "文件夹的完整路径", s.input, t.editor, 42.0)
+    v.on_key(.Enter, ui.Mods {}, .Click("project", ""))
+    v.row("controls", ui.Box { gap: 8.0 }) { mut v =>
+        act(mut v, "project", "使用目录", "", t.primary)
+        if std.os.target() is .Windows | .MacOs { act(mut v, "pick", "选择文件夹", "project", t.tab) }
+        act(mut v, "browse", "浏览", s.cwd, t.tab)
+        pill(mut v, "project", "无项目", "@", t.tab)
+    }
+    v.text("hint", "最近的项目", t.light)
+    for item in s.state.get("projects").entries() {
+        let path=item.s("path")
+        v.row("folder-$path",ui.Box {gap:6.0,align:.Center}) { mut v =>
+            wide(mut v,"project",item.s("name"),path,t.tab)
+            act(mut v,"project-label","重命名",path,t.tab)
+            act(mut v,"project-hide","隐藏",path,t.quiet)
+        }
+        v.text_box("note-$path",path,.Fill,.Hug,t.light)
+    }
+}
+
+priv fn settings(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    wide(mut v,"popup","快捷键","shortcuts",t.tab)
+    wide(mut v,"maintenance","更新与本地服务","status",t.tab)
+    for key in handui.management() { wide(mut v,"panel",handui.title(key),key,t.tab) }
+    let cfg = if s.chosen.is_empty() { s.state.get("config") } else { s.active.get("config") }
+    v.text("model", first(s.model, "未选择模型"), t.heading)
+    let notify=notify_on(s.state.get("settings"))
+    wide(mut v,"notify",if notify { "后台回复提示 · 已开启" } else { "后台回复提示 · 已关闭" },if notify { "bell" } else { "system" },t.tab)
+    v.text_box("connection",handui.connection_name(s.state.raw,s.connection),.Fill,.Hug,t.mono)
+    v.row("colors", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text("style", "外观", t.body)
+        v.space()
+        pill(mut v, "theme", "浅色", "light", if s.dark { t.tab } else { t.marked })
+        pill(mut v, "theme", "深色", "dark", if s.dark { t.marked } else { t.tab })
+    }
+    let global=s.state.get("config")
+    for (key, label) in [("show_thinking","显示思考摘要"), ("request_user_input","主动提问"), ("progress_updates","进度更新"),("next_question","下一条消息建议")] {
+        if key=="request_user_input" {v.text_box("scope","以下设置适用于所有会话，正在进行的任务从下一轮起使用新设置。",.Fill,.Hug,t.light)}
+        let enabled=if handui.global_option(key) {handui.toggle_value(s.deferred.raw,global.raw,key,true)}
+            else {handui.toggle_value(s.deferred.raw,cfg.raw,key,s.chosen.is_empty())}
+        v.row(key, ui.Box { align: .Center }) { mut v =>
+            v.text("label", label, t.body)
+            v.space()
+            act(mut v, "toggle", if enabled { "已开启" } else { "已关闭" }, key, if enabled { t.marked } else { t.tab })
+        }
+    }
+    if !s.chosen.is_empty() && s.deferred.raw.len()>0 { v.text("pending","更改将在当前轮结束后应用。",t.light) }
+    v.text_box("cost","开启后会将最近的对话文本发给当前模型，可能产生额外费用。按 Tab 或 → 填入草稿，不会自动发送。",.Fill,.Hug,t.light)
+    if !s.standalone {
+        let trusted = s.state.s("trust") == "trusted"
+        v.text_box("folder", s.cwd, .Fill, .Hug, t.light)
+        v.text_box("rules", "信任后，新会话会读取项目里的指令、技能和自定义命令。", .Fill, .Hug, t.body)
+        wide(mut v, "trust", if trusted { "取消信任此项目" } else { "信任此项目" }, if trusted { "deny" } else { "allow" }, t.tab)
+    }
+}
+
+priv fn session_menu(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    let info = s.active.get("info")
+    v.text_box("project", s.cwd, .Fill, .Hug, t.light)
+    wide(mut v, "popup", "重命名", "rename", t.tab)
+    wide(mut v, "pinned", if info.yes("pinned") { "取消置顶" } else { "置顶" }, "", t.tab)
+    if !s.busy && !info.yes("archived") { wide(mut v,"mark","标为未读","unread",t.tab) }
+    wide(mut v, "archived", if info.yes("archived") { "取消归档" } else { "归档" }, "", t.tab)
+    wide(mut v, "panel", "导出 Markdown", "export", t.tab)
+    if !s.busy {
+        wide(mut v, "fork", "复制会话", "", t.tab)
+        wide(mut v, "popup", "移入回收站", "trash", t.marked)
+    }
+}
+
+priv fn menu(s: Model, mut v: ui.View<Msg>, t: Theme) {
+    if is_review(s.menu) { review(s, mut v, t); return }
+    match s.menu {
+        "editor" => {
+            v.text_box("path",s.target,.Fill,.Hug,t.light)
+            for (key,label) in [("code","VS Code"),("cursor","Cursor"),("windsurf","Windsurf"),("zed","Zed")] {
+                wide(mut v,"editor",label,key,t.tab)
+            }
+            act(mut v,"copy","复制路径",s.target,t.quiet)
+        }
+        "help" => v.text_box("help","${handui.shortcut_help()}\nCtrl+F 查找    Ctrl+G 下一条    Ctrl+Shift+G 上一条\nCtrl+N 新对话    Ctrl+O 打开项目    Ctrl+B 侧栏    Ctrl+, 设置\nAlt+1 文件    Alt+2 Git    Alt+3 终端    Alt+4 活动    Alt+5 服务健康",.Fill,.Hug,t.body)
+        "rewind-pick" => {
+            let n=s.first_turn
+            for item in s.timeline {
+                if starts_turn(item) {
+                    wide(mut v,"rewind",short(item.s("text"),120),"$n",t.tab)
+                    n+=1
+                }
+            }
+        }
+        "destination" => {
+            v.text_box("source",s.export_source,.Fill,.Hug,t.light)
+            let moving=s.export_type=="move-project"
+            if moving { v.text_box("warning","将移动整个工作区，原会话保留在原处，但不再包含这些文件。",.Fill,.Hug,t.body) }
+            field(mut v,"input","输入新文件或目录的完整路径",s.input,t.editor,40.0)
+            v.text("note","父目录必须存在，不会覆盖已有文件。",t.light)
+            act(mut v,"destination",if moving { "确认移动" } else { "保存副本" },"",t.primary)
+        }
+        "trust-choice" => {
+            v.text_box("path",s.cwd,.Fill,.Hug,t.strong)
+            v.text_box("about","信任后会加载项目的 AGENTS.md 和技能。无论如何选择，命令都以你的权限运行。处理不可信代码时请使用容器。",.Fill,.Hug,t.body)
+            wide(mut v,"trust","信任并继续","allow",t.primary)
+            wide(mut v,"trust","不加载项目指令，继续","deny",t.tab)
+        }
+        "tree" => {
+            field(mut v,"tree-name","新分支名，留空使用原目录",s.tree_name,t.editor,38.0)
+            field(mut v,"tree-base","基于分支或提交，留空使用 HEAD",s.tree_base,t.editor,38.0)
+            act(mut v,"close","确定","",t.primary)
+        }
+        "project" => project_dialog(s, mut v, t)
+        "project-label" => {
+            v.text_box("path",s.target,.Fill,.Hug,t.light)
+            field(mut v,"input","留空恢复默认名称",s.input,t.editor,40.0)
+            act(mut v,"project-rename","保存显示名称",s.target,t.primary)
+        }
+        "settings" => settings(s, mut v, t)
+        "shortcuts" => shortcut_settings(s,mut v,t)
+        "maintenance" => service_panel(s,mut v,t)
+        "confirm-update" => {
+            v.text_box("note","下载并验证签名后安装。重启应用后生效，已有会话保留。",.Fill,.Hug,t.body)
+            act(mut v,"maintenance","确认安装","install",t.primary)
+            act(mut v,"popup","返回","maintenance",t.quiet)
+        }
+        "session" => session_menu(s, mut v, t)
+        "attach" => {
+            field(mut v, "input", "输入图片路径", s.input, t.editor, 40.0)
+            v.on_key(.Enter, ui.Mods {}, .Click("attach", ""))
+            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+                act(mut v, "attach", "添加", "", t.primary)
+                if std.os.target() is .Windows | .MacOs {
+                    pill(mut v, "pick", "选择图片", "image", t.tab)
+                    pill(mut v,"pick","选择文件","file",t.tab)
+                    pill(mut v, "pick", "从剪贴板添加", "paste", t.tab)
+                }
+            }
+            if std.os.target() is .Windows | .MacOs {
+                pill(mut v,"pick","插入可编辑路径","insert-path",t.tab)
+            }
+            v.text_box("file-note","文本最多 200 KB，其他非图片文件仅将本地路径附到消息。",.Fill,.Hug,t.light)
+        }
+        "rename" => {
+            field(mut v, "input", "会话名称", s.input, t.editor, 40.0)
+            v.on_key(.Enter, ui.Mods {}, .Click("rename", ""))
+            act(mut v, "rename", "保存名称", "", t.primary)
+        }
+        "trash" => {
+            v.text_box("tip", "将「${s.title}」移入回收站？之后可以恢复。", .Fill, .Hug, t.body)
+            act(mut v, "trash", "移入回收站", "", t.primary)
+        }
+        "model" => {
+            field(mut v, "input", "输入模型 ID", s.input, t.editor, 40.0)
+            v.on_key(.Enter, ui.Mods {}, .Click("model", ""))
+            act(mut v, "model", "使用此模型", "", t.primary)
+            for item in s.state.get("connections").entries() {
+                wide(mut v, "connection_id", "${item.s("name")}   ·   ${item.s("model")}", item.s("id"), t.tab)
+            }
+            for model in s.models {
+                wide(mut v, "model", model, model, if s.model == model { t.marked } else { t.tab })
+            }
+        }
+        "effort" => {
+            for name in s.levels {
+                wide(mut v, "reasoning_effort", name, name, if s.effort == name { t.marked } else { t.tab })
+            }
+        }
+        "commands" => {
+            for key in handui.builtins() { wide(mut v,"insert","/$key","/$key ",t.tab) }
+            for item in s.state.get("commands").entries() {
+                wide(mut v, "insert", "/${item.s("name")}     ${short(item.s("description"), 115)}", "/${item.s("name")} ", t.tab)
+            }
+        }
+        "work" => {
+            for p in ["files","changes","context","status","scripts","diff","branches","export"] {
+                wide(mut v, "panel", heading(p), p, t.tab)
+            }
+            if !s.busy && s.active.n("checkpoints") > 0 { wide(mut v, "undo", heading("undo"), "", t.marked) }
+            if !s.busy && s.active.yes("can_recover") { wide(mut v, "recover", heading("recover"), "", t.marked) }
+        }
+        _ => ()
+    }
+}

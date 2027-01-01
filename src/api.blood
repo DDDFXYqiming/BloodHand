@@ -1,0 +1,554 @@
+namespace bloodhand
+
+priv fn public_config(cfg: J) -> J {
+    let exposed=cfg.pick(["model", "provider", "api_base", "connection_id", "api_key_env", "auth", "reasoning_effort", "reasoning_summary",
+        "context_window", "max_output_tokens", "image_max_bytes", "service_tier", "bash_timeout_s", "max_turns",
+        "show_thinking", "progress_updates", "request_user_input", "next_question", "compaction", "workdir", "project_instructions", "theme", "language"])
+    if cfg.get("status_line").raw.is_bool() {exposed.put("status_line",cfg.get("status_line"))}
+    exposed
+}
+
+priv fn public_connections(app: App) -> Vec<J> {
+    let connections = app.settings.get("connections")
+    let rows: Vec<J> = []
+    for name in connections.keys() {
+        let entry = connections.get(name)
+        let row = public_config(entry.get("config"))
+        row.put("name", js(first(entry.s("name"), name)))
+        row.put("id", js(name))
+        row.put("models",valid_model_list(entry))
+        row.put("icon",if handui.valid_connection_icon(entry.get("icon").raw) {entry.get("icon")} else {J {}})
+        row.put("active",jb(name == app.settings.s("active_connection")))
+        rows.push(move row)
+    }
+    if rows.is_empty() || !connections.has(app.settings.s("active_connection")) && !connections.has("current") {
+        let current = public_config(app.settings)
+        current.put("id",js("current"))
+        current.put("active",jb(true))
+        current.put("name",js(connection_label(app,app.settings)))
+        rows.push(move current)
+    }
+    rows
+}
+
+priv fn session_dir(app: App, id: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !simple_name(id) {fail invalid("session_not_found","Session not found.")}
+    let dir = join(app.home, "sessions/$id")
+    if !file(join(dir, "session.json")) || folded(real(dir)) != folded(join(real(app.home), "sessions/$id")) {
+        fail invalid("session_not_found", "Session not found.")
+    }
+    dir
+}
+
+priv fn ui_session(app: App, dir: str) -> J needs { Local } fails { Problem } {
+    ui_session_window(app,dir,J {})?
+}
+
+priv fn ui_session_window(app:App,dir:str,request:J) -> J needs {Local} fails {Problem} {
+    if request.s("history")=="sent" {return history_page(dir,request.s("before"),true)?}
+    for attempt in 0..3 {
+        let control=current_run(app,leaf(dir))
+        let busy=job_busy(control)
+        let size=journal_size(dir)
+        let snapshot=session_snapshot(app,dir,request,control,busy,size)?
+        if size==journal_size(dir) && current_run(app,leaf(dir))==control {return snapshot}
+    }
+    fail invalid("history_changed","The selected messages have changed. Reopen the conversation.")
+}
+
+priv fn resume_phase(current:bool,kind:str) -> bool {
+    match kind {
+        "turn_resume" | "retry"=>true
+        "text" | "reasoning" | "thought" | "tool_start" | "tool_end" | "result" | "stopping" | "retry_end"=>false
+        _=>current
+    }
+}
+
+priv fn session_snapshot(app:App,dir:str,request:J,control:str,busy:bool,size:u64) -> J needs {Local} fails {Problem} {
+    let recent=request.s("history")
+    if !member(["","recent"],recent) {fail problem("Invalid history mode.")}
+    let page=if recent.is_empty() {J {}} else {history_page(dir,request.s("before"),false)?}
+    let config = read_object(join(dir, "config.json"))?
+    let info = read_object(join(dir, "session.json"))?
+    legacy_project(mut info)
+    let meta = session_metadata(dir)?
+    if info.flag("interactive",false) {config.merge(active_flags(app,config,control,busy))}
+    let events = if recent.is_empty() {timeline(dir)} else {into_rows(page.take_field("history"))}
+    if info.s("title").is_empty() {info.put("title",js(first_user_text(dir)))}
+    present_messages(mut events)
+    let usage = usage(meta)
+    usage.merge(meta.pick(["turn", "last_context_tokens", "reasoning_tokens", "elapsed_s", "model_latency_s", "status","auth","transcript_edits"]))
+    let payload = obj([("info", info.clone()), ("config", gui_config(app,config)), ("usage", usage),
+        ("can_recover", jb(recovery_record(dir, "").has("before"))), ("checkpoints", jn(retained_entries(load(join(dir, "snapshots.json")).list(),SNAPSHOT_HISTORY,now()).len())),
+        ("messages", J {}), ("busy", jb(busy)), ("run", js(leaf(control)))])
+    payload.put("revision",jf(file_timestamp(join(dir,".state/meta.json"))))
+    payload.put("stopping",jb(busy && !control.is_empty() && file(join(control,"interrupt"))))
+    payload.put("messages",take_rows(move events))
+    if !recent.is_empty() {
+        for key in ["older","previews","first"] {payload.put(key,page.take_field(key))}
+    }
+    let shell=shell_path(app,leaf(dir))
+    if job_busy(shell) { payload.put("shell_job",js(without(leaf(shell),"shell-"))) }
+    else if !busy && config.flag("next_question",false) { payload.put("suggestion_turn",meta.get("suggestion_turn")) }
+    if !control.is_empty() {
+        payload.put("questions", load(join(control, "questions.json")))
+        payload.put("queue", arr(inbox(control)))
+        if busy {payload.put("pending",pending_view(app,dir,load(join(control,"pending.json"))))}
+        let events_path = join(control, "events.jsonl")
+        if busy {
+            let data = complete_events(events_path)
+            let response = ""
+            let active = ""
+            let resuming=false
+            let retrying=false
+            let retry=J {}
+            let output = ""
+            let live_turn: u64 = 0
+            let reply_at:Option<u64>=.None
+            for line in data.lines() {
+                let event = parse(line)
+                if !event.has("type") {continue}
+                let kind = event.s("type")
+                resuming=resume_phase(resuming,kind)
+                if kind=="retry" || kind=="transport_fallback" {
+                    retry=if kind=="retry" {event.pick(["reason","attempt","max_retries","wait_s","status","layer","retry_at","waiting_for_network"])} else {J {}}
+                    response=""
+                    output=""
+                    active=if kind=="retry" {"重试 · ${event.s("reason")}"} else {event.s("message")}
+                    retrying=true
+                } else if retrying && member(["text","reasoning","tool_start","model_call","result","stopping"],kind) {
+                    active=""
+                    retrying=false
+                }
+                if member(["model_call","result","tool_start","tool_end"],kind) { output="" }
+                if kind=="tool_output" { output.push(event.s("delta")) }
+                if kind == "model_call" || kind == "result" { response = ""; active = "" }
+                if kind == "model_call" {
+                    live_turn = event.n("turn")
+                    reply_at=event.get("journal_at").raw.as_u64()
+                }
+                if kind == "tool_start" {response="";active=first(handui.step_title(event.get("args").raw),event.s("name"))}
+                if kind == "tool_end" { active = "" }
+                if kind == "text" { response.push(event.s("delta")) }
+            }
+            if !response.is_empty() && reply_at is .Some(start) && written_reply(dir,start,size) {response=""}
+            payload.put("resuming",jb(resuming))
+            payload.put("cursor",jn(data.len()))
+            payload.put("live", js(response))
+            payload.put("said_turn",jn(live_turn))
+            payload.put("tool", js(active))
+            if retrying && retry.has("attempt") {payload.put("retry",retry)}
+            if !output.is_empty() { payload.put("tool_output",js(output)) }
+        }
+    }
+    payload
+}
+
+priv struct ActivityIndex {
+    priv runs:Option<Set<str>>
+    priv locks:Option<Set<str>>
+    priv trash:bool
+}
+
+priv struct ActivityRow {
+    priv since:f64=0.0
+    priv busy:bool
+    priv outcome:str
+    priv questions:Option<u64>
+}
+
+priv fn indexed_names(path:str) -> Option<Set<str>> needs { std.sys.Fs } {
+    let names:Set<str>=Set.new()
+    let listing=try std.sys.Fs.list(path)
+    if listing is .Err(std.sys.IoError {kind:.NotFound,..}) { return .Some(names) }
+    let .Ok(files)=listing else { return .None }
+    for item in files { let _=names.insert(folded(item.name)) }
+    .Some(names)
+}
+
+priv fn indexed_name(names:Option<Set<str>>,name:str) -> bool {
+    if names is .Some(values) { return values.contains(folded(name)) }
+    true
+}
+
+priv fn inspect_activity(app:App,index:ActivityIndex,items:[J]) -> Vec<ActivityRow> needs {std.sys.Fs,std.sys.Clock} {
+    let rows:Vec<ActivityRow>=[]
+    rows.reserve(items.len)
+    for item in items {
+        let id=item.s("id")
+        let job=if indexed_name(index.runs,id) { current_run(app,id) } else { "" }
+        let busy=!index.trash && job_busy(job)
+        if !busy && !index.trash && (!windows() || indexed_name(index.locks,"$id.lock")) {
+            let guard=guard_path(join(app.home,"sessions/$id"),false)
+            if windows() || file(guard) {
+                match try acquire(guard,false) {
+                    .Ok(fd)=>close_file(move fd)
+                    .Err(_)=>busy=true
+                }
+            }
+        }
+        let outcome=""
+        if !busy && item.string_view("status")=="idle" {
+            outcome=load(join(app.home,"sessions/$id/.state/workbench.json")).s("outcome")
+        }
+        let questions:Option<u64>=if job.is_empty() { .None } else { .Some(question_count(load(join(job,"questions.json")))) }
+        let since=if busy && !job.is_empty() {load(join(job,"run.json")).num("start")} else {0.0}
+        rows.push(ActivityRow {busy,outcome,questions,since})
+    }
+    rows
+}
+
+priv fn apply_activity(mut sessions:Vec<J>,offset:u64,rows:[ActivityRow]) {
+    for i in 0..rows.len {
+        let item=std.mem.replace(mut sessions[offset+i],J {})
+        let busy=rows[i].busy
+        if rows[i].since>0.0 {item.put("since",jf(rows[i].since))}
+        item.put("busy",jb(busy))
+        if !rows[i].outcome.is_empty() { item.put("status",js(rows[i].outcome)) }
+        if !busy && item.string_view("status")=="running" { item.put("status",js("interrupted")) }
+        if rows[i].questions is .Some(count) { item.put("question_count",jn(count)) }
+        sessions[offset+i]=move item
+    }
+}
+
+priv fn refresh_activity(app:App,mut sessions:Vec<J>,trash:bool) needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks} {
+    if sessions.is_empty() { return }
+    let index=ActivityIndex {runs:indexed_names(join(app.home,"runs")),locks:indexed_names(join(app.home,"locks")),trash}
+    if sessions.len()<96 {
+        let rows=inspect_activity(app,index,sessions)
+        apply_activity(mut sessions,0,rows)
+        return
+    }
+    let n=sessions.len()/4
+    let (a,b,c,d)=all {
+        inspect_activity(app,index,sessions[0..n]),
+        inspect_activity(app,index,sessions[n..2*n]),
+        inspect_activity(app,index,sessions[2*n..3*n]),
+        inspect_activity(app,index,sessions[3*n..sessions.len()]),
+    }
+    apply_activity(mut sessions,0,a)
+    apply_activity(mut sessions,n,b)
+    apply_activity(mut sessions,2*n,c)
+    apply_activity(mut sessions,3*n,d)
+}
+
+priv fn ui_state(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let config = new_config(app, app.cwd, true, J {})?
+    config.merge(global_flags(app,config))
+    let sessions=if !body.flag("trash",false) && !body.s("query").trim().is_empty() {
+        search_history(app,body.s("query"),40,body.flag("cancelled",false))
+    } else {overview(app,body.flag("trash",false),body.s("query"))}
+    render_ui_state(app,body,config,move sessions)?
+}
+
+priv fn render_ui_state(app:App,body:J,config:J,move sessions:Vec<J>) -> J needs {Local} fails {Problem} {
+    let projects=project_list(app,body,sessions)
+    refresh_activity(app,mut sessions,body.flag("trash",false))
+    let project_names=app.settings.get("web_projects").get("names")
+    if projects.raw is .List(groups) {
+        for i in 0..groups.len() {
+            let group=groups.get(i)
+            if group.get_view("path") is .Some(key) && key.as_str_view() is .Some(path) {
+                project_names.put(path.to_owned(),J {raw:group.get("name") ?? .Null})
+            }
+        }
+    }
+    let details=body.flag("task_details",false) && !body.flag("trash",false)
+    let clock=now()
+    for row in mut sessions {
+        let age=session_age(row,clock)
+        if details {activity_details(app,mut row,clock)}
+        row.put("age",js(age))
+        row.put("project_name",J {raw:.Str(project_display(project_names,row.string_view("project")))})
+    }
+    let activity=if body.flag("track",false) && !body.flag("trash",false) { review_sessions(app,mut sessions,body)? } else { J {} }
+    let listing=if !body.get("browse").s("kind").is_empty() { list_page(body.get("browse"),projects,sessions)? } else { J {} }
+    let features = app.settings.pick(["theme", "show_thinking", "language", "web_language", "notify", "active_connection",
+        "web_sidebar_limits", "font_size", "next_question", "project_order", "projects"])
+    if features.has("web_sidebar_limits") {features.put("web_sidebar_limits",sidebar_limits(features.get("web_sidebar_limits")))}
+    let theme=page_theme(app.settings)
+    features.put("theme",js(if theme=="system" {"auto"} else {theme.clone()}))
+    let standalone=body.flag("standalone",false)
+    let project=if standalone {""} else {first(body.s("cwd"),app.cwd)}
+    let canonical=if standalone {""} else {first(real(project),normal(project))}
+    let repo=if standalone {""} else {git_root(canonical)}
+    let root=first(repo,canonical)
+    let permission=trust_at_key(app,root)
+    let skills=list_skills(app,project,permission=="trusted")
+    let cmds=commands_with_skills(app,project,permission=="trusted",skills)
+    let options: Vec<J> = []
+    for name in cmds.keys() {
+        let desc = cmds.get(name).pick(["kind", "description"])
+        desc.put("name", js(name))
+        options.push(move desc)
+    }
+    let store=auth_store(app)?
+    let payload=obj([("version", js(VERSION)), ("cwd",if standalone {J {}} else {js(canonical)}),("launch_cwd",js(app.cwd)), ("config", gui_config(app,config)), ("sessions", J {}),
+        ("theme",js(theme)),("settings", features), ("commands", arr(options)), ("connections", picker_sources(app,store)),("projects",projects),("activity",activity),("sidebar",listing),
+        ("project",if standalone {J {}} else {js(root)}),("project_name",js(project_display(project_names,canonical))),
+        ("git",jb(!repo.is_empty())),("trust",if standalone {J {}} else {js(permission)}),("auth", public_status(app)?), ("services", app.catalog.get("services"))])
+    if body.flag("check_service",false) {
+        let health=local_health(app)
+        payload.put("service_idle",jb(!health.flag("busy",true) && health.n("terminals")==0))
+    }
+    payload.put("today",js(local_day()))
+    payload.put("models_scope",js(models_scope(config)))
+    payload.put("global_conversation_settings",jb(true))
+    payload.put("no_project",unscoped_group(sessions))
+    let available:Vec<J>=[]
+    for name in skills.keys() {available.push(skills.get(name))}
+    payload.put("skills",take_rows(move available))
+    payload.put("sessions",take_rows(move sessions))
+    payload.put("connection_credential",connection_credential(app.settings,store))
+    payload.put("message_modes",strings(["steer","queue"]))
+    payload.put("ready",jb(provider_ready(app.settings,store)))
+    payload
+}
+
+priv fn switch_session(app: App, dir: str, changes: J) needs { Local } fails { Problem } {
+    validate_session_patch(changes,false)?
+    let prefs=changes.pick(conversation_keys())
+    if prefs.size()>0 && changes.omit(conversation_keys()).size()==0 {save_conversation(app,prefs)?;return}
+    let lock = session_lock(dir)?
+    defer close_file(move lock)
+    let s = open_session(dir, true, Output {})?
+    let original = s.cfg.s("provider")
+    let previous_cfg=s.cfg.clone()
+    let before = s.cfg.s("model")
+    let previous=s.cfg.get("connection_id")
+    let overrides = changes.pick(["connection_id", "provider", "model", "reasoning_effort", "api_base", "auth", "api_key_env", "service_tier"])
+    if changes.has("connection_id") {
+        s.cfg=change_connection(app,s.cfg,changes)?
+    } else if changes.has("provider") {
+        let defaults = new_config(app, s.cfg.s("workdir"), true, overrides)?
+        defaults.put("project_instructions", s.cfg.get("project_instructions"))
+        s.cfg = defaults
+    } else if overrides.has("model") {
+        apply_model(app, mut s.cfg, overrides.s("model"))
+    }
+    if changes.has("connection_id") {s.cfg.merge(overrides.pick(["reasoning_effort","service_tier"]))}
+    else {s.cfg.merge(overrides)}
+    if changes.has("reasoning_effort") {check_effort(app,s.cfg,changes.s("reasoning_effort"),false)?}
+    if changes.has("model") || changes.has("reasoning_effort") { fit_config(app,mut s.cfg,before!=s.cfg.s("model")) }
+    s.cfg.merge(changes.pick(["compaction", "context_window", "bash_timeout_s",
+        "max_turns", "max_output_tokens", "status_line", "reasoning_summary", "show_thinking"]))
+    verify_endpoint(s.cfg)?
+    let _ = compaction_settings(s.cfg)?
+    if original != s.cfg.s("provider") && !s.items.is_empty() {
+        let _=freeze_history(s.dir,previous_cfg,mut s.items)
+        s.items = convert_items(s.items, original, s.cfg.s("provider"))
+        let fmt = match s.cfg.s("provider") { "openai-responses" => "OpenAI Responses", "anthropic" => "Anthropic Messages", "openai-chat" => "Chat Completions", _ => s.cfg.s("provider") }
+        let text = "[harness] the person switched the model from $before to ${s.cfg.s("model")}. ${join(dir, "transcript.json")} was converted to the $fmt API format; earlier reasoning could not be carried over."
+        add_note(mut s.items, s.cfg, text)
+        journal(dir, s.meta.n("turn"), "api_switch", obj([("provider", s.cfg.get("provider")), ("model", s.cfg.get("model"))]))?
+        checkpoint(mut s)?
+    }
+    save(join(dir, "config.json"), s.cfg)?
+    if changes.has("connection_id") {
+        journal(dir,s.meta.n("turn"),"connection_switch",obj([("before",previous),("after",s.cfg.get("connection_id")),("model",s.cfg.get("model"))]))?
+    }
+    if changes.has("compaction") {prefs.put("compaction",changes.get("compaction"))}
+    if prefs.size()>0 {save_conversation(app,prefs)?}
+}
+
+priv fn api(app: App, body: J) -> J needs { Local } fails { Problem } {
+    if (body.has("picker") || body.has("expected_default") || body.has("expected_scope")) && body.s("id").is_empty() && member(["send","new","shell-start","terminal"],body.s("op")) {
+        let request=check_new_route(app,body)?
+        if request.s("op")=="send" {return api_dispatch(app,controller_message(request)?)?}
+        return api_dispatch(app,request)?
+    }
+    if member(["queue","send"],body.s("op")) {return api_dispatch(app,controller_message(body)?)?}
+    api_dispatch(app,body)?
+}
+
+priv fn api_dispatch(app:App,body:J) -> J needs {Local} fails {Problem} {
+    let op = body.s("op")
+    let id = body.s("id")
+    let ok = obj([("ok", jb(true))])
+    if op == "health" { return local_health(app) }
+    if op == "translations" {return translations(app,body.s("language"))?}
+    if op=="open-settings" {return open_preferences(app)?}
+    if op == "repair-config" { return repair_config(app,body)? }
+    if !app.config_error.is_empty() && member(["new","send","retry","terminal"],op) { fail invalid("invalid_json","Fix the invalid configuration in Service health before starting a conversation.") }
+    if op=="advanced" { return advanced_settings(app,body)? }
+    if op=="skills" || op=="skill" { return user_skills(app,body)? }
+    if op=="servers" { return manage_servers(app,body)? }
+    if op=="usage" && member(["week","month","year"],body.s("period")) {return settings_usage(app,body)}
+    if op=="tasks" || op=="usage" { return task_activity(app) }
+    if op=="limits" { return service_limits(app,body)? }
+    if op=="limits-install" {return install_account_tool(app,body)?}
+    if member(["cleanup","purge","workspaces","trash-list"],op) { return manage_storage(app,body)? }
+    if op=="endpoint-key" {
+        let key=body.s("key").trim()
+        let name=body.s("name")
+        if !valid_env(name) || name!=std.text.upper(name) || name.len()>101 || !body.has("key") ||
+            !body.get("key").raw.is_null() && (key.is_empty() || key.len()>20000) { fail problem("Invalid key or variable name.") }
+        set_key(app,name,key)?
+        return ok
+    }
+    if op == "state" { return ui_state(app, body)? }
+    if op=="sidebar" { return sidebar_response(app,body)? }
+    if op=="project" { return project_settings(app,body)? }
+    if op=="attach-text" {
+        let root=if id.is_empty() { script_project(app,body)? } else { read_object(join(session_dir(app,id)?,"config.json"))?.s("workdir") }
+        if root.is_empty() || !directory(root) { fail problem("Choose a project folder first.") }
+        let path=relative_file(root,body.s("path"))?
+        let text=text_file(path,200000)?
+        if text.contains("\0") { fail problem("Not a text file.") }
+        return obj([("name",js(leaf(path))),("text",js(text))])
+    }
+    if op=="model-metadata" {
+        let name=body.s("model")
+        if !body.get("model").raw.is_str() || characters(name)>500 { fail problem("Invalid model ID.") }
+        let cfg=if id.is_empty() { new_config(app,app.cwd,true,body.pick(["model","connection_id"]))? }
+            else { read_object(join(session_dir(app,id)?,"config.json"))? }
+        if cfg.s("model")!=name { apply_model(app,mut cfg,name) }
+        let levels=model_efforts(app,cfg)
+        let effort=fit_effort(first(body.s("reasoning_effort"),cfg.s("reasoning_effort")),levels)
+        return obj([("model",js(name)),("metadata",model_capabilities(app,name)),("efforts",strings(levels)),("reasoning_effort",js(effort))])
+    }
+    if op == "ui_state" { return workbench_state(app,body)? }
+    if op=="signin-connection" {return ensure_signin_profile(app,body.s("service"))?}
+    if op == "connections" {return connection_overview(app)?}
+    if op == "connection" {return modify_connection(app,if body.has("request") {body.get("request")} else {body.clone()})?}
+    if op == "connection-models" {return connection_models(app,first(body.s("connection_id"),id))?}
+    if op == "models" {
+        let cfg = if !body.s("connection_id").is_empty() {connection_picker(app,body.s("connection_id"),"")?}
+            else if id.is_empty() { new_config(app, app.cwd, true, J {})? }
+            else { read_object(join(session_dir(app, id)?, "config.json"))? }
+        return available_models(app, cfg, body.flag("sync",false))?
+    }
+    if op == "stats" { return stats(app, body.n("days")) }
+    if op == "preferences" {
+        let patch = body.get("patch").pick(["theme", "show_thinking", "language", "web_language", "notify", "font_size",
+            "web_sidebar_limits", "progress_updates", "request_user_input", "next_question", "status_line", "compaction", "bash_timeout_s"])
+        if patch.has("theme") {
+            let theme=patch.s("theme")
+            if !member(["dark","light","auto","system"],theme) {fail problem("Choose dark, light or system.")}
+            patch.put("web_theme",js(if theme=="auto" {"system"} else {theme.clone()}))
+        }
+        save_conversation(app,patch)?
+        return ok
+    }
+    if op == "trust" {
+        let cwd = real(first(body.s("cwd"), app.cwd))
+        if !directory(cwd) { fail problem("Choose an existing directory.") }
+        set_trust(app, cwd, body.flag("allow", false))?
+        if body.flag("allow",false) {
+            let trusted=app.clone()
+            trusted.settings=read_object(join(app.home,"config.json"))?
+            begin_warm(trusted,cwd) ?? ()
+        }
+        return ok
+    }
+    if op=="warm-snapshot" {begin_warm(app,body.s("cwd")) ?? ();return ok}
+    if op == "restore" { move_session(app, first(body.s("entry"),id), true)?; return ok }
+    if op == "browse" { return browse_folder(app, body.s("path"))? }
+    if op=="shell-start" { return launch_shell(app,body)? }
+    if op=="search-dirs" { return search_dirs(app,body)? }
+    if op=="mentions" { return obj([("files",strings(search_names(app,body,false)?))]) }
+    if op == "scripts" { return project_scripts(app,body)? }
+    if op == "git-summary" && id.is_empty() { return workspace_git(app,script_project(app,body)?,body)? }
+    if op == "terminal" || op == "terminals" { return terminal_api(app,body)? }
+    if op == "new" || op == "send" && id.is_empty() {
+        let dir = create_workspace_session(app,body)?
+        if op == "new" { return ui_session(app, dir)? }
+        controller_ready(app,dir)?
+        let job = start_job(app, dir, body)?
+        return obj([("id", js(leaf(dir))), ("run", js(leaf(job))), ("text", body.get("text")),("n",jn(0))])
+    }
+    let dir = session_dir(app, id)?
+    let job = current_run(app, id)
+    if op == "open" {return ui_session_window(app,dir,body)?}
+    if op=="shell-poll" { return shell_info(app,id,body)? }
+    if op=="editor" || op=="open-folder" { return external_open(dir,body)? }
+    if op=="file-info" || op=="file-action" {return document_action(dir,body)?}
+    if op == "suggestion" { return suggest(app,dir,body)? }
+    if op == "shell" { return shared_shell(app, dir, body.s("command"), body.flag("share", true))? }
+    if op == "poll" {
+        if !body.s("run").is_empty() && body.s("run") != leaf(job) { fail invalid("superseded", "A newer turn started.") }
+        let batch=event_batch(job, body.n("offset"))
+        let pending=batch.get("pending")
+        if pending.has("model") || pending.has("connection_id") {batch.put("pending",pending_view(app,dir,pending))}
+        return batch
+    }
+    if op == "stop" { cancel_job(job)?; return ok }
+    if op == "queue" { return queue_page_message(app,dir,job,body)? }
+    if op == "change_queue" {
+        let result=change_queue(job,body.s("key"),body.s("action"),body)?
+        if result.has("taken") {
+            result.put("id",js(id))
+            if result.get("taken").size()>0 {
+                let token="take-${leaf(job)}-${result.s("key")}"
+                result.put("token",js(token))
+                if (try store_returned(app,id,token,result.get("taken").list())).is_err() {result.put("unsaved",jb(true))}
+            }
+        }
+        return result
+    }
+    if op=="question-draft" {
+        let reply=body.get("response")
+        if !reply.get("draft").raw.is_bool() {fail problem("Expected a question draft flag.")}
+        return send_answer(job,reply) ?? ok
+    }
+    if op == "answer" {
+        let answer = send_answer(job, body.get("response"))?
+        if answer.has("followup") {
+            let next = start_with_answer(app, dir, obj([("text",answer.get("followup"))]),body.get("response"))?
+            return obj([("run", js(leaf(next))), ("id", js(id))])
+        }
+        return answer
+    }
+    if op == "send" || op == "retry" {
+        if op=="retry" && body.get("turn").raw.as_u64().is_none() {fail invalid("invalid_turn","Choose the failed request to resume.")}
+        if op == "retry" && job_busy(job) { fail invalid("session_busy", "Wait for the current turn to finish.") }
+        if job_busy(job) { return queue_page_message(app,dir,job,body)? }
+        let input = body.clone()
+        if op == "retry" {
+            let meta = load(join(dir, ".state/meta.json"))
+            if meta.s("status") != "error" || !body.has("turn") || body.n("turn") != meta.n("turn") {
+                fail invalid("stale_retry", "This failed request is no longer current.")
+            }
+            input.put("overrides", obj([("retry_turn", meta.get("turn"))]))
+        }
+        input.put("retry", jb(op == "retry"))
+        controller_ready(app,dir)?
+        let number=if op=="retry" {J {}} else {jn(asked_count(dir))}
+        let next = start_job(app, dir, input)?
+        return obj([("run", js(leaf(next))), ("id", js(id)), ("text", input.get("text")),("n",number)])
+    }
+    if op == "meta" { update_session_info(dir, body.get("patch"))?; return ok }
+    if member(["git","git-summary","git-diff","git-commit","diff","status","branches"],op) {
+        return workspace_git(app,read_object(join(dir,"config.json"))?.s("workdir"),body)?
+    }
+    if op=="save-as" || op=="promote" { return workspace_export(app,dir,body)? }
+    if member(["files", "file", "write", "image","csv","markdown"], op) {
+        return workspace_request(dir, body)?
+    }
+    if op == "context" || op == "save_context" { return session_context(dir, body)? }
+    if op == "export" {
+        return obj([("text", js(export_conversation(dir, body.flag("html", false))))])
+    }
+    if op == "changes" { return changes(app, dir, body)? }
+    if op=="update" && job_busy(job) {
+        let patch=body.get("patch")
+        validate_session_patch(patch,false)?
+        let global=patch.pick(conversation_keys())
+        let local=patch.omit(conversation_keys())
+        if local.size()>0 {defer_settings(app,dir,job,local)?}
+        if global.size()>0 {save_conversation(app,global)?}
+        return ui_session(app,dir)?
+    }
+    if job_busy(job) { fail invalid("session_busy", "Wait for the turn to finish.") }
+    if op == "undo" { return undo(app, dir, body)? }
+    if op == "recover" || op == "revert" { return restore_files(app, dir, body)? }
+    if op == "rewind" { return rewind_session(app, dir, body)? }
+    if op == "branch" {
+        if body.get("index").raw.as_u64().is_none() { fail problem("Choose a reply to branch from.") }
+        return ui_session(app, branch_at(app, dir, body.n("index"))?)?
+    }
+    if op == "fork" { return ui_session(app, fork_session(app, dir)?)? }
+    if op == "update" { switch_session(app, dir, body.get("patch"))?; return ui_session(app, dir)? }
+    if op == "trash" { move_session(app, id, false)?; return ok }
+    fail problem("Unknown operation: $op")
+}

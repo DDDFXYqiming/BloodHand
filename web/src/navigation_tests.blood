@@ -1,0 +1,113 @@
+namespace bloodhand_web
+
+test "delayed navigation abandons the pending history without losing a live stream and retries only once" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="first"
+    s.cwd="home"
+    s.busy=true
+    s.run="current"
+    s.live="stream"
+    s.composer="first draft"
+    poll(mut s,mut cmds)
+    let poll_id=s.last_poll
+    click(mut s,"open","slow",mut cmds)
+    let id=s.navigation.history
+    click(mut s,"open","slow",mut cmds)
+    submit(mut s,mut cmds,false)
+    assert id!=0 && s.navigation.history==id && s.chosen=="first" && s.last_submit==0
+    let _=notify(mut s,.FetchErr(id,"timeout"),mut cmds)
+    assert s.chosen=="first" && s.last_poll==poll_id && s.live=="stream" && s.run=="current"
+    assert s.navigation.target.is_empty() && !s.error.is_empty() && s.composer=="first draft"
+    click(mut s,"open","slow",mut cmds)
+    let retry=s.navigation.history
+    assert retry>id
+    click(mut s,"open","latest",mut cmds)
+    let last=s.navigation.history
+    assert last>retry && s.navigation.target=="latest"
+    accept(mut s,retry,parse(r#"{"info":{"id":"slow","cwd":"old"}}"#),mut cmds)
+    assert s.chosen=="first" && s.last_poll==poll_id
+    accept(mut s,last,parse(r#"{"info":{"id":"latest","project":"repo","cwd":"repo"},"messages":[]}"#),mut cmds)
+    assert s.chosen=="latest" && s.cwd=="repo" && s.navigation.history==0 && s.error.is_empty()
+    assert s.last_poll==0 && !s.busy && s.composer.is_empty() && stored_draft(s,"first").s("text")=="first draft"
+}
+
+test "delayed navigation new conversation aborts a pending session read and keeps the displayed project" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="home"
+    s.composer="home draft"
+    s.files=["a.txt"]
+    click(mut s,"open","slow",mut cmds)
+    let late=s.navigation.history
+    click(mut s,"new","",mut cmds)
+    accept(mut s,late,parse(r#"{"info":{"id":"slow","cwd":"away"}}"#),mut cmds)
+    assert s.chosen.is_empty() && s.navigation.history==0 && s.cwd=="home"
+    assert s.composer=="home draft" && s.files==["a.txt"]
+}
+
+test "delayed navigation rejected folders cannot send text files or shell commands into the previous directory" {
+    for task in ["message","!echo test"] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.cwd="home"
+        s.composer="home draft"
+        click(mut s,"project","missing",mut cmds)
+        let id=s.navigation.folder
+        assert id!=0 && draft_key(s)=="new/missing" && s.composer.is_empty()
+        s.composer=task.clone()
+        s.files=["notes"]
+        submit(mut s,mut cmds,false)
+        submit(mut s,mut cmds,false)
+        assert s.navigation.waiting && s.last_submit==0
+        let _=notify(mut s,.FetchErr(id,"failed"),mut cmds)
+        assert s.cwd=="home" && s.composer=="home draft" && s.files.is_empty() && !s.sending
+        assert !s.navigation.waiting && s.navigation.folder==0 && s.last_submit==0 && s.pending_op.is_empty()
+        let saved=stored_draft(s,"new/missing")
+        assert saved.s("text")==task && saved.get("files").texts()==["notes"]
+    }
+}
+
+test "delayed navigation superseded project and overview cannot redirect a send or overwrite a composed word" {
+    for changed in [true,false] {
+        let s=State.open("local")
+        let cmds=web.Cmds.new<u32>()
+        s.cwd="home"
+        click(mut s,"project","away",mut cmds)
+        s.composer="away draft"
+        let first_id=s.navigation.folder
+        let first_state=s.last_state
+        click(mut s,"project","chosen",mut cmds)
+        let current=s.navigation.folder
+        s.composer="ni h"
+        submit(mut s,mut cmds,false)
+        if changed {s.composer="你好"}
+        accept(mut s,first_state,parse(r#"{"cwd":"away","commands":[{"name":"stale"}]}"#),mut cmds)
+        accept(mut s,first_id,parse(r#"{"action":"add","path":"away"}"#),mut cmds)
+        assert s.navigation.folder==current && s.cwd=="chosen" && s.last_submit==0 && !s.state.has("commands")
+        assert stored_draft(s,"new/away").s("text")=="away draft"
+        accept(mut s,current,parse(r#"{"action":"add","path":"chosen"}"#),mut cmds)
+        if changed {assert s.last_submit==0 && s.composer=="你好" && !s.error.is_empty()}
+        else {
+            assert s.sending && s.last_submit>current && s.pending_body.s("cwd")=="chosen"
+            assert s.pending_body.s("text")=="ni h" && s.composer.is_empty()
+        }
+    }
+}
+
+test "adding a project adopts its canonical path and carries pending text without duplicating the sidebar folder" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.cwd="old"
+    s.state=parse(r#"{"projects":[{"path":"E:\\Comet","name":"Comet","ids":["one"]}],"sessions":[{"id":"one","project":"E:\\Comet","interactive":true}]}"#)
+    click(mut s,"project","E:/Comet",mut cmds)
+    let id=s.navigation.folder
+    s.composer="输入一半"
+    draft_changed(mut s,mut cmds,false)
+    accept(mut s,id,parse(r#"{"action":"add","path":"E:\\Comet"}"#),mut cmds)
+    assert s.cwd=="E:\\Comet" && project_caption(s)=="Comet"
+    assert s.composer=="输入一半" && stored_draft(s,"new/E:\\Comet").s("text")=="输入一半" && !s.unsent.contains("new/E:/Comet")
+    let groups=0u64
+    for row in sidebar_rows(s) {if row.kind=="project" {groups+=1}}
+    assert groups==1
+}

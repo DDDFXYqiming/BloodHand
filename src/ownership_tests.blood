@@ -1,0 +1,64 @@
+namespace bloodhand
+
+priv layer InterleavedSave(path:str,record:str):std.sys.Fs needs {std.sys.Fs,std.sys.Random} {
+    fn rename(from:str,to:str) fails {std.sys.IoError} {
+        if to==path {
+            if !exists(record) {
+                std.sys.Fs.write_atomic(record,from)?
+                private_write(path,"second") catch {_=>fail std.sys.io(.Denied,"interleaved save failed")}
+                if read(path)!="second" || read(from)!="first" {fail std.sys.io(.Denied,"writes shared a file")}
+            }
+        }
+        std.sys.Fs.rename(from,to)?
+    }
+    ..
+}
+
+test "ownership private state uses independent unpublished files for interleaved saves" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-private-save")?
+        defer tmp.close_quiet()
+        let path=join(tmp.path(),"auth.json")
+        let record=join(tmp.path(),"record")
+        provide {InterleavedSave(path,record)} {private_write(path,"first")?}
+        assert read(path)=="first" && read(record).starts_with("$path.") && !exists(read(record))
+        assert entries(tmp.path()).len()==2
+        if !windows() {assert (std.sys.Fs.stat(path)?.mode&0o777u16)==0o600u16}
+    }
+}
+
+priv layer StopAtFileReview(path:str,flag:str):std.sys.Fs needs {std.sys.Fs} {
+    fn rename(from:str,to:str) fails {std.sys.IoError} {
+        std.sys.Fs.rename(from,to)?
+        if path==to {std.sys.Fs.write_atomic(flag,"stop")?}
+    }
+    fn rename_os(from:std.path.OsPath,to:std.path.OsPath) fails {std.sys.IoError} {
+        std.sys.Fs.rename_os(from,to)?
+        if path==to.to_str_lossy() {std.sys.Fs.write_atomic(flag,"stop")?}
+    }
+    ..
+}
+
+test "ownership stop during file review returns a queued follow up before it can be consumed" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-stop-review")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=opening_session(app)?
+        let dir=s.out.control.clone()
+        let store=snapshot_store(app,s.dir,app.cwd)?
+        let commit=snapshot_begin(store,"first","")?
+        s.gate=Gate {folder:dir.clone(),commit}
+        s.meta.bump("bash_calls",1)
+        write(join(app.cwd,"note.txt"),"changed")?
+        let _=queue_message(dir,parse(r#"{"text":"follow up","queued":true}"#))?
+        let path=join(s.dir,"snapshots.json")
+        assert !stopped(s.out)
+        provide {StopAtFileReview(path,join(dir,"interrupt"))} {end_snapshot(app,s)?}
+        assert stopped(s.out) && next_task(app,s.dir,s.out,true)?.raw.is_null() && inbox(dir).is_empty()
+        let events=event_batch(dir,0).get("events")
+        let returned=events.at(events.size()-1)
+        assert returned.s("type")=="returned" && returned.get("messages").at(0).s("text")=="follow up"
+        assert !read(join(s.dir,"transcript.json")).contains("follow up")
+    }
+}

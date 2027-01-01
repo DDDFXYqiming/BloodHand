@@ -1,0 +1,20 @@
+namespace bloodhand
+
+test "transport rejects control characters and file payloads" {
+    let headers = obj([("Authorization", js("Bearer value\nX: second"))])
+    assert (try wire_config("GET", OPENAI_URL, headers, "", false)).is_err()
+    assert (try wire_config("POST", OPENAI_URL, J {}, "@path", false)).is_err()
+    assert (try wire_config("GET", "file:///etc/passwd", J {}, "", false)).is_err()
+}
+
+test "HTTP parsing continues after 100 and preserves SSE body" {
+    let reply = http_reply("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\nX-Test: ok\r\n\r\ndata: 1\n\n")
+    assert reply.status == 200
+    assert reply.body == "data: 1\n\n"
+    assert reply.headers.s("x-test") == "ok"
+}
+
+test "encoded form round trip" {
+    let record = obj([("redirect_uri", js("http://127.0.0.1:123/回?x=1&y=2")), ("state", js("a+b=c d"))])
+    assert parse_form(form(record)) == record
+}

@@ -1,0 +1,98 @@
+namespace trials
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        try {
+            let args = std.os.args()
+            if args.len()==3 && args[0]=="locales" {locale_import(args[1],args[2])?;return 0}
+            if args.len()==1 && args[0]=="serve-incomplete" {return serve_incomplete()?}
+            if args.len()==3 && args[0]=="serve-redirects" {return serve_redirects(args[1],args[2])?}
+            if args.len()==3 && args[0]=="review" {audit_report(args[1],args[2])?;return 0}
+            if args.len()==3 && args[0]=="extract-tests" {extract_tests(args[1],args[2])?;return 0}
+            if args.len()==3 && args[0]=="coverage" {
+                coverage_report(args[1],args[2])?
+                return 0
+            }
+            if args.len() == 1 && args[0] == "serve-metrics" { return sample_service()? }
+            if args.len()==2 && args[0]=="serve-counter" {provide {CounterOutput} {return counter_service(args[1])?}}
+            if args.len()==3 && args[0]=="ui-pair" {
+                provide {std.sys.TlsRoots.Live,std.sys.Dns.Live,http.DnsLookup} {paired_browser(args[1],args[2])?}
+                return 0
+            }
+            if args.len()==2 && args[0]=="browser" {
+                provide {std.sys.TlsRoots.Live,std.sys.Dns.Live,http.DnsLookup} {browser_trial(args[1])?}
+                return 0
+            }
+            let src = env("TB_ROOT")
+            let dir = env("TRIAL_HOME")
+            if src.is_empty() || dir.is_empty() { fail bad("Set TB_ROOT and TRIAL_HOME") }
+            if args.len()==3 && args[0]=="rotation-summary" {rotation_summary(args[1],args[2])?;return 0}
+            if args.len()==2 && args[0]=="rotation" {
+                let run=join(dir,"rotation-${std.time.wall_ns()}")
+                print_line("Public task run $run")
+                rotation(src,run,args[1])?
+                return 0
+            }
+            if args.len()==3 && args[0]=="local-cost" {
+                provide {ProcessMemory} {
+                    local_cost(join(dir,"local-cost-${std.time.wall_ns()}"),std.num.parse_u64(args[1]) ?? 0,args[2])?
+                }
+                return 0
+            }
+            if args.len()==3 && args[0]=="compare" {
+                provide {ProcessMemory} {
+                    compare_versions(join(dir,"compare-${std.time.wall_ns()}"),std.num.parse_u64(args[1]) ?? 0,args[2])?
+                }
+                return 0
+            }
+            if args.len()==1 && args[0]=="documents" { document_trial(join(dir,"documents-${std.time.wall_ns()}"))?; return 0 }
+            if args.len() == 1 && args[0] == "terminal" { terminal_probe(join(dir,"terminal-${std.time.wall_ns()}"))?; return 0 }
+            if args.len() == 1 && args[0] == "mcp" { probe_mcp(join(dir, "mcp-${std.time.wall_ns()}"))?; return 0 }
+            if args.len() == 1 && args[0] == "editor" { editor(join(dir, "editor-${std.time.wall_ns()}"))?; return 0 }
+            if args.len()==1 && args[0]=="editor-parallel" {editor_parallel(join(dir,"editor-pair-${std.time.wall_ns()}"))?;return 0}
+            if args.len()==1 && args[0]=="editor-interrupt" {editor_interrupt(join(dir,"editor-stop-${std.time.wall_ns()}"))?;return 0}
+            if args.len()==2 && args[0]=="handoff" {handoff(join(dir,"handoff-${std.time.wall_ns()}"),args[1])?;return 0}
+            if args.len() == 3 && args[0] == "surfaces" {
+                surfaces(join(dir, "surfaces-${std.time.wall_ns()}"), args[1], args[2])?
+                return 0
+            }
+            if args.len() == 3 && args[0] == "gateway" { magpie_audit(join(dir, args[1]), args[2])?; return 0 }
+            if args.len() == 1 && args[0] == "live" { live_test(join(dir, "interactive-${std.time.wall_ns()}"))?; return 0 }
+            if args.len()==1 && args[0]=="continuation" { continuation_test(join(dir,"continuation-${std.time.wall_ns()}"))?;return 0 }
+            if args.len()==5 && args[0]=="verify-continuation" {
+                let home=join(dir,"${args[1]}/home")
+                let runs=join(home,"runs/${args[2]}")
+                let events=read(join(runs,"${args[3]}/events.jsonl"))
+                let second=read(join(runs,"${args[4]}/events.jsonl"))
+                if events.is_empty() || second.is_empty() {fail bad("Missing saved events.")}
+                let answer=""
+                for raw in second.lines() {
+                    let event=parse(raw)
+                    if field(event,"type")=="result" && field(event,"status")=="replied" {answer=field(event,"summary")}
+                }
+                validate_handover(join(home,"sessions/${args[2]}"),[events,second],answer)?
+                return 0
+            }
+            if args.len()==1 && args[0]=="boundaries" { boundary_trial(join(dir,"boundaries-${std.time.wall_ns()}"))?;return 0 }
+            if args.len()==1 && args[0]=="forms" { form_trial(join(dir,"forms-${std.time.wall_ns()}"))?;return 0 }
+            if args.len() == 1 && args[0] == "prepare" { sources(src)?; return 0 }
+            if args.len() == 3 && args[0] == "controls" {
+                provide { ProcessMemory } {
+                    controls(join(dir, "controls-${std.time.wall_ns()}"), std.num.parse_u64(args[1]) ?? 0, args[2])?
+                }
+                return 0
+            }
+            if args.len() == 3 && args[0] == "report" { report(src, join(dir, args[1]), args[2])?; return 0 }
+            if args.is_empty() {
+                let csv = log_cases(dir, join(src, LOGS))?
+                print_line("Generated 164 files. All 15 reference counts match: ${digest(csv)}")
+                return 0
+            }
+            let repeats = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+            let cases: Vec<str> = if args[0] == "paired" { [FIX_GIT, LOGS, SCHEDULE, RECOVER] } else { [args[0].clone()] }
+            let root = join(dir, "run-${std.time.wall_ns()}")
+            print_line("Run directory $root")
+            paired(src, root, cases, repeats)?
+        } catch { e => { std.sys.Stdio.eprintln(e.text); 1u8 } }
+    }
+}

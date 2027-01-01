@@ -1,0 +1,191 @@
+namespace trials
+
+priv fn browser_trial(root:str) needs {BrowserIO,std.sys.TlsRoots,http.HostLookup} fails {Fault} {
+    let box=surface_fixture(root)?
+    browser_records(box)?
+    let service=process(false,box.home,box.work,["web","--quiet","--no-open","--idle","60"])?
+    let child=std.sys.spawn_io(service,std.sys.SpawnOptions.piped()) catch {e=>fail bad(e.kind.message())}
+    defer child.abort()
+    let start=std.sys.Clock.now()
+    let url=""
+    while std.sys.Clock.now()-start<15000000000 {
+        let state=parse(read(join(box.home,"web.json")))
+        if num(state,"pid")==child.pid().to_u64() {url=field(state,"url");break}
+        std.sys.Clock.sleep(std.time.millis(80))
+    }
+    if !url.starts_with("http://127.0.0.1:") {fail bad("Missing or unexpected local web endpoint")}
+    let result=try browser_session(root,box,url,ComparisonPage {})
+    let stop=process(false,box.home,box.work,["web","--stop"])?
+    let stopped=try std.sys.Process.run_status(stop)
+    (move result)?
+    let .Ok(reply)=stopped else {fail bad("Unable to stop the isolated web server")}
+    if !(reply.status is .Code(0)) {fail bad("The isolated web server did not stop cleanly")}
+}
+
+priv fn browser_scenarios(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox) needs {BrowserIO} fails {Fault} {
+    for selector in ["#workbench-toggle","#session-actions:disabled",".landing",".rail footer .navitem","#model-chip",".send.empty:enabled"] {
+        let _=browser_bounds(mut page,mut link,selector,false)?
+    }
+    for chip in ["#project-chip","#model-chip"] {
+        browser_click(mut page,mut link,chip)?
+        let _=browser_bounds(mut page,mut link,"#picker-popup",false)?
+        browser_key(mut page,mut link,"Escape",27,0)?
+        let _=browser_expect(mut page,mut link,"#picker-popup",0)?
+    }
+    browser_click(mut page,mut link,"#workbench-toggle")?
+    let _=browser_expect(mut page,mut link,".drawer-tabs [data-panel]",4)?
+    let _=browser_bounds(mut page,mut link,".panel-empty .empty-action",false)?
+    browser_snapshot(mut page,mut link,"empty")?
+    browser_click(mut page,mut link,"#workbench-toggle")?
+    browser_pass(mut page,"home and empty workbench")?
+    browser_click(mut page,mut link,"#inbox")?
+    let _=browser_expect(mut page,mut link,"#activity-tabs button",4)?
+    let _=browser_expect(mut page,mut link,".act-empty",1)?
+    browser_click(mut page,mut link,"#activity-tabs [data-filter=all]")?
+    let _=browser_bounds(mut page,mut link,".act-card .act-open",false)?
+    let _=browser_expect(mut page,mut link,".rail .project-heading",1)?
+    let _=browser_expect(mut page,mut link,".act-sub[title*='DeepSeek']",1)?
+    browser_snapshot(mut page,mut link,"activity")?
+    browser_click(mut page,mut link,".act-open")?
+    let _=browser_expect(mut page,mut link,".reply-actions",2)?
+    let _=browser_expect(mut page,mut link,".reply-actions time[datetime]",2)?
+    let _=browser_expect(mut page,mut link,".reply-actions button.branch-reply:enabled",2)?
+    let _=browser_expect(mut page,mut link,".reply-actions button.iconbtn:not(.branch-reply):enabled[aria-label]",2)?
+    let _=browser_expect(mut page,mut link,".turn-actions button.iconbtn[aria-label]",4)?
+    let _=browser_expect(mut page,mut link,".act-list",0)?
+    let _=browser_expect(mut page,mut link,".work-section:not([open])",1)?
+    browser_click(mut page,mut link,".work-section>summary")?
+    browser_click(mut page,mut link,".command>summary")?
+    let _=browser_bounds(mut page,mut link,".command .tool-output",true)?
+    browser_click(mut page,mut link,".work-section>summary")?
+    browser_snapshot(mut page,mut link,"messages")?
+    browser_pass(mut page,"activity opens the right conversation, time, branch, copy and folded work")?
+    browser_click(mut page,mut link,"#session-actions")?
+    browser_click(mut page,mut link,"#session-item-2")?
+    let _=browser_expect(mut page,mut link,".nav-badge.unread",1)?
+    browser_click(mut page,mut link,"#inbox")?
+    let _=browser_expect(mut page,mut link,"[data-filter=unread][aria-current=true]",1)?
+    browser_click(mut page,mut link,".act-all")?
+    let _=browser_expect(mut page,mut link,".nav-badge.unread",0)?
+    browser_click(mut page,mut link,".reviewed .undo-action")?
+    let _=browser_expect(mut page,mut link,".act-review",1)?
+    browser_click(mut page,mut link,".act-open")?
+    let _=browser_expect(mut page,mut link,".nav-badge.unread",0)?
+    browser_pass(mut page,"mark unread, bulk review, undo, reopen and badge clearance")?
+    let _=browser_expect(mut page,mut link,".act-list",0)?
+    browser_click(mut page,mut link,".conversation-title")?
+    browser_value(mut page,mut link,"#chat-title","Orbit Review")?
+    browser_type(mut page,mut link,"cancel")?
+    browser_key(mut page,mut link,"Escape",27,0)?
+    let _=browser_expect(mut page,mut link,"#chat-title",0)?
+    browser_click(mut page,mut link,"#composer")?
+    browser_type(mut page,mut link,"保留草稿")?
+    browser_key(mut page,mut link,"k",75,2)?
+    browser_type(mut page,mut link,"Activity")?
+    let _=browser_expect(mut page,mut link,"#palette-results[aria-busy=false] .palette-option",1)?
+    browser_key(mut page,mut link,"Enter",13,0)?
+    let _=browser_expect(mut page,mut link,"#activity-tabs",1)?
+    browser_key(mut page,mut link,"Escape",27,0)?
+    let _=browser_expect(mut page,mut link,"#workbench",0)?
+    browser_click(mut page,mut link,"#session-actions")?
+    browser_click(mut page,mut link,"#session-item-4")?
+    let _=browser_expect(mut page,mut link,".expanded-actions .menu-note",1)?
+    browser_click(mut page,mut link,"#session-item-2")?
+    let _=browser_bounds(mut page,mut link,".context-strip",true)?
+    browser_click(mut page,mut link,"#workbench>header>.iconbtn:last-child")?
+    browser_pass(mut page,"quick switch actions, nested session menu and context overview")?
+    browser_click(mut page,mut link,"#workbench-toggle")?
+    browser_click(mut page,mut link,"[data-panel=files]")?
+    browser_click(mut page,mut link,"#file-filter")?
+    browser_type(mut page,mut link,"notes.md")?
+    browser_click(mut page,mut link,".work-entry>.choice")?
+    let _=browser_expect(mut page,mut link,".preview-markdown h1",1)?
+    browser_click(mut page,mut link,".preview-mode")?
+    let _=browser_expect(mut page,mut link,".preview-source",1)?
+    browser_click(mut page,mut link,".preview-mode")?
+    let _=browser_expect(mut page,mut link,".preview-markdown",1)?
+    browser_click(mut page,mut link,".document-head .iconbtn:first-child")?
+    browser_click(mut page,mut link,"[data-panel=status]")?
+    browser_click(mut page,mut link,".git-commit input")?
+    browser_type(mut page,mut link,"Keep commit draft")?
+    browser_click(mut page,mut link,"[data-panel=dev-preview]")?
+    let _=browser_bounds(mut page,mut link,"#dev-address",false)?
+    browser_click(mut page,mut link,"[data-panel=status]")?
+    browser_value(mut page,mut link,".git-commit input","Keep commit draft")?
+    browser_pass(mut page,"Git commit draft survives switching to preview and back")?
+    browser_click(mut page,mut link,"#workbench-toggle")?
+    browser_pass(mut page,"file filter and Markdown preview to source and back")?
+    browser_click(mut page,mut link,".rail footer .navitem")?
+    for key in ["defaults","appearance","shortcuts","account","context","skills","mcp","usage","workspaces","trash","about"] {
+        browser_click(mut page,mut link,".settings-window button[data-tab=$key]")?
+        let _=browser_expect(mut page,mut link,".settings-body[data-tab=$key]",1)?
+        if key=="appearance" {
+            let _=browser_expect(mut page,mut link,".theme-choice",3)?
+            for which in ["dark","light"] {
+                browser_click(mut page,mut link,".theme-choice:has(.theme-$which)")?
+                let _=browser_expect(mut page,mut link,".shell.$which .theme-choice[aria-pressed=true]:has(.theme-$which)",1)?
+                browser_snapshot(mut page,mut link,"theme-$which")?
+            }
+        }
+        if key=="shortcuts" {let _=browser_expect(mut page,mut link,".pref-key:is(button)",10)?}
+    }
+    browser_click(mut page,mut link,".settings-close")?
+    let _=browser_expect(mut page,mut link,".settings-window",0)?
+    let _=browser_expect(mut page,mut link,".send:enabled:not(.empty)",1)?
+    browser_pass(mut page,"eleven settings pages and return to unsent draft")?
+    browser_value(mut page,mut link,"#composer","保留草稿")?
+    browser_attach(mut page,mut link,box)?
+    browser_click(mut page,mut link,".codebox:not(.markdown-code) .code-wrap")?
+    let _=browser_expect(mut page,mut link,".codebox:not(.markdown-code) [data-wrap][aria-pressed=true]",1)?
+    browser_click(mut page,mut link,"#composer")?
+    browser_click(mut page,mut link,".log-controls>.iconbtn")?
+    let _=browser_expect(mut page,mut link,"#log-query",1)?
+    browser_type(mut page,mut link,"检查完成")?
+    let _=browser_expect(mut page,mut link,".answer .find-here",1)?
+    browser_key(mut page,mut link,"a",65,2)?
+    browser_type(mut page,mut link,"无法打开")?
+    browser_click(mut page,mut link,".find-work")?
+    let _=browser_bounds(mut page,mut link,"details.work-section[open] .command[open] #work-match",false)?
+    browser_click(mut page,mut link,"#findscope")?
+    let _=browser_expect(mut page,mut link,".find-scopes [role=menuitemradio]",2)?
+    browser_click(mut page,mut link,"#session-item-0")?
+    let _=browser_expect(mut page,mut link,".find-work",1)?
+    browser_key(mut page,mut link,"Escape",27,0)?
+    let _=browser_expect(mut page,mut link,"#log-query",0)?
+    browser_pass(mut page,"title cancellation, themes, code wrap and search inside folded work")?
+    let _=browser_request(mut page,mut link,"Page.reload",r#"{"ignoreCache":true}"#)?
+    browser_value(mut page,mut link,"#composer","保留草稿")?
+    let _=browser_expect(mut page,mut link,".shell.light .reply-actions time",2)?
+    browser_size(mut page,mut link,1024,520)?
+    browser_end_visible(mut page,mut link)?
+    browser_wheel(mut page,mut link,-800)?
+    let _=browser_expect(mut page,mut link,".dock>.latest",1)?
+    browser_size(mut page,mut link,1000,500)?
+    let _=browser_expect(mut page,mut link,".dock>.latest",1)?
+    browser_click(mut page,mut link,".dock>.latest")?
+    browser_end_visible(mut page,mut link)?
+    browser_pass(mut page,"shorter window follows latest, reading above holds position until explicit return")?
+    for width in [1440u64,1024u64,390u64,320u64] {
+        browser_size(mut page,mut link,width,760)?
+        for selector in ["#session-actions","#workbench-toggle","#composer",".send","#model-chip",".conversation-title"] {
+            let _=browser_bounds(mut page,mut link,selector,false)?
+        }
+        browser_width(mut page,mut link)?
+        browser_end_visible(mut page,mut link)?
+        browser_snapshot(mut page,mut link,"thread-$width")?
+        browser_click(mut page,mut link,"#composer")?
+        browser_click(mut page,mut link,".log-controls>.iconbtn")?
+        let _=browser_bounds(mut page,mut link,"#findbar",false)?
+        browser_key(mut page,mut link,"Escape",27,0)?
+        let _=browser_expect(mut page,mut link,"#findbar",0)?
+        browser_key(mut page,mut link,"4",52,1)?
+        let _=browser_bounds(mut page,mut link,"#activity-tabs",false)?
+        browser_click(mut page,mut link,"#activity-tabs [data-filter=all]")?
+        let _=browser_bounds(mut page,mut link,".act-open",false)?
+        browser_width(mut page,mut link)?
+        browser_snapshot(mut page,mut link,"drawer-$width")?
+        browser_key(mut page,mut link,"Escape",27,0)?
+        let _=browser_expect(mut page,mut link,"#workbench",0)?
+        browser_pass(mut page,"$width px, reloaded draft, header, composer, search and activity layout")?
+    }
+}

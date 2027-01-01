@@ -1,0 +1,114 @@
+namespace bloodhand_web
+
+test "native document previews stay outside the model input and persistent attachment record" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.window_bridge.enabled=true
+    let data=parse(r#"{"items":[{"name":"notes.pdf","path":"D:/notes.pdf","thumbnail":"data:image/bmp;base64,Qk06"}]}"#)
+    desktop_files(mut s,data,false,mut cmds)
+    assert s.window_bridge.thumbnails.get("D:/notes.pdf")?=="data:image/bmp;base64,Qk06"
+    assert s.files.len()==1 && !s.files[0].contains("base64") && s.attachments.is_empty()
+    submit(mut s,mut cmds,false)
+    assert s.pending_body.s("text")=="D:/notes.pdf" && !s.pending_body.raw.encode().contains("base64")
+}
+
+test "desktop drop highlights on entry and preserves Office and WeChat local references through submit" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.window_bridge.enabled=true
+    assert s.chosen.is_empty()
+    receive_files(mut s,mut cmds)
+    let id=s.window_bridge.drop_id
+    receive_files(mut s,mut cmds)
+    assert id!=0 && id==s.window_bridge.drop_id
+    assert window_reply(mut s,id,parse(r#"{"dragging":true}"#),mut cmds)
+    assert s.window_bridge.dragging && s.window_bridge.drop_id==0
+    receive_files(mut s,mut cmds)
+    let files=parse(r#"{"dragging":false,"files":{"items":[{"path":"C:\\xwechat_files\\temp\\drag\\资料.xls","name":"资料.xls"},{"path":"D:\\notes.docx","name":"notes.docx"}]}}"#)
+    assert window_reply(mut s,s.window_bridge.drop_id,files,mut cmds)
+    assert !s.window_bridge.dragging && s.files.len()==2 && s.composer.is_empty()
+    assert !window_reply(mut s,id,files,mut cmds)
+    click(mut s,"remove-text","1",mut cmds)
+    submit(mut s,mut cmds,false)
+    assert s.pending_body.s("text")==r#"C:\xwechat_files\temp\drag\资料.xls"#
+}
+
+test "desktop drop supports editable Shift paths and refuses a late drop after switching sessions" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="a"
+    s.window_bridge.enabled=true
+    let files=parse(r#"{"editable":true,"files":{"items":[{"path":"/tmp/file name.pdf","name":"file name.pdf"}]}}"#)
+    receive_files(mut s,mut cmds)
+    assert window_reply(mut s,s.window_bridge.drop_id,parse(r#"{"dragging":true}"#),mut cmds)
+    s.chosen="b"
+    receive_files(mut s,mut cmds)
+    assert window_reply(mut s,s.window_bridge.drop_id,files,mut cmds)
+    assert s.composer.is_empty() && !s.window_bridge.dragging
+    receive_files(mut s,mut cmds)
+    assert window_reply(mut s,s.window_bridge.drop_id,files,mut cmds)
+    assert s.composer=="\"/tmp/file name.pdf\" " && s.files.is_empty() && s.last_submit==0
+}
+
+test "desktop refresh restores native controls after removing the ticket while browser storage remains web only" {
+    for desktop in [true,false] {
+        let token=if desktop {"desktop:fixture"} else {"fixture"}
+        let first_page=State.open(token)
+        let first_cmds=web.Cmds.new<u32>()
+        init(mut first_page,mut first_cmds)
+        assert first_page.token=="fixture" && first_page.window_bridge.enabled==desktop
+        let page=State.open("")
+        let cmds=web.Cmds.new<u32>()
+        init(mut page,mut cmds)
+        let _=notify(mut page,.Storage(1,token),mut cmds)
+        assert page.token=="fixture" && page.window_bridge.enabled==desktop && page.last_state!=0
+        receive_files(mut page,mut cmds)
+        assert (page.window_bridge.drop_id!=0)==desktop
+    }
+}
+
+test "desktop Ctrl Q and the settings button share task and editor safeguards while a web page ignores it" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    s.auth=false
+    let key=web.KeyEvent.parse("q\tKeyQ\t2\t0\t0")
+    assert !page_key(mut s,key,mut cmds) && s.window_bridge.request==0
+    s.window_bridge.enabled=true
+    s.busy=true
+    assert page_key(mut s,key,mut cmds) && s.window_bridge.request==0 && !s.window_bridge.notice.is_empty()
+    s.busy=false
+    s.panel="file"
+    s.hash="hash"
+    s.draft="pending edits"
+    assert page_key(mut s,key,mut cmds) && s.window_bridge.request==0 && s.draft=="pending edits"
+    s.panel=""
+    assert page_key(mut s,key,mut cmds) && s.window_bridge.request!=0 && s.window_bridge.action=="quit"
+}
+
+test "stale desktop service waits for saved drafts and clean editor before resuming this session" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.ready=true
+    s.chosen="active"
+    s.navigation.initial=false
+    s.client="window"
+    s.window_bridge.enabled=true
+    s.busy=true
+    let data=parse(r#"{"ok":true,"stale":true,"idle":true}"#)
+    window_request(mut s,"ready",mut cmds)
+    let request=s.window_bridge.request
+    assert window_reply(mut s,request,data,mut cmds) && s.window_bridge.stale && s.window_bridge.request==0
+    s.busy=false
+    s.panel="file"
+    s.hash="edit"
+    s.draft="pending"
+    assert !switch_service_when_idle(mut s,mut cmds)
+    s.draft=""
+    s.composer="do not lose"
+    draft_changed(mut s,mut cmds,false)
+    assert !switch_service_when_idle(mut s,mut cmds) && !s.saving_draft.is_empty()
+    let save=s.seq
+    assert !switch_service_when_idle(mut s,mut cmds) && saved_drafts(mut s,save)
+    assert switch_service_when_idle(mut s,mut cmds) && s.composer=="do not lose" && s.window_bridge.draft=="active"
+}

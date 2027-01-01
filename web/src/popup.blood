@@ -1,0 +1,179 @@
+namespace bloodhand_web
+
+priv const CONTEXT_MENU:u8=20
+
+priv fn context_key(key:web.KeyEvent) -> bool {
+    !key.composing && !key.repeat && (key.key=="ContextMenu" || key.key=="F10" && key.mods==web.MOD_SHIFT)
+}
+
+priv fn context_trigger(mut v:web.View<Msg>,action:str,arg:str) {
+    v.on(CONTEXT_MENU,.ContextMenu(action.clone(),arg.clone()))
+}
+
+priv struct PopupLayout {
+    priv pointer_x:f64=0.0
+    priv pointer_y:f64=0.0
+    priv prefix:str=""
+    priv prefix_timer:u32=0
+    priv anchor:web.Rect=web.Rect.parse("")
+    priv screen:web.Rect=web.Rect.parse("")
+    priv style:str=""
+}
+
+priv fn trigger(s:State) -> str {
+    match s.menu {
+        "find-scope"=>"#findscope"
+        "conversation" | "conversation-more"=>"#session-actions"
+        "sidebar-session"=>sidebar_anchor(s)
+        "side-project"=>project_anchor(s)
+        "file"=>file_anchor(s)
+        "folder-options"=>"#folder-options"
+        "git-options"=>"#git-options"
+        "workspace" | "git-menu"=>"#workspace-actions"
+        "project"=>"#project-chip"
+        "branches"=>"#branch-chip"
+        "model" | "level"=>"#model-chip"
+        _=>""
+    }
+}
+
+priv fn popup_trigger(mut v:web.View<Msg>,active:bool) {
+    popup_control(mut v,active,"dialog")
+}
+
+priv fn menu_trigger(mut v:web.View<Msg>,active:bool) {
+    popup_control(mut v,active,"menu")
+}
+
+priv fn popup_control(mut v:web.View<Msg>,active:bool,kind:str) {
+    v.attr("aria-haspopup",kind)
+    v.attr("aria-expanded",if active {"true"} else {"false"})
+    if active {v.attr("aria-controls","picker-popup")}
+    v.on_pointer_down(.MenuBoundary(false))
+    v.on_focus(.MenuBoundary(false))
+}
+
+priv fn place_popup(anchor:web.Rect,screen:web.Rect,popup:web.Rect,center:bool) -> str {
+    let left=if center {anchor.left+(anchor.width-popup.width)*0.5} else {anchor.left+anchor.width-popup.width}
+    let edge=screen.width-popup.width-8.0
+    let x=std.num.max<f64>(8.0,std.num.min<f64>(edge,left))
+    let below=anchor.top+anchor.height+6.0
+    let above=screen.height-anchor.top+6.0
+    let down=below+popup.height<=screen.height-8.0 || below<=above
+    let start=std.num.max<f64>(8.0,if down {below} else {above})
+    let side=if down {"top"} else {"bottom"}
+    let y=std.num.min<f64>(start,std.num.max<f64>(8.0,screen.height-72.0))
+    let limit=std.num.max<f64>(1.0,screen.height-y-8.0)
+    "left:${(x+0.5).to_u64()}px;$side:${(y+0.5).to_u64()}px;--available:${limit.to_u64()}px;transform-origin:$side"
+}
+
+priv fn pointer_popup(p:PopupLayout,box:web.Rect) -> str {
+    let x=std.num.max<f64>(8.0,std.num.min<f64>(p.pointer_x,p.screen.width-box.width-8.0))
+    let y=std.num.max<f64>(8.0,std.num.min<f64>(p.pointer_y,p.screen.height-box.height-8.0))
+    let limit=std.num.max<f64>(1.0,p.screen.height-y-8.0)
+    "left:${(x+0.5).to_u64()}px;top:${(y+0.5).to_u64()}px;--available:${limit.to_u64()}px;transform-origin:top left"
+}
+
+priv fn measure_popup(mut s:State,mut cmds:web.Cmds<u32>) {
+    let target=trigger(s)
+    if target.is_empty() {return}
+    s.popup=if s.menu=="file" && s.file_info.source=="picture-context" {PopupLayout {pointer_x:s.popup.pointer_x,pointer_y:s.popup.pointer_y}} else {PopupLayout {}}
+    cmds.measure(80,target)
+    if s.menu=="file" && !s.file_info.source.ends_with("-context") {cmds.measure(83,".file-more:focus")}
+    cmds.measure(81,".shell")
+    cmds.measure(82,"#picker-popup")
+}
+
+priv fn popup_measured(mut s:State,id:u32,r:web.Rect) -> bool {
+    if s.menu.is_empty() {return false}
+    if id==80 {s.popup.anchor=r;return false}
+    if id==83 {if r.width>0.0 {s.popup.anchor=r};return false}
+    if id==81 {s.popup.screen=r;return false}
+    if s.popup.anchor.width<=0.0 || s.popup.screen.width<=0.0 || r.width<=0.0 {s.menu="";return true}
+    let box=if s.menu=="file" && s.file_info.pending!=0 {web.Rect {height:300.0,..r}} else {r}
+    s.popup.style=if s.menu=="file" && s.file_info.source=="picture-context" && (s.popup.pointer_x>0.0 || s.popup.pointer_y>0.0) {
+        pointer_popup(s.popup,box)
+    } else {place_popup(s.popup.anchor,s.popup.screen,box,s.menu=="project")}
+    true
+}
+
+priv fn close_popup(mut s:State,restore:bool,mut cmds:web.Cmds<u32>) -> bool {
+    if s.menu.is_empty() {return false}
+    let target=trigger(s)
+    if s.menu=="file" && s.file_info.data.has("image") {s.file_info.data=Value {}}
+    s.menu=""
+    s.input_flow.source_open=false
+    if restore && !target.is_empty() {cmds.focus_sel(target)}
+    true
+}
+
+priv fn popup_attrs(s:State,mut v:web.View<Msg>,label:str) {
+    v.id("picker-popup")
+    v.attr("style",if s.popup.style.is_empty() {"opacity:0;pointer-events:none;animation:none;left:0;top:0"} else {s.popup.style.clone()})
+    let menu=s.menu=="find-scope" || s.menu=="conversation" || s.menu=="conversation-more" || s.menu=="sidebar-session" || s.menu=="side-project" || s.menu=="file" || s.menu=="folder-options" || s.menu=="git-options" || s.menu=="workspace" || s.menu=="git-menu"
+    v.role(if menu {"menu"} else {"dialog"})
+    v.attr("aria-label",label)
+    v.attr("tabindex","-1")
+    v.on_pointer_down(.MenuBoundary(false))
+    v.on_focus(.MenuBoundary(false))
+}
+
+
+priv fn workspace_entries(s:State) -> Vec<MenuEntry> {
+    let rows:Vec<MenuEntry>=[]
+    if s.menu=="git-menu" {
+        rows.push(menu_entry(page_label(s,"查看文件变更","View changes"),binding("panel","changes"),"history"))
+        rows.push(menu_entry(page_label(s,"Git 差异","Git diff"),binding("panel","diff"),"code"))
+        rows.push(menu_entry(page_label(s,"切换分支…","Switch branch…"),binding("branch-menu",""),"branch"))
+        rows.push(menu_entry(page_label(s,"打开 Git 面板","Open Git panel"),binding("panel","status"),"code"))
+        return rows
+    }
+    rows.push(menu_entry(page_label(s,"文件","Files"),binding("panel","files"),"folder"))
+    if !s.chosen.is_empty() {rows.push(menu_entry(page_label(s,"改动","Changes"),binding("panel","changes"),"history"))}
+    let terminal=if s.term.open {page_label(s,"隐藏终端","Hide terminal")} else {page_label(s,"终端","Terminal")}
+    rows.push(menu_entry(terminal,binding("tty-toggle",""),"terminal"))
+    if !s.chosen.is_empty() {
+        let editor=preferred_editor_name(s)
+        rows.push(MenuEntry {section:true,..menu_entry(page_label(s,"用 $editor 打开","Open in $editor"),binding("workspace-editor",""),"code")})
+        if s.branches.data.yes("repo") {rows.push(menu_entry(page_label(s,"Git 操作…","Git actions…"),binding("menu","git-menu"),"branch"))}
+    }
+    if !s.standalone {
+        rows.push(MenuEntry {section:true,..menu_entry(page_label(s,"项目脚本…","Project scripts…"),binding("panel","scripts"),"terminal")})
+    }
+    rows
+}
+
+priv fn workspace_menu(s:State,mut v:web.View<Msg>) {
+    let rows=workspace_entries(s)
+    let count=rows.len()
+    v.div {v=>
+        v.class("popup workspace-overview")
+        popup_attrs(s,mut v,page_label(s,"工作区总览","Workspace overview"))
+        v.on_keydown(.MenuKey(count,count))
+        if s.menu=="git-menu" {small_text(mut v,"section-label",first(s.branches.data.s("branch"),"HEAD"))}
+        menu_items(rows,mut v)
+    }
+}
+
+priv fn effort_picker(s:State,mut v:web.View<Msg>) {
+    let levels=offered_levels(s)
+    if levels.is_empty() {return}
+    let label=page_label(s,"思考等级","Reasoning effort")
+    v.div {v=>
+        v.class("efforts")
+        small_text(mut v,"section-label",label)
+        v.div {v=>
+            v.class("effort-options")
+            v.role("group")
+            v.attr("aria-label",label)
+            for effort in levels {
+                v.button {v=>
+                    v.type_attr("button")
+                    v.attr("aria-pressed",if selected_effort(s)==effort {"true"} else {"false"})
+                    v.on_click(.Click("level",effort.clone()))
+                    v.text(level_label(s,effort))
+                }
+            }
+        }
+    }
+}

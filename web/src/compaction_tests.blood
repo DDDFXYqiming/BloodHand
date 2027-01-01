@@ -1,0 +1,17 @@
+namespace bloodhand_web
+
+test "compaction notices survive a web refresh without printing summary data" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let note="Context compacted: 900 → ~230 tokens; original transcript archived"
+    process_events(mut s,parse(r#"{"events":[{"type":"compaction_start"}]}"#),mut cmds)
+    assert s.tool=="正在压缩上下文"
+    let body=obj([("type",val("compaction")),("note",val(note))])
+    process_events(mut s,parse("{\"events\":[${body.raw.encode()},{\"type\":\"model_call\",\"turn\":2}]}"),mut cmds)
+    assert s.tool.is_empty() && s.records.len()==1 && s.records[0].s("text")==note
+    let v=web.View.new<Msg>()
+    conversation(s,mut v)
+    let seen=false
+    for n in v.nodes {if n.value==note {seen=true}}
+    assert seen
+}

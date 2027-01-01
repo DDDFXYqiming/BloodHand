@@ -1,0 +1,72 @@
+namespace bloodhand_web
+
+priv struct ReplyAlerts {
+    priv pending:Set<u32>=Set.new()
+    priv toast:str=""
+    priv label:str=""
+    priv run:str=""
+    priv timer:u32=0
+}
+
+priv struct FinishedReply {
+    priv id:str
+    priv title:str
+    priv status:str
+    priv reason:str=""
+}
+
+priv fn finish_alert(mut s:State,reply:FinishedReply,mut cmds:web.Cmds<u32>) {
+    let id=reply.id
+    let title=reply.title
+    if !s.ready || id.is_empty() {return}
+    let notify=s.state.get("settings").get("notify")
+    let enabled=notify.raw.is_null() && s.window_bridge.enabled || (notify.raw.as_str() ?? "")=="system"
+    let current=id==s.chosen
+    if !s.window_bridge.enabled {
+        if !current && enabled && !s.hidden {finish_toast(mut s,id,title,mut cmds)}
+        return
+    }
+    let msg=obj([("id",val(id)),("title",val(snippet(title,160))),("status",val(reply.status)),("summary",val(snippet(reply.reason,240))),
+        ("notify",bit(enabled)),("active",bit(current)),("language",val(locale_code(s))),("dark",bit(preferred_dark(s)))])
+    let req=web.FetchReq.new("POST","/__desktop/finished")
+    req.header("X-BloodHand-Window","1")
+    req.header("X-BloodHand-Notice",std.enc.base64_str(msg.raw.encode(),.Standard))
+    req.body="{}"
+    s.seq+=1
+    let _=s.alerts.pending.insert(s.seq)
+    cmds.fetch(s.seq,req)
+}
+
+priv fn finish_toast(mut s:State,id:str,title:str,mut cmds:web.Cmds<u32>) {
+    if id.is_empty() || id==s.chosen {return}
+    s.alerts.toast=id.clone()
+    let label=first(title,page_label(s,"一个会话","a session"))
+    s.alerts.label=page_label(s,"“$label”已完成","“$label” is done")
+    s.seq+=1
+    s.alerts.timer=100+s.seq%800
+    cmds.timeout(s.alerts.timer,5000)
+}
+
+priv fn other_finished(mut s:State,rows:[Value],mut cmds:web.Cmds<u32>) {
+    if !s.ready || s.sessions.is_empty() || s.filter=="trash" || s.filter=="search" {return}
+    let busy:Set<str>=Set.new()
+    for previous in s.sessions {
+        if previous.yes("busy") {let _=busy.insert(previous.s("id"))}
+    }
+    if busy.len()==0 {return}
+    for row in rows {
+        let id=row.s("id")
+        if id==s.chosen || row.yes("busy") || !busy.remove(id) || row.yes("archived") {continue}
+        finish_alert(mut s,FinishedReply {id,title:row.s("title"),status:row.s("status")},mut cmds)
+    }
+}
+
+priv fn alert_toast(s:State,mut v:web.View<Msg>) {
+    v.div {v=>
+        v.class("toast reply-ready")
+        v.role("status")
+        small_text(mut v,"ellipsis",s.alerts.label)
+        button(mut v,"choice",binding("open-alert",s.alerts.toast),"",page_label(s,"打开","Open"))
+        action(mut v,binding("close-alert",""),"close",page_label(s,"关闭","Close"))
+    }
+}

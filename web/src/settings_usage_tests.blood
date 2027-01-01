@@ -1,0 +1,68 @@
+namespace bloodhand_web
+
+test "usage chart legend and ring select the same model and reset with a different period" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","usage",mut cmds)
+    let id=s.prefs.load
+    let data=parse(r#"{"items":[{"model":"a/glm-4","cost":3},{"model":"b/glm-4","cost":1},{"model":"unknown","cost_known":false}]}"#)
+    accept(mut s,id,data,mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains("3 个模型") && html.contains("75%") && html.contains("暂无价格")
+    assert html.contains("a/glm-4 · 1 次会话") && html.contains("b/glm-4 · 1 次会话")
+    assert html.split("class=\"prefs-arc\"").len()==3
+    click(mut s,"usage-focus","1",mut cmds)
+    let focused=rendered_preferences(s)
+    assert focused.contains("prefs-arc faint") && focused.contains("prefs-legend-row selected")
+    assert focused.contains("prefs-wheel-centre\"><strong>USD 1.00")
+    click(mut s,"settings-period","year",mut cmds)
+    assert !rendered_preferences(s).contains("prefs-arc faint") && s.prefs.usage.focus.is_empty()
+}
+
+test "plan limits render after costs arrive and respect the active service and reset time" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","usage",mut cmds)
+    let limits=s.prefs.quota.read
+    let costs=s.prefs.load
+    assert limits>0 && limits!=costs
+    let report=parse(r#"{"current_service":"One","as_of":1000,"items":[{"model":"m","service":"One","cost":1},{"model":"n","service":"Two","cost":2}]}"#)
+    accept(mut s,costs,report,mut cmds)
+    assert rendered_preferences(s).contains("USD 1.00") && s.prefs.quota.read==limits
+    let data=parse(r#"{"items":[{"service":"One","name":"Service One","source":"CLI","state":"ok","plan":"pro","windows":[{"used_percent":91.6,"minutes":300,"resets_at":4600},{"used_percent":17.5,"minutes":10080}]},{"service":"Two","name":"Service Two","state":"signed_out","source":"Account CLI","login":"acct login"}]}"#)
+    accept(mut s,limits,data,mut cmds)
+    let plan=rendered_preferences(s)
+    assert plan.contains("Service One") && !plan.contains("Service Two") && plan.contains("剩余 8%")
+    assert plan.contains("每周限额") && plan.contains("剩余 83%") && plan.contains("1 小时 0 分钟后重置")
+    assert preference_input(mut s,"settings-usage-service","Two",mut cmds)
+    let other=rendered_preferences(s)
+    assert other.contains("acct login") && other.contains("Service Two") && !other.contains("Service One")
+    click(mut s,"quota-refresh","",mut cmds)
+    let late=s.prefs.quota.read
+    click(mut s,"settings-tab","defaults",mut cmds)
+    assert s.old_reads.contains(late)
+    accept(mut s,late,data,mut cmds)
+    assert s.prefs.quota.page.raw.is_null()
+}
+
+test "quota installation requires the visible missing service and a separate explicit confirmation" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","usage",mut cmds)
+    let limits=s.prefs.quota.read
+    let costs=s.prefs.load
+    accept(mut s,limits,parse(r#"{"items":[{"service":"Plan","name":"ChatGPT","id":"chatgpt","state":"missing","source":"Codex CLI","install":"npm install -g @openai/codex","can_install":true}]}"#),mut cmds)
+    accept(mut s,costs,parse(r#"{"items":[]}"#),mut cmds)
+    click(mut s,"quota-confirm","chatgpt",mut cmds)
+    assert s.prefs.quota.install==0
+    click(mut s,"quota-install","chatgpt",mut cmds)
+    assert rendered_preferences(s).contains("确认安装 Codex CLI") && s.prefs.quota.install==0
+    click(mut s,"quota-cancel","",mut cmds)
+    assert s.prefs.quota.confirm.is_empty()
+    click(mut s,"quota-install","chatgpt",mut cmds)
+    click(mut s,"quota-confirm","chatgpt",mut cmds)
+    let write=s.prefs.quota.install
+    assert write>costs && s.prefs.quota.confirm.is_empty()
+    accept(mut s,write,parse(r#"{"ok":false,"detail":"offline"}"#),mut cmds)
+    assert s.prefs.quota.read>write && rendered_preferences(s).contains("offline")
+}

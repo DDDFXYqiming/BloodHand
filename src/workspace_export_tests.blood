@@ -1,0 +1,34 @@
+namespace bloodhand
+
+test "CSV preview handles quoting, embedded newlines, empty records and output limits" {
+    let data=csv_data("a,b\r\n\"a,b\",\"ab\"\"cd\nx\"\r\n\r\nz,",',')
+    let rows=data.get("rows")
+    assert rows.size()==4 && rows.at(1).at(0).text()=="a,b" && rows.at(1).at(1).text()=="ab\"cd\nx"
+    assert rows.at(2).size()==0 && rows.at(3).size()==2
+    let raw=""
+    for _ in 0..1001 { raw.push("一\t二\n") }
+    let result=csv_data(raw,'\t')
+    assert result.get("rows").size()==1000 && result.flag("cut",false)
+    raw=""
+    for _ in 0..105 { raw.push("a,") }
+    assert csv_data(raw,',').get("rows").at(0).size()==100
+}
+
+test "workspace copy excludes Git metadata, preserves context and refuses duplicate destinations" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp=std.r#test.TempDir.with_prefix("bh-copy")?
+        defer temp.close_quiet()
+        let app=temporary_app(temp.path())?
+        let dir=new_session(app,"",true,true,J {})?
+        let cwd=load(join(dir,"session.json")).s("cwd")
+        write(join(cwd,".git"),"ref")?
+        write(join(cwd,"a.csv"),"x,y")?
+        let dest=join(app.cwd,"new")
+        let req=obj([("op",js("promote")),("destination",js(dest))])
+        let result=workspace_export(app,dir,req)?
+        assert result.flag("original_kept",false)
+        assert !exists(join(dest,".git")) && read(join(dest,"a.csv"))=="x,y"
+        assert (try workspace_export(app,dir,req)) is .Err(_)
+        assert read(join(cwd,"a.csv"))=="x,y"
+    }
+}

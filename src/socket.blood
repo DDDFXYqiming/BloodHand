@@ -1,0 +1,198 @@
+namespace bloodhand
+
+priv const WIRE_LIMIT: u64 = 268435456
+priv const HEADER_LIMIT: u64 = 65536
+
+priv struct Packet {
+    priv status: u64 = 0
+    priv headers: J = J {}
+    priv at: u64 = 0
+    priv length: u64 = 0
+    priv sized: bool = false
+    priv chunks: bool = false
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn network(err: std.sys.IoError) -> Problem {
+    invalid("network", "Socket: ${err.kind.message()}")
+}
+
+priv fn watch(fd: std.os.Fd, write: bool) -> std.sys.Poller needs { std.sys.Poll } fails { Problem } {
+    let p = std.sys.Poll.open() catch { e => fail network(e) }
+    errdefer { std.sys.Poll.close(mut p) ?? () }
+    let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch { e => fail network(e) }
+    p
+}
+
+priv fn ready(mut poller: std.sys.Poller, ms: u64) -> bool needs { std.sys.Poll } fails { Problem } {
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1000000)) catch { e => fail network(e) }
+    count > 0
+}
+
+priv fn nonblock(fd: std.os.Fd) needs { std.sys.Net } fails { Problem } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail network(e) }
+}
+
+priv fn transmit(fd: std.os.Fd, header: [u8], body: [u8], out: Output, idle: u64) needs { Local } fails { Problem } {
+    let sent: u64 = 0
+    let last = ticks()
+    while sent < header.len + body.len {
+        if stopped(out) { fail interrupted() }
+        let h = std.num.min<u64>(sent, header.len)
+        let b = sent - h
+        let n = std.sys.Net.send_vectored2(fd, header[h..header.len], body[b..body.len]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if ticks() - last >= idle { fail invalid("network", "Timed out writing HTTP data") }
+                let p = watch(fd, true)?
+                defer { std.sys.Poll.close(mut p) ?? () }
+                let _ = ready(mut p, 100)?
+                continue
+            }
+            err => fail network(err)
+        }
+        if n == 0 { fail invalid("network", "Connection closed while writing") }
+        sent += n
+        last = ticks()
+    }
+}
+
+priv fn find_bytes(data: [u8], offset: u64, token: [u8]) -> u64 {
+    let i = offset
+    while i + token.len <= data.len {
+        if data[i] == token[0] && data[i..i + token.len].eq(token) { return i }
+        i += 1
+    }
+    data.len
+}
+
+priv fn chunk_size(text: str) -> u64 fails { Problem } {
+    let size: u64 = 0
+    let digits = std.text.lower(cut(text, ";").0.trim())
+    if digits.is_empty() { fail invalid("http", "Empty chunk size.") }
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c >= '0' && c <= '9' { size = size * 16 + (c - '0').to_u64() }
+        else if c >= 'a' && c <= 'f' { size = size * 16 + (c - 'a').to_u64() + 10 }
+        else { fail invalid("http", "Malformed chunk size.") }
+        if size > WIRE_LIMIT { fail invalid("too_large", "HTTP response exceeds 256 MiB") }
+    }
+    size
+}
+
+priv fn packet_read(mut packet: Packet, data: [u8], eof: bool) -> bool fails { Problem } {
+    while packet.status == 0 {
+        let end = find_bytes(data, packet.at, b"\r\n\r\n")
+        if end > HEADER_LIMIT { fail invalid("http", "Headers exceed 64 KiB") }
+        if end == data.len {
+            if eof { fail invalid("network", "Closed before receiving HTTP headers.") }
+            return false
+        }
+        let prefix = std.text.from_utf8_lossy(data[packet.at..end])
+        let lines = prefix.split("\r\n")
+        let first = lines[0].split(" ")
+        if first.len() < 2 || !first[0].starts_with("HTTP/1.") { fail invalid("http", "Malformed HTTP status.") }
+        let status = std.num.parse_u64(first[1]) ?? 0
+        if status < 100 || status > 599 || status == 101 { fail invalid("http", "Invalid HTTP response.") }
+        packet.at = end + 4
+        if status < 200 { continue }
+        packet.status = status
+        packet.headers = http_headers(lines)
+        packet.chunks = std.text.lower(packet.headers.s("transfer-encoding")) == "chunked"
+        packet.sized = packet.headers.has("content-length") && !packet.chunks
+        if packet.sized {
+            packet.length = std.num.parse_u64(packet.headers.s("content-length")) catch { _ => fail invalid("http", "Invalid content length.") }
+            if packet.length > WIRE_LIMIT { fail invalid("too_large", "HTTP response exceeds 256 MiB") }
+        }
+    }
+    if packet.status == 204 || packet.status == 304 { return true }
+    if !packet.chunks {
+        let available = data.len - packet.at
+        let amount = if packet.sized { std.num.min<u64>(available, packet.length - packet.bytes.len()) } else { available }
+        packet.bytes.push_bytes(data[packet.at..packet.at + amount])
+        packet.at += amount
+        if !packet.sized { return eof }
+        if packet.bytes.len() == packet.length { return true }
+    } else {
+        loop {
+            let end = find_bytes(data, packet.at, b"\r\n")
+            if end - packet.at > 4096 { fail invalid("http", "Chunk header too long.") }
+            if end == data.len { break }
+            let size = chunk_size(std.text.from_utf8_lossy(data[packet.at..end]))?
+            if size == 0 { return true }
+            let next = end + 2 + size
+            if next + 2 > data.len { break }
+            if data[next] != '\r' || data[next + 1] != '\n' { fail invalid("http", "Missing chunk delimiter.") }
+            packet.bytes.push_bytes(data[end + 2..next])
+            packet.at = next + 2
+        }
+    }
+    if eof { fail invalid("stream_interrupted", "Incomplete HTTP response.") }
+    false
+}
+
+priv fn receive_packet(fd: std.os.Fd, out: Output, idle: u64) -> Reply needs { Local } fails { Problem } {
+    let p = watch(fd, false)?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    let packet = Packet {}
+    let wire = std.bytes.Bytes.new()
+    let consumed: u64 = 0
+    let scanned: u64 = 0
+    let clock=stream_watch(idle,ticks(),out.watch_stream)
+    loop {
+        if stopped(out) { fail interrupted() }
+        watch_timeout(clock,ticks())?
+        if !ready(mut p, 120)? { continue }
+        let arrival=ticks()
+        watch_timeout(clock,arrival)?
+        let got = std.sys.Net.recv_upto(fd, mut wire, 65536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            err => fail network(err)
+        }
+        let done = packet_read(mut packet, wire.view_of(), got == 0)?
+        if packet.bytes.len() > WIRE_LIMIT || wire.len() > WIRE_LIMIT + HEADER_LIMIT {
+            fail invalid("too_large", "HTTP response exceeds 256 MiB")
+        }
+        let progress=packet.status==200 && out.mcp_id==0 && (out.watch_stream || out.mode!="silent" || !out.path.is_empty()) &&
+            stream_lines(out,packet.bytes.view_of(),mut consumed,mut scanned)
+        stream_received(mut clock,arrival,progress)
+        if out.mcp_id > 0 && packet.status == 200 && std.text.lower(packet.headers.s("content-type")).contains("text/event-stream") &&
+            mcp_response_ready(packet.bytes.view_of(), out.mcp_id, mut consumed) { break }
+        if done { break }
+        if packet.at == wire.len() { wire.clear(); packet.at = 0 }
+    }
+    let Packet { status, headers, bytes, .. } = move packet
+    Reply { status, headers, body: bytes.into_str_lossy() }
+}
+
+priv fn local_headers(method:str,host:str,path:str,headers:J,size:u64) -> str fails {Problem} {
+    let head = "$method /$path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n"
+    let fields=client_headers(headers)
+    for key in fields.keys() {
+        let v = fields.s(key)
+        if !safe_header(key) || key.contains(":") || key.contains(" ") || key.is_empty() || !safe_header(v) ||
+            member(["host", "connection", "content-length", "transfer-encoding"], std.text.lower(key)) {
+            fail invalid("invalid_header", "Invalid HTTP header")
+        }
+        head.push("$key: $v\r\n")
+    }
+    head.push("Content-Length: $size\r\n\r\n")
+    head
+}
+
+priv fn loopback_http(method: str, url: str, headers: J, body: str, out: Output, idle: u64)
+    -> Reply needs { Local } fails { Problem } {
+    if !valid_base(cut(url, "?").0) || !safe_header(url) || !member(["GET", "POST", "PUT", "PATCH", "DELETE"], method) {
+        fail invalid("invalid_endpoint", "Invalid local HTTP request")
+    }
+    let (host, path) = cut(without(url, "http://"), "/")
+    let address = host.replace("localhost:", "127.0.0.1:")
+    let addr = std.sys.SocketAddr.parse(address) catch { _ => fail invalid("invalid_endpoint", "Invalid local HTTP socket.") }
+    let head=local_headers(method,host,path,headers,body.len())?
+    let socket = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move socket)
+    nonblock(socket)?
+    transmit(socket, head, body, out, idle)?
+    receive_packet(socket, out, idle)?
+}

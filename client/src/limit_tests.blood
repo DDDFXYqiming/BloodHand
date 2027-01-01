@@ -1,0 +1,12 @@
+namespace handui
+
+test "account limits a separate confirmation is required and cancellation never issues an installation" {
+    let form=panel("limits",std.json.Value.parse(r#"{"items":[{"id":"chatgpt","name":"ChatGPT","state":"missing","can_install":true,"install":"npm install -g @openai/codex"}]}"#)?)
+    assert form.act("install-cli","chatgpt").op.is_empty() && form.mode=="install-cli"
+    assert form.act("cancel","").op.is_empty() && form.mode.is_empty()
+    let _=form.act("install-cli","chatgpt")
+    let request=form.act("apply","")
+    assert request.op=="limits-install" && yes(request.body,"confirm") && string(request.body,"service")=="chatgpt"
+    let refresh=form.accept("limits-install",object([("ok",.Bool(true))]))
+    assert refresh.op=="limits" && yes(refresh.body,"fresh")
+}

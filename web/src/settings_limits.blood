@@ -1,0 +1,141 @@
+namespace bloodhand_web
+
+priv struct RunOptions {
+    priv loaded:bool=false
+    priv saving:bool=false
+    priv request:u32=0
+    priv inputs:Map<str,str>=Map.new()
+    priv retry:bool=true
+    priv issue:str=""
+    priv saved:bool=false
+}
+
+priv fn run_fields() -> Vec<(str,str,str,str)> {
+    [("bash_timeout_s","命令超时","单条命令允许运行的时间（秒）。",""),
+        ("request_max_retries","请求重试次数","请求失败时重试。","4"),
+        ("stream_max_retries","重新连接次数","回复中断时重新连接。","5"),
+        ("stream_idle_timeout_ms","重新连接前的静默时间","单位为毫秒。","300000"),
+        ("retry_budget_s","重试等待预算","可选，单位为秒，不含请求本身耗时。","")]
+}
+
+priv fn run_values(p:RunOptions) -> Value {
+    let rows:Vec<(str,Value)>=[]
+    for (key,_,_,_) in run_fields() {
+        let value=p.inputs.get(key) ?? ""
+        let parsed=parse(value.trim())
+        if !value.trim().is_empty() && !parsed.raw.is_number() {return Value {}}
+        rows.push((key.clone(),parsed))
+    }
+    let policy=p.inputs.get("shell_environment_policy") ?? ""
+    let typed=parse(policy.trim())
+    if !policy.trim().is_empty() && !typed.raw.is_object() {return Value {}}
+    rows.push(("shell_environment_policy",typed))
+    rows.push(("unbounded_connection_retries",bit(p.retry)))
+    obj(rows)
+}
+
+priv fn runtime_reply(mut s:State,id:u32,data:Value) -> bool {
+    if id==0 || id!=s.prefs.runtime.request {return false}
+    s.prefs.runtime.request=0
+    if !data.get("values").raw.is_object() {
+        s.prefs.runtime.issue=first(data.s("error"),"无法读取运行设置，请重试。")
+        s.prefs.runtime.saving=false
+        return true
+    }
+    let saved=s.prefs.runtime.saving
+    let cfg=data.get("values")
+    let p=RunOptions {loaded:true,saved:saved,retry:!cfg.has("unbounded_connection_retries") || cfg.yes("unbounded_connection_retries")}
+    for (key,_,_,fallback) in run_fields() {
+        let value=if cfg.has(key) {cfg.get(key).raw.encode()} else {fallback.clone()}
+        let _=p.inputs.put(key.clone(),value)
+    }
+    if cfg.has("shell_environment_policy") {
+        let raw=cfg.get("shell_environment_policy").raw.encode()
+        let _=p.inputs.put("shell_environment_policy",std.json.format_pretty(raw) ?? raw)
+    }
+    s.prefs.runtime=move p
+    true
+}
+
+priv fn runtime_click(mut s:State,name:str,mut cmds:web.Cmds<u32>) -> bool {
+    if !name.starts_with("runtime-") || s.prefs.tab!="defaults" {return false}
+    if s.prefs.runtime.request!=0 {return true}
+    if name=="runtime-load" {
+        if !s.prefs.runtime.loaded {
+            s.prefs.runtime.issue=""
+            s.prefs.runtime.request=send_to(mut s,mut cmds,"advanced",Value {},"")
+        }
+    } else if name=="runtime-network" {s.prefs.runtime.retry=!s.prefs.runtime.retry;s.prefs.runtime.saved=false}
+    else if name=="runtime-save" && s.prefs.runtime.loaded {
+        let values=run_values(s.prefs.runtime)
+        if values.raw.is_null() {
+            s.prefs.runtime.issue="请填写有效的数字，并将 Shell 环境策略填写为 JSON 对象。"
+            return true
+        }
+        s.prefs.runtime.saving=true
+        s.prefs.runtime.issue=""
+        s.prefs.runtime.saved=false
+        s.prefs.runtime.request=send_to(mut s,mut cmds,"advanced",obj([("values",values)]),"")
+    }
+    true
+}
+
+priv fn runtime_controls(s:State,mut v:web.View<Msg>) {
+    let p=s.prefs.runtime
+    v.div {v=>
+        v.attr("data-section","limits")
+        v.details {v=>
+            v.class("preferences-extra more-settings")
+            v.summary {v=>v.on_click(.Click("runtime-load",""));v.text(page_label(s,"命令与网络","Commands and network"))}
+            if !p.issue.is_empty() {small_text(mut v,"warning",p.issue)}
+            if p.loaded {
+                v.div {v=>
+                    v.class("settings-cards")
+                    for (key,title,note,_) in run_fields() {
+                        v.div {v=>
+                            v.class("card")
+                            settings_label(mut v,locale_text(s,title),locale_text(s,note))
+                            v.input {v=>
+                                v.type_attr("number")
+                                v.attr("aria-label",locale_text(s,title))
+                                v.attr("step","any")
+                                v.disabled(p.saving)
+                                v.on_input(.Input("settings-run-$key"))
+                                v.value_prop(p.inputs.get(key) ?? "")
+                            }
+                        }
+                    }
+                    v.div {v=>
+                        v.class("card")
+                        settings_label(mut v,page_label(s,"等待网络","Wait for the network"),page_label(s,"网络不可用时持续重试。","Keep retrying while the connection is down"))
+                        settings_switch(mut v,page_label(s,"等待网络","Wait for the network"),p.retry,"runtime-network","")
+                    }
+                    v.div {v=>
+                        v.class("card")
+                        settings_label(mut v,page_label(s,"Shell 环境策略","Shell environment policy"),page_label(s,"命令可读取的环境变量（JSON）。","Which variables commands see (JSON)"))
+                        v.textarea {v=>
+                            v.attr("aria-label",page_label(s,"Shell 环境策略","Shell environment policy"))
+                            v.attr("rows","4")
+                            v.disabled(p.saving)
+                            v.on_input(.Input("settings-run-shell_environment_policy"))
+                            v.value_prop(p.inputs.get("shell_environment_policy") ?? "")
+                        }
+                    }
+                    v.div {v=>
+                        v.class("card")
+                        small_text(mut v,"muted",if p.saved {page_label(s,"已保存，新对话生效。","Saved for new conversations")} else {page_label(s,"适用于新对话。","New conversations use these.")})
+                        v.button {v=>
+                            v.type_attr("button")
+                            v.class("solid")
+                            v.disabled(p.saving)
+                            v.on_click(.Click("runtime-save",""))
+                            v.text(if p.saving {page_label(s,"保存中…","Saving…")} else {page_label(s,"保存","Save")})
+                        }
+                    }
+                }
+            } else if p.request!=0 {small_text(mut v,"muted",page_label(s,"正在读取…","Loading…"))}
+            else {button(mut v,"soft",binding("runtime-load",""),"",page_label(s,"重新读取","Reload"))}
+            settings_link(mut v,"advanced",page_label(s,"编辑默认运行参数","Advanced settings"))
+        }
+    }
+}

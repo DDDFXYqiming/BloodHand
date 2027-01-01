@@ -1,0 +1,73 @@
+namespace bloodhand
+
+priv fn nested_snapshot_head(store:Store,path:str) -> str needs {Local} fails {Problem} {
+    let folder=join(store.cwd,path)
+    if !exists(join(folder,".git")) {return ""}
+    if !inside(store.cwd,folder) || folded(real(folder))!=folded(folder) {fail invalid("blocked","Cannot snapshot a linked directory.")}
+    let cmd=git_command(store,["rev-parse","--verify","-q","HEAD"],false)
+    cmd.cwd=folder
+    if (try std.sys.Process.run_status(cmd)) is .Ok(result) && result.status is .Code(0) {
+        let id=result.stdout.trim()
+        require_oid(id)?
+        return id
+    }
+    ""
+}
+
+priv fn nested_problem(path:str) -> Problem {
+    invalid("blocked","Cannot restore files: nested Git repository at $path. The checkpoint does not contain its files or history. No files were changed; checkpoints were kept. Restore other files individually or use Git for this repository.")
+}
+
+priv fn restore_check_error(name:str) -> Problem {
+    invalid("blocked","Cannot check restore paths: $name. No files were changed; checkpoints were kept.")
+}
+
+priv fn check_marker(store:Store,name:str) needs {std.sys.Fs} fails {Problem} {
+    let marker=join(join(store.cwd,name),".git")
+    match try std.sys.Fs.lstat(marker) {
+        .Ok(_)=>fail nested_problem(name)
+        .Err(e)=>if !(e.kind is .NotFound) && !(e.kind is .NotDir) {fail restore_check_error(name)}
+    }
+}
+
+priv fn protected_descendants(store:Store,name:str) needs {std.sys.Fs} fails {Problem} {
+    let queue:Vec<str>=[name.clone()]
+    let i=0u64
+    while i<queue.len() {
+        let rel=queue[i].clone()
+        i+=1
+        let path=join(store.cwd,rel)
+        if !inside(store.cwd,path) || folded(real(path))!=folded(path) {fail restore_check_error(rel)}
+        check_marker(store,rel)?
+        let children=std.sys.Fs.list(path) catch {_=>fail restore_check_error(rel)}
+        for child in children {
+            let sub="$rel/${child.name}"
+            if child.kind is .Dir {queue.push(sub)}
+            else if child.kind is .File && snapshot_blocked(store,sub) {fail invalid("blocked","An omitted file is in the way: $sub")}
+        }
+    }
+}
+
+priv fn protect_repository(store:Store,name:str) needs {std.sys.Fs} fails {Problem} {
+    if !snapshot_relative(name) {fail restore_check_error(name)}
+    let full=join(store.cwd,name)
+    let home=store.profile
+    if !private_subtree(store).is_empty() && (inside(home,full) || inside(full,home)) {fail invalid("blocked","Cannot restore private state: $name")}
+    let rel=""
+    for part in name.split("/") {
+        if !rel.is_empty() {rel.push("/")}
+        rel.push(part)
+        let path=join(store.cwd,rel)
+        let stat=std.sys.Fs.lstat(path) catch {e=>{
+            if e.kind is .NotFound || e.kind is .NotDir {return}
+            fail restore_check_error(rel)
+        }}
+        if rel==name && stat.kind is .Symlink {return}
+        if !(stat.kind is .Dir) {
+            if !(stat.kind is .File) {fail restore_check_error(rel)}
+            return
+        }
+        if folded(real(path))!=folded(path) {fail restore_check_error(rel)}
+        if rel==name {protected_descendants(store,name)?} else {check_marker(store,rel)?}
+    }
+}

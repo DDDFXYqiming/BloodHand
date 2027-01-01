@@ -1,0 +1,59 @@
+namespace bloodhand
+
+priv fn test_vt(rows:u64,cols:u64,source:str) -> ShellView {
+    let t=ShellView {screen:vt.Terminal.new(rows,cols),state:obj([])}
+    t.screen.feed_str(source)
+    t
+}
+
+test "web terminal erases inserts deletes and preserves the alternate screen and scroll region" {
+    for (input,want) in [("hello\r\nworld\x1b[1;3HX\x1b[2;1H\x1b[K","heXlo"),
+        ("abc\x1b[2D\x1b[1P","ac"),("abc\x1b[1G\x1b[2@","  abc"),
+        ("shell\x1b[?1049h\x1b[2Jvim\x1b[?1049l","shell"),
+        ("top\r\n1\r\n2\r\nbottom\x1b[2;3r\x1b[3;1H\n","top\n2\n\nbottom")] {
+        let t=test_vt(4,20,input)
+        assert pty_snapshot(t,obj([])).s("output").trim_end()==want
+        assert !t.screen.is_alt_screen()
+    }
+}
+
+test "web terminal carries palette RGB bold and inverse runs with cursor mode and reply events" {
+    let t=test_vt(3,20,"\x1b[1;31mR\x1b[0m\x1b[38;5;208mO\x1b[38;2;1;2;3mT\x1b[7mI\x1b[?1h\x1b[6n")
+    let snap=pty_snapshot(t,obj([]))
+    let spans=snap.get("colors")
+    assert snap.flag("app_cursor",false) && spans.size()==4
+    assert spans.at(0).s("css").contains("#cd3131") && spans.at(0).s("css").contains("font-weight:700")
+    assert spans.at(1).s("css").contains("rgb(255,135,0)")
+    assert spans.at(2).s("css").contains("color:rgb(1,2,3)")
+    assert spans.at(3).s("css").contains("background-color:rgb(1,2,3)")
+    let events:Vec<vt.Event>=[]
+    t.screen.drain_events(mut events)
+    let found=false
+    for event in events {if event is .Reply(bytes) && (bytes.to_str() ?? "")=="\x1b[1;5R" {found=true}}
+    assert found
+}
+
+test "web terminal converts visual columns into bytes without splitting combining marks and wide glyphs" {
+    for (base,mark,cols) in [("e","\u{301}",2u64),("é","",2u64),("A","\u{308}",2u64),("漢","\u{301}",3u64)] {
+        let t=test_vt(3,12,base)
+        t.screen.feed_str(mark)
+        t.screen.feed_str("!")
+        let snapshot=pty_snapshot(t,obj([]))
+        assert snapshot.s("output").trim_end()=="$base$mark!" && snapshot.n("col")==cols
+        assert snapshot.n("cursor_byte")==base.len()+mark.len()+1
+    }
+    let wide=pty_snapshot(test_vt(3,5,"中文ab"),obj([]))
+    assert wide.s("output").trim_end()=="中文a\nb" && wide.n("row")==1 && wide.n("col")==1
+    let style=pty_snapshot(test_vt(3,8,"\x1b[31ma\x1b[m\u{301}!"),obj([]))
+    assert style.get("colors").at(0).n("to")==3
+    assert style.n("col")==2 && style.n("cursor_byte")==4
+}
+
+test "web terminal scrollback keeps previous lines and reports the visible cursor after resize" {
+    let t=test_vt(4,20,"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6\r\nline7")
+    let snapshot=pty_snapshot(t,obj([]))
+    assert snapshot.n("scrollback")==4 && snapshot.n("row")==7
+    t.screen.resize(2,20)
+    let narrow=pty_snapshot(t,obj([]))
+    assert narrow.s("output").trim_end().ends_with("line6\nline7") && narrow.n("rows")==2
+}

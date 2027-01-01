@@ -1,0 +1,144 @@
+namespace bloodhand
+
+priv const DRAFT_LIMIT: u64 = 48000000
+priv const UI_LIMIT: u64 = 96000000
+
+priv fn ui_valid(key: str) -> bool {
+    !key.contains("\x1f") && !key.contains("\0") && std.text.char_count(key) <= 200 &&
+        (key.starts_with("bloodhand.") || member(["folded","next","theme","sidebar","drawer","codeWrap","wide","noside"],key))
+}
+
+priv fn ui_store_error(e: bsqlite.Error) -> Problem {
+    invalid("ui_storage","Could not read or save the workbench state ($e).")
+}
+
+priv fn ui_text(rows: bsqlite.RowSet, n: u64, column: u64) -> str {
+    if rows.cell(n,column) is .Some(value) { return value.as_str() ?? "" }
+    ""
+}
+
+priv fn ui_number(rows: bsqlite.RowSet) -> i64 {
+    if rows.cell(0,0) is .Some(value) { return value.as_i64() ?? 0 }
+    0
+}
+
+priv fn ui_changed(mut db: bsqlite.Database, key: str, client: str, seq: u64) -> bool needs { std.sys.Fs } fails { Problem } {
+    if client.is_empty() { return true }
+    let name = bsqlite.OwnedVal.text("${client.len()}:$client$key")
+    let previous = db.query_params("SELECT seq FROM revisions WHERE k = ?",[name.clone()]) catch { e => fail ui_store_error(e) }
+    if !previous.is_empty() && ui_number(previous) >= seq.to_i64() { return false }
+    let _ = db.exec_params("INSERT OR REPLACE INTO revisions(k,seq) VALUES(?,?)",[name,.Int(seq.to_i64())]) catch { e => fail ui_store_error(e) }
+    true
+}
+
+priv fn draft_text(item:J) -> str {
+    if item.raw.is_str() {item.text()} else {item.s("text")}
+}
+
+priv fn after_delivery(saved:J,change:J) -> J {
+    if change.has("changed_parts") && change.has("replacement") {return edited_draft(saved,change)}
+    if !change.has("acknowledge") || !change.has("replacement") {return change.clone()}
+    let previous=change.get("acknowledge")
+    let next=change.get("replacement")
+    if saved.raw.is_null() || saved==previous || !previous.s("delivery").is_empty() && previous.s("delivery")==saved.s("delivery") {return next}
+    if !saved.raw.is_object() || !saved.s("delivery").is_empty() {return saved.clone()}
+    let value=saved.clone()
+    if saved.s("text")==previous.s("text") {value.put("text",js(next.s("text")))}
+    for name in ["images","files"] {
+        if saved.get(name)==previous.get(name) && (name!="images" || saved.get("image_labels")==previous.get("image_labels")) {
+            value.put(name,next.get(name))
+            if name=="images" {value.put("image_labels",next.get("image_labels"))}
+        }
+    }
+    if value.s("text").is_empty() && value.get("files").size()==0 && value.get("images").size()==0 &&
+        value.get("failed_files").size()==0 && !value.has("returned_run") {return J {}}
+    value
+}
+
+priv fn bound_drafts(data:J) -> J {
+    let keys=data.keys()
+    if keys.len()<=40 {return data.clone()}
+    let count=0u64
+    let drop:Set<str>=Set.new()
+    for i in 0..keys.len() {
+        let name=keys[keys.len()-1-i]
+        if draft_text(data.get(name)).is_empty() {continue}
+        count+=1
+        if count>40 {let _=drop.insert(name.clone())}
+    }
+    if drop.is_empty() {return data.clone()}
+    let fields:Vec<(str,J)>=[]
+    for key in keys {
+        let item=data.get(key)
+        if !drop.contains(key) {fields.push((key.clone(),item));continue}
+        if item.get("images").size()>0 || item.get("files").size()>0 || item.get("failed_files").size()>0 {
+            fields.push((key.clone(),item.omit(["text"])))
+        }
+    }
+    obj(fields)
+}
+
+priv fn merge_drafts(mut db: bsqlite.Database, key: str, patch: J, client: str, seq: u64) -> J needs { std.sys.Fs } fails { Problem } {
+    let rows = db.query_params("SELECT v FROM ui WHERE k = ?",[bsqlite.OwnedVal.text(key)]) catch { e => fail ui_store_error(e) }
+    let data = parse(ui_text(rows,0,0))
+    if !data.raw.is_object() { data = obj([]) }
+    for name in patch.keys() {
+        if !ui_changed(mut db,"$key\x1f$name",client,seq)? { continue }
+        let change=patch.get(name)
+        let value=if key=="bloodhand.drafts" {after_delivery(data.get(name),change)} else {change.clone()}
+        if change.has("acknowledge") && data.get(name)==value {continue}
+        if value.raw.is_null() || key=="bloodhand.drafts" { data = data.omit([name.clone()]) }
+        if !value.raw.is_null() { data.put(name,value) }
+    }
+    if key=="bloodhand.drafts" && data.size()>40 {data=bound_drafts(data)}
+    js(data.json())
+}
+
+priv fn update_ui_db(mut db: bsqlite.Database, changes: J, client: str, seq: u64) needs { std.sys.Fs } fails { Problem } {
+    if !changes.raw.is_object() || changes.size() > 100 { fail problem("Invalid workbench state patch.") }
+    let _ = db.exec("BEGIN IMMEDIATE") catch { e => fail ui_store_error(e) }
+    for key in changes.keys() {
+        if !ui_valid(key) { fail problem("Unknown workbench state key.") }
+        let value = changes.get(key)
+        if value.raw.is_object() { value = merge_drafts(mut db,key,value,client,seq)? }
+        else if !ui_changed(mut db,key,client,seq)? { continue }
+        let k = bsqlite.OwnedVal.text(key)
+        if value.raw.is_null() {
+            let _ = db.exec_params("DELETE FROM ui WHERE k = ?",[k]) catch { e => fail ui_store_error(e) }
+        } else if value.raw.is_str() && value.text().len() <= DRAFT_LIMIT {
+            let _ = db.exec_params("INSERT OR REPLACE INTO ui(k,v) VALUES(?,?)",[k,bsqlite.OwnedVal.text(value.text())]) catch { e => fail ui_store_error(e) }
+        } else { fail problem("UI state is too large or invalid.") }
+    }
+    let size = db.query("SELECT SUM(length(CAST(v AS BLOB))) FROM ui") catch { e => fail ui_store_error(e) }
+    if ui_number(size) > UI_LIMIT.to_i64() { fail problem("Saved drafts exceed 96 MB. Remove some attachments before saving more.") }
+    let _ = db.exec("COMMIT") catch { e => fail ui_store_error(e) }
+}
+
+priv fn workbench_state(app: App, request: J) -> J needs { Local } fails { Problem } {
+    if request.has("client") && !request.get("client").raw.is_str() || std.text.char_count(request.s("client")) > 80 ||
+        request.has("seq") && (!request.get("seq").raw.is_number() || request.get("seq").raw.as_u64().is_none()) ||
+        request.n("seq") > 9007199254740991 { fail problem("Invalid draft revision.") }
+    let lock = acquire(join(app.home,".workbench.lock"),true)?
+    defer close_file(move lock)
+    let db=workbench_db(app)?
+    defer bsqlite.Database.close(move db)
+    if request.has("patch") {
+        update_ui_db(mut db,request.get("patch"),request.s("client"),request.n("seq"))?
+        return obj([("ok",jb(true))])
+    }
+    let rows = db.query("SELECT k,v FROM ui") catch { e => fail ui_store_error(e) }
+    let data = obj([])
+    for i in 0..rows.len() { data.put(ui_text(rows,i,0),js(ui_text(rows,i,1))) }
+    obj([("client",js(random_id(12)?)),("data",data)])
+}
+
+priv fn workbench_db(app: App) -> bsqlite.Database needs { std.sys.Fs } fails { Problem } {
+    let path = join(app.home,"workbench.sqlite3")
+    if exists(path) && folded(real(path)) != folded(join(real(app.home),"workbench.sqlite3")) { fail problem("Invalid state database.") }
+    let db = bsqlite.Database.open_rw(path) catch { e => fail ui_store_error(e) }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS ui(k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS revisions(k TEXT PRIMARY KEY,seq INTEGER NOT NULL);") catch { e => {
+        bsqlite.Database.close(move db)
+        fail ui_store_error(e)
+    } }
+    move db
+}

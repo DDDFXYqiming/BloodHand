@@ -1,0 +1,95 @@
+namespace bloodhand_web
+
+test "submitting text cannot clear a newer message being drafted" {
+    let s = State.open("local")
+    let commands = web.Cmds.new<u32>()
+    s.composer = "first"
+    s.attachments = ["one.png"]
+    submit(mut s, mut commands, false)
+    s.composer = "下一条"
+    s.attachments = ["other.png"]
+    let id = s.last_submit
+    accept(mut s, id, parse(r#"{"id":"session","run":"run","text":"first"}"#), mut commands)
+    assert s.composer == "下一条" && s.attachments == ["other.png"]
+    assert s.busy && !s.sending && s.records.len() == 1
+    submit(mut s, mut commands, false)
+    let next = s.last_submit
+    accept(mut s, next, obj([]), mut commands)
+    assert s.composer.is_empty() && s.attachments.is_empty()
+}
+
+test "switching sessions preserves local drafts and ignores the last workbench reply" {
+    let s = State.open("local")
+    let commands = web.Cmds.new<u32>()
+    select_session(mut s, mut commands, "A")
+    s.composer = "unsent"
+    s.attachments = ["one.png"]
+    request_panel(mut s, mut commands, "file", "a")
+    let old = s.last_work
+    select_session(mut s, mut commands, "B")
+    assert s.composer.is_empty() && s.attachments.is_empty() && s.panel.is_empty()
+    accept(mut s, old, obj([("text", val("stale"))]), mut commands)
+    assert s.draft.is_empty()
+    s.composer = "other"
+    select_session(mut s, mut commands, "A")
+    assert s.composer == "unsent" && s.attachments == ["one.png"]
+    select_session(mut s, mut commands, "B")
+    assert s.composer == "other"
+}
+
+test "only the latest review can restore files and a forced action requires the current hash" {
+    let s = State.open("local")
+    let commands = web.Cmds.new<u32>()
+    s.chosen = "session"
+    click(mut s, "rewind", "3", mut commands)
+    click(mut s, "strategy", "code", mut commands)
+    let a = s.last_review
+    dismiss(mut s)
+    click(mut s,"rewind","3",mut commands)
+    click(mut s, "strategy", "both", mut commands)
+    let b = s.last_review
+    let response = parse(r#"{"files":[{"path":"a","conflict":true}],"hash":"fresh","conflict":true}"#)
+    accept(mut s, a, response, mut commands)
+    assert !can_apply(s)
+    accept(mut s, b, response, mut commands)
+    assert can_apply(s)
+    let data = review_data(s, false, true)
+    assert data.yes("force") && data.s("hash") == "fresh" && data.s("what") == "both" && data.n("index") == 3
+    click(mut s, "apply-history", "force", mut commands)
+    assert s.recovering && !can_apply(s)
+    let once = s.last_apply
+    click(mut s, "apply-history", "force", mut commands)
+    assert s.last_apply == once
+    s.composer = "next"
+    accept(mut s, once, parse(r#"{"text":"prior","conversation":true,"files":1}"#), mut commands)
+    assert s.composer == "prior\n\nnext" && s.modal.is_empty() && !s.recovering
+}
+
+test "the review screen distinguishes keeping edits from restoring files" {
+    let s = State.open("local")
+    s.modal = "rewind"
+    s.strategy = "conversation"
+    s.review = parse(r#"{"hash":"digest","off":"No checkpoint","files":[]}"#)
+    assert can_apply(s)
+    s.strategy = "both"
+    assert !can_apply(s)
+    s.review = parse(r#"{"hash":"digest","blocked":true,"files":[{"path":"a"}]}"#)
+    assert !can_apply(s)
+    s.review = parse(r#"{"hash":"digest","files":[{"path":"a","kept":true}]}"#)
+    assert can_apply(s)
+    s.busy = true
+    assert !can_apply(s)
+}
+
+test "workbench review of a historical diff never enables the latest file restore" {
+    let s = State.open("local")
+    let cmds = web.Cmds.new<u32>()
+    s.chosen = "session"
+    s.records = [parse(r#"{"kind":"changes","commit":"old","to":"end","files":[{"path":"a"}]}"#)]
+    click(mut s, "view_changes", "0", mut cmds)
+    assert s.past && !s.all_turns && s.panel == "changes"
+    click(mut s, "scope", "latest", mut cmds)
+    assert !s.past && !s.all_turns
+    click(mut s, "scope", "all", mut cmds)
+    assert !s.past && s.all_turns
+}

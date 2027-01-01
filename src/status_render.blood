@@ -1,0 +1,88 @@
+namespace bloodhand
+
+priv fn footer_style(mut style:terminal.Style,args:str) {
+    let codes=args.split(";")
+    let i=0u64
+    while i<codes.len() {
+        let code=if codes[i].is_empty() {0u64} else {std.num.parse_u64(codes[i]) ?? 1000}
+        i+=1
+        if code==0 {style=terminal.default_style(); continue}
+        if code==39 {style.fg=.Default; continue}
+        if code==49 {style.bg=.Default; continue}
+        let reset=code>=22 && code<=29
+        let mask=match code {
+            1=>terminal.ATTR_BOLD.bits
+            2=>terminal.ATTR_DIM.bits
+            22=>terminal.ATTR_BOLD.bits | terminal.ATTR_DIM.bits
+            3|23=>terminal.ATTR_ITALIC.bits
+            4|24=>terminal.ATTR_UNDERLINE.bits
+            7|27=>terminal.ATTR_REVERSE.bits
+            9|29=>terminal.ATTR_STRIKE.bits
+            _=>0u16
+        }
+        if mask!=0 {
+            if reset {style.attr.bits=style.attr.bits ^ (style.attr.bits & mask)}
+            else {style.attr.bits=style.attr.bits | mask}
+            continue
+        }
+        let color=terminal.ansi(0)
+        if (code>=30 && code<=37) || (code>=40 && code<=47) {color=terminal.ansi((code%10).to_u8())}
+        else if (code>=90 && code<=97) || (code>=100 && code<=107) {color=terminal.ansi((8+code%10).to_u8())}
+        else if code==38 || code==48 {
+            if i+1<codes.len() && codes[i]=="5" {
+                color=terminal.ansi((std.num.parse_u64(codes[i+1]) ?? 0).to_u8())
+                i+=2
+            } else if i+3<codes.len() && codes[i]=="2" {
+                color=terminal.rgb((std.num.parse_u64(codes[i+1]) ?? 0).to_u8(),(std.num.parse_u64(codes[i+2]) ?? 0).to_u8(),(std.num.parse_u64(codes[i+3]) ?? 0).to_u8())
+                i+=4
+            } else {break}
+        } else {continue}
+        if code<40 || (code>=90 && code<100) {style.fg=color} else {style.bg=color}
+    }
+}
+
+priv fn footer_fragments(line:str) -> Vec<TextRow> {
+    let rows:Vec<TextRow>=[]
+    let style=terminal.default_style()
+    let i=0u64
+    while i<line.len() {
+        if line.byte(i)==27 {
+            i+=1
+            if i==line.len() {break}
+            let kind=line.byte(i)
+            if kind>=128 {continue}
+            i+=1
+            if kind=='[' {
+                let start=i
+                while i<line.len() && line.byte(i)>=32 && line.byte(i)<64 {i+=1}
+                if i<line.len() && line.byte(i)>=64 && line.byte(i)<127 {
+                    if line.byte(i)=='m' {footer_style(mut style,line[start..i])}
+                    i+=1
+                }
+            } else if kind==']' || kind=='P' || kind=='_' || kind=='^' || kind=='X' {
+                while i<line.len() {
+                    if line.byte(i)==7 {i+=1; break}
+                    if line.byte(i)==27 && i+1<line.len() && line.byte(i+1)=='\\' {i+=2; break}
+                    i+=1
+                }
+            }
+            continue
+        }
+        if line.byte(i)<32 || line.byte(i)==127 {i+=1; continue}
+        let start=i
+        while i<line.len() && line.byte(i)>=32 && line.byte(i)!=127 {i+=1}
+        rows.push(TextRow {text:safe_terminal_text(line[start..i]),style})
+    }
+    rows
+}
+
+priv fn draw_footer(mut screen:terminal.Screen,row:u64,line:str) {
+    let edge=screen.cols.to_u64()-1
+    let x=1u64
+    for part in footer_fragments(line) {
+        if x>=edge {break}
+        let end=terminal.put_str_clipped(mut screen.grid,x,row,edge-x,part.text,part.style)
+        if end-x<ui.tokens.str_width_with(part.text,screen.grid.width_method) {break}
+        x=end
+    }
+}

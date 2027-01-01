@@ -1,0 +1,102 @@
+namespace bloodhand
+
+priv struct HistoryIndex {
+    priv turns:Vec<J>=[]
+    priv consumed:u64=0
+    priv lines:u64=0
+    priv scanned:u64=0
+}
+
+priv fn history_checkpoint(raw:str,saved:J) -> HistoryIndex {
+    let size=saved.n("consumed")
+    if size==0 || size>raw.len() || raw.byte(size-1)!='\n' || fingerprint(raw[0..size])!=saved.s("hash") {return HistoryIndex {}}
+    let turns=saved.get("turns").list()
+    let lines=saved.n("lines")
+    let cursor=0u64
+    for turn in turns {
+        let offset=turn.n("offset")
+        if offset<cursor || offset>=size || (offset!=0 && raw.byte(offset-1)!='\n') || turn.n("line")>=lines {return HistoryIndex {}}
+        cursor=offset+1
+    }
+    HistoryIndex {turns,lines,consumed:size}
+}
+
+priv fn extend_history(mut index:HistoryIndex,raw:str) {
+    let at=index.consumed
+    while at<raw.len() {
+        let stop=raw.find_from("\n",at) ?? raw.len()
+        let item=parse(raw[at..stop])
+        index.scanned+=1
+        if user_turn(item) {
+            let text=item.s("text")
+            if text.starts_with("<context>") && text.contains("</context>\n\n") {text=cut(text,"</context>\n\n").1}
+            index.turns.push(obj([("offset",jn(at)),("line",jn(index.lines)),("at",item.get("ts")),("text",js(prefix_chars(text,240)))]))
+        } else if item.s("kind")=="rewind" && item.n("users")<index.turns.len() {
+            index.turns.truncate(item.n("users"))
+        }
+        if item.raw.is_object() {index.lines+=1}
+        at=stop+1
+    }
+    index.consumed=raw.len()
+}
+
+priv fn history_index(raw:str,cache:str) -> HistoryIndex needs {std.sys.Fs} {
+    let prior=if cache.is_empty() {J {}} else {load(cache)}
+    let idx=history_checkpoint(raw,prior)
+    extend_history(mut idx,raw)
+    if idx.scanned>0 && raw.ends_with("\n") && !cache.is_empty() {
+        let saved=obj([("hash",js(fingerprint(raw))),("lines",jn(idx.lines)),("consumed",jn(idx.consumed)),("turns",arr(idx.turns))])
+        save(cache,saved) ?? ()
+    }
+    idx
+}
+
+priv fn history_boundary(turn:J,i:u64) -> str {"$i:${turn.n("offset")}"}
+
+priv fn asked_count(dir:str) -> u64 needs {std.sys.Fs} {
+    let raw=read(join(dir,"log/journal.jsonl"))
+    let cache=if directory(join(dir,".state")) {join(dir,".state/history-index.json")} else {""}
+    history_index(raw,cache).turns.len()
+}
+
+priv fn history_page(dir:str,before:str,sent_only:bool) -> J needs {std.sys.Fs} fails {Problem} {
+    if before.is_empty() && sent_only {fail problem("Specify the older page to load.")}
+    let raw=read(join(dir,"log/journal.jsonl"))
+    let cache=if directory(join(dir,".state")) {join(dir,".state/history-index.json")} else {""}
+    let idx=history_index(raw,cache)
+    let end=idx.turns.len()
+    let stop=raw.len()
+    let stop_line=idx.lines
+    if !before.is_empty() {
+        let parts=cut(before,":")
+        end=std.num.parse_u64(parts.0) catch {_=>fail problem("Invalid history cursor.")}
+        let _=std.num.parse_u64(parts.1) catch {_=>fail problem("Invalid history cursor.")}
+        if end==0 || end>=idx.turns.len() || before!=history_boundary(idx.turns[end],end) {
+            fail invalid("history_changed","The selected messages have changed. Reopen the conversation.")
+        }
+        stop=idx.turns[end].n("offset")
+        stop_line=idx.turns[end].n("line")
+    }
+    let start=if end==0 {0u64} else {end-1}
+    while start>0 && end-start<32 {
+        let turn=idx.turns[start-1]
+        if stop_line<turn.n("line") || stop_line-turn.n("line")>420 || stop-turn.n("offset")>524288 {break}
+        start-=1
+    }
+    let offset=if start==0 {0u64} else {idx.turns[start].n("offset")}
+    let older=if start==0 {J {}} else {js(history_boundary(idx.turns[start],start))}
+    let visible=timeline_slice(dir,raw[offset..stop],start,sent_only)
+    if sent_only {
+        let sent:Vec<str>=[]
+        for event in visible {if event.s("kind")=="user" {sent.push(event.s("text"))}}
+        return obj([("sent",strings(sent)),("older",older)])
+    }
+    let previews:Vec<J>=[]
+    if before.is_empty() {
+        for i in 0..start {previews.push(idx.turns[i].pick(["text","at"]))}
+    }
+    let data=obj([("history",J {}),("older",older),("previews",J {}),("first",jn(start))])
+    data.put("history",take_rows(move visible))
+    data.put("previews",take_rows(move previews))
+    data
+}

@@ -1,0 +1,88 @@
+namespace bloodhand
+
+test "tier Responses selection is independent of effort plan streaming and extra request values" {
+    for plan in [true,false] {
+        let cfg=parse(r#"{"provider":"openai-responses","model":"custom-model","stream":false,"reasoning_effort":"high","max_output_tokens":123,"request_extra":{"service_tier":"ignore"}}"#)
+        let base=parse(request_body(cfg,"prompt",[],arr([]),"s",plan))
+        assert !base.has("service_tier") && base.flag("stream",false)==plan && base.has("max_output_tokens")!=plan
+        for key in ["auto","default","priority","flex","fast","scale","ultrafast","future-tier"] {
+            cfg.put("service_tier",js(key))
+            let req=parse(request_body(cfg,"prompt",[],arr([]),"s",plan))
+            assert req.omit(["service_tier"])==base && req.s("service_tier")==key
+            assert parse(ws_request(req.json())?).s("service_tier")==key
+            assert req.get("reasoning").s("effort")=="high" && !req.flag("store",true)
+        }
+    }
+}
+
+test "tier other protocols omit Responses options on the wire and in new sessions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-tier")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for provider in [CHAT,CLAUDE] {
+            app.settings=obj([("provider",js(provider)),("model",js("custom")),("service_tier",js("priority"))])
+            let cfg=new_config(app,app.cwd,true,J {})?
+            assert !cfg.has("service_tier")
+            let before=request_body(cfg,"prompt",[],arr([]),"s",false)
+            cfg.put("service_tier",js("priority"))
+            assert request_body(cfg,"prompt",[],arr([]),"s",false)==before
+        }
+    }
+}
+
+test "tier null model override inherits the connection on every switch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-tier-inherit")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for level in [J {},js("priority")] {
+            app.settings=parse(r#"{"provider":"openai-responses","model":"a","model_options":{"a":{"service_tier":"default"},"b":{"service_tier":"flex"},"c":{"service_tier":null}}}"#)
+            app.settings.put("service_tier",level.clone())
+            let cfg=new_config(app,app.cwd,true,J {})?
+            assert cfg.s("service_tier")=="default"
+            for (model,expected) in [("b",js("flex")),("other",level.clone()),("c",level.clone()),("a",js("default"))] {
+                apply_model(app,mut cfg,model)
+                assert cfg.get("service_tier")==expected && cfg.get("model_defaults").get("service_tier")==level
+            }
+        }
+    }
+}
+
+test "tier invalid names fail before either connection or advanced settings are saved" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-tier-invalid")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"config.json")
+        let before=read(path)
+        for value in [jb(true),jn(123),arr([]),obj([]),js(""),js(" priority"),js("a\n"),js("non\u{a0}breaking"),js("a".repeat(101))] {
+            let option=obj([("service_tier",value.clone())])
+            for data in [option.clone(),obj([("model_options",obj([("custom",option.clone())]))])] {
+                let request=obj([("name",js("not saved")),("config",data.clone())])
+                assert (try modify_connection(app,request)).is_err()
+                assert (try advanced_settings(app,obj([("values",data.clone())]))).is_err()
+                assert read(path)==before
+            }
+        }
+    }
+}
+
+test "tier advanced clear updates a profile without changing an existing session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-tier-profile")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let path=join(app.home,"config.json")
+        let profile=parse(r#"{"name":"test","config":{"provider":"openai-responses","model":"custom","service_tier":"future-tier"},"default":true}"#)
+        let id=modify_connection(app,profile)?.s("id")
+        load_preferences(mut app)
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let old=read(join(dir,"config.json"))
+        assert parse(old).s("service_tier")=="future-tier"
+        let _=advanced_settings(app,parse(r#"{"values":{"service_tier":null}}"#))?
+        let settings=load(path)
+        assert !settings.has("service_tier") && !settings.get("connections").get(id).get("config").has("service_tier")
+        assert read(join(dir,"config.json"))==old
+    }
+}

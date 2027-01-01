@@ -1,0 +1,147 @@
+namespace bloodhand_web
+
+priv struct SideSession {
+    priv id:str=""
+    priv anchor:str=""
+    priv title:str=""
+    priv exporting:bool=false
+}
+
+priv fn side_session_id(id:str) -> str {
+    "row-${std.enc.hex_str(id)}"
+}
+
+priv fn sidebar_anchor(s:State) -> str {
+    "#${side_session_id(first(s.side_session.anchor,s.side_session.id))}-more"
+}
+
+priv fn side_identity(key:str) -> str {
+    if key.starts_with(":pin:") {key[5..].clone()} else {key.clone()}
+}
+
+priv fn side_record(s:State,id:str) -> Value {
+    let found=s.state.lookup("sessions","id",id)
+    if !found.raw.is_null() {return found}
+    if id==s.chosen {return s.active.get("info")}
+    Value {}
+}
+
+priv fn side_busy(s:State,id:str) -> bool {
+    if id==s.chosen {return s.busy || s.sending || !s.shell_job.is_empty()}
+    side_record(s,id).yes("busy")
+}
+
+priv fn side_open(mut s:State,token:str,mut cmds:web.Cmds<u32>) {
+    let id=side_identity(token)
+    if id.is_empty() || s.filter=="trash" || !s.modal.is_empty() {return}
+    if s.menu=="sidebar-session" && s.side_session.anchor==token {
+        let _=close_popup(mut s,true,mut cmds)
+        return
+    }
+    let row=side_record(s,id)
+    if row.raw.is_null() {return}
+    s.side_session=SideSession {id:id.clone(),anchor:token.clone(),title:title(row)}
+    s.menu="sidebar-session"
+    s.input_flow.source_open=false
+    measure_popup(mut s,mut cmds)
+    cmds.focus_sel("#picker-popup")
+}
+
+priv fn ask_trash(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
+    if id.is_empty() || s.undo.request!=0 || side_busy(s,id) {return}
+    let meta=if id==s.chosen {s.active.get("info")} else {side_record(s,id)}
+    s.side_session=SideSession {id:id.clone(),title:first(meta.s("title"),id)}
+    s.target=id.clone()
+    s.menu=""
+    s.modal="confirm-trash"
+    cmds.focus_sel("#cancel-trash")
+}
+
+priv fn trash_caption(s:State) -> str {
+    if s.target==s.side_session.id {first(s.side_session.title,s.target)} else {s.target.clone()}
+}
+
+priv fn sidebar_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="side-menu" || name=="side-context" {
+        if name=="side-context" {let _=close_popup(mut s,false,mut cmds)}
+        side_open(mut s,arg,mut cmds)
+        return true
+    }
+    if name=="side-rename" {
+        if s.modal=="side-rename" && !s.input.trim().is_empty() && s.target==s.side_session.id {
+            let id=s.target.clone()
+            session_action(mut s,"rename",id,mut cmds)
+        }
+        return true
+    }
+    if name!="side-action" {return false}
+    let id=s.side_session.id.clone()
+    if s.menu!="sidebar-session" || id.is_empty() || s.filter=="trash" {return true}
+    let row=side_record(s,id)
+    if row.raw.is_null() {s.menu="";return true}
+    if arg=="export" {
+        s.side_session.exporting=true
+        measure_popup(mut s,mut cmds)
+        cmds.focus_sel("#picker-popup")
+        return true
+    }
+    s.menu=""
+    if arg=="rename" {
+        s.input=row.s("title")
+        s.target=id
+        s.modal="side-rename"
+        cmds.focus_sel("#dialog-field")
+    } else if arg=="pin" || arg=="unpin" {
+        if !row.yes("archived") {session_action(mut s,arg,id,mut cmds)}
+    } else if arg=="archive" || arg=="unarchive" {
+        session_action(mut s,arg,id,mut cmds)
+    } else if arg=="unread" {
+        if !side_busy(s,id) && !row.yes("archived") {activity_request(mut s,mut cmds,"unread",id)}
+    } else if arg=="trash" {
+        if side_busy(s,id) {s.error=page_label(s,"请等待任务结束后再删除。","Wait for the turn to finish.")}
+        else {ask_trash(mut s,id,mut cmds)}
+    } else if arg=="html" || arg=="md" {
+        export_session_file(mut s,id,arg,mut cmds)
+    }
+    true
+}
+
+priv fn sidebar_menu(s:State,mut v:web.View<Msg>) {
+    let rows=menu_entries(s)
+    let count=rows.len()
+    v.div {v=>
+        v.class("popup side-actions")
+        popup_attrs(s,mut v,if s.side_session.exporting {page_label(s,"导出","Export")} else {page_label(s,"会话操作","Session menu")})
+        v.on_keydown(.MenuKey(count,count))
+        menu_items(rows,mut v)
+    }
+}
+
+priv fn side_order(s:State) -> Vec<str> {
+    let ids:Vec<str>=[]
+    for row in sidebar_rows(s) {if row.kind=="session" {ids.push(row.key.clone())}}
+    ids
+}
+
+priv fn sidebar_key(mut s:State,id:str,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing {return false}
+    if s.filter!="trash" && (key.key=="ContextMenu" || key.key=="F10" && key.mods==web.MOD_SHIFT) {
+        cmds.prevent_default()
+        if key.repeat {return false}
+        side_open(mut s,id,mut cmds)
+        return true
+    }
+    if key.mods==0 && (key.key=="ArrowUp" || key.key=="ArrowDown") {
+        cmds.prevent_default()
+        let rows=side_order(s)
+        for i in 0..rows.len() {
+            if rows[i]!=id {continue}
+            if key.key=="ArrowUp" && i==0 && s.filter=="search" {cmds.focus_sel("#filter-sessions")}
+            if key.key=="ArrowUp" && i>0 {cmds.focus_sel("#${side_session_id(rows[i-1])}")}
+            if key.key=="ArrowDown" && i+1<rows.len() {cmds.focus_sel("#${side_session_id(rows[i+1])}")}
+            break
+        }
+        return false
+    }
+    global_key(mut s,key,mut cmds)
+}

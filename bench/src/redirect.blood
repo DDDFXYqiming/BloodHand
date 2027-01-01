@@ -1,0 +1,53 @@
+namespace trials
+
+priv fn redirect_packet(socket:std.os.Fd,status:u64,to:u16,version:str) needs {std.sys.Net} fails {std.sys.IoError,Fault} {
+    let buf=std.bytes.Bytes.new()
+    let finished=false
+    while buf.len()<32768 {
+        let n=std.sys.Net.recv_upto(socket,mut buf,4096)?
+        if n==0 {break}
+        let input=std.text.from_utf8_lossy(buf.view_of())
+        let at=input.find("\r\n\r\n") ?? input.len()
+        if at==input.len() {continue}
+        let size=0u64
+        let agents=0u64
+        let request=input[0..at].lines()
+        for line in request {
+            let lowered=std.text.lower(line)
+            if lowered.starts_with("content-length:") {size=std.num.parse_u64(after(lowered,":").trim()) ?? 32768}
+            if lowered.starts_with("user-agent:") && after(lowered,":").trim()=="bloodhand/$version" {agents+=1}
+        }
+        if input.len()<at+4+size {continue}
+        if agents!=1 {fail bad("Unexpected user agent")}
+        let first=request[0]
+        if first=="POST /v1/form HTTP/1.1" && input[at+4..]!="grant_type=refresh_token" {fail bad("Unexpected form")}
+        if first!="GET /v1/models HTTP/1.1" && first!="POST /v1/form HTTP/1.1" && first!="POST /v1/responses HTTP/1.1" &&
+            first!="POST /v1/messages HTTP/1.1" && first!="POST /v1/chat/completions HTTP/1.1" {fail bad("Unexpected route")}
+        finished=true
+        break
+    }
+    if !finished {fail bad("Incomplete local request")}
+    let text="do-not-repeat-reply"
+    std.sys.Net.send(socket,"HTTP/1.1 $status Redirect\r\nLocation: http://127.0.0.1:$to/elsewhere\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text")?
+}
+
+priv fn redirect_server(target:str,version:str) needs {std.sys.Net,std.sys.Fs} fails {std.sys.IoError,Fault} {
+    let to=std.num.parse_u64(target) ?? 0
+    if to==0 || to>65535 {fail bad("Expected local port")}
+    let server=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:8})?
+    defer std.sys.Net.close_quiet(move server)
+    write("redirect-port","${std.sys.Net.local_port(server)?}")?
+    for code in [301u64,302u64,303u64,307u64,308u64] {
+        for attempt in 0..5 {
+            let socket=std.sys.Net.accept(server)?
+            defer std.sys.Net.close_quiet(move socket)
+            redirect_packet(socket,code,to.to_u16(),version)?
+        }
+    }
+}
+
+priv fn serve_redirects(target:str,version:str) -> u8 needs {std.sys.Net,std.sys.Fs,std.sys.Stdio} fails {Fault} {
+    redirect_server(target,version) catch {std.sys.IoError {kind,..}=>fail bad(kind.message()),_=>?}
+    print_line("redirect checks complete")
+    0
+}

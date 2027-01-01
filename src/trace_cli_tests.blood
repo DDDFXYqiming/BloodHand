@@ -1,0 +1,136 @@
+namespace bloodhand
+
+priv fn cli_probe(app:App,exe:str,args:[str],input:str) -> std.sys.Output needs {Local} fails {Problem} {
+    if exe.is_empty() {fail problem("Missing CLI test executable.")}
+    let cmd=command(exe,args,app.cwd,12)
+    let vars=obj([("BLOODHAND_HOME",js(app.home)),("BLOODHAND_ASSETS",js(app.assets))])
+    cmd.env=.Some(child_env(parse(r#"{"inherit":"core"}"#),vars))
+    pipe_input(cmd,input)?
+}
+
+priv fn trace_fixture(app:App) -> (str,Trace) needs {Local} fails {Problem} {
+    let dir=new_session(app,app.cwd,true,true,J {})?
+    let t=start_trace(app,leaf(dir))?
+    trace_request(mut t,r#"{"input":[{"role":"user","content":"first"}],"tools":[]}"#,"input",1)?
+    (dir,t)
+}
+
+test "trace cli confirmed deletion removes only the selected session and its separate trace" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trace-rm")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let (dir,t)=trace_fixture(app)?
+        let (keep,other)=trace_fixture(app)?
+        assert t.dir==join(app.home,"trace/${leaf(dir)}") && !file(join(dir,"log/requests.jsonl"))
+        list_history(app,["rm",leaf(dir),"-y"])?
+        assert !exists(dir) && !exists(t.dir)
+        assert directory(keep) && file(join(other.dir,"requests.jsonl"))
+    }
+}
+
+test "trace cli confirmed deletion is refused while a different process owns the session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trace-busy")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let (dir,t)=trace_fixture(app)?
+        let id=leaf(dir)
+        let lock=session_lock(dir)?
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        let rejected=try list_history(app,["rm",id.clone(),"-y"])
+        let result=try cli_probe(app,exe,["sessions","rm",id.clone(),"-y"],"")
+        close_file(move lock)
+        let .Err(e)=rejected else {fail problem("Session lock was ignored.")}
+        assert e.status==1 && e.code=="session_busy" && e.message.contains("working in that session")
+        if !exe.is_empty() {
+            let refused=result?
+            assert refused.status is .Code(1) && refused.stderr.contains("working in that session")
+        }
+        assert directory(dir) && directory(t.dir)
+        list_history(app,["rm",id,"-y"])?
+        assert !exists(dir) && !exists(t.dir)
+    }
+}
+
+test "trace cli EOF blank and no preserve both folders while a single y confirms the displayed id" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trace-confirm")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let (dir,t)=trace_fixture(app)?
+        let id=leaf(dir)
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {return}
+        for response in ["","\n","n\n","yes\n"] {
+            let result=cli_probe(app,exe,["sessions","rm",id.clone()],response)?
+            assert result.status is .Code(1) && result.stdout.contains("Delete session $id")
+            assert std.text.lower(result.stderr).contains("nothing was deleted")
+            assert directory(dir) && directory(t.dir)
+        }
+        let result=cli_probe(app,exe,["sessions","rm",id.clone()],"Y\n")?
+        assert result.status is .Code(0) && !exists(dir) && !exists(t.dir)
+    }
+}
+
+test "trace cli every retry and context edit rebuilds the actual wire with addressable removed items" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trace-removed")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let (dir,t)=trace_fixture(app)?
+        let first=r#"{"input":[{"role":"user","content":"first"}],"tools":[]}"#
+        trace_response(mut t,.Err(invalid("http_503","overloaded")),ticks())?
+        trace_request(mut t,first,"input",1)?
+        let old:Vec<J>=[]
+        for text in ["first","status","result","last"] {old.push(obj([("role",js("user")),("content",js(text))]))}
+        let third=obj([("input",arr(old)),("tools",arr([]))]).json()
+        trace_request(mut t,third,"input",2)?
+        let edited=[user_message(RESPONSES,"new context",[])]
+        trace_edit(mut t,2,"mid-turn",old,edited)?
+        let final=obj([("input",arr(edited)),("tools",arr([]))]).json()
+        trace_request(mut t,final,"input",3)?
+        let seen=start_trace(app,leaf(dir))?
+        let logs=read(join(t.dir,"requests.jsonl")).lines()
+        let blobs=trace_blobs(t.dir)?
+        let edit=parse(logs[4])
+        assert edit.get("after")==strings(seen.last) && edit.get("removed").size()==4 && edit.get("added").size()==1
+        for key in edit.get("removed").list() {assert (try blobs.get(key.text())).is_ok()}
+        let last:Vec<str>=[]
+        let bodies:Vec<str>=[]
+        for raw in logs {
+            let row=parse(raw)
+            if row.s("kind")!="request" {continue}
+            trace_apply(mut last,row)?
+            bodies.push(trace_body(row,blobs,last)?)
+        }
+        assert bodies==[first.clone(),first,third,final]
+        assert seen.n==4 && !exists(join(dir,"log/blobs.jsonl")) && !exists(join(dir,"log/requests.jsonl"))
+    }
+}
+
+test "trace cli lists outcomes verifies original bytes and rebuilds a specific request from an independent process" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-trace-cli")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let (dir,t)=trace_fixture(app)?
+        let id=leaf(dir)
+        let response=parse(r#"{"status":"completed","output":[],"usage":{"input_tokens":1000,"output_tokens":12}}"#)
+        trace_response(mut t,.Ok(digest(RESPONSES,response,true)?),ticks())?
+        let body=r#"{"input":[{"role":"user","content":"first"},{"role":"user","content":"second 🔎"}],"tools":[]}"#
+        trace_request(mut t,body,"input",2)?
+        trace_response(mut t,.Ok(digest(RESPONSES,response,true)?),ticks())?
+        inspect_trace(app,[id.clone(),"--verify"])?
+        let exe=env("BLOODHAND_TEST_ENGINE")
+        if exe.is_empty() {return}
+        let listing=cli_probe(app,exe,["trace",id.clone()],"")?
+        assert listing.status is .Code(0) && listing.stdout.contains("2 requests (0 failed)") && listing.stdout.contains("ok · 1,000 in")
+        let check=cli_probe(app,exe,["trace",id.clone(),"--verify"],"")?
+        assert check.status is .Code(0) && check.stdout.contains("2 of 2 requests rebuild exactly")
+        let request=cli_probe(app,exe,["trace",id.clone(),"--request","2"],"")?
+        assert request.status is .Code(0) && request.stdout.trim()==body
+        let missing=cli_probe(app,exe,["trace",id,"--request","3"],"")?
+        assert !(missing.status is .Code(0))
+    }
+}

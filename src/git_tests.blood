@@ -1,0 +1,207 @@
+namespace bloodhand
+
+priv fn git_fixture(app: App) -> Repo needs { Local } fails { Problem } {
+    let repo = Repo { root:app.cwd.clone(),program:std.sys.which("git",.BinaryOnly) ?? "" }
+    let _ = repo_write(repo,["init","-b","main","-q"])?
+    for (key,value) in [("user.name","Test"),("user.email","test@localhost"),("commit.gpgsign","false"),("core.autocrlf","false"),
+        ("core.hooksPath",join(app.home,"none"))] {
+        let _ = repo_write(repo,["config","--local",key.clone(),value.clone()])?
+    }
+    repository(app.cwd)?
+}
+
+priv fn git_fixture_request(app: App, action: str, patch: J) -> J needs { Local } fails { Problem } {
+    let request = obj([("op",js("git")),("action",js(action))])
+    request.merge(patch)
+    workspace_git(app,app.cwd,request)?
+}
+
+test "Git header quick actions follow branch conditions and preserve pull request state" {
+    for (repo,branch,remote,changes,ahead,behind,pr,expected) in [
+        (false,"main","origin",0u64,0u64,0u64,"",""),(true,"","origin",1,0,0,"",""),
+        (true,"main","",2,0,0,"","commit"),(true,"feat","origin",2,0,1,"","commit"),
+        (true,"main","origin",2,0,0,"","commit-push"),(true,"feat","origin",2,0,0,"","commit-push-pr"),
+        (true,"feat","origin",2,0,0,"OPEN","commit-push"),(true,"feat","origin",0,0,3,"","pull"),
+        (true,"feat","origin",0,1,3,"",""),(true,"main","origin",0,1,0,"","push"),
+        (true,"feat","origin",0,1,0,"","push-pr"),(true,"feat","origin",0,0,0,"OPEN","view-pr"),
+        (true,"feat","origin",0,0,0,"","pr"),(true,"main","origin",0,0,0,"","")
+    ] {
+        let q = branch_action(obj([("repo",jb(repo)),("branch",js(branch)),("remote",js(remote)),("changes",jn(changes)),
+            ("ahead",jn(ahead)),("behind",jn(behind)),("pr",obj([("state",js(pr))])),("default",js("main")),("upstream",js("origin/x"))]))
+        assert q.s("action") == expected && !q.s("label").is_empty()
+        if expected.is_empty() { assert !q.s("hint").is_empty() }
+    }
+}
+
+test "Git browser PR links encode both refs and exclude credentials" {
+    assert repo_web("git@github.com:me/proj.git") == "https://github.com/me/proj"
+    assert repo_web("https://github.com/me/proj.git") == "https://github.com/me/proj"
+    assert repo_web("ssh://git@gitlab.example.com:22/team/proj.git") == "https://gitlab.example.com/team/proj"
+    assert repo_web("https://user:abc@github.com/me/repo.git") == "https://github.com/me/repo"
+    assert repo_web("/some/local/path").is_empty() && !valid_remote("--all") && !valid_remote("a/../b")
+    let url = compare_url(obj([("web",js("https://github.com/me/proj")),("default",js("rel/1")),("branch",js("fix/#1"))]))?
+    assert url == "https://github.com/me/proj/compare/rel%2F1...fix%2F%231?expand=1"
+}
+
+priv fn git_panel_scenario() needs { Local } fails { Problem } {
+    let tmp = std.r#test.TempDir.with_prefix("bh-git") catch { _ => fail problem("Temp directory creation failed.") }
+    defer tmp.close_quiet()
+    let app = temporary_app(tmp.path())?
+    let repo = git_fixture(app)?
+    let path = "文件 [v1].txt"
+    let patch = obj([("paths",strings([path.clone()]))])
+    let disk_path = join(app.cwd,path)
+    write(disk_path,"test\n")?
+    let status = git_fixture_request(app,"",J {})?
+    assert status.get("files").at(0).s("path") == path && status.s("branch")=="main"
+    let view = obj([("op",js("git-diff")),("path",js(path)),("untracked",jb(true))])
+    assert workspace_git(app,app.cwd,view)?.s("patch")=="+test"
+    let _ = git_fixture_request(app,"stage",patch)?
+    view.put("untracked",jb(false))
+    view.put("staged",jb(true))
+    assert workspace_git(app,app.cwd,view)?.s("patch").contains("+test")
+    let _ = git_fixture_request(app,"unstage",patch)?
+    assert file(disk_path)
+    let _ = git_fixture_request(app,"commit-all",obj([("message",js("base"))]))?
+    write(disk_path,"edited\n")?
+    assert (try git_fixture_request(app,"discard",patch)) is .Err(_)
+    assert read(disk_path) == "edited\n"
+    let _ = git_fixture_request(app,"stash",J {})?
+    assert read(disk_path) == "test\n"
+    let _ = git_fixture_request(app,"stash-pop",J {})?
+    assert read(disk_path) == "edited\n"
+    patch.put("confirm",jb(true))
+    let _ = git_fixture_request(app,"discard",patch)?
+    assert read(disk_path) == "test\n"
+    let _ = repo_write(repo,["mv","--",path.clone(),"new name"])?
+    let row = repo_rows(repo)?[0]
+    assert row.s("from") == path && row.s("path") == "new name"
+    assert (try git_entry(repo,"../private")) is .Err(_)
+    assert (try git_entry(repo,".git/config")) is .Err(_)
+}
+
+test "Git panel provides staged and untracked diffs, literal filenames, stash, discard and rename" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        git_panel_scenario() catch { e => { warn(e.message); fail e } }
+    }
+}
+
+priv fn git_filter_scenario() needs { Local } fails { Problem } {
+    let tmp = std.r#test.TempDir.with_prefix("bh-filter") catch { _ => fail problem("Temp directory creation failed.") }
+    defer tmp.close_quiet()
+    let app = temporary_app(tmp.path())?
+    let repo = git_fixture(app)?
+    write(join(app.cwd,"file.txt"),"base")?
+    let _ = repo_commit(repo,"initial",true)?
+    write(join(app.cwd,".gitattributes"),"*.txt filter=bloodhand-test\n")?
+    let _ = repo_write(repo,["config","filter.bloodhand-test.clean","echo ran > unexpected; cat"])?
+    let _ = repo_write(repo,["config","filter.bloodhand-test.required","true"])?
+    let _ = repo_write(repo,["config","diff.external","unavailable"])?
+    write(join(app.cwd,"file.txt"),"updated")?
+    let rows = repo_rows(repo)?
+    assert rows.len()==2 && rows[0].flag("unchecked",false)
+    let diff = git_difference(repo,obj([("op",js("git-diff")),("path",js("file.txt"))]))?
+    assert diff.s("patch").contains("+updated")
+    assert !file(join(app.cwd,"unexpected"))
+}
+
+test "Git reading a panel never runs clean filters or external diffs and marks unchecked paths" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        git_filter_scenario() catch { e => { warn(e.message); fail e } }
+    }
+}
+
+priv fn git_tree_scenario() needs { Local } fails { Problem } {
+    let tmp = std.r#test.TempDir.with_prefix("bh-tree") catch { _ => fail problem("Temp directory creation failed.") }
+    defer tmp.close_quiet()
+    let app = temporary_app(tmp.path())?
+    let repo = git_fixture(app)?
+    write(join(app.cwd,"base"),"base")?
+    let _ = repo_commit(repo,"base",true)?
+    set_trust(app,app.cwd,true)?
+    app.settings = load(join(app.home,"config.json"))
+    let tree = obj([("branch",js("feature/树")),("base",js("main"))])
+    let dir = create_workspace_session(app,obj([("cwd",js(app.cwd)),("worktree",tree)]))?
+    let info = load(join(dir,"session.json"))
+    assert folded(info.s("project")) == folded(app.cwd)
+    assert info.s("cwd") != app.cwd && load(join(dir,"config.json")).flag("project_instructions",false)
+    let linked = repository(info.s("cwd"))?
+    write(join(linked.root,"base"),"changed")?
+    assert (try merge_back(app,linked)) is .Err(_)
+    let _ = repo_commit(linked,"change",true)?
+    assert merge_back(app,linked)?.s("into") == "main"
+    assert read(join(app.cwd,"base")) == "changed"
+    assert (try remove_worktree(app,repo,linked.root)) is .Err(_)
+    move_session(app,leaf(dir),false)?
+    let _ = remove_worktree(app,repo,linked.root)?
+    assert !directory(linked.root)
+}
+
+test "Git worktree retains base trust and project, merges back only committed work, refuses live removals" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        git_tree_scenario() catch { e => { warn(e.message); fail e } }
+    }
+}
+
+priv fn git_push_scenario() needs { Local } fails { Problem } {
+    let tmp = std.r#test.TempDir.with_prefix("bh-push") catch { _ => fail problem("Temp directory creation failed.") }
+    defer tmp.close_quiet()
+    let app = temporary_app(tmp.path())?
+    let repo = git_fixture(app)?
+    write(join(app.cwd,"test"),"one")?
+    let _ = repo_commit(repo,"initial",true)?
+    let bare = join(app.home,"bare.git")
+    let _ = repo_write(repo,["init","--bare","-b","main",bare.clone()])?
+    let _ = repo_write(repo,["remote","add","origin",bare])?
+    let _ = repo_write(repo,["branch","other"])?
+    let _ = repo_write(repo,["config","remote.origin.push","refs/heads/*:refs/heads/*"])?
+    let _ = repo_write(repo,["config","remote.origin.receivepack","unavailable-local-test-receive-pack"])?
+    let initial=git_overview(app,repo,false,false)?
+    assert initial.s("push_to")=="origin/main"
+    for invalid in [js(""),js("-all"),js("other"),js("origin/../other"),js("ORIGIN"),js("origin "),js(join(app.home,"bare.git")),jn(1),jb(false)] {
+        assert (try repo_push(repo,obj([("upstream",invalid.clone())]))).is_err()
+    }
+    let data = obj([("expect",js("origin/main"))])
+    assert (try git_fixture_request(app,"push",data)) is .Err(_)
+    data.put("confirm",jb(true))
+    let _ = git_fixture_request(app,"push",data)?
+    assert git_overview(app,repo,true,false)?.s("push_to")=="origin/main"
+    assert !repo_try(repo,["ls-remote","--heads","origin"]).contains("other")
+    let _ = git_fixture_request(app,"branch",obj([("branch",js("next"))]))?
+    assert (try git_fixture_request(app,"push",data)) is .Err(_)
+    assert !repo_try(repo,["ls-remote","--heads","origin"]).contains("next")
+    data.put("expect",js("origin/next"))
+    data.put("message",js("result"))
+    write(join(app.cwd,"test"),"two")?
+    let _ = git_fixture_request(app,"commit-push",data)?
+    assert repo_try(repo,["ls-remote","--heads","origin"]).contains("next")
+    assert repo_try(repo,["rev-parse","--abbrev-ref","@{upstream}"]) == "origin/next"
+}
+
+test "Git push is scoped to a single explicit ref and rejects stale targets using only a local bare repository" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        git_push_scenario() catch { e => { warn(e.message); fail e } }
+    }
+}
+
+test "release 022 feature branch pushes to its own remote name and unstages both sides of a rename" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-022-git")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let repo=git_fixture(app)?
+        write(join(app.cwd,"before.txt"),"sample")?
+        let _=repo_commit(repo,"init",true)?
+        let _=repo_write(repo,["remote","add","origin",join(app.home,"local.git")])?
+        let _=repo_write(repo,["update-ref","refs/remotes/origin/main","HEAD"])?
+        let _=repo_write(repo,["switch","-c","topic","--track","origin/main"])?
+        let _=repo_write(repo,["config","push.default","simple"])?
+        let plan=push_plan(repo,"")?
+        assert plan.target=="topic" && plan.remote=="origin" && plan.track
+        let _=repo_write(repo,["config","push.default","upstream"])?
+        assert push_plan(repo,"")?.target=="main"
+        let _=repo_write(repo,["mv","before.txt","after.txt"])?
+        let _=git_path_action(repo,parse(r#"{"action":"unstage","paths":["after.txt"]}"#))?
+        assert repo_try(repo,["diff","--cached","--name-only"]).is_empty() && file(join(app.cwd,"after.txt"))
+    }
+}

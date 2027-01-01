@@ -1,0 +1,164 @@
+namespace bloodhand
+
+priv fn terminal_fixture() -> Console {
+    Console { app: sample_app(), overrides: obj([]), config: obj([("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("high"))]) }
+}
+
+priv fn terminal_feed(mut c: Console, mut screen: terminal.Screen, input: [u8]) needs { Local } fails { Problem } {
+    screen.keys_from_start()
+    loop {
+        let event = screen.read_event(input)
+        if event is .None { break }
+        terminal_event(mut c, screen, event)?
+    }
+}
+
+priv fn sample_screen(cols: u16, rows: u16) -> terminal.Screen {
+    terminal.Screen.from_caps(terminal.caps_from_term_env(terminal.Env { term_name: "xterm-256color" }), .Dark, cols, rows)
+}
+
+test "terminal raw UTF8 input, combining marks and ZWJ emoji move and delete by grapheme" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = terminal_fixture()
+        let screen = sample_screen(80, 24)
+        terminal_feed(mut c, mut screen, "你好é👨‍👧🧑🏽‍💻")?
+        assert c.draft == "你好é👨‍👧🧑🏽‍💻"
+        console_key(mut c, terminal.KEY_LEFT, 0)?
+        console_key(mut c, terminal.KEY_BACKSPACE, 0)?
+        assert c.draft == "你好é🧑🏽‍💻"
+        console_key(mut c, terminal.KEY_BACKSPACE, 0)?
+        assert c.draft == "你好🧑🏽‍💻"
+        console_key(mut c, terminal.KEY_DELETE, 0)?
+        assert c.draft == "你好"
+        assert c.pos == c.draft.len()
+        console_key(mut c, terminal.KEY_HOME, 0)?
+        console_key(mut c, terminal.KEY_BACKSPACE, 0)?
+        assert c.pos == 0 && c.draft == "你好"
+    }
+}
+
+test "bracketed paste never submits a multi-line shell command and scroll keys preserve the draft" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = terminal_fixture()
+        let screen = sample_screen(80, 24)
+        terminal_feed(mut c, mut screen, "\x1b[200~!!test\r\nline 2\n中文\x1b[201~")?
+        assert c.draft == "!!test\nline 2\n中文"
+        assert c.dir.is_empty() && c.history.is_empty() && c.shell.is_empty()
+        console_key(mut c, terminal.KEY_PAGE_UP, 0)?
+        assert c.page > 0
+        console_key(mut c, terminal.KEY_PAGE_DOWN, 0)?
+        assert c.page == 0
+        console_event(mut c, obj([("type", js("text")), ("delta", js("a streaming reply"))]))
+        assert c.live == "a streaming reply" && c.draft == "!!test\nline 2\n中文"
+        console_key(mut c, 111, terminal.MOD_CTRL)?
+        assert c.verbose
+        console_key(mut c, terminal.KEY_ENTER, terminal.MOD_SHIFT)?
+        assert c.draft.ends_with("中文\n")
+    }
+}
+
+test "terminal wrapping uses cells, removes controls and handles very small screens" {
+    let c = terminal_fixture()
+    let raw = "终端👨‍👧 é \x1b]52;c;SGVsbG8=\x07\n下一行"
+    assert !safe_terminal_text(raw).contains("\x1b")
+    assert !safe_terminal_text(raw).contains("\x07")
+    assert safe_terminal_text(raw).contains("👨‍👧")
+    push_line(mut c, "assistant", raw)
+    fill_draft(mut c, "这是多行\n".repeat(12))
+    console_menu(mut c, "model")
+    for i in 0..41 { pick_option(mut c, "option $i", "$i") }
+    c.selected = 38
+    for pair in [(1u16,1u16),(18,6),(19,7),(27,10),(80,24)] {
+        let screen = sample_screen(pair.0, pair.1)
+        console_view(mut screen, c, 10)
+        let _ = screen.present(1)
+        assert screen.cols == pair.0 && screen.rows == pair.1
+    }
+}
+
+test "terminal options keep first messages, subcommand flags and no-id resume separate" {
+    let initial = options(["--cwd","work","中文","--effort","high"])?
+    assert !initial.headless && initial.prompt == "中文" && initial.cwd == "work"
+    assert initial.overrides.s("reasoning_effort") == "high"
+    let menu = options(["--resume"])?
+    assert menu.resume && menu.id.is_empty() && !menu.headless
+    let headless = options(["-p","-","--json","-c"])?
+    assert headless.json && headless.headless && headless.latest
+    let daemon = options(["web","--stop"])?
+    assert daemon.verb == "web" && daemon.args == ["--stop"]
+    assert (try options(["-c","--resume"])).is_err()
+    assert (try options(["--fork"])).is_err()
+}
+
+test "shell context sharing is explicit and never sends a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !find_bash().is_empty()
+        {
+            let tmp = std.r#test.TempDir.with_prefix("bh-console-share")?
+            defer tmp.close_quiet()
+            let app = temporary_app(tmp.path())?
+            let c = Console { app, overrides: obj([]) }
+            run_input(mut c, "!!printf private-value", false)?
+            assert c.log[c.log.len() - 1].s("text").contains("private-value")
+            assert !read(join(c.dir, "transcript.json")).contains("private-value")
+            assert !read(join(c.dir, "log/journal.jsonl")).contains("private-value")
+            run_input(mut c, "!printf hello; printf stderr >&2; exit 3", false)?
+            let items = load(join(c.dir, "transcript.json")).get("items")
+            assert items.size() == 1
+            assert content_text(items.at(0).get("content")) == "I ran this command myself:\n$ printf hello; printf stderr >&2; exit 3\nhellostderr\n[exit 3]"
+            assert c.job.is_empty()
+            assert (try run_input(mut c, "/resum", false)).is_err()
+            assert c.job.is_empty()
+        }
+    }
+}
+
+test "completion extends a common prefix, supports a directory and skips parent paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-console-tab")?
+        defer tmp.close_quiet()
+        let c = terminal_fixture()
+        c.app = temporary_app(tmp.path())?
+        write(join(c.app.cwd, "资料甲.txt"), "A")?
+        write(join(c.app.cwd, "资料乙.txt"), "B")?
+        mkdir(join(c.app.cwd, "folder"))?
+        fill_draft(mut c, "参考 @资")
+        complete_input(mut c)
+        assert c.draft == "参考 @资料"
+        insert_input(mut c, "乙")
+        complete_input(mut c)
+        assert c.draft == "参考 @资料乙.txt "
+        fill_draft(mut c, "@fo")
+        complete_input(mut c)
+        assert c.draft == "@fo"
+        write(join(c.app.cwd, "folder/file.txt"),"text")?
+        complete_input(mut c)
+        assert c.draft == "@folder/"
+        fill_draft(mut c, "@../")
+        complete_input(mut c)
+        assert c.draft == "@../"
+    }
+}
+
+priv fn temporary_app(folder: str) -> App needs { Local } fails { Problem } {
+    let app = sample_app()
+    app.cwd = join(folder, "work")
+    app.home = join(folder, "profile")
+    app.assets = resources()?
+    app.catalog = read_object(join(app.assets, "catalog.json"))?
+    mkdir(app.cwd)?
+    mkdir(app.home)?
+    app
+}
+
+test "explicit inline skill notes follow FreeHand prose, spacing and fence rules" {
+    let demo = obj([("kind", js("skill")), ("path", js("docs/SKILL.md"))])
+    let commands = obj([("x", demo.clone()), ("demo", demo.clone())])
+    assert inline_names("please /demo?a /x! /x /demo.more /x/path /x中文 /x- /x") == ["demo", "x", "x-"]
+    assert inline_names("`` /x ` /demo `` /demo\n~~~~ shell\n/x\n~~~\n/x\n~~~~\n/demo") == ["demo"]
+    assert inline_names("` open\n/x\n` /demo") == ["demo"]
+    assert expand_command(commands, "/x\ntry /demo!") ==
+        "Use the `x` skill: read docs/SKILL.md first and follow it.\n\ntry /demo!\n\nUse the `demo` skill: read docs/SKILL.md first and follow it."
+    assert expand_command(commands, "/unknown /x") == "/unknown /x"
+    assert !command_name("_bad") && !command_name("a".repeat(41)) && command_name("a1__-")
+}

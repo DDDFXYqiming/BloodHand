@@ -1,0 +1,128 @@
+namespace bloodhand
+
+priv fn bounded_cli_session(app:App) -> str needs {Local} fails {Problem} {
+    new_session(app,app.cwd,false,false,parse(r#"{"max_cost_usd":0,"auth":"none","api_base":"http://127.0.0.1:1/v1"}"#))?
+}
+
+test "headless history first turn has one journal entry and a closed file checkpoint even on a budget stop" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-cli-history")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=bounded_cli_session(app)?
+        write(join(app.cwd,"work.txt"),"before")?
+        let _=execute(app,dir,J {},"hello there",[],Output {},false,false)?
+        let rows=load(join(dir,"messages.json"))
+        let snapshots=load(join(dir,"snapshots.json"))
+        assert rows.size()==1 && rows.at(0).s("text")=="hello there" && rows.at(0).n("items")==0
+        assert valid_oid(rows.at(0).s("commit")) && snapshots.at(0).s("commit")==rows.at(0).s("commit")
+        assert valid_oid(snapshots.at(0).s("end"))
+        let shown=timeline(dir)
+        assert shown[0].s("text")=="hello there" && shown[0].flag("initial",false)
+        assert asked_count(dir)==1 && read(join(dir,"log/journal.jsonl")).split("\"kind\":\"user\"").len()==2
+        let meta=load(join(dir,".state/meta.json"))
+        assert meta.n("model_calls")==0 && meta.s("status")=="stopped_max_cost"
+    }
+}
+
+test "headless history refused lock leaves no records even when a new task was supplied" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-cli-busy")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=bounded_cli_session(app)?
+        let held=session_lock(dir)?
+        defer close_file(move held)
+        for task in ["","not this one"] {
+            let .Err(e)=try execute(app,dir,J {},task,[],Output {},false,false) else {fail problem("Busy session accepted")}
+            assert e.status==2 && e.code=="session_busy" && e.message.contains("already running")
+            for name in ["messages.json","snapshots.json","log/journal.jsonl","task.md"] {assert !exists(join(dir,name))}
+        }
+    }
+}
+
+test "headless history resume records the previous transcript length and the next independent snapshot" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-cli-resume")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=bounded_cli_session(app)?
+        let _=execute(app,dir,J {},"first question",[],Output {},false,false)?
+        let before=load(join(dir,"transcript.json")).get("items").size()
+        write(join(app.cwd,"work.txt"),"after")?
+        let _=execute(app,dir,J {},"second question",[],Output {},false,false)?
+        let rows=load(join(dir,"messages.json"))
+        assert rows.size()==2 && rows.at(0).s("text")=="first question" && rows.at(1).s("text")=="second question"
+        assert rows.at(1).n("items")==before && before>0
+        assert rows.at(0).s("commit")!=rows.at(1).s("commit") && valid_oid(rows.at(1).s("commit"))
+        let users:Vec<str>=[]
+        for row in timeline(dir) {if user_turn(row) {users.push(row.s("text"))}}
+        assert users==["first question","second question"]
+    }
+}
+
+priv fn offline_session(app:App,edit:J) -> Session needs {Local} fails {Problem} {
+    let s=tool_session(app)?
+    s.items=[user_message(RESPONSES,"first",[]),assistant_message(RESPONSES,"accepted")]
+    checkpoint(mut s)?
+    if !edit.raw.is_null() {
+        s.items.push(edit.clone())
+        write(join(s.dir,"transcript.json"),frame_json(s.other,s.items,false,false))?
+    } else {share_output(app,s.dir,"I ran this command myself:\n$ true")?}
+    let resumed=open_session(s.dir,true,Output {})?
+    resumed.trace=start_trace(app,leaf(s.dir))?
+    begin_turn_input(app,mut resumed,"after restart",[],.None)?
+    resumed
+}
+
+test "offline history rejected after restart creates a single traced edit and keeps the new input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-offline-reject")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let orphan=parse(r#"{"type":"function_call_output","call_id":"orphan","output":"invalid"}"#)
+        let s=offline_session(app,orphan)?
+        let path=join(s.dir,".state/transcript.last_good.json")
+        assert s.pending && s.tail.len()==1 && !read(path).contains("orphan")
+        assert s.meta.n("transcript_edits")==1 && arr(s.items).json().contains("orphan")
+        let reason=invalid("http_400","No tool call found for function call output with call_id orphan.")
+        assert recover_rejection(mut s,reason)? && !s.pending && !s.meta.flag("transcript_edit_pending",true)
+        let after=read(join(s.dir,"transcript.json"))
+        for raw in [after,read(path)] {
+            let items=parse(raw).get("items")
+            for item in items.list() {assert item.s("call_id")!="orphan"}
+            assert items.json().contains("last accepted transcript was restored") && items.json().contains("after restart")
+        }
+        assert read(join(s.trace.dir,"requests.jsonl")).split("\"kind\":\"edit\"").len()==2
+        let log=read(join(s.dir,"log/journal.jsonl"))
+        assert log.split("transcript_edit").len()==2 && log.split("transcript_revert").len()==2 && log.contains("between turns")
+    }
+}
+
+test "offline history context already saved by a user command survives restart without an extra edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-offline-saved")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=offline_session(app,J {})?
+        assert !s.pending && s.meta.n("transcript_edits")==0 && arr(s.items).json().contains("I ran this command myself")
+        assert !read(join(s.dir,"log/journal.jsonl")).contains("transcript_edit")
+    }
+}
+
+test "offline history accepted edit is promoted to the last good file exactly once" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-offline-accept")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=offline_session(app,user_message(RESPONSES,"offline addition",[]))?
+        let good=join(s.dir,".state/transcript.last_good.json")
+        assert s.pending && !read(good).contains("offline addition")
+        accept_context(mut s)
+        checkpoint(mut s)?
+        assert read(good).contains("offline addition") && read(good).contains("after restart")
+        let reopened=open_session(s.dir,true,Output {})?
+        offline_edit(mut reopened)?
+        assert !reopened.pending && reopened.meta.n("transcript_edits")==1
+    }
+}

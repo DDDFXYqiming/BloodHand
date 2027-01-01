@@ -1,0 +1,164 @@
+namespace bloodhand
+
+priv fn waiting_request() -> J {
+    parse(r#"{"questions":[{"title":"Export format?","options":["JSON","CSV"]},{"title":"File name?"}],"wait":true}"#)
+}
+
+priv fn blocked_question(app:App,dir:str,control:str) -> J needs {Local} fails {Problem} {
+    let out=Output {control:control.clone(),path:join(control,"events.jsonl"),turn:1,deadline:ticks()+7000}
+    let s=open_session(dir,true,out)?
+    s.cfg.put("provider",js(RESPONSES))
+    provide {Connected} {
+        run_call(app,mut s,tool_input("request_user_input",waiting_request().json()),1)?
+    }
+    let result=parse(s.items[s.items.len()-1].s("output"))
+    let _=deliver_inbox(mut s)?
+    result.put("body",js(request_body(s.cfg,"",s.items,arr([]),"",false)))
+    result
+}
+
+priv fn respond_to_question(control:str) -> J needs {std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio} fails {Problem} {
+    let path=join(control,"questions.json")
+    let deadline=ticks()+6000
+    while ticks()<deadline && load(path).size()==0 {pause(10)}
+    let groups=load(path)
+    if groups.size()!=1 {fail problem("The request was not published.")}
+    let id=groups.keys()[0].clone()
+    if inbox(control).len()!=1 {fail problem("The pending message was consumed during a question.")}
+    let invalid_reply=obj([("id",js(id)),("answers",strings(["JSON"]))])
+    if (try send_answer(control,invalid_reply)).is_ok() || !load(path).has(id) || file(join(control,"answer-$id.json")) {
+        fail problem("A partial reply or queue entry satisfied the wait.")
+    }
+    let response=obj([("id",js(id)),("answers",strings(["JSON","demo.json"]))])
+    send_answer(control,response)?
+}
+
+test "question contract synchronous tool waits for a complete answer alongside a queued message and retains timing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-answer-sync")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let control=boundary_job(app,dir)?
+        let _=queue_message(control,obj([("text",js("Also add tests"))]))?
+        let (worker,person)=scope {
+            let responder=fork {try respond_to_question(control)}
+            let observed=try blocked_question(app,dir,control)
+            (observed,responder.join_ok())
+        }
+        let result=worker?
+        let reply=person?
+        assert reply.s("status")=="answered" && result.get("answers")==reply.get("answers")
+        assert result.s("body").contains("Also add tests") && result.s("body").split("demo.json").len()==2
+        let expected=parse(r#"[{"question":"Export format?","answer":"JSON"},{"question":"File name?","answer":"demo.json"}]"#)
+        let live=J {}
+        for raw in read(join(control,"events.jsonl")).lines() {
+            let item=parse(raw)
+            if item.s("type")=="tool_end" {live=item.clone()}
+        }
+        let rows=timeline(dir)
+        assert rows.len()==2 && rows[0].s("kind")=="question" && rows[1].s("text")=="Also add tests"
+        for item in [live,rows[0].clone()] {
+            assert item.s("status")=="Answered" && item.get("answers")==expected && item.s("request").is_empty()
+            assert item.num("asked_at")>0.0 && item.num("asked_at")<=now()
+        }
+        assert load(join(control,"questions.json")).size()==0
+    }
+}
+
+test "question contract disabled and headless tools are absent from both input and execution" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Connected} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-answer-scope")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings.put("request_user_input",jb(false))
+        let s=tool_session(app)?
+        for headless in [false,true] {
+            s.interactive=!headless
+            s.cfg.put("request_user_input",jb(headless))
+            assert !permitted_questions(s)
+            let prompt=model_prompt(app,s.dir,s.cfg,permitted_questions(s))?
+            let tools=model_tools(app,RESPONSES,s.interactive,permitted_questions(s))
+            assert tools.size()==1 && tools.at(0).s("name")=="bash" && !prompt.contains("request_user_input")
+            run_call(app,mut s,tool_input("request_user_input",waiting_request().json()),1)?
+            assert s.items[s.items.len()-1].s("output")=="unknown tool request_user_input" && !file(question_state(s.out))
+        }
+    }
+}
+
+test "question contract global preference overrides old session values and refreshes tools at each new turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-answer-setting")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        app.settings.put("request_user_input",jb(false))
+        save(join(app.home,"config.json"),app.settings)?
+        let dir=new_session(app,app.cwd,true,true,obj([("request_user_input",jb(true))]))?
+        let s=open_session(dir,true,Output {control:dir.clone()})?
+        let before=read(join(dir,"config.json"))
+        begin_preferences(app,mut s)?
+        assert !permitted_questions(s)
+        assert !model_prompt(app,dir,s.cfg,permitted_questions(s))?.contains("request_user_input")
+        assert model_tools(app,RESPONSES,true,permitted_questions(s)).size()==1
+        update_settings(app,parse(r#"{"request_user_input":true}"#))?
+        begin_preferences(app,mut s)?
+        assert permitted_questions(s)
+        assert model_prompt(app,dir,s.cfg,true)?.contains("request_user_input")
+        assert model_tools(app,RESPONSES,true,true).at(1).s("name")=="request_user_input"
+        assert load(join(app.home,"config.json")).flag("request_user_input",false) && read(join(dir,"config.json"))==before
+    }
+}
+
+test "question contract rephrasing never duplicates a request and a wait targets only the supplied id" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-answer-target")?
+        defer tmp.close_quiet()
+        let s=tool_session(temporary_app(tmp.path())?)?
+        let initial=waiting_request().omit(["wait"])
+        let first=parse(ask_user(mut s,initial)?).s("request_id")
+        let retry=parse(r#"{"questions":[{"title":"Which format?"},{"title":"What name?"}],"wait":true}"#)
+        let blocked=parse(ask_user(mut s,retry)?)
+        assert blocked.s("status")=="already_pending" && blocked.get("pending").size()==1
+        assert blocked.get("pending").at(0).s("request_id")==first && blocked.get("pending").at(0).get("questions")==strings(["Export format?","File name?"])
+        let second=open_question(mut s,"Run tests?")?
+        let unknown=parse(ask_user(mut s,parse(r#"{"request_id":"unknown","wait":true}"#))?)
+        assert unknown.s("status")=="not_pending" && second!=first
+        for id in [second.clone(),first.clone()] {
+            let wait=obj([("request_id",js(id)),("wait",jb(true))])
+            let promoted=register_question(s.out,wait)?
+            assert load(question_state(s.out)).keys()[0]==id && promoted.flag("wait",false)
+            let reply=send_answer(s.out.control,obj([("id",js(id)),("answers",if id==second {strings(["No"])} else {J {}})]))?
+            if id==second {assert reply.get("answers").at(0).s("answer")=="No" && load(question_state(s.out)).has(first)}
+            else {assert reply.s("status")=="skipped" && reply.s("request_id")==first}
+            assert parse(ask_user(mut s,wait)?).s("status")=="not_pending" && inbox(s.out.control).is_empty()
+        }
+    }
+}
+
+test "question contract untouched groups expire before the queued task while stale draft signals and stop cannot revive them" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-answer-expire")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        s.out.control=boundary_job(app,s.dir)?
+        let id=open_question(mut s,"Format?")?
+        let _=queue_message(s.out.control,parse(r#"{"text":"next task","queued":true}"#))?
+        assert next_task(app,s.dir,s.out,true)?.s("text")=="next task"
+        let next=open_question(mut s,"Format?")?
+        assert next!=id && !load(question_state(s.out)).has(id)
+        assert (try send_answer(s.out.control,obj([("id",js(id)),("draft",jb(true))]))).is_err()
+        assert (try send_answer(s.out.control,obj([("id",js(id)),("answers",strings(["stale"]))]))).is_err()
+        assert !file(join(s.out.control,"draft-$next"))
+        write(join(s.out.control,"interrupt"),"")?
+        assert next_task(app,s.dir,s.out,false)?.raw.is_null() && load(question_state(s.out)).size()==0
+        assert inbox(s.out.control).is_empty()
+    }
+}
+
+test "question contract wrapped answers start underneath their own first word" {
+    let rows:Vec<TextRow>=[]
+    wrap_question(mut rows,"Asked 1 question\nWhich rounding rule?\n› Discount the raw total, then round once",30,terminal.default_style())
+    assert rows.len()==4 && rows[1].text=="Which rounding rule?"
+    assert rows[2].text.trim_end()=="› Discount the raw total, then" && rows[3].text=="  round once" && rows[3].skip==2
+}

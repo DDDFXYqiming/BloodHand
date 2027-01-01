@@ -1,0 +1,132 @@
+namespace bloodhand
+
+priv fn block_end(source: str, at: u64) -> u64 {
+    let quote:u8=0
+    let i=at
+    while i<source.len() {
+        let b=source.byte(i)
+        if quote!=0 { if b==quote { quote=0 } }
+        else if b==34 || b==39 { quote=b }
+        else if b=='>' { return i }
+        i+=1
+    }
+    source.len()
+}
+
+priv fn reader_text(html_source: str) -> str {
+    let buf=std.bytes.Bytes.new()
+    let i:u64=0
+    let skip=""
+    let space=false
+    let pre=false
+    let breaks:u64=0
+    while i<html_source.len() && buf.len()<1000000 {
+        let b=html_source.byte(i)
+        if b=='<' && i+1<html_source.len() {
+            let c=html_source.byte(i+1)
+            if html_source[i..].starts_with("<!--") {
+                let tail=html_source[i+4..]
+                let .Ok(end)=try tail.find("-->") else { break }
+                i+=end+7
+                continue
+            }
+            if c=='/' || c=='!' || c=='?' || c>='a' && c<='z' || c>='A' && c<='Z' {
+                let to=block_end(html_source,i+1)
+                if to==html_source.len() { break }
+                let closing=c=='/'
+                let start=i+if closing { 2 } else { 1 }
+                let last=start
+                while last<to && html_source.byte(last)>32 && html_source.byte(last)!='/' { last+=1 }
+                let tag=std.text.lower(html_source[start..last])
+                i=to+1
+                if !skip.is_empty() {
+                    if closing && tag==skip { skip="" }
+                    continue
+                }
+                if !closing && member(["script","style","head","template","iframe","object","svg","noscript"],tag) { skip=tag; continue }
+                if tag=="pre" { pre=!closing }
+                if member(["br","div","article","aside","header","footer","section","main","tr","li","ul","ol","hr","blockquote","pre"],tag) { breaks=std.num.max<u64>(1,breaks) }
+                if member(["p","h1","h2","h3","h4","h5","h6","table"],tag) { breaks=2 }
+                if !closing && tag=="li" {
+                    if buf.len()>0 { buf.push_byte('\n') }
+                    buf.push_str("• ")
+                    breaks=0
+                    space=false
+                }
+                if closing && (tag=="td" || tag=="th") { buf.push_str("   ") }
+                continue
+            }
+        }
+        if skip.is_empty() {
+            if !pre && b<=32 { space=true }
+            else {
+                if buf.len()>0 {
+                    if breaks>0 { for _ in 0..breaks { buf.push_byte('\n') } }
+                    else if space { buf.push_byte(' ') }
+                }
+                breaks=0
+                space=false
+                buf.push_byte(b)
+            }
+        }
+        i+=1
+    }
+    html.decode_entities(buf.into_str_lossy()).trim()
+}
+
+priv fn pdf_raster(app: App, bytes: [u8], page: u64) -> J needs { Local } fails { Problem } {
+    let program=first(env("BLOODHAND_PDFTOPPM"),std.sys.which("pdftoppm",.BinaryOnly) ?? "")
+    if !absolute(program) || !file(program) || inside(real(app.cwd),real(program)) { fail problem("No local PDF renderer.") }
+    let stem=join(app.home,".document-${random_id(16)?}")
+    let src="$stem.pdf"
+    let png="$stem.png"
+    private_bytes(src,bytes)?
+    defer { erase_file(src); erase_file(png) }
+    let cmd=command(program,["-f","$page","-l","$page","-singlefile","-scale-to","1440","-png",src.clone(),stem.clone()],app.home,10)
+    let options=std.sys.SpawnOptions.piped()
+    options.detached=windows()
+    options.stdin=.Null
+    options.stderr=.Null
+    options.stdout=.Null
+    let job=std.sys.spawn_io(cmd,options) catch { e => fail problem(e.kind.message()) }
+    let status=job.close_exit() catch { _ => fail problem("PDF rendering failed.") }
+    if !(status is .Code(0)) { fail problem("PDF page unavailable.") }
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(png,12000000) catch { _ => fail problem("PDF rendering unavailable.") }
+    let decoded=image.decode(raw.view_of(),image.Caps {max_pixels:2400000}) catch { _ => fail problem("Invalid PDF image.") }
+    obj([("width",jn(decoded.w.to_u64())),("height",jn(decoded.h.to_u64())),("rgba",js(std.enc.base64_str(decoded.pixels,.Standard)))])
+}
+
+priv fn pdf_page(app: App, bytes: [u8], page: u64, raster: bool) -> J needs { Local } fails { Problem } {
+    let doc=pdf.parse_doc(bytes) catch { _ => fail problem("PDF 格式不受支持，可使用浏览器预览。") }
+    let pages=pdf.collect_pages(bytes,mut doc) catch { _ => fail problem("无法读取 PDF 页码。") }
+    if page==0 || page>pages.len() { fail problem("无效页码。") }
+    let text=std.bytes.Bytes.new()
+    let readable=(try pdf.extract_all_text_with_limits(bytes,mut doc,pages.view_of()[page-1..page],mut text,16000000,300000)).is_ok()
+    let body=if readable { text.into_str_lossy().trim() } else { "" }
+    let result=obj([("page",jn(page)),("pages",jn(pages.len())),("text",js(body))])
+    if raster {
+        if (try pdf_raster(app,bytes,page)) is .Ok(render) { result.merge(render) }
+    }
+    if body.is_empty() && !result.has("rgba") { result.put("notice",js("此页无法提取文字，请使用浏览器查看原页。")) }
+    result
+}
+
+priv fn desktop_document(app: App, body: J) -> J needs { Local } fails { Problem } {
+    let path=body.s("path")
+    let pdf=std.text.lower(path).ends_with(".pdf")
+    if !pdf && !preview_type(path).starts_with("text/html") { fail problem("Choose HTML or PDF.") }
+    let read_from=body.pick(["id","path","area"])
+    read_from.put("op",js(if pdf { "pdf" } else { "download" }))
+    let data=resource_bytes(app,read_from)?
+    let hash=fingerprint(data.view_of())
+    if !body.s("hash").is_empty() && hash!=body.s("hash") { fail invalid("conflict","文件已变化，请刷新后重试。") }
+    let result=if pdf { pdf_page(app,data.view_of(),or_num(body.n("page"),1),true)? }
+        else {
+            if data.len()>4000000 { fail problem("HTML 超过 4 MB，请使用浏览器预览。") }
+            let text=reader_text(data.into_str_lossy())
+            obj([("text",js(text)),("notice",js("阅读模式 · 仅显示静态正文，不执行脚本"))])
+        }
+    result.put("hash",js(hash))
+    result.put("format",js(if pdf { "pdf" } else { "preview" }))
+    result
+}

@@ -1,0 +1,425 @@
+{
+  "commit": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "count": 70,
+  "files": {
+    "tests/test_pricing_display.py": [
+      {
+        "scope": "区分明确价格、目录价、路由费与上游总额",
+        "owner": "src/reported_usage_tests.blood",
+        "stage": "查",
+        "tests": [
+          "test_dotted_claude_slug_uses_list_price_without_reported_upstream_cost",
+          "test_byok_router_fee_alone_is_not_a_known_total",
+          "test_byok_reported_zero_is_not_an_estimate",
+          "test_non_byok_dotted_claude_keeps_reported_cost",
+          "test_explicit_prices_override_openrouter_byok_cost"
+        ]
+      }
+    ],
+    "tests/test_providers.py": [
+      {
+        "scope": "自带密钥的上游费用计入预算",
+        "owner": "src/reported_usage_tests.blood",
+        "stage": "查",
+        "tests": [
+          "test_openrouter_byok_spend_counts_toward_the_session_limit"
+        ]
+      }
+    ],
+    "tests/test_retry.py": [
+      {
+        "scope": "余额耗尽不重试",
+        "owner": "src/reported_usage_tests.blood",
+        "stage": "查",
+        "tests": [
+          "test_empty_credit_balance_in_the_stream_is_not_retried"
+        ]
+      }
+    ],
+    "tests/test_web_composer.py": [
+      {
+        "scope": "草稿按编辑顺序保留及本地命令失败后按会话恢复",
+        "owner": "web/src/drafts.blood",
+        "stage": "查",
+        "tests": [
+          "test_editing_the_oldest_draft_keeps_it_when_the_next_draft_is_saved",
+          "test_a_failed_shell_command_returns_only_to_its_own_chat"
+        ]
+      }
+    ],
+    "tests/test_runtime.py": [
+      {
+        "scope": "重启后区分离线编辑、已保存的用户上下文和已接受编辑",
+        "owner": "src/session.blood",
+        "stage": "查",
+        "tests": [
+          "test_stopped_offline_transcript_edit_stays_provisional_on_resume",
+          "test_add_user_context_before_restart_is_not_treated_as_offline_edit",
+          "test_accepted_offline_transcript_edit_updates_last_good"
+        ]
+      },
+      {
+        "owner": "src/session.blood",
+        "scope": "会话正在运行时控制写入权限。",
+        "stage": "环境",
+        "tests": [
+          "test_opening_a_session_running_elsewhere_leaves_its_transcript_alone"
+        ]
+      }
+    ],
+    "tests/test_provider_conformance.py": [
+      {
+        "scope": "并行 Chat 工具流的缺失编号、重用编号、跨回合 ID 和歧义续片",
+        "owner": "src/chat_calls.blood",
+        "stage": "查",
+        "tests": [
+          "test_chat_stream_assembles_tool_calls_without_or_null_index",
+          "test_chat_stream_separates_reused_index_with_new_id_and_preserves_index_order",
+          "test_chat_fallback_tool_call_ids_never_collide_streamed_or_non_streamed",
+          "test_chat_stream_rejects_ambiguous_parallel_continuation"
+        ]
+      }
+    ],
+    "tests/test_auth.py": [
+      {
+        "scope": "并发写入私人状态使用独立临时文件",
+        "owner": "src/platform.blood",
+        "stage": "查",
+        "tests": [
+          "test_store_write_private_uses_distinct_temp_files_across_threads"
+        ]
+      }
+    ],
+    "tests/test_headless_history.py": [
+      {
+        "scope": "无界面首次、占用拒绝及续跑的消息和文件检查点",
+        "owner": "src/snapshot_jobs.blood",
+        "stage": "查",
+        "tests": [
+          "test_the_first_headless_turn_is_journaled_and_recorded",
+          "test_a_headless_turn_refused_as_busy_leaves_no_message_record",
+          "test_a_resumed_headless_turn_gets_its_own_record"
+        ]
+      }
+    ],
+    "tests/test_connections.py": [
+      {
+        "scope": "设置、清除和保留模型连接图标",
+        "owner": "src/connection_store.blood",
+        "stage": "查",
+        "tests": [
+          "test_connection_icon_is_optional_and_survives_profile_edits"
+        ]
+      }
+    ],
+    "tests/test_desktop_notice_page.py": [
+      {
+        "scope": "区分繁简中文并本地化通知页",
+        "owner": "desktop/src/dialogs.blood",
+        "stage": "查",
+        "tests": [
+          "test_notice_distinguishes_chinese_variants_and_localizes_controls"
+        ]
+      }
+    ],
+    "tests/test_server.py": [
+      {
+        "scope": "比对文件期间停止应归还队列",
+        "owner": "src/worker.blood",
+        "stage": "查",
+        "tests": [
+          "test_stop_while_file_changes_are_compared_returns_the_queued_message"
+        ]
+      },
+      {
+        "scope": "完全退出前重新核对任务和所属的集成终端",
+        "owner": "src/storage_admin.blood",
+        "stage": "查",
+        "tests": [
+          "test_desktop_quit_checks_terminals_again_at_shutdown"
+        ]
+      },
+      {
+        "scope": "本地语言包的启动快照和响应",
+        "owner": "src/server.blood",
+        "stage": "查",
+        "tests": [
+          "test_language_packs_are_served_from_compressed_startup_snapshots"
+        ]
+      }
+    ],
+    "tests/test_desktop_service_ui.py": [
+      {
+        "scope": "Windows 托盘和 Ctrl+Q，草稿确认后完全退出",
+        "owner": "desktop/src/quit.blood",
+        "stage": "查",
+        "tests": [
+          "test_full_quit_in_about"
+        ]
+      }
+    ],
+    "tests/test_web_workbench.py": [
+      {
+        "scope": "折叠和置顶会话的待答统计、默认筛选和逐会话问题数",
+        "owner": "client/src/sidebar.blood",
+        "stage": "查",
+        "tests": [
+          "test_activity_finds_questions_even_in_folded_and_pinned_conversations"
+        ]
+      }
+    ],
+    "tests/test_question_settings.py": [
+      {
+        "scope": "全局设置、运行中冻结和下一轮生效",
+        "owner": "src/conversation_preferences.blood",
+        "stage": "查",
+        "tests": [
+          "test_global_preferences_follow_existing_new_and_reopened_conversations",
+          "test_open_terminal_reads_new_preferences_before_its_next_turn",
+          "test_global_change_during_a_tool_loop_waits_for_the_next_turn"
+        ]
+      },
+      {
+        "scope": "主动提问开关在手机和空会话中的状态",
+        "owner": "web/src/panels.blood",
+        "stage": "查",
+        "tests": [
+          "test_proactive_questions_and_mobile_layout",
+          "test_proactive_questions_without_an_open_conversation"
+        ]
+      }
+    ],
+    "tests/test_session_list.py": [
+      {
+        "scope": "最近提问时间与会话列表一致",
+        "owner": "src/console.blood",
+        "stage": "查",
+        "tests": [
+          "test_terminal_session_lists_show_when_the_user_last_wrote"
+        ]
+      }
+    ],
+    "tests/test_web_branch_picker.py": [
+      {
+        "scope": "分支名称保留原值",
+        "owner": "web/src/panels.blood",
+        "stage": "查",
+        "tests": [
+          "test_branch_names_are_not_translated_as_controls"
+        ]
+      }
+    ],
+    "tests/test_web_model_picker.py": [
+      {
+        "scope": "设置页显示当前对话的连接名称",
+        "owner": "web/src/panels.blood",
+        "stage": "查",
+        "tests": [
+          "test_settings_shows_the_conversations_connection_not_its_endpoint"
+        ]
+      },
+      {
+        "owner": "web/src/settings_signin.blood",
+        "scope": "状态按服务和请求隔离，未使用外部账户完成登录。",
+        "stage": "环境",
+        "tests": [
+          "test_existing_chatgpt_signin_refreshes_composer_before_showing_ready"
+        ]
+      }
+    ],
+    "tests/test_web_model_settings.py": [
+      {
+        "scope": "模型网关图标的生成与选择",
+        "owner": "client/src/connections.blood",
+        "stage": "查",
+        "tests": [
+          "test_gateway_icon_is_generated_or_chosen_without_changing_the_model"
+        ]
+      }
+    ],
+    "tests/test_web_server_extras.py": [
+      {
+        "scope": "首屏外的长任务仍能看到进展",
+        "owner": "src/sidebar.blood",
+        "stage": "查",
+        "tests": [
+          "test_overview_keeps_activity_for_long_turns_beyond_the_first_page"
+        ]
+      }
+    ],
+    "tests/test_web_slow_service.py": [
+      {
+        "scope": "首条消息附件确认、跨标签编辑与等待本地命令期间的输入",
+        "owner": "web/src/drafts.blood",
+        "stage": "查",
+        "tests": [
+          "test_first_attachment_survives_reload_until_the_message_is_accepted",
+          "test_first_send_cleanup_keeps_another_tabs_newer_draft",
+          "test_starting_with_a_shell_command_keeps_text_typed_while_waiting"
+        ]
+      },
+      {
+        "scope": "会话离开首页后仍可跟踪任务",
+        "owner": "web/src/network.blood",
+        "stage": "查",
+        "tests": [
+          "test_activity_follows_a_turn_that_leaves_the_first_page"
+        ]
+      }
+    ],
+    "tests/test_web_timeline.py": [
+      {
+        "scope": "打开的时间线刷新语言但保留原文",
+        "owner": "web/src/network.blood",
+        "stage": "查",
+        "tests": [
+          "test_language_change_updates_open_timeline_and_keeps_the_original_excerpt"
+        ]
+      }
+    ],
+    "tests/test_web_ui.py": [
+      {
+        "scope": "表格边缘拖选、文件预览与上下文面板",
+        "owner": "web/src/markup.blood",
+        "stage": "查",
+        "tests": [
+          "test_table_selection_from_either_margin_tracks_the_row",
+          "test_table_selection_in_file_preview",
+          "test_table_selection_in_context_drawer"
+        ]
+      }
+    ],
+    "tests/test_web_languages.py": [
+      {
+        "scope": "语言选择、切换、区域偏好及内容保护",
+        "owner": "web/src/network.blood",
+        "stage": "查",
+        "tests": [
+          "test_switch_languages_without_reloading_or_translating_content",
+          "test_packs_load_locally_and_keep_placeholders",
+          "test_runtime_language_change_keeps_state_and_refreshes_dynamic_labels",
+          "test_first_visit_uses_browser_preference_but_saved_choice_wins",
+          "test_delayed_startup_pack_updates_existing_controls_and_first_settings_render",
+          "test_german_controls_do_not_translate_code_or_filenames",
+          "test_english_keeps_browser_region",
+          "test_invalid_connection_region_shows_localized_example"
+        ]
+      }
+    ],
+    "tests/test_web_locales.py": [
+      {
+        "scope": "翻译目录、占位符与配置示例一致性",
+        "owner": "bench/src/audit.blood",
+        "stage": "查",
+        "tests": [
+          "test_web_catalogs_match_source",
+          "test_detect_unregistered_or_untranslated_label",
+          "test_translate_missing_keys_without_overwriting_on_bad_input",
+          "test_connection_examples_match_the_address_fields"
+        ]
+      }
+    ],
+    "tests/test_config_schema.py": [
+      {
+        "owner": "src/settings.blood",
+        "scope": "仅对照设置范围，原版 JSON schema 单独维护。",
+        "stage": "环境",
+        "tests": [
+          "test_bash_timeout_schema_matches_runtime_bounds"
+        ]
+      }
+    ],
+    "tests/test_terminal.py": [
+      {
+        "owner": "src/terminal_view.blood",
+        "scope": "按终端颜色能力选择调色板。",
+        "stage": "环境",
+        "tests": [
+          "test_the_palette_is_drawn_as_it_is_where_the_terminal_draws_every_colour"
+        ]
+      }
+    ],
+    "tests/test_tui.py": [
+      {
+        "owner": "src/terminal_links.blood",
+        "scope": "终端渲染与本地桌面打开地址、SSH 复制分别处理。实机联动单列。",
+        "stage": "环境",
+        "tests": [
+          "test_a_clipboard_that_cannot_be_read_is_not_an_empty_one"
+        ]
+      },
+      {
+        "owner": "src/terminal_links.blood",
+        "scope": "终端渲染与本地桌面打开地址、SSH 复制分别处理。实机联动单列。",
+        "stage": "环境",
+        "tests": [
+          "test_a_link_can_be_clicked_where_rich_takes_the_terminal_for_a_legacy_windows_console"
+        ]
+      },
+      {
+        "owner": "src/terminal_links.blood",
+        "scope": "终端渲染与本地桌面打开地址、SSH 复制分别处理。实机联动单列。",
+        "stage": "环境",
+        "tests": [
+          "test_a_link_is_opened_by_the_desktop_where_there_is_one"
+        ]
+      },
+      {
+        "owner": "src/terminal_links.blood",
+        "scope": "终端渲染与本地桌面打开地址、SSH 复制分别处理。实机联动单列。",
+        "stage": "环境",
+        "tests": [
+          "test_a_paste_without_text_attaches_the_clipboard_image_or_says_why_not"
+        ]
+      },
+      {
+        "owner": "src/terminal_links.blood",
+        "scope": "终端渲染与本地桌面打开地址、SSH 复制分别处理。实机联动单列。",
+        "stage": "环境",
+        "tests": [
+          "test_an_empty_paste_in_the_terminal_puts_the_image_in_the_input"
+        ]
+      }
+    ],
+    "tests/test_user_input.py": [
+      {
+        "owner": "src/terminal_card.blood",
+        "scope": "选项卡片与返回草稿的快捷键，未遍历每个终端。",
+        "stage": "环境",
+        "tests": [
+          "test_terminal_card_lists_the_choices_once_it_is_left"
+        ]
+      }
+    ],
+    "tests/test_web_preview.py": [
+      {
+        "owner": "web/src/site_icons.blood",
+        "scope": "链接和复制按钮两个操作，未逐列核实超宽表头。",
+        "stage": "环境",
+        "tests": [
+          "test_link_copy_stays_reachable_in_a_scrollable_table_header"
+        ]
+      }
+    ],
+    "tests/test_web_retry.py": [
+      {
+        "owner": "web/src/input_retry.blood",
+        "scope": "保留重试状态和第一条实时事件的转换，未实测所有断流重载。",
+        "stage": "环境",
+        "tests": [
+          "test_manual_retry_survives_reload_and_can_fail_again_or_stop"
+        ]
+      }
+    ],
+    "tests/test_web_signin_notice.py": [
+      {
+        "owner": "web/src/settings_signin.blood",
+        "scope": "状态按服务和请求隔离，未使用外部账户完成登录。",
+        "stage": "环境",
+        "tests": [
+          "test_signin_notice_scrolls_into_view"
+        ]
+      }
+    ]
+  }
+}

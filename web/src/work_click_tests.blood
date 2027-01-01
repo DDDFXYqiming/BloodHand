@@ -1,0 +1,90 @@
+namespace bloodhand_web
+
+test "file links use local icons native controls and normalized destinations while discarding unsafe schemes" {
+    let s=State.open("local")
+    for path in ["reports/draft_2026/review_zh.pdf","/tmp/review.pdf","~/notes/review.pdf",
+        "file:///tmp/review.pdf","./图/review%20zh.pdf","review_(7).pdf","图/review (7 pages).pdf",
+        "C:/Projects/review.pdf","C:\\Projects\\review.pdf"] {
+        for source in [" $path ","<$path>","$path \"title\""] {
+            let v=web.View.new<Msg>()
+            inline_text(s,1,mut v,"[文档评估]($source)")
+            let html=v.render_html(.Static)
+            assert html.contains("data-file=\"$path\"") && html.contains("file-open") && html.contains("file-more")
+            assert html.contains("aria-haspopup=\"menu\"") && html.contains("aria-expanded=\"false\"")
+            assert html.contains("文档评估") && html.contains("<svg")
+            assert !html.contains("href=") && !html.contains("<图/")
+        }
+    }
+    for path in ["javascript:alert(1)","data:text/html,test","vbscript:msgbox(1)","//evil.example/file.pdf","#anchor","mailto:x@y.test","shell:AppsFolder","file:relative.txt"] {
+        let v=web.View.new<Msg>()
+        inline_text(s,1,mut v,"[link]( $path )")
+        let html=v.render_html(.Static)
+        assert !html.contains("data-file=") && !html.contains("href=")
+    }
+    let webview=web.View.new<Msg>()
+    inline_text(s,1,mut webview,"[docs]( https://example.com/docs )")
+    assert webview.render_html(.Static).contains("web-link")
+}
+
+test "file actions wait for the matching session and external files offer only reveal and copy" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let before=s.seq
+    click(mut s,"open-settings","",mut cmds)
+    assert s.seq==before+1 && s.chosen.is_empty()
+    s.chosen="selected"
+    click(mut s,"file-more","worksheet.csv",mut cmds)
+    let old=s.seq
+    click(mut s,"file-more","outside.pdf",mut cmds)
+    assert s.file_info.pending>old
+    accept(mut s,old,parse(r#"{"path":"old","can_open":true}"#),mut cmds)
+    assert s.file_info.data.raw.is_null()
+    accept(mut s,s.seq,parse(r#"{"path":"/tmp/outside.pdf","external":true,"can_open":true,"can_preview":true}"#),mut cmds)
+    let v=web.View.new<Msg>()
+    assert s.menu=="file" && s.modal.is_empty()
+    selector(s,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("复制路径") && html.contains("显示所在位置") && !html.contains("下载") && !html.contains("默认应用")
+    click(mut s,"file-more","doc.md",mut cmds)
+    s.chosen="other"
+    accept(mut s,s.seq,parse(r#"{"path":"doc.md","can_edit":true}"#),mut cmds)
+    assert s.file_info.data.raw.is_null()
+}
+
+test "document actions separate default preview source refresh folders and shared picture popup" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="s"
+    for path in ["C:\\work\\sub\\test.md","/work/sub/test.md"] {
+        let folder=parent_folder(path)
+        assert basename(folder)=="sub" && basename(parent_folder(folder))=="work"
+        let view=web.View.new<Msg>()
+        folder_steps(mut view,folder,"files")
+        assert view.bindings.len()==3
+        click(mut s,"reply-file",path,mut cmds)
+        assert s.panel=="markdown" && s.filename==path
+        let first=s.last_work
+        click(mut s,"refresh-file",path,mut cmds)
+        assert s.last_work>first
+        accept(mut s,first,parse(r#"{"text":"stale"}"#),mut cmds)
+        assert s.draft.is_empty()
+        click(mut s,"file",path,mut cmds)
+        assert s.panel=="file" && s.filename==path
+        click(mut s,"files",folder,mut cmds)
+        assert s.panel=="files" && s.filename==folder
+    }
+    for op in ["open-file","reply-file"] {
+        click(mut s,op,"plot.png",mut cmds)
+        assert s.pic.file=="plot.png" && s.pic.request!=0 && s.panel=="files"
+        assert picture_loaded(mut s,s.pic.request,parse(r#"{"url":"/resource/one"}"#))
+        let v=web.View.new<Msg>()
+        picture_view(s,mut v)
+        let html=v.render_html(.Static)
+        assert html.contains("保存当前图片") && html.contains("更多文件操作") && html.contains("plot.png")
+        click(mut s,"picture-more",s.pic.file.clone(),mut cmds)
+        assert s.menu=="file" && s.modal.is_empty() && trigger(s).contains("picture-more")
+        assert global_key(mut s,web.KeyEvent.parse("Escape\tEscape\t0\t0\t0"),mut cmds)
+        assert s.menu.is_empty() && !s.pic.sources.is_empty()
+        assert picture_input(mut s,"Escape",mut cmds)
+    }
+}

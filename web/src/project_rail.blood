@@ -1,0 +1,188 @@
+namespace bloodhand_web
+
+priv struct ProjectWrite {
+    priv path:str
+    priv action:str
+    priv previous:str=""
+    priv name:str=""
+}
+
+priv struct ProjectRail {
+    priv target:str=""
+    priv editing:str=""
+    priv original:str=""
+    priv input:str=""
+    priv folded:Vec<str>=[]
+    priv restored:bool=false
+    priv pending:Map<u32,ProjectWrite>=Map.new()
+    priv writing:Set<str>=Set.new()
+    priv highlighted:str=""
+}
+
+priv fn project_node(path:str) -> str {
+    "project-${std.enc.hex_str(path)}"
+}
+
+priv fn project_anchor(s:State) -> str {
+    let id=project_node(s.project_rail.target)
+    "#$id-more"
+}
+
+priv fn project_current(s:State) -> str {
+    if s.standalone {return "@"}
+    if !s.chosen.is_empty() {return first(s.active.get("info").s("project"),s.cwd)}
+    s.cwd.clone()
+}
+
+priv fn project_record(s:State,path:str) -> Value {
+    s.state.lookup("projects","path",path)
+}
+
+priv fn project_section(key:str) -> bool {
+    key=="pinned" || key=="conversations" || key=="projects"
+}
+
+priv fn project_restore(mut s:State,raw:str) {
+    if s.project_rail.restored {return}
+    s.project_rail.restored=true
+    for item in parse(raw).texts() {
+        if (item.starts_with("project:") || project_section(item)) && !s.project_rail.folded.contains(item) {
+            s.project_rail.folded.push(item.clone())
+        }
+    }
+}
+
+priv fn project_fold(mut s:State,key:str,mut cmds:web.Cmds<u32>) {
+    s.project_rail.restored=true
+    let index=s.project_rail.folded.len()
+    for i in 0..s.project_rail.folded.len() {if s.project_rail.folded[i]==key {index=i;break}}
+    if index<s.project_rail.folded.len() {let _=s.project_rail.folded.try_remove(index)}
+    else {s.project_rail.folded.push(key.clone())}
+    cmds.storage_set("bloodhand.sidebar-folds",strings(s.project_rail.folded).raw.encode())
+}
+
+priv fn project_write(mut s:State,move change:ProjectWrite,mut cmds:web.Cmds<u32>) {
+    if !s.project_rail.writing.insert(change.path.clone()) {return}
+    let body=obj([("action",val(change.action)),("path",val(change.path)),("name",val(change.name))])
+    let id=send_to(mut s,mut cmds,"project",body,"")
+    let _=s.project_rail.pending.put(id,move change)
+}
+
+priv fn project_reply(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
+    let .Some(change)=s.project_rail.pending.remove(id) else {return false}
+    let _=s.project_rail.writing.remove(change.path)
+    if data.s("action")!=change.action || data.s("path").is_empty() {
+        s.error=first(data.s("error"),page_label(s,"未能更新项目，请重试。","Could not update the project. Try again."))
+        if change.action=="rename" && s.project_rail.editing.is_empty() && s.modal.is_empty() && s.menu.is_empty() &&
+            s.filter.is_empty() && !s.project_rail.folded.contains("projects") && !project_record(s,change.path).raw.is_null() {
+            s.project_rail.editing=change.path.clone()
+            s.project_rail.original=change.previous.clone()
+            s.project_rail.input=change.name.clone()
+        }
+        return true
+    }
+    if change.action=="hide" {
+        if project_current(s)==change.path {
+            let next=if s.state.get("no_project").raw.is_object() {"@"} else {""}
+            if next.is_empty() {
+                for item in s.state.children("projects") {
+                    if item.s("path")!=change.path && !item.yes("missing") {next=item.s("path");break}
+                }
+            }
+            if next.is_empty() {
+                s.info=page_label(s,"这是 BloodHand 的启动目录，已保留。","This is the folder BloodHand was opened in. It stays.")
+                cmds.timeout(3,2500)
+                refresh(mut s,mut cmds)
+                return true
+            }
+            open_folder(mut s,next,mut cmds)
+        } else {refresh(mut s,mut cmds)}
+        s.info=page_label(s,"已从侧栏移除，项目会话仍保留。","Removed from the sidebar. Its sessions are kept.")
+        cmds.timeout(3,2500)
+    } else {refresh(mut s,mut cmds)}
+    true
+}
+
+priv fn project_rename(mut s:State,path:str,mut cmds:web.Cmds<u32>) {
+    let item=project_record(s,path)
+    if item.raw.is_null() || item.yes("missing") || s.project_rail.writing.contains(path) {return}
+    s.menu=""
+    s.project_rail.editing=path.clone()
+    s.project_rail.original=first(item.s("name"),basename(path))
+    s.project_rail.input=s.project_rail.original.clone()
+    cmds.focus_sel("#project-rename")
+}
+
+priv fn project_rename_blur(mut s:State,path:str,mut cmds:web.Cmds<u32>) -> bool {
+    if path.is_empty() || path!=s.project_rail.editing {return false}
+    let name=s.project_rail.input.trim()
+    let previous=s.project_rail.original.clone()
+    s.project_rail.editing=""
+    s.writing_focus=false
+    if name!=previous {project_write(mut s,ProjectWrite {path:path.clone(),action:"rename",previous,name},mut cmds)}
+    true
+}
+
+priv fn project_edit_key(mut s:State,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing || s.project_rail.editing.is_empty() {return false}
+    if key.key=="F2" {cmds.prevent_default();return false}
+    if key.key!="Enter" && key.key!="Escape" {return false}
+    cmds.prevent_default()
+    let path=s.project_rail.editing.clone()
+    if key.key=="Escape" {s.project_rail.input=s.project_rail.original.clone()}
+    let _=project_rename_blur(mut s,path,mut cmds)
+    let target=project_node(path)
+    cmds.focus_sel("#$target")
+    true
+}
+
+priv fn project_key(mut s:State,path:str,key:web.KeyEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if key.composing {return false}
+    if key.key=="F2" || key.key=="ContextMenu" || key.key=="F10" && key.mods==web.MOD_SHIFT {
+        cmds.prevent_default()
+        if key.repeat {return false}
+        if key.key=="F2" {project_rename(mut s,path,mut cmds)}
+        else {let _=project_click(mut s,"project-context",path,mut cmds)}
+        return true
+    }
+    global_key(mut s,key,mut cmds)
+}
+
+priv fn project_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if name=="rail-section" {
+        if project_section(arg) {project_fold(mut s,arg,mut cmds)}
+        return true
+    }
+    if name=="project-fold" {
+        if !project_record(s,arg).raw.is_null() {project_fold(mut s,"project:$arg",mut cmds)}
+        return true
+    }
+    if name=="project-context" || name=="project-menu" {
+        if !s.modal.is_empty() || arg.is_empty() || project_record(s,arg).raw.is_null() {return true}
+        if name=="project-menu" && s.menu=="side-project" && s.project_rail.target==arg {return close_popup(mut s,true,mut cmds)}
+        s.project_rail.target=arg.clone()
+        s.menu="side-project"
+        s.input_flow.source_open=false
+        measure_popup(mut s,mut cmds)
+        cmds.focus_sel("#picker-popup")
+        return true
+    }
+    if name!="project-action" {return false}
+    if s.menu!="side-project" {return true}
+    let path=s.project_rail.target.clone()
+    let item=project_record(s,path)
+    let _=close_popup(mut s,false,mut cmds)
+    if item.raw.is_null() {return true}
+    if arg=="new" && !item.yes("missing") {click(mut s,"project",path,mut cmds)}
+    else if arg=="rename" {project_rename(mut s,path,mut cmds)}
+    else if arg=="copy" {click(mut s,"copy",path,mut cmds)}
+    else if arg=="archive" && item.n("archived")!=0 {
+        quick_close(mut s,mut cmds)
+        s.modal="search"
+        s.input_flow.quick.archived=true
+        s.input_flow.quick.archive_path=path
+        quick_redraw(mut s,Value {})
+        cmds.focus_sel("#dialog-field")
+    } else if arg=="hide" {project_write(mut s,ProjectWrite {action:"hide",path},mut cmds)}
+    true
+}

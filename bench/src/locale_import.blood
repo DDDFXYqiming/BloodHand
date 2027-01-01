@@ -1,0 +1,98 @@
+namespace trials
+
+priv fn locale_literal(src:str,mut pos:u64) -> str fails {Fault} {
+    if pos>=src.len() || src.byte(pos)!=34 {fail bad("Expected locale string at $pos")}
+    let start=pos
+    pos+=1
+    while pos<src.len() {
+        let ch=src.byte(pos)
+        pos+=1
+        if ch==92 {pos+=1;continue}
+        if ch==34 {
+            let value=std.json.Value.parse(src[start..pos]) catch {_=>fail bad("Invalid locale string at $start")}
+            return value.as_str() ?? ""
+        }
+    }
+    fail bad("Truncated locale string at $start")
+}
+
+priv fn locale_space(src:str,mut pos:u64) {
+    while pos<src.len() {
+        if src.byte(pos)<=32 {pos+=1;continue}
+        if pos+1<src.len() && src.byte(pos)=='/' && src.byte(pos+1)=='/' {
+            while pos<src.len() && src.byte(pos)!=10 {pos+=1}
+            continue
+        }
+        return
+    }
+}
+
+priv fn locale_string(src:str,mut pos:u64) -> str fails {Fault} {
+    locale_space(src,mut pos)
+    let bracket=pos<src.len() && src.byte(pos)=='['
+    if bracket {pos+=1;locale_space(src,mut pos)}
+    let result=locale_literal(src,mut pos)?
+    locale_space(src,mut pos)
+    while pos<src.len() && src.byte(pos)=='+' {
+        pos+=1
+        locale_space(src,mut pos)
+        result.push(locale_literal(src,mut pos)?)
+        locale_space(src,mut pos)
+    }
+    if bracket {
+        if pos>=src.len() || src.byte(pos)!=']' {fail bad("Invalid computed key at $pos")}
+        pos+=1
+        locale_space(src,mut pos)
+    }
+    result.replace("FreeHand","BloodHand").replace("Freehand","BloodHand").replace("freehand","bloodhand")
+}
+
+priv fn locale_pairs(src:str,prefix:str) -> Vec<(str,str)> fails {Fault} {
+    let start=src.find(prefix) catch {_=>fail bad("Missing locale initializer")}
+    let pos=start+prefix.len()
+    let rows:Vec<(str,str)>=[]
+    loop {
+        locale_space(src,mut pos)
+        if pos>=src.len() {fail bad("Missing end of language pack")}
+        if src.byte(pos)=='}' {return rows}
+        let key=locale_string(src,mut pos)?
+        if pos>=src.len() || src.byte(pos)!=':' {fail bad("Missing colon at $pos")}
+        pos+=1
+        let translation=locale_string(src,mut pos)?
+        rows.push((key,translation))
+        if pos<src.len() && src.byte(pos)==',' {pos+=1}
+    }
+}
+
+priv fn locale_import(dir:str,assets:str) needs {Host} fails {Fault} {
+    let zh=locale_pairs(read(join(dir,"i18n.js")),"const zh = {")?
+    let names=Set.new<str>()
+    let aliases=Map.new<str,str>()
+    for (label,original) in zh {
+        if !names.insert(label.clone()) {fail bad("Duplicate source label $label")}
+        let _=aliases.put(label.clone(),original.clone())
+    }
+    for lang in ["zh-CN","en","zh-TW","de","es","fr","id","it","ja","ko","pl","pt-BR","ru","tr","uk","vi"] {
+        let base=lang=="zh-CN" || lang=="en"
+        let translated:Vec<(str,str)>=if base {[]} else {locale_pairs(read(join(dir,"locale-$lang.js")),"export default {")?}
+        let pack=if base {zh.view_of()} else {translated.view_of()}
+        let labels=Set.new<str>()
+        let builder=std.json.object()
+        for (key,target) in pack {
+            if !names.contains(key) || !labels.insert(key.clone()) {fail bad("Unexpected label in $lang at $key")}
+            let value=if lang=="en" {key.clone()} else {target.clone()}
+            builder.push(key,.Str(value.clone()))
+            let alias=aliases.get(key) ?? ""
+            if !alias.is_empty() && !names.contains(alias) && labels.insert(alias.clone()) {builder.push(alias,.Str(value.clone()))}
+        }
+        if pack.len!=zh.len() {fail bad("Invalid size for $lang")}
+        write(join(assets,"locale-$lang.json"),"${builder.finish().encode()}\n")?
+        print_line("$lang ${pack.len} labels")
+    }
+}
+
+test "locale import reads declarative keys and split strings without evaluating code" {
+    let pack=locale_pairs(r#"export default {["a" + "b"]: "Freehand" + "!", "c": "x",};"#,"export default {")?
+    assert pack.len()==2 && pack[0].0=="ab" && pack[0].1=="BloodHand!"
+    assert (try locale_pairs(r#"export default {"a": call()};"#,"export default {")).is_err()
+}

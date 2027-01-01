@@ -1,0 +1,132 @@
+namespace bloodhand
+
+priv fn answer_blocks(text:str) -> Vec<str> {
+    let result:Vec<str>=[]
+    let lines:Vec<str>=[]
+    let fence=""
+    for row in text.lines() {
+        let line_text=row.trim_start()
+        if fence.is_empty() {
+            if line_text.starts_with("```") || line_text.starts_with("~~~") {
+                let n=3u64
+                while n<line_text.len() && line_text.byte(n)==line_text.byte(0) {n+=1}
+                fence=line_text[0..n].clone()
+            }
+        } else if line_text.starts_with(fence) && line_text.trim_end().replace(fence[0..1],"").is_empty() {
+            result.push(std.text.join(lines,"\n"))
+            lines.clear()
+            fence=""
+        } else {lines.push(row.clone())}
+    }
+    result
+}
+
+priv fn console_batch_event(mut c:Console,event:J) needs {std.sys.Clock} {
+    console_event(mut c,event)
+    if event.s("type")=="tool_start" && !c.running_command.is_empty() {c.command_at=ticks()}
+    if event.s("type")=="retry" {
+        let delay=if event.has("retry_at") {event.num("retry_at")-now()} else {event.num("wait_s")}
+        c.retry_deadline=ticks()+std.f64.max(0.0,delay*1000.0).to_u64()
+    }
+}
+
+priv fn console_activity(c:Console,stamp:u64) -> str {
+    if c.retry_deadline==0 {return c.status.clone()}
+    if stamp>=c.retry_deadline {return "正在重试 · ${c.status}"}
+    "${(c.retry_deadline-stamp+999)/1000}s 后重试 · ${c.status}"
+}
+
+priv fn fold_input(text:str,expanded:bool) -> str {
+    if expanded {return text.clone()}
+    let rows=text.split("\n")
+    if rows.len()<=10 {return text.clone()}
+    let ending=rows[rows.len()-1].clone()
+    let omitted=rows.len()-8
+    rows.truncate(7)
+    "${std.text.join(rows,"\n")}\n… 另有 $omitted 行（Ctrl+O 展开）\n$ending"
+}
+
+priv fn visible_stream(text:str,expanded:bool,limit:u64) -> str {
+    let lines=text.replace("\r\n","\n").lines()
+    let start=if expanded || lines.len()<=limit {0u64} else {lines.len()-limit}
+    let shown:Vec<str>=[]
+    if start>0 {shown.push("… +$start 行（Ctrl+O 展开）")}
+    for i in start..lines.len() {
+        let row=lines[i]
+        if (try row.rfind("\r")) is .Ok(at) {shown.push(row[at+1..].clone())}
+        else {shown.push(row.clone())}
+    }
+    std.text.join(shown,"\n")
+}
+
+priv fn own_shell_lines(text:str,expanded:bool,height:u64) -> str {
+    let full=visible_stream(text,true,0)
+    if expanded {return full}
+    let rows=full.lines()
+    let keep=if height>32 {height-12} else {20u64}
+    let size=rows.len()
+    if size<=keep+1 {return full}
+    let status=rows[size-1].starts_with("[exit ")
+    let count=if status {size-2} else {size-1}
+    if count<=keep {return full}
+    let result:Vec<str>=[]
+    let hidden=count-keep+1
+    let start=1+keep/2
+    for i in 0..size {
+        if i<start || i>=start+hidden {result.push(rows[i].clone())}
+        else if i==start {result.push("… +$hidden lines (ctrl+o for all of it)")}
+    }
+    std.text.join(result,"\n")
+}
+
+priv fn context_note(before:str,after:str) -> str {
+    if before==after {"上下文未更改"} else {"上下文已编辑，下一轮将使用新内容"}
+}
+
+priv fn diff_numbers(added:u64,deleted:u64) -> str {
+    let result=""
+    if added>0 {result.push(" +$added")}
+    if deleted>0 {result.push(" −$deleted")}
+    result
+}
+
+priv fn display_change(data:J,scope:str) -> str {
+    if data.s("label").is_empty() && data.get("files").size()==0 {return "还没有可供比较的文件快照"}
+    let label=data.s("label")
+    let range=if scope=="all" {"自第一条消息以来"} else {"自上一条消息以来"}
+    let hint=if scope.is_empty() {"（/diff all 查看整个会话）"} else if scope=="all" {""} else {" · $scope"}
+    let files=data.get("files").list()
+    if files.is_empty() {return "$range“$label”没有文件变更$hint"}
+    let added=0u64
+    let deleted=0u64
+    let details=""
+    for row in files {
+        added+=row.n("added")
+        deleted+=row.n("deleted")
+        let stats=if row.flag("binary",false) {" 二进制"} else {diff_numbers(row.n("added"),row.n("deleted"))}
+        details.push("\n${row.s("status")}  ${row.s("path")} $stats")
+    }
+    let file_index=0u64
+    let body=false
+    for row in data.s("patch").lines() {
+        if row.starts_with("diff --git ") {
+            if file_index<files.len() {details.push("\n\n${files[file_index].s("path")}")}
+            file_index+=1
+            body=false
+        } else {
+            if row.starts_with("@@ ") || row.starts_with("Binary files ") {body=true}
+            if body {details.push("\n$row")}
+        }
+    }
+    if data.flag("truncated",false) {details.push("\n… 补丁过长，仅显示前一部分")}
+    "$range“$label” · ${files.len()} 个文件有改动 ·${diff_numbers(added,deleted)}$hint$details"
+}
+
+priv fn console_waiting(entry:J) -> str {
+    if !entry.has("reply_group") {return first(entry.s("draft_text"),entry.s("text"))}
+    let answers:Vec<str>=[]
+    for row in delivered_view(entry).lines() {
+        if row.starts_with("› ") {answers.push(without(row,"› "))}
+    }
+    first(std.text.join(answers," · "),"已回答")
+}

@@ -1,0 +1,76 @@
+namespace bloodhand
+
+priv fn question_count(requests:J) -> u64 {
+    if requests.raw.is_array() {return requests.size()}
+    let total=0u64
+    for id in requests.keys() {
+        let questions=requests.get(id).get("questions")
+        if questions.raw.is_array() {total+=questions.size()}
+    }
+    total
+}
+
+priv fn has_draft(draft:std.json.Value) -> bool {
+    if draft.get_view("text") is .Some(t) && t.as_str_view() is .Some(value) && !value.trim().is_empty() {return true}
+    if draft.get_view("images") is .Some(images) && images.len()>0 {return true}
+    if draft.get_view("files") is .Some(files) && files.len()>0 {return true}
+    false
+}
+
+priv fn review_sessions(app: App, mut sessions: Vec<J>, body: J) -> J needs { Local } fails { Problem } {
+    let lock=acquire(join(app.home,".workbench.lock"),true)?
+    defer close_file(move lock)
+    let db=workbench_db(app)?
+    defer bsqlite.Database.close(move db)
+    let saved=db.query("SELECT v FROM ui WHERE k='bloodhand.seen'") catch { e => fail ui_store_error(e) }
+    let drafts=db.query("SELECT v FROM ui WHERE k='bloodhand.drafts'") catch { e => fail ui_store_error(e) }
+    let seen=parse(ui_text(saved,0,0))
+    let stamps:Map<str,f64>=Map.new()
+    if seen.raw is .Object {keys,values} {
+        for i in 0..keys.len() { let _=stamps.put(keys.get(i).clone(),values.get(i).as_f64() ?? 0.0) }
+    }
+    let pending=parse(ui_text(drafts,0,0))
+    let patch=obj([])
+    let undo=obj([])
+    let activity=obj([("running",jn(0)),("unread",jn(0)),("failed",jn(0)),("answers",jn(0))])
+    let action=body.s("review_action")
+    let reading=body.flag("reading",false)
+    let active_id=body.string_view("id")
+    let targets=body.get("review_targets")
+    for row in mut sessions {
+        let id=row.s("id")
+        if id.is_empty() || row.flag("archived",false) { continue }
+        let busy=row.flag("busy",false)
+        let updated=row.num("updated")
+        let recorded=stamps.get_cloned_str(id)
+        let previous=recorded ?? 0.0
+        let stamp=if recorded.is_some() { previous } else { updated }
+        let active=reading && active_id==id
+        let target=targets.get(id)
+        let matches=target.num("updated")==updated && target.has("updated")
+        if !busy {
+            if matches && action=="unread" { stamp=-1.0 }
+            else if matches && action=="review" && (stamp<0.0 || updated>stamp+1.0) {
+                undo.put(id,obj([("updated",jf(updated)),("previous",jf(stamp))]))
+                stamp=updated
+            } else if matches && action=="undo" && stamp==updated && target.has("previous") {
+                stamp=target.num("previous")
+            } else if active && (stamp>=0.0 || action=="open") { stamp=std.num.max<f64>(stamp,updated) }
+        }
+        if stamp!=previous || recorded.is_none() { patch.put(id,jf(stamp)) }
+        let unread=!busy && (stamp<0.0 || updated>stamp+1.0)
+        let failed=unread && member(["error","failed","interrupted"],row.s("status"))
+        let drafted=if pending.raw.get_view(id) is .Some(draft) {has_draft(draft)} else {false}
+        row.put("unread",jb(unread))
+        row.put("failed",jb(failed))
+        row.put("drafted",jb(drafted))
+        if busy { activity.bump("running",1) }
+        if row.n("question_count")>0 {activity.bump("answers",1)}
+        if unread { activity.bump("unread",1) }
+        if failed { activity.bump("failed",1) }
+    }
+    if patch.size()>0 { update_ui_db(mut db,obj([("bloodhand.seen",patch)]),"",0)? }
+    if action=="review" || action=="undo" { activity.put("undo",move undo) }
+    activity
+}
+

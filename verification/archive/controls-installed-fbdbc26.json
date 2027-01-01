@@ -1,0 +1,120 @@
+{
+  "reference": "freehand 0.2.1",
+  "candidate": "bloodhand 0.1.0",
+  "measurements": [
+    {
+      "task": "version",
+      "harness": "FreeHand",
+      "median_us": 837018.0,
+      "mean_us": 848737.1428571428,
+      "p95_us": 991347,
+      "trials_us": [
+        837018,
+        991347,
+        905859,
+        989223,
+        691637,
+        764009,
+        762067
+      ]
+    },
+    {
+      "task": "version",
+      "harness": "BloodHand",
+      "median_us": 71626.0,
+      "mean_us": 73365.57142857143,
+      "p95_us": 94006,
+      "trials_us": [
+        86423,
+        94006,
+        78201,
+        70527,
+        71626,
+        57511,
+        55265
+      ]
+    },
+    {
+      "task": "list-1000",
+      "harness": "FreeHand",
+      "median_us": 1852233.0,
+      "mean_us": 1876056.5714285714,
+      "p95_us": 2093767,
+      "trials_us": [
+        1935586,
+        1740726,
+        1852233,
+        1779939,
+        2093767,
+        2000565,
+        1729580
+      ]
+    },
+    {
+      "task": "list-1000",
+      "harness": "BloodHand",
+      "median_us": 192472.0,
+      "mean_us": 204517.57142857142,
+      "p95_us": 253372,
+      "trials_us": [
+        253372,
+        176029,
+        192472,
+        182462,
+        203739,
+        233908,
+        189641
+      ]
+    }
+  ],
+  "idle": [
+    {
+      "harness": "FreeHand",
+      "memory": {
+        "processes": 1,
+        "working_set": 48443392,
+        "private_bytes": 38043648
+      }
+    },
+    {
+      "harness": "BloodHand",
+      "memory": {
+        "processes": 1,
+        "working_set": 5701632,
+        "private_bytes": 3624960
+      }
+    },
+    {
+      "harness": "FreeHand",
+      "memory": {
+        "processes": 6,
+        "working_set": 289734656,
+        "private_bytes": 223514624
+      }
+    },
+    {
+      "harness": "BloodHand",
+      "memory": {
+        "processes": 6,
+        "working_set": 34258944,
+        "private_bytes": 21766144
+      }
+    },
+    {
+      "harness": "FreeHand",
+      "memory": {
+        "processes": 20,
+        "working_set": 967094272,
+        "private_bytes": 747892736
+      }
+    },
+    {
+      "harness": "BloodHand",
+      "memory": {
+        "processes": 20,
+        "working_set": 114122752,
+        "private_bytes": 72560640
+      }
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+namespace bloodhand_web
+
+test "input saved model card renders mode choices, four accessible switches and one active model mark" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    form_clicked(mut s,"form-models","0",mut cmds)
+    let _=s.connections.edits.put("a",strings(["beta","saved-a","saved-b","saved-c"]))
+    let view=web.View.new<Msg>()
+    model_card(s,mut view)
+    let html=view.render_html(.Static)
+    assert html.contains("model-list-status") && html.contains("model-list-mode")
+    assert html.split("role=\"switch\"").len()==5 && html.split("model-row-mark").len()==2
+    assert html.contains("aria-pressed=\"true\"") && html.contains("aria-pressed=\"false\"")
+    assert !html.contains("type=\"checkbox\"")
+}
+
+test "input discovery metadata is used locally and gateway JSON stays independent from keys" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    let found=parse(r#"{"models":["beta","new"],"metadata":{"new":{"context_window":35000,"max_output_tokens":4000}}}"#)
+    let _=s.connections.results.put("a",found)
+    form_clicked(mut s,"form-edit","0",mut cmds)
+    connection_input(mut s,"model","new",mut cmds)
+    assert s.connections.lookup==0
+    let cfg=parse(s.form.field("config"))
+    assert cfg.get("model_options").get("new").n("context_window")==35000
+    let view=web.View.new<Msg>()
+    form_view(s,mut view)
+    let labels:Vec<str>=[]
+    for attr in view.attrs {if attr.name=="aria-label" {labels.push(attr.val.clone())}}
+    assert labels.contains("默认模型") && labels.contains("认证方式") && labels.contains("可用模型")
+    connection_input(mut s,"request_extra","{",mut cmds)
+    form_clicked(mut s,"form-apply","",mut cmds)
+    assert s.form_id==0 && s.connections.invalid.contains("request_extra")
+    connection_input(mut s,"request_extra",r#"{"temperature":0.1}"#,mut cmds)
+    connection_input(mut s,"gateway",r#"{"api_base":"http://localhost:4000","anthropic_api_base":"http://localhost:4001"}"#,mut cmds)
+    connection_input(mut s,"api_key_env","TEST_KEY_NAME",mut cmds)
+    s.form.edit("key","transient")
+    let req=s.form.act("apply","")
+    let body=Value {raw:req.body}
+    let request=body.get("request")
+    let saved=request.get("config")
+    assert request.s("key")=="transient" && !saved.has("key")
+    assert saved.s("api_key_env")=="TEST_KEY_NAME" && saved.get("request_extra").has("temperature")
+    assert saved.get("gateway").s("anthropic_api_base")=="http://localhost:4001"
+}
+
+test "input legacy favorites apply only until a connection has an explicit list including an empty one" {
+    let s=favorite_state()
+    let cmds=web.Cmds.new<u32>()
+    let old=parse(r#"{"client":"tab","data":{"bloodhand.favoriteModels":"[\"shared\"]"}}"#)
+    ui_loaded(mut s,old,mut cmds)
+    assert picker_rows(s)[0].name=="shared" && picker_rows(s)[0].star
+    s.picker_connection="b"
+    assert picker_rows(s)[0].name=="shared"
+    toggle_star(mut s,model_id("b","shared"),mut cmds)
+    assert !picker_rows(s)[0].star && s.favorites.has("b") && s.favorites.get("b").texts().is_empty()
+    s.picker_connection="a"
+    assert picker_rows(s)[0].star && s.connections.legacy_favorites==["shared"]
+}
+
+test "input reopening a picker during a list edit suppresses old and cross source discovery replies" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    for ok in [false,true] {
+        s.menu="model"
+        browse_models(mut s,"a",mut cmds)
+        let stale=s.last_model
+        form_clicked(mut s,"form-models","0",mut cmds)
+        change_choices(mut s,"choose","",mut cmds)
+        let pending=s.connections.saving.get("a") ?? 0
+        assert pending!=0 && s.old_reads.contains(stale)
+        browse_models(mut s,"a",mut cmds)
+        accept(mut s,stale,parse(r#"{"models":["removed"]}"#),mut cmds)
+        assert s.last_model==0 && picker_rows(s).is_empty()
+        assert choices_response(mut s,pending,obj([("ok",bit(ok))]),mut cmds)
+        if ok {assert picker_rows(s)[0].name=="beta"}
+        else {assert s.last_model>pending && !s.form.notice.is_empty()}
+        form_clicked(mut s,"form-cancel","",mut cmds)
+    }
+}
+
+test "input large discovery remains unselected and filtering never adds a partial model id to saved choices" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    form_clicked(mut s,"form-models","0",mut cmds)
+    let names:Vec<str>=[]
+    for i in 0..1200 {names.push("svc-$i")}
+    let _=s.connections.results.put("a",obj([("models",strings(names))]))
+    let item=connection_item(s,"0")
+    assert effective_choices(s,item).is_empty()
+    change_choices(mut s,"choose","",mut cmds)
+    let save=s.connections.saving.get("a") ?? 0
+    assert choices_response(mut s,save,parse(r#"{"ok":true}"#),mut cmds)
+    s.connections.query="svc-11"
+    change_choices(mut s,"toggle","svc-1103",mut cmds)
+    assert effective_choices(s,item)==["beta","svc-1103"]
+    assert s.connections.query=="svc-11"
+}
+
+test "input manual model and effort clearing removes only their fields and retains arbitrary future tiers" {
+    let s=connection_form_state()
+    let cmds=web.Cmds.new<u32>()
+    form_clicked(mut s,"form-edit","0",mut cmds)
+    connection_input(mut s,"service_tier","new-tier",mut cmds)
+    connection_input(mut s,"reasoning_effort","high",mut cmds)
+    connection_input(mut s,"model","",mut cmds)
+    connection_input(mut s,"reasoning_effort","",mut cmds)
+    let cfg=parse(s.form.field("config"))
+    assert !cfg.has("model") && !cfg.has("reasoning_effort") && cfg.s("service_tier")=="new-tier"
+    assert cfg.s("provider")=="openai-responses" && s.connections.lookup==0
+}
+
+test "suggestions overlay the message field and pending attachments never offer a misleading stop" {
+    let s=State.open("local")
+    s.chosen="local"
+    s.hint.text="Check results"
+    let view=web.View.new<Msg>()
+    composer(s,mut view)
+    let html=view.render_html(.Static)
+    assert html.contains("aria-describedby=\"next-question-text\"") && html.contains("Check results") && html.contains(">Tab</kbd>")
+    assert html.find("id=\"composer\"")?<html.find("id=\"next-question\"")?
+    s.attaching=7
+    s.busy=true
+    let waiting=web.View.new<Msg>()
+    composer(s,mut waiting)
+    let result=waiting.render_html(.Static)
+    assert !result.contains("Check results") && !result.contains("send stop") && result.contains("disabled")
+}

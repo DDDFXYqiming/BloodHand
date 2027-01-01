@@ -1,0 +1,122 @@
+namespace bloodhand
+
+priv fn validate_session_patch(patch:J,global:bool) fails {Problem} {
+    if !patch.raw.is_object() {fail problem("Expected settings.")}
+    for key in ["progress_updates","next_question","request_user_input","show_thinking","status_line"] {
+        let v=patch.get(key)
+        if patch.has(key) && !v.raw.is_bool() && !(global && v.raw.is_null()) {fail problem("$key must be true or false.")}
+    }
+    for key in ["model","connection_id","reasoning_effort"] {
+        if patch.has(key) && patch.s(key).trim().is_empty() {fail problem("Invalid $key.")}
+    }
+    if patch.has("reasoning_effort") && !member(["none","minimal","low","medium","high","xhigh","max","persistent"],patch.s("reasoning_effort")) {fail problem("Invalid reasoning effort.")}
+    if patch.has("bash_timeout_s") { validate_options(patch.pick(["bash_timeout_s"]),false)? }
+    if patch.has("service_tier") { validate_options(patch.pick(["service_tier"]),true)? }
+    let _=compaction_settings(patch)?
+}
+
+priv fn defer_settings(app:App,dir:str,job:str,patch:J) needs {Local} fails {Problem} {
+    validate_session_patch(patch,false)?
+    if patch.omit(["connection_id","model","reasoning_effort","progress_updates","request_user_input","next_question","compaction","show_thinking"]).size()>0 {
+        fail invalid("session_busy","Wait for the turn to finish.")
+    }
+    let guard=inbox_lock(job)?
+    defer close_file(move guard)
+    if file(join(job,"finishing")) || file(join(job,"complete")) {fail invalid("turn_finished","The turn just ended.")}
+    let path=join(job,"pending.json")
+    let pending=read_object(path)?
+    if patch.has("model") {pending=pending.omit(["connection_id"])}
+    pending.merge(patch)
+    if pending.has("reasoning_effort") && (patch.has("reasoning_effort") || patch.has("model") || patch.has("connection_id")) {
+        let cfg=read_object(join(dir,"config.json"))?
+        if pending.has("connection_id") {cfg=new_config(app,cfg.s("workdir"),true,pending.pick(["connection_id","model"]))?}
+        else if pending.has("model") {apply_model(app,mut cfg,pending.s("model"))}
+        if patch.has("reasoning_effort") {check_effort(app,cfg,patch.s("reasoning_effort"),false)?}
+        else {
+            let levels=model_efforts(app,cfg)
+            if levels.is_empty() {pending=pending.omit(["reasoning_effort"])}
+            else {pending.put("reasoning_effort",js(fit_effort(pending.s("reasoning_effort"),levels)))}
+        }
+    }
+    save(path,pending)?
+}
+
+priv fn pending_view(app:App,dir:str,patch:J) -> J needs {std.sys.Fs} {
+    if !patch.has("model") && !patch.has("connection_id") {return patch.clone()}
+    let .Ok(cfg)=try read_object(join(dir,"config.json")) else {return patch.clone()}
+    let current=cfg.s("reasoning_effort")
+    let target=if patch.has("connection_id") {
+        new_config(app,cfg.s("workdir"),true,patch.pick(["connection_id","model"])) ?? cfg.clone()
+    } else {cfg.clone()}
+    if patch.has("model") {apply_model(app,mut target,patch.s("model"))}
+    let levels=model_efforts(app,target)
+    let view=patch.clone()
+    view.put("efforts",strings(levels))
+    if !levels.is_empty() {
+        let effort=first(patch.s("reasoning_effort"),if patch.has("connection_id") {target.s("reasoning_effort")} else {current})
+        view.put("reasoning_effort",js(fit_effort(effort,levels)))
+    }
+    view
+}
+
+priv fn return_waiting(app:App,out:Output) needs {Local} fails {Problem} {
+    let left=inbox(out.control)
+    if left.is_empty() {return}
+    let token=leaf(out.control)
+    let returned=obj([("messages",arr(left)),("run",js(token))])
+    if !out.session.is_empty() && out.mode!="terminal-worker" && out.mode!="acp-worker" {
+        store_returned(app,out.session,token,left) catch { e=>{
+            emit(out,"returned",returned)
+            fail e.clone()
+        } }
+    }
+    emit(out,"returned",returned)
+    save(inbox_file(out.control),arr([]))?
+}
+
+priv fn next_task(app:App,dir:str,out:Output,success:bool) -> J needs {Local} fails {Problem} {
+    next_with_settings(app,dir,out,success,J {})?
+}
+
+priv fn next_with_settings(app:App,dir:str,out:Output,success:bool,overrides:J) -> J needs {Local} fails {Problem} {
+    let job=out.control
+    let guard=inbox_lock(job)?
+    defer close_file(move guard)
+    let path=join(job,"pending.json")
+    let applied=J {}
+    if file(path) {
+        let patch=read_object(path)?
+        let current=app.clone()
+        load_preferences(mut current)
+        switch_session(current,dir,patch) catch { e=>{
+            write(join(job,"finishing"),"")?
+            return_waiting(app,out)?
+            fail e.clone()
+        } }
+        erase_file(path)
+        applied=patch.clone()
+        emit(out,"configured",obj([("patch",patch)]))
+    }
+    if !success || stopped(out) {
+        if stopped(out) {clear_questions(out)?}
+        else {preserve_questions(out)}
+        write(join(job,"finishing"),"")?
+        return_waiting(app,out)?
+        return J {}
+    }
+    expire_questions(out)?
+    let queue=inbox(job)
+    if queue.is_empty() {
+        write(join(job,"finishing"),"")?
+        return J {}
+    }
+    let at=0u64
+    for i in 0..queue.len() {if !queue[i].flag("queued",false) {at=i;break}}
+    let selected=queue[at].clone()
+    let active=remaining_overrides(overrides,applied)
+    if active.size()>0 {selected.put("overrides",move active)}
+    let remaining:Vec<J>=[]
+    for i in 0..queue.len() {if i!=at {remaining.push(queue[i].clone())}}
+    save(inbox_file(job),arr(remaining))?
+    selected
+}

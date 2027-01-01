@@ -1,0 +1,369 @@
+namespace bloodhand
+
+priv struct Session {
+    priv byok_rate:J=J {}
+    priv cloud:CloudTicket=CloudTicket {}
+    priv cache: CacheRefresh = CacheRefresh {}
+    priv dir: str
+    priv info: J
+    priv cfg: J
+    priv meta: J
+    priv items: Vec<J> = []
+    priv other: J = J {}
+    priv step_from:Option<u64>=.None
+    priv saved_count: u64 = 0
+    priv stream_at: Option<u64> = .None
+    priv saved_bytes: u64 = 0
+    priv saved_hash: str = ""
+    priv context_estimate:u64=0
+    priv sdk_limit:CopilotLimit=CopilotLimit {}
+    priv notes:Vec<str>=[]
+    priv pending: bool = false
+    priv tail: Vec<J> = []
+    priv interactive: bool = false
+    priv out: Output = Output {}
+    priv trace: Trace = Trace {}
+    priv gate: Gate = Gate {}
+}
+
+priv fn fingerprint(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn remember_pending_user(mut s: Session) {
+    if s.pending && !s.items.is_empty() { s.tail.push(s.items[s.items.len() - 1].clone()) }
+}
+
+priv fn session_id() -> str needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let time = local_clock().replace("-", "").replace(":", "").replace("T", "-")
+    "$time-${random_id(3)?}"
+}
+
+priv fn initial_meta() -> J needs { std.sys.Random, std.sys.Clock } fails { Problem } {
+    obj([("turn", jn(0)), ("t0", jf(now())), ("status", js("new")), ("model_calls", jn(0)), ("tool_calls", jn(0)),
+        ("input_tokens", jn(0)), ("cached_tokens", jn(0)), ("cache_write_tokens", jn(0)), ("output_tokens", jn(0)),
+        ("reasoning_tokens", jn(0)), ("cost_usd", jf(0.0)), ("cost_known", jb(true)), ("last_context_tokens", jn(0)),
+        ("bash_calls", jn(0)), ("session_id", js(random_id(16)?)), ("version", js(VERSION)),
+        ("config_reloads",jn(0)),("prompt_reloads",jn(0)),("transcript_edits",jn(0))])
+}
+
+priv fn create_layout(dir: str) needs { std.sys.Fs } fails { Problem } {
+    mkdir(join(dir, ".state"))?
+    mkdir(join(dir, "log/outputs"))?
+    mkdir(join(dir, "images"))?
+}
+
+priv fn new_session(app: App, cwd: str, interactive: bool, web: bool, overrides: J) -> str needs { Local } fails { Problem } {
+    let id = session_id()?
+    let dir = join(app.home, "sessions/$id")
+    let standalone = cwd.is_empty()
+    let path = if standalone { join(app.home, "workspaces/$id") } else { real(cwd) }
+    if standalone { mkdir(path)? }
+    if !directory(path) { fail problem("Working directory is unavailable: $cwd") }
+    let cfg = new_config(app, path, interactive, overrides)?
+    let use_project = !standalone && trust(app, path) == "trusted"
+    cfg.put("project_instructions", jb(use_project))
+    let prompt = required(join(app.assets, "prompt.md"))?
+    if web { prompt.push(app.catalog.s("display")) }
+    if interactive { prompt.push(app.catalog.s("interactive")) }
+    let info = obj([("id", js(id)), ("cwd", js(path)), ("project", if standalone { J {} } else { js(path) }),
+        ("created", js(stamp())), ("interactive", jb(interactive))])
+    create_layout(dir)?
+    write(join(dir, "prompt.md"), prompt)?
+    save(join(dir, "config.json"), cfg)?
+    save(join(dir, ".state/meta.json"), initial_meta()?)?
+    save(join(dir, "transcript.json"), obj([("items", arr([]))]))?
+    save(join(dir, "session.json"), info)?
+    dir
+}
+
+priv fn session_ids(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    for entry in entries(root) {
+        if entry.kind is .Dir && simple_name(entry.name) && file(join(join(root, entry.name), "session.json")) {
+            ids.push(entry.name.clone())
+        }
+    }
+    ids.sort()
+    ids
+}
+
+priv fn lookup(app: App, prefix: str, latest: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let root = join(app.home, "sessions")
+    if latest {
+        let latest_rows=recent_history(app,RecentFilter {limit:1})
+        if !latest_rows.is_empty() {return join(root,latest_rows[0].s("id"))}
+        fail invalid("session_not_found", "No matching session in the current folder.")
+    }
+    let ids = session_ids(root)
+    let result = ""
+    for i in 0..ids.len() {
+        let id = ids[ids.len() - i - 1]
+        let path = join(root, id)
+        if !prefix.is_empty() && id.starts_with(prefix) {
+            if !result.is_empty() { fail invalid("session_not_unique", "Ambiguous session: $prefix") }
+            result = path.clone()
+        }
+    }
+    if result.is_empty() { fail invalid("session_not_found", "No matching session: $prefix") }
+    result
+}
+
+priv fn transcript_data(raw: str) -> (Vec<J>, J) fails { Problem } {
+    let data = parse(raw)
+    let items=if data.raw.is_array() {std.mem.replace(mut data,J {})} else {data.take_field("items")}
+    if !items.raw.is_array() { fail invalid("invalid_transcript", "Expected an array or an object with an items array") }
+    let list=into_rows(move items)
+    for item in list {
+        if !item.raw.is_object() { fail invalid("invalid_transcript", "Transcript items must be objects") }
+    }
+    (list, data.omit(["items"]))
+}
+
+priv fn open_session(dir: str, interactive: bool, out: Output) -> Session needs { Local } fails { Problem } {
+    let info = read_object(join(dir, "session.json"))?
+    let cfg = read_object(join(dir, "config.json"))?
+    if info.s("id") != leaf(dir) || cfg.s("workdir").is_empty() { fail problem("Invalid session directory: $dir") }
+    create_layout(dir)?
+    let raw=state_text(join(dir,"transcript.json"))?
+    let parsed = try transcript_data(raw)
+    let valid = parsed.is_ok()
+    let hash=if valid {fingerprint(raw)} else {""}
+    let bytes=raw.len()
+    let loaded = if valid { (move parsed)? } else {
+        let path=join(dir,".state/transcript.last_good.json")
+        if !file(path) { fail invalid("invalid_transcript", "Transcript corrupted and no accepted version available.") }
+        let good=state_text(path)?
+        bytes=good.len()
+        let accepted=transcript_data(good)?
+        write(join(dir, ".state/transcript.invalid.json"), raw)?
+        warn("Invalid transcript.json. The last accepted version was restored.")
+        accepted
+    }
+    let count = loaded.0.len()
+    let meta=recovered_metadata(dir,count)?
+    let pending = meta.flag("transcript_edit_pending", false) ||
+        !meta.s("transcript_sha").is_empty() && meta.s("transcript_sha") != hash && valid
+    let edited_tail = if meta.flag("transcript_edit_pending",false) {meta.get("transcript_edit_tail").list()} else {[]}
+    let session=Session { dir: dir.clone(), info, cfg, meta, items: loaded.0, other: loaded.1, saved_count: count,
+        saved_bytes: bytes, saved_hash: hash, pending, tail: edited_tail, interactive, out: out.clone() }
+    apply_sdk_limit(mut session)
+    session
+}
+
+priv fn guard_path(dir:str,checkpointing:bool) -> str {
+    if windows() {
+        let suffix=if checkpointing {".checkpoint.lock"} else {".lock"}
+        return join(parent(parent(dir)),"locks/${leaf(dir)}$suffix")
+    }
+    join(dir,if checkpointing {".state/checkpoint.lock"} else {".state/session.lock"})
+}
+
+priv fn guard_session(dir:str,checkpointing:bool,wait:bool) -> std.os.Fd needs {std.sys.Fs} fails {Problem} {
+    if !simple_name(leaf(dir)) || !directory(dir) || folded(real(dir))!=folded(join(real(parent(dir)),leaf(dir))) {
+        fail invalid("session_not_found","Session not found.")
+    }
+    let _=if windows() {safe_folder(parent(parent(dir)),"locks")?} else {safe_folder(dir,".state")?}
+    acquire(guard_path(dir,checkpointing),wait)?
+}
+
+priv fn session_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    guard_session(dir,false,false)?
+}
+
+priv fn save_meta(s: Session) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let meta = s.meta.clone()
+    meta.put("elapsed_s", jf(now() - meta.num("t0")))
+    save(join(s.dir, ".state/meta.json"), meta)?
+}
+
+priv fn checkpoint(mut s: Session) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    persist_transcript(mut s,true)?
+}
+
+priv fn checkpoint_tools(mut s:Session) needs {Local} fails {Problem} {
+    reload_context(mut s,"mid-turn")?
+    persist_transcript(mut s,false)?
+}
+
+priv fn persist_transcript(mut s:Session,accepted:bool) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let raw = frame_json(s.other, s.items, false, false)
+    let hash = fingerprint(raw)
+    if hash != s.saved_hash { write(join(s.dir, "transcript.json"), raw)? }
+    if accepted && !s.pending && (hash != s.saved_hash || s.meta.flag("transcript_edit_pending", true) || s.meta.flag("tool_checkpoint",false)) {
+        write(join(s.dir, ".state/transcript.last_good.json"), raw)?
+    }
+    if !accepted {s.meta.put("tool_checkpoint",jb(true))}
+    else if s.meta.has("tool_checkpoint") {s.meta=s.meta.omit(["tool_checkpoint"])}
+    s.saved_count = s.items.len()
+    s.saved_bytes = raw.len()
+    s.saved_hash = hash
+    s.meta.put("transcript_sha", js(s.saved_hash))
+    s.meta.put("transcript_edit_pending", jb(s.pending))
+    if s.pending && !s.tail.is_empty() { s.meta.put("transcript_edit_tail", arr(s.tail)) }
+    else if s.meta.has("transcript_edit_tail") { s.meta = s.meta.omit(["transcript_edit_tail"]) }
+    save_meta(s)?
+}
+
+priv fn flush_notes(mut s:Session) {
+    if s.notes.is_empty() {return}
+    add_note(mut s.items,s.cfg,std.text.join(s.notes,"\n"))
+    s.notes.clear()
+}
+
+priv fn offline_edit(mut s:Session) needs {Local} fails {Problem} {
+    let accepted=s.meta.s("transcript_sha")
+    if accepted.is_empty() || accepted==s.saved_hash {return}
+    let path=join(s.dir,".state/transcript.last_good.json")
+    if !file(path) || !file(join(s.dir,"transcript.json")) {return}
+    let raw=state_text(path)?
+    let (items,other)=transcript_data(raw)?
+    s.items=items
+    s.other=other
+    s.saved_count=s.items.len()
+    s.saved_bytes=raw.len()
+    s.saved_hash=fingerprint(raw)
+    s.pending=s.meta.flag("transcript_edit_pending",false)
+    reload_context(mut s,"between turns")?
+}
+
+priv fn reload_context(mut s: Session, when: str) needs { Local } fails { Problem } {
+    let path = join(s.dir, "transcript.json")
+    if !file(path) { return }
+    let raw = state_text(path)?
+    let hash = fingerprint(raw)
+    if hash == s.saved_hash { return }
+    s.saved_hash = hash
+    let edited = try transcript_data(raw)
+    if edited is .Err(err) {
+        write(join(s.dir, ".state/transcript.invalid.json"), raw)?
+        s.notes.push("[harness] transcript.json was edited but could not be loaded (${err.message}); the previous transcript is used.")
+        return
+    }
+    let (incoming, other) = edited?
+    let before = s.saved_count
+    let after = incoming.len()
+    let bytes_before=s.saved_bytes
+    let length=std.num.min<u64>(before,s.items.len())
+    let edits=edit_estimate(or_num(s.context_estimate,s.meta.n("last_context_tokens")),s.items[0..length],incoming)
+    s.context_estimate=edits.n("tokens_after_est")
+    if when!="between turns" {edits.put("viewed",viewed_images(s.items[0..length],incoming))}
+    trace_edit(mut s.trace, s.out.turn, when, s.items[0..std.num.min<u64>(before, s.items.len())], incoming)?
+    let start=if when=="mid-turn" {s.step_from ?? before} else {before}
+    let live=if s.pending && when=="mid-turn" && s.step_from.is_some() {s.tail.clone()}
+        else {s.items.slice(std.num.min<u64>(start,s.items.len()),s.items.len())}
+    if !s.pending {s.tail=live.clone()}
+    let following:Vec<J>=[]
+    for item in live {if !incoming.contains(item) {following.push(item.clone())}}
+    let appended=following.len()
+    let image_only = when == "mid-turn" && after > before && s.items.len() >= before
+    if image_only {
+        for i in 0..before { if incoming[i] != s.items[i] { image_only = false; break } }
+        for i in before..after {if !only_image_message(incoming[i]) {image_only=false; break}}
+    }
+    if image_only {
+        for i in before..after { s.items.push(incoming[i].clone()) }
+    } else {
+        s.items = incoming
+        for item in move following {s.items.push(move item)}
+    }
+    s.other = other
+    s.pending = true
+    if !image_only {s.saved_count=after;s.saved_bytes=raw.len()}
+    s.meta.bump("transcript_edits", 1)
+    let fields = obj([("when", js(when)), ("before", jn(before)), ("after", jn(after)),
+        ("items_before", jn(before)), ("items_after", jn(after)), ("tail", jn(appended)),
+        ("bytes_before", jn(bytes_before)), ("bytes_after", jn(raw.len()))])
+    fields.merge(edits)
+    journal(s.dir, s.out.turn, "transcript_edit", fields)?
+    emit(s.out, "context_edit", fields)
+    let kept = if appended==0 || image_only { "" }
+        else { "; the $appended items of the current turn were appended after them" }
+    s.notes.push("[harness] loaded your edited transcript.json ($before -> $after items$kept).")
+}
+
+priv fn revert_context(mut s: Session, trigger: str, reason: str) -> bool needs { Local } fails { Problem } {
+    let path = join(s.dir, ".state/transcript.last_good.json")
+    if !s.pending || !file(path) { return false }
+    let (items, other) = transcript_data(state_text(path)?)?
+    s.items = items
+    s.context_estimate=0
+    s.other = other
+    for item in s.tail { s.items.push(item.clone()) }
+    s.pending = false
+    s.tail.clear()
+    add_note(mut s.items, s.cfg, "[harness] the API rejected your edited transcript ($trigger); the last accepted transcript was restored. Error: ${prefix_chars(reason, 1500)}")
+    journal(s.dir, s.out.turn, "transcript_revert", obj([("error", js(prefix_chars(reason, 1500)))]))?
+    checkpoint(mut s)?
+    true
+}
+
+priv fn session_event(s: Session, resumed: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    emit(s.out, "session", obj([("schema", jn(1)), ("id", s.info.get("id")), ("path", js(s.dir)),
+        ("version", js(VERSION)), ("resumed", jb(resumed))]))
+}
+
+priv fn mark_activity(mut s: Session, title: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let guard=acquire(join(s.dir,".state/info.lock"),true)?
+    defer close_file(move guard)
+    let path = join(s.dir, "session.json")
+    let latest = read_object(path)?
+    if !s.interactive && latest.s("title").is_empty() && !title.trim().is_empty() {
+        latest.put("title", js(clip_title(cut(title.trim(), "\n").0)))
+    }
+    latest.put("updated", js(stamp()))
+    s.info = latest
+    save(path, s.info)?
+}
+
+priv fn status_line(s: Session) -> str needs { std.sys.Clock } {
+    let m = s.meta
+    let window = if s.cfg.n("context_window") > 0 { " / ${commas(s.cfg.n("context_window"))}" } else { "" }
+    let cost = if m.flag("cost_known", true) { " | $$${decimal(m.num("cost_usd"), 2)}" } else { "" }
+    let elapsed = decimal((now() - m.num("t0")) / 60.0, 1)
+    let used=if s.cfg.s("provider")==COPILOT && s.context_estimate>0 {s.context_estimate} else {m.n("last_context_tokens")}
+    "[harness] turn ${m.n("turn")} | context ${commas(used)}$window tokens | total in ${commas(m.n("input_tokens"))} (cached ${commas(m.n("cached_tokens"))}) out ${commas(m.n("output_tokens"))}$cost | $elapsed min elapsed"
+}
+
+priv fn usage(meta: J) -> J {
+    let value = meta.pick(["model_calls", "tool_calls", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens"])
+    value.put("cost_usd", if meta.flag("cost_known", true) { meta.get("cost_usd") } else { J {} })
+    value
+}
+
+priv fn usd(value: f64) -> J { jf((value*1000000.0).round()/1000000.0) }
+
+priv fn account(mut s: Session, answer: Answer, latency: f64) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    account_request(mut s,answer,latency,false)?
+}
+
+priv fn account_request(mut s:Session,answer:Answer,latency:f64,summary:bool) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let u = answer.usage
+    if !answer.auth_kind.is_empty() {s.meta.put("auth",js(answer.auth_kind))}
+    let (known,cost)=usage_cost(s.cfg,u,s.byok_rate)
+    if !known { s.meta.put("cost_known", jb(false)) }
+    let total = s.meta.num("cost_usd") + cost
+    let time = s.meta.num("model_latency_s") + latency
+    s.meta.put("cost_usd", usd(total))
+    s.meta.put("model_latency_s", jf(time))
+    if !summary {
+        s.meta.put("last_context_tokens", if answer.context > 0 { jn(answer.context) } else { u.get("input_tokens") })
+        s.context_estimate=0
+    }
+    if answer.window > 0 && s.cfg.s("provider") == COPILOT {
+        s.meta.put("copilot_window",obj([("model",s.cfg.get("model")),("limit",jn(answer.window))]))
+        apply_sdk_limit(mut s)
+    }
+    s.meta.bump("model_calls", 1)
+    for key in ["input_tokens", "output_tokens", "reasoning_tokens", "cache_write_tokens", "cached_tokens"] {
+        s.meta.bump(key, u.n(key))
+    }
+    let request=if answer.request_number>0 {jn(answer.request_number)} else {s.meta.get("model_calls")}
+    let row = obj([("request", request), ("model", js(first(answer.model, s.cfg.s("model")))),
+        ("request_model", js(deployment(s.cfg))), ("status", js(if answer.incomplete { "incomplete" } else { "completed" })),
+        ("latency_s", jf(latency)), ("cost_usd", if known { usd(cost) } else { J {} })])
+    row.merge(u.omit(["cost_usd","byok_cost_usd"]))
+    row.put("connection_id",js(stats_connection(s.cfg.s("connection_id"))))
+    row.put("auth",js(stats_auth(answer.auth_kind)))
+    if summary {row.put("purpose",js("compaction"))}
+    journal(s.dir, s.out.turn, "model_call", row)?
+    if summary {save_meta(s)?}
+}

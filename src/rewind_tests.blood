@@ -1,0 +1,157 @@
+namespace bloodhand
+
+priv fn commit_fixture(app: App, dir: str, text: str, name: str, content: str) -> str needs { Local } fails { Problem } {
+    let s = open_session(dir, true, Output {})?
+    submit(app, mut s, text, [])?
+    let store = snapshot_store(app, dir, app.cwd)?
+    let start = snapshot_begin(store, text, "")?
+    let records = load(join(dir, "messages.json")).list()
+    let n = records.len() - 1
+    update_boundary(dir, n, records[n].num("time"), start)?
+    write(join(app.cwd, name), content)?
+    let _ = snapshot_finish(store, start, true)?
+    s.meta.put("status", js("idle"))
+    s.meta.bump("turn", 1)
+    checkpoint(mut s)?
+    start
+}
+
+test "a branch includes the selected turn, excluding new turns but preserving mid-turn messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-branch")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app, app.cwd, true, true, J {})?
+        let _ = commit_fixture(app, dir, "repeat", "file", "one")?
+        let s = open_session(dir, true, Output {})?
+        s.items.push(user_message(s.cfg.s("provider"), "follow-up", []))
+        journal(dir, 1, "user", obj([("queued", jb(true)), ("text", js("follow-up"))]))?
+        checkpoint(mut s)?
+        share_output(app, dir, "shared")?
+        let _ = commit_fixture(app, dir, "repeat", "file", "two")?
+        assert asked(dir).len() == 2
+        assert timeline(dir).len() == 4
+        let original = read(join(dir, "transcript.json"))
+        let branch = branch_at(app, dir, 0)?
+        assert branch != dir && asked(branch).len() == 1
+        assert read(join(dir, "transcript.json")) == original
+        assert load(join(branch, "messages.json")).size() == 1 && load(join(branch, "snapshots.json")).size() == 1
+        assert load(join(dir, "messages.json")).size() == 2 && load(join(dir, "snapshots.json")).size() == 2
+        assert read(join(app.cwd, "file")) == "two"
+        let items = load(join(branch, "transcript.json")).get("items")
+        assert items.size() == 3 && content_text(items.at(2).get("content")) == "shared"
+        assert timeline(branch).len() == 3 && timeline(branch)[2].s("kind") == "shared"
+        assert !file(join(branch, ".state/notes.json"))
+    }
+}
+
+test "conversation rewind leaves changed files alone without adding a model note" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-talk")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app, app.cwd, true, true, J {})?
+        let _ = commit_fixture(app, dir, "write", "file", "created")?
+        let data = obj([("index", jn(0)), ("what", js("conversation")), ("preview", jb(true))])
+        let view = rewind_session(app, dir, data)?
+        assert view.get("files").size() == 0 && asked(dir).len() == 1
+        data.put("preview", jb(false))
+        data.put("hash", view.get("hash"))
+        let result = rewind_session(app, dir, data)?
+        assert result.s("text") == "write" && result.n("files") == 0 && result.flag("conversation", false)
+        assert asked(dir).is_empty() && read(join(app.cwd, "file")) == "created"
+        assert !file(join(dir,".state/notes.json"))
+        assert load(join(dir, "transcript.json")).get("items").size() == 0
+    }
+}
+
+test "rewinding both files and conversation rejects a changed preview and only restores overwritten edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-both")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app, app.cwd, true, true, J {})?
+        let path = join(app.cwd, "test.md")
+        let added = join(app.cwd, "created.txt")
+        write(path, "before")?
+        let _ = commit_fixture(app, dir, "replace", "test.md", "after")?
+        let _ = commit_fixture(app, dir, "add", "created.txt", "created")?
+        let request = obj([("index", jn(0)), ("what", js("both"))])
+        let probe = request.clone()
+        probe.put("preview", jb(true))
+        let plan = rewind_session(app, dir, probe)?
+        assert plan.get("files").size() == 2
+        request.put("hash", plan.get("hash"))
+        write(path, "my later edit")?
+        assert (try rewind_session(app, dir, request)).is_err()
+        assert read(path) == "my later edit" && file(added) && asked(dir).len() == 2
+        let updated = rewind_session(app, dir, probe)?
+        assert updated.flag("conflict", false)
+        request.put("hash", updated.get("hash"))
+        assert (try rewind_session(app, dir, request)).is_err()
+        request.put("force", jb(true))
+        let result = rewind_session(app, dir, request)?
+        assert result.n("files") == 2 && asked(dir).is_empty() && read(path) == "before" && !file(added)
+        let saved = restore_files(app, dir, obj([("op", js("recover"))]))?
+        assert saved.get("files").size() == 1 && saved.s("listing") == "test.md"
+        assert read(path) == "my later edit" && !file(added)
+        assert !recovery_record(dir, "").has("before")
+    }
+}
+
+test "selected restore pins its diff, supports literal paths and retains distinct recovery records" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-files")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app, app.cwd, true, false, J {})?
+        let a = join(app.cwd, "name[2].txt")
+        let b = join(app.cwd, "other.txt")
+        write(a, "A")?
+        write(b, "B")?
+        let start = commit_fixture(app, dir, "modify", "name[2].txt", "edit A")?
+        write(b, "edit B")?
+        let diff = changes(app, dir, obj([("path", js("name[2].txt"))]))?
+        assert diff.get("files").size() == 1 && diff.s("patch").contains("edit A")
+        let item = obj([("op", js("revert")), ("paths", strings(["name[2].txt"])), ("to", diff.get("to")), ("commit", js(start))])
+        write(a, "private")?
+        assert (try restore_files(app, dir, item)).is_err()
+        assert read(a) == "private"
+        write(a, "edit A")?
+        let first = restore_files(app, dir, item)?
+        assert read(a) == "A" && read(b) == "edit B"
+        item.put("paths", strings(["other.txt"]))
+        let second = restore_files(app, dir, item)?
+        assert first.s("recovery") != second.s("recovery")
+        assert read(b) == "B"
+        let request = obj([("op", js("recover")), ("recovery", first.get("recovery"))])
+        write(a, "newest")?
+        assert (try restore_files(app, dir, request)).is_err()
+        write(a, "A")?
+        let _ = restore_files(app, dir, request)?
+        assert read(a) == "edit A" && read(b) == "B"
+        assert (try restore_files(app, dir, request)).is_err()
+        request.put("recovery", second.get("recovery"))
+        let _ = restore_files(app, dir, request)?
+        assert read(b) == "edit B"
+    }
+}
+
+test "a removed message blocks branching through an edit and cannot publish a stray session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-removed")?
+        defer tmp.close_quiet()
+        let app = temporary_app(tmp.path())?
+        let dir = new_session(app, app.cwd, true, true, J {})?
+        let s = open_session(dir, true, Output {})?
+        submit(app, mut s, "base", [])?
+        s.meta.put("status", js("idle"))
+        checkpoint(mut s)?
+        journal(dir, 1, "user", obj([("text", js("removed"))]))?
+        assert (try branch_at(app, dir, 0)).is_err()
+        assert session_ids(join(app.home, "sessions")).len() == 1
+        assert (try rewind_session(app, dir, obj([("index", js("bad"))]))).is_err()
+        assert (try rewind_session(app, dir, obj([("index", jn(1))]))).is_err()
+        assert asked(dir).len() == 2
+    }
+}

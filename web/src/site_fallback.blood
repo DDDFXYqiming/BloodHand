@@ -1,0 +1,106 @@
+namespace bloodhand_web
+
+priv struct SiteProbe {
+    priv host:str
+    priv signal:str
+}
+
+priv struct SiteIcons {
+    priv hosts:Vec<str>=[]
+    priv assigned:Map<str,u32>=Map.new()
+    priv probes:Map<u32,SiteProbe>=Map.new()
+    priv pending:Set<u32>=Set.new()
+    priv failed:Set<str>=Set.new()
+    priv next:u32=8000
+}
+
+priv fn site_globe(mut v:web.View<Msg>) {
+    v.svg("0 0 24 24") {v=>
+        v.class("web-icon globe")
+        v.attr("fill","none")
+        v.attr("stroke","currentColor")
+        v.attr("stroke-width","1.7")
+        v.aria_hidden()
+        v.svg_path("M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20")
+    }
+}
+
+priv fn site_key(host:str,node:u32) -> str {
+    let safe=host.replace("-","_h").replace(".","_d")
+    "site${node}_$safe"
+}
+
+priv fn site_failure_signal(mut v:web.View<Msg>,key:str) {
+    v.svg("0 0 4 4") {v=>
+        v.class("site-error-signal")
+        v.attr("style","position:absolute;left:0;top:0;width:4px;height:4px;opacity:0;overflow:hidden;pointer-events:none")
+        v.aria_hidden()
+        v.svg_rect {v=>
+            v.id("error_$key")
+            v.attr("x","-3")
+            v.attr("width","1")
+            v.attr("height","2")
+            v.svg_el("set") {v=>
+                v.attr("attributeName","width")
+                v.attr("begin","${key}.error")
+                v.attr("to","6")
+                v.attr("dur","indefinite")
+            }
+        }
+    }
+}
+
+priv fn watch_sites(mut icons:SiteIcons,layout:web.View<Msg>,mut cmds:web.Cmds<u32>) {
+    let assigned:Map<str,u32>=Map.new()
+    let probes:Map<u32,SiteProbe>=Map.new()
+    let hosts:Vec<str>=[]
+    let seen:Set<str>=Set.new()
+    for attr in layout.attrs {
+        if attr.name!="data-site" || icons.failed.contains(attr.val) {continue}
+        if hosts.len()>=512 || assigned.len()>=1000 {break}
+        let host=attr.val.clone()
+        let signal="error_${site_key(host,attr.node)}"
+        let id=icons.assigned.get(signal) ?? 0
+        if id==0 {
+            let tries=0u32
+            while tries<1000 && (icons.probes.contains(icons.next) || probes.contains(icons.next)) {
+                icons.next=8000+(icons.next-7999)%1000
+                tries+=1
+            }
+            if tries>=1000 {continue}
+            id=icons.next
+            icons.next=8000+(id-7999)%1000
+            let _=icons.pending.remove(id)
+            cmds.observe_visible(id,"#$signal")
+        }
+        if !seen.contains(host) {hosts.push(host.clone());let _=seen.insert(host.clone())}
+        let _=assigned.put(signal.clone(),id)
+        let _=probes.put(id,SiteProbe {host,signal})
+    }
+    icons.hosts=hosts
+    icons.assigned=assigned
+    icons.probes=probes
+}
+
+priv fn site_visible(mut icons:SiteIcons,id:u32,visible:bool,mut cmds:web.Cmds<u32>) {
+    if !visible {let _=icons.pending.remove(id);return}
+    if !icons.probes.contains(id) || icons.pending.contains(id) {return}
+    let _=icons.pending.insert(id)
+    verify_site(mut icons,id,mut cmds)
+}
+
+priv fn verify_site(mut icons:SiteIcons,id:u32,mut cmds:web.Cmds<u32>) {
+    if !icons.pending.contains(id) {return}
+    let .Ok(probe)=try icons.probes.get(id) else {return}
+    cmds.measure(id,"#${probe.signal}")
+}
+
+priv fn measured_site(mut icons:SiteIcons,id:u32,bounds:web.Rect) -> bool {
+    if !icons.pending.contains(id) {return false}
+    let _=icons.pending.remove(id)
+    let .Ok(probe)=try icons.probes.get(id) else {return false}
+    if bounds.height<=0.0 || bounds.width<2.5*bounds.height || bounds.width>3.5*bounds.height {return false}
+    if icons.failed.contains(probe.host) {return false}
+    let _=icons.failed.insert(probe.host.clone())
+    true
+}

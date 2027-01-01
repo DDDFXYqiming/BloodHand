@@ -1,0 +1,147 @@
+namespace bloodhand
+
+test "transport contract full raw session ID is reused in the body with canonical UUID affinity on every turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-session")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let cfg=obj([("provider",js(RESPONSES)),("auth",js("none"))])
+        let id=s.meta.s("session_id")
+        assert id.len()==32
+        let key=run_credential(app,cfg,false)?
+        assert key.kind=="none"
+        for question in ["one","two"] {
+            s.items.push(user_message(RESPONSES,question,[]))
+            let body=parse(responses_request(cfg,"",s.items,arr([]),id,false))
+            let headers=model_headers(cfg,key.token,id)
+            let header=headers.s("session_id")
+            assert body.flag("stream",false) && body.s("prompt_cache_key")==id
+            assert header.len()==36 && header.replace("-","")==id && !headers.has("Authorization")
+            assert header=="${id[0..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
+        }
+        account(mut s,Answer {auth_kind:key.kind.clone()},1.0)?
+        assert s.meta.s("auth")=="none"
+    }
+}
+
+test "transport contract disabling prompt caching removes the header and request key independently from streaming" {
+    for stream in [true,false] {
+        let cfg=obj([("provider",js(RESPONSES)),("prompt_cache_key",jb(false)),("stream",jb(stream))])
+        let body=parse(responses_request(cfg,"",[],arr([]),"uuid",false))
+        assert body.get("stream")==jb(stream) && !body.has("prompt_cache_key")
+        assert !model_headers(cfg,"","uuid").has("session_id")
+    }
+}
+
+priv fn transport_config() -> J {
+    obj([("provider",js(RESPONSES)),("api_base",js(OPENAI_URL)),("model",js("gpt-6.1")),("stream",jb(false)),("max_output_tokens",jn(500)),("auth",js("chatgpt"))])
+}
+
+test "transport contract cached plan takes priority over environment key forces streaming and omits the token cap" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-plan")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let cfg=transport_config()
+        let account_data=parse(r#"{"plan_usage":true,"access_token":"local-plan","refresh_token":"local-renew"}"#)
+        account_data.put("expires_at",jf(now()+3600.0))
+        store_auth(app,obj([("active",js("work")),("accounts",obj([("work",account_data)]))]))?
+        let patch=std.sys.EnvPatch.new().set("OPENAI_API_KEY","unused-local-key")?
+        let cred=provide {std.sys.Env.Overlay(move patch)} {run_credential(app,cfg,false)?}
+        assert cred.kind=="chatgpt" && model_headers(cfg,cred.token,"").s("Authorization")=="Bearer local-plan"
+        let body=parse(responses_request(cfg,"",[],arr([]),"sid",cred.kind=="chatgpt"))
+        assert body.flag("stream",false) && !body.flag("store",true) && !body.has("max_output_tokens")
+        account(mut s,Answer {auth_kind:cred.kind.clone()},1.0)?
+        assert s.meta.s("auth")=="chatgpt"
+    }
+}
+
+test "transport contract auto without plan uses the named key retains the cap and records the credential type" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-key")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let cfg=transport_config()
+        cfg.put("auth",js("auto"))
+        cfg.put("api_key_env",js("BH_TRANSPORT_KEY"))
+        let patch=std.sys.EnvPatch.new().set("BH_TRANSPORT_KEY","local-only")?
+        let cred=provide {std.sys.Env.Overlay(move patch)} {run_credential(app,cfg,false)?}
+        assert cred.kind=="api_key" && model_headers(cfg,cred.token,"").s("Authorization")=="Bearer local-only"
+        let body=parse(responses_request(cfg,"",[],arr([]),"sid",cred.kind=="chatgpt"))
+        assert !body.flag("stream",true) && body.n("max_output_tokens")==500
+        account(mut s,Answer {auth_kind:cred.kind.clone()},1.0)?
+        assert s.meta.s("auth")=="api_key"
+    }
+}
+
+test "transport contract signed out plan stops before preparing a model request and suggests login" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-out")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let trace=Trace {}
+        let cloud=CloudTicket {}
+        let .Err(e)=try call_model(app,transport_config(),"",[],arr([]),"sid",Output {},mut trace,mut cloud,false) else {fail problem("Signed out accepted.")}
+        assert e.code=="credentials" && e.message.contains("run `bloodhand login`")
+        assert trace.n==0
+        let dir=new_session(app,app.cwd,false,false,transport_config())?
+        assert execute(app,dir,J {},"hello",[],Output {},false,false)?==1
+        let failed=open_session(dir,false,Output {})?
+        assert failed.meta.s("status")=="error" && failed.meta.s("finish_summary").contains("run `bloodhand login`")
+        assert failed.items.len()==1 && failed.meta.n("model_calls")==0
+        assert !file(join(trace_path(app,leaf(dir)),"requests.jsonl"))
+        let retry=obj([("retry_turn",failed.meta.get("turn"))])
+        assert execute(app,dir,retry,"",[],Output {},false,true)?==1
+        let repeated=open_session(dir,false,Output {})?
+        assert repeated.items==failed.items && repeated.meta.s("status")=="error"
+        assert repeated.meta.n("model_calls")==0 && repeated.meta.n("turn")==failed.meta.n("turn")+1
+        let .Err(stale)=try execute(app,dir,retry,"",[],Output {},false,true) else {fail problem("Stale retry accepted.")}
+        assert stale.code=="stale_retry" && read_object(join(dir,".state/meta.json"))?==repeated.meta
+        assert !exists(join(app.home,"auth.json"))
+    }
+}
+
+test "transport contract one 401 refresh uses only the refresh grant and can pick up a concurrent token rotation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-renew")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let cfg=transport_config()
+        let seen=parse(r#"{"client_id":"desktop","access_token":"earlier","refresh_token":"local-renew","plan_usage":true}"#)
+        let refreshed=false
+        let unauthorized=Reply {status:401,body:r#"{"detail":"revoked"}"#}
+        let err=service_problem(unauthorized,Credential {kind:"chatgpt"})
+        assert !refresh_signin(service_problem(unauthorized,Credential {kind:"api_key"}),mut refreshed)
+        assert refresh_signin(err,mut refreshed) && !refresh_signin(err,mut refreshed)
+        let fields=parse_form(form(refresh_fields(seen)))
+        assert fields.s("grant_type")=="refresh_token" && fields.s("refresh_token")=="local-renew"
+        assert fields.s("client_id")=="desktop" && fields.s("resource")==OPENAI_URL && !fields.has("scope")
+        let current=seen.clone()
+        apply_tokens(mut current,parse(r#"{"access_token":"later","refresh_token":"renewed","expires_in":3600}"#))?
+        store_auth(app,obj([("active",js("work")),("accounts",obj([("work",current)]))]))?
+        assert model_headers(cfg,seen.s("access_token"),"").s("Authorization")=="Bearer earlier"
+        assert model_headers(cfg,plan_token(app,seen,true)?,"").s("Authorization")=="Bearer later"
+        assert active_account(auth_store(app)?).s("refresh_token")=="renewed"
+    }
+}
+
+test "transport contract real HTTPS to a closed local port reaches connection refusal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-transport-refused")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let server=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        let bound=try std.sys.Net.local_port(server)
+        std.sys.Net.close_quiet(move server)
+        let port=bound?
+        let env=std.sys.EnvPatch.new().set("NO_PROXY","127.0.0.1")?.set("no_proxy","127.0.0.1")?
+        let result=provide {std.sys.Env.Overlay(move env)} {
+            try http(app,"GET","https://127.0.0.1:$port/v1/responses",obj([]),"",Output {},5000)
+        }
+        let .Err(e)=result else {fail problem("Closed port accepted.")}
+        assert e.code=="connect" && e.message.contains("(7)")
+    }
+}

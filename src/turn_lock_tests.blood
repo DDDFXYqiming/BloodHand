@@ -1,0 +1,159 @@
+namespace bloodhand
+
+priv fn lock_snapshot(dir:str) -> Vec<str> needs {std.sys.Fs} {
+    let files:Vec<str>=[]
+    for path in ["transcript.json","messages.json",".state/meta.json","log/journal.jsonl",".state/notes.json",".state/workbench.json"] {
+        files.push(read(join(dir,path)))
+    }
+    files
+}
+
+priv fn observe_stop(dir:str,control:str,trace:str) -> J needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem} {
+    let deadline=ticks()+8000
+    while !file(trace) && ticks()<deadline {pause(10)}
+    if !file(trace) {fail problem("The transport did not begin.")}
+    if (try session_lock(dir)) is .Ok(unexpected) {
+        close_file(move unexpected)
+        fail problem("A second turn took the running session.")
+    }
+    cancel_job(control)?
+    while ticks()<deadline {
+        if (try session_lock(dir)) is .Ok(available) {
+            defer close_file(move available)
+            let events=read(join(dir,"log/journal.jsonl")).trim().lines()
+            let count=0u64
+            for row in events {if parse(row).s("kind")=="interrupt" {count+=1}}
+            return obj([("last",parse(events[events.len()-1]).get("kind")),("interrupts",jn(count)),
+                ("status",load(join(dir,".state/meta.json")).get("status"))])
+        }
+        pause(5)
+    }
+    fail problem("Session lock not released.")
+}
+
+test "turn lock cancellation keeps exclusive ownership through exactly one interrupt and finish in browser and print mode" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for interactive in [true,false] {
+            let tmp=std.r#test.TempDir.with_prefix("bh-lock-finish")?
+            defer tmp.close_quiet()
+            let app=temporary_app(tmp.path())?
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port=std.sys.Net.local_port(listener)?
+            let cfg=obj([("provider",js(RESPONSES)),("api_base",js("http://127.0.0.1:$port/v1")),("auth",js("none")),
+                ("model",js("group/deepseek-v4.1-flash")),("reasoning_effort",js("high")),("mid_turn_steering",jb(false)),
+                ("stream_idle_timeout_ms",jn(6000)),("stream_max_retries",jn(0)),("request_max_retries",jn(0))])
+            let dir=new_session(app,app.cwd,true,true,cfg)?
+            let control=boundary_job(app,dir)?
+            save(join(dir,".state/snapshot-health.json"),parse(r#"{"timeouts":2,"message":"Snapshot unavailable"}"#))?
+            let out=Output {control:control.clone(),path:join(control,"events.jsonl"),deadline:ticks()+9000}
+            let trace=join(trace_path(app,leaf(dir)),"requests.jsonl")
+            let (worker,after)=scope {
+                let observer=fork {try observe_stop(dir,control,trace)}
+                let result=try execute(app,dir,J {},"wait a while",[],out,interactive,false)
+                (result,observer.join_ok())
+            }
+            let final=after?
+            assert worker?==130
+            assert final.n("interrupts")==1 && final.s("last")=="finish"
+            assert final.s("status")==if interactive {"idle"} else {"interrupted"}
+            let lock=session_lock(dir)?
+            defer close_file(move lock)
+            let next=open_session(dir,true,Output {})?
+            assert next.items.len()==1
+            begin_turn_input(app,mut next,"from another window",[],.None)?
+            assert next.items.len()>=2 && arr(next.items).json().contains("from another window")
+            assert read(join(dir,"log/journal.jsonl")).split("\"kind\":\"interrupt\"").len()==2
+        }
+    }
+}
+
+test "turn lock cancelling before submission preserves the previous owners work and pending notes byte for byte" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-lock-before")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        submit(app,mut s,"hello from another window",[])?
+        finish(mut s,"replied","")?
+        queue_note(s.dir,"next reminder")?
+        let before=lock_snapshot(s.dir)
+        let control=boundary_job(app,s.dir)?
+        cancel_job(control)?
+        let out=Output {control:control.clone(),path:join(control,"events.jsonl")}
+        let .Err(e)=try execute(app,s.dir,J {},"never sent",[],out,true,false) else {fail problem("Stopped message was submitted.")}
+        assert e.status==130 && lock_snapshot(s.dir)==before && asked(s.dir).len()==1
+        assert !file(join(trace_path(app,leaf(s.dir)),"requests.jsonl"))
+        let lock=session_lock(s.dir)?
+        close_file(move lock)
+    }
+}
+
+test "turn lock busy sessions retain local shell output without disclosing it to another window" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-lock-shell")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let before=lock_snapshot(dir)
+        let c=Console {app:app.clone(),dir:dir.clone(),overrides:J {}}
+        let query=obj([("op",js("shell")),("id",js(leaf(dir))),("command",js("echo from-browser"))])
+        let held=session_lock(dir)?
+        let response=try api(app,query)
+        let local=try run_input(mut c,"!echo from-terminal",false)
+        let snapshot=lock_snapshot(dir)
+        let blocked=try execute(app,dir,J {},"another window",[],Output {},true,false)
+        close_file(move held)
+        let value=response?
+        local?
+        let .Err(e)=blocked else {fail problem("Session was taken by another turn.")}
+        assert e.code=="session_busy" && snapshot==before
+        assert value.flag("elsewhere",false) && !value.flag("shared",true) && value.s("text").contains("from-browser")
+        assert c.info.contains("未共享") && command_screen(c,80).contains("from-terminal")
+        let sent=api(app,query)?
+        assert sent.flag("shared",false) && !sent.has("elsewhere")
+        let saved=read(join(dir,"transcript.json"))
+        assert saved.contains("from-browser") && !saved.contains("from-terminal")
+    }
+}
+
+test "turn lock each controller may queue shared command output only for its own active job" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-lock-owner")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let control=boundary_job(app,dir)?
+        let metadata=load(join(control,"run.json"))
+        metadata.put("controller",js("source"))
+        save(join(control,"run.json"),metadata)?
+        app.owner="other"
+        let local=shared_shell(app,dir,"echo keep-local",true)?
+        assert !local.flag("shared",true) && local.flag("elsewhere",false) && inbox(control).is_empty()
+        app.owner="source"
+        let queued=shared_shell(app,dir,"echo at-next-step",true)?
+        assert queued.flag("shared",false) && inbox(control).len()==1
+        assert inbox(control)[0].s("text").contains("at-next-step") && !inbox(control)[0].s("text").contains("keep-local")
+        let private=shared_shell(app,dir,"echo private",false)?
+        assert !private.flag("shared",true) && !private.flag("elsewhere",false) && inbox(control).len()==1
+    }
+}
+
+test "turn lock sharing between turns reloads the latest transcript without treating other work as a hand edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-lock-reload")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=tool_session(app)?
+        let dir=s.dir.clone()
+        submit(app,mut s,"hello from another window",[])?
+        finish(mut s,"replied","")?
+        let result=shared_shell(app,dir,"printf shared-after",true)?
+        assert result.flag("shared",false)
+        let stored=open_session(dir,true,Output {})?
+        assert stored.items.len()==2 && !stored.pending && asked(dir).len()==1
+        assert content_text(stored.items[0].get("content")).contains("hello from another window")
+        assert content_text(stored.items[1].get("content")).contains("shared-after")
+        assert !read(join(dir,"log/journal.jsonl")).contains("transcript_edit")
+    }
+}

@@ -1,0 +1,53 @@
+namespace bloodhand
+
+priv fn host_read_text(path:str,home:str) -> str needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+    let attempt=0u64
+    loop {
+        let content=std.sys.Fs.read_text(path) catch {
+            std.sys.IoError {kind,..}=>{
+                let .Some(delay)=read_delay(kind,attempt,true) else {fail std.sys.io(kind,path)}
+                if !inside(home,path) {fail std.sys.io(kind,path)}
+                pause(delay)
+                attempt+=1
+                continue
+            }
+            std.Malformed {at}=>fail std.Malformed {at}
+        }
+        return content
+    }
+}
+
+priv fn replace_state(source:std.path.OsPath,target:std.path.OsPath,private_name:bool) needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    let start=ticks()
+    let attempt=0u64
+    loop {
+        let result=if private_name {try std.sys.Fs.rename(source.to_str_lossy(),target.to_str_lossy())} else {try std.sys.Fs.rename_os(source,target)}
+        if result is .Err(e) {
+            if !(e.kind is .Denied || e.kind is .NotPermitted) || attempt>=39 {fail e.clone()}
+            let current=ticks()
+            let elapsed=current-start
+            if elapsed>=975 {fail e.clone()}
+            pause(std.num.min<u64>(25,975-elapsed))
+            attempt+=1
+            continue
+        }
+        return
+    }
+}
+
+priv layer HostStateFiles(home:str):std.sys.Fs needs {std.sys.Fs,std.sys.Clock} {
+    fn read_text(path:str) -> str fails {std.sys.IoError,std.Malformed} {
+        host_read_text(path,home)?
+    }
+    fn rename(source:str,target:str) fails {std.sys.IoError} {
+        if parent(source)==parent(target) && inside(home,target) {
+            replace_state(std.path.OsPath.from_str(source),std.path.OsPath.from_str(target),true)?
+        } else {std.sys.Fs.rename(source,target)?}
+    }
+    fn rename_os(source:std.path.OsPath,target:std.path.OsPath) fails {std.sys.IoError} {
+        let path=target.to_str_lossy()
+        if parent(source.to_str_lossy())==parent(path) && inside(home,path) {replace_state(source,target,false)?}
+        else {std.sys.Fs.rename_os(source,target)?}
+    }
+    ..
+}

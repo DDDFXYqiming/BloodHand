@@ -1,0 +1,241 @@
+namespace bloodhand_web
+
+priv struct MatchLine {
+    priv row:u64
+    priv ordinal:u64=0
+    priv line:str
+    priv start:u64
+    priv end:u64
+}
+
+priv struct Reading {
+    priv timeline:Timeline=Timeline {}
+    priv searching:u32=0
+    priv follow:bool=true
+    priv open:bool=false
+    priv list:bool=false
+    priv work_hit:bool=false
+    priv work:bool=false
+    priv query:str=""
+    priv index:u64=0
+    priv hits:Vec<MatchLine>=[]
+}
+
+priv fn track_reading(mut reading:Reading,event:web.ScrollEvent) -> bool {
+    if event.client_h<=0.0 {return false}
+    let bottom=event.scroll_h-event.client_h-event.top<=3.0
+    if bottom==reading.follow {return false}
+    reading.follow=bottom
+    true
+}
+
+priv fn found_lines(mut hits:Vec<MatchLine>,row:u64,line:str,query:str) {
+    if query.is_empty() {return}
+    let lower=std.text.lower(line)
+    let from=0u64
+    let original=0u64
+    let folded=0u64
+    while from<lower.len() {
+        let .Ok(at)=try lower.find_from(query,from) else {break}
+        let end=at+query.len()
+        let begin=at
+        let stop=end
+        if lower.len()!=line.len() {
+            while original<line.len() && folded<end {
+                let count=std.text.decode_char_bounded(line,original,line.len()).len
+                if count==0 {break}
+                if folded<=at {begin=original}
+                folded+=std.text.lower(line[original..original+count].clone()).len()
+                original+=count
+            }
+            stop=original
+        }
+        if begin<stop && stop<=line.len() {hits.push(MatchLine {row,line:line.clone(),start:begin,end:stop})}
+        from=end
+        if hits.len()>=5000 {break}
+    }
+}
+
+priv fn search_row(mut hits:Vec<MatchLine>,row:u64,text:str,query:str,prose:bool) {
+    let fence=""
+    let ordinal=0u64
+    for raw in text.lines() {
+        if hits.len()>=5000 {break}
+        if !prose {
+            let old=hits.len()
+            found_lines(mut hits,row,raw,query)
+            for j in old..hits.len() {hits[j].ordinal=ordinal}
+            ordinal+=1
+            continue
+        }
+        let line_no=ordinal
+        ordinal+=1
+        let old=hits.len()
+        let marker=fence_marker(raw.trim())
+        if !fence.is_empty() {
+            if marker.starts_with(fence) {fence=""}
+            else {found_lines(mut hits,row,raw,query);for j in old..hits.len() {hits[j].ordinal=line_no}}
+            continue
+        }
+        if !marker.is_empty() {fence=marker;continue}
+        let line=""
+        for part in pieces(raw) {line.push(part.label)}
+        found_lines(mut hits,row,line,query)
+        for j in old..hits.len() {hits[j].ordinal=line_no}
+    }
+}
+
+priv fn refresh_matches(mut s:State,added:u64) {
+    s.reading.work_hit=false
+    let query=std.text.lower(s.reading.query.trim())
+    if !s.reading.open || query.is_empty() {s.reading.hits.clear();s.reading.index=0;return}
+    let hits:Vec<MatchLine>=[]
+    let until=0u64
+    for i in 0..s.records.len() {
+        let row=s.records[i]
+        let kind=row.s("kind")
+        if i>=until && (kind=="assistant" || kind=="tool_call") {until=group_end(s.records,i)}
+        let work=i<until || kind=="tool_call" || kind=="tool_result" || kind=="shell" || kind=="shared"
+        if work && !s.reading.work {
+            if hits.is_empty() && !s.reading.work_hit {
+                s.reading.work_hit=search_work_hint(row,query,kind=="assistant")
+            }
+            continue
+        }
+        if !work && kind!="user" && kind!="assistant" && kind!="question" {continue}
+        search_row(mut hits,i,first(row.s("display"),row.s("text")),query,kind=="assistant")
+        if hits.len()>=5000 {break}
+    }
+    if s.reading.work && !s.live.is_empty() {search_row(mut hits,s.records.len(),s.live,query,true)}
+    if !s.reading.work && hits.is_empty() && !s.live.is_empty() && std.text.lower(s.live).contains(query) {s.reading.work_hit=true}
+    if s.reading.index<s.reading.hits.len() {
+        let active=s.reading.hits[s.reading.index]
+        for i in 0..hits.len() {
+            if hits[i].row==active.row+added && hits[i].ordinal==active.ordinal && hits[i].start==active.start && hits[i].line==active.line {
+                s.reading.index=i
+                break
+            }
+        }
+    }
+    if s.reading.index>=hits.len() {s.reading.index=0}
+    s.reading.hits=hits
+}
+
+priv fn locate_match(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.reading.index>=s.reading.hits.len() {return}
+    let row=s.reading.hits[s.reading.index].row
+    s.reading.follow=false
+    s.reading.timeline.jump=""
+    if row<s.records.len() {
+        let kind=s.records[row].s("kind")
+        if kind=="tool_result" || kind=="tool_call" || kind=="shell" || kind=="shared" {
+            cmds.scroll_to_sel("#work-match",false)
+            return
+        }
+    }
+    cmds.scroll_to_sel("#entry-$row",false)
+}
+
+priv fn keep_search(reading:Reading) -> Reading {
+    if !reading.open {return Reading {}}
+    Reading {open:true,work:reading.work,query:reading.query.clone()}
+}
+
+priv fn load_search_page(mut s:State,mut cmds:web.Cmds<u32>) {
+    if !s.reading.open || s.reading.query.trim().is_empty() || s.older.is_empty() || s.reading.hits.len()>=5000 {return}
+    if s.earlier_request==0 {
+        previous_messages(mut s,mut cmds)
+        s.reading.searching=s.earlier_request
+    }
+}
+
+priv fn stop_search(mut s:State,mut cmds:web.Cmds<u32>) {
+    let id=s.reading.searching
+    if id!=0 && id==s.earlier_request && !s.sent.waiting {
+        cmds.fetch_abort(id)
+        let _=s.old_reads.insert(id)
+        s.earlier_request=0
+    }
+    s.reading.searching=0
+}
+
+priv fn search_log(mut s:State,query:str,mut cmds:web.Cmds<u32>) {
+    s.reading.open=true
+    s.reading.list=false
+    s.reading.query=query.clone()
+    s.reading.index=0
+    s.reading.hits.clear()
+    refresh_matches(mut s,0)
+    locate_match(mut s,mut cmds)
+    if query.trim().is_empty() {stop_search(mut s,mut cmds)}
+    else {load_search_page(mut s,mut cmds)}
+}
+
+priv fn reading_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) -> bool {
+    if !name.starts_with("log-") {return false}
+    if name=="log-find" {
+        s.reading.open=true
+        s.reading.list=false
+        cmds.focus_sel("#log-query")
+    } else if name=="log-close" {
+        if s.menu=="find-scope" {s.menu=""}
+        stop_search(mut s,mut cmds)
+        let follow=s.reading.follow
+        let timeline=s.reading.timeline.clone()
+        s.reading=Reading {follow,timeline}
+        cmds.focus_sel("#composer")
+    } else if name=="log-turns" {
+        s.reading.list= !s.reading.list
+        s.reading.open=false
+        s.reading.hits.clear()
+    } else if name=="log-jump" {
+        let row=std.num.parse_u64(arg) ?? s.records.len()
+        if row>=s.records.len() {return true}
+        s.reading.list=false
+        s.reading.follow=false
+        s.reading.timeline.row=row
+        s.reading.timeline.preview=""
+        watch_jump(mut s,"#entry-$row",mut cmds)
+        cmds.scroll_to_sel("#entry-$row",false)
+    } else if name=="log-bottom" {
+        s.reading.follow=true
+        s.reading.list=false
+        watch_jump(mut s,"#end",mut cmds)
+        cmds.scroll_to_sel("#end",false)
+    } else if name=="log-work" || name=="log-scope" {
+        if s.menu=="find-scope" {s.menu=""}
+        s.reading.work=if name=="log-work" {!s.reading.work} else {arg=="work"}
+        cmds.focus_sel("#log-query")
+        let query=s.reading.query.clone()
+        search_log(mut s,query,mut cmds)
+    } else if name=="log-prev" || name=="log-next" {
+        let count=s.reading.hits.len()
+        if count>0 {
+            s.reading.index=(s.reading.index+if name=="log-next" {1u64} else {count-1})%count
+            locate_match(mut s,mut cmds)
+        }
+    } else {return false}
+    true
+}
+
+priv fn reading_controls(s:State,mut v:web.View<Msg>) {
+    let r=s.reading
+    let turns=timeline_rows(s)
+    if r.open {find_bar(s,mut v)}
+    else {v.div {v=>
+        v.class("log-controls")
+        action(mut v,binding("log-find",""),"search",locale_text(s,"在当前对话中查找"))
+        if turns.len()>1 {button(mut v,"chip",binding("log-turns",""),"history",locale_text(s,"消息导航"))}
+        if r.list {
+            v.div {v=>
+                v.class("log-turn-list")
+                for i in turns {
+                    let row=s.records[i]
+                    let label=snippet(first(row.s("text"),"附件"),120)
+                    button(mut v,"choice",binding("log-jump","$i"),"chat",label)
+                }
+            }
+        }
+    }}
+    if turns.len()>1 {timeline(s,turns,mut v)}
+}

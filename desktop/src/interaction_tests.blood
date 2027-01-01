@@ -1,0 +1,148 @@
+namespace bloodhand_desktop
+
+test "document selection never opens a browser automatically and sidebar navigation remains separate from local folders" {
+    let s=Model {ready:true,chosen:"session"}
+    click(mut s,"file","page/doc.pdf")
+    assert s.panel=="document" && s.requests.len()==1 && s.requests[0].name=="desktop-document"
+    click(mut s,"document","copy")
+    let copy=decode(s.requests[1].body)
+    assert copy.s("op")=="desktop-preview" && !copy.yes("open") && copy.s("path")=="page/doc.pdf"
+    click(mut s,"browse","some/path")
+    assert s.panel=="browse" && s.browse.group.is_empty()
+    click(mut s,"sidebar-page","projects")
+    assert s.panel=="browse" && s.browse.group=="projects"
+}
+
+priv fn paint_window(s: Model, mut v: ui.View<Msg>) { draw(ui.app.MAIN, s, mut v) }
+
+priv fn route(mut s: Model, move msg: Msg, move commands: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut commands)
+    move commands
+}
+
+priv fn press_control(mut scene: ui.Scene<Msg>, mut s: Model, mut host: ui.Window, id: ui.Id) {
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, paint_window, route)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, paint_window)
+    scene.input_with(mut s, .Up { x, y }, paint_window, route)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, paint_window)
+}
+
+priv fn select_and_submit(mut scene: ui.Scene<Msg>, mut s: Model, mut host: ui.Window, task: str) {
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, paint_window)
+    let root = ui.key("app")
+    let main = root.child("main")
+    press_control(mut scene, mut s, mut host, root.child("side").child("popup/project"))
+    assert s.menu == "project"
+    press_control(mut scene, mut s, mut host, main.child("work").child("controls").child("project"))
+    assert !s.standalone && s.menu == ""
+    press_control(mut scene, mut s, mut host, main.child("draft"))
+    scene.input_with(mut s, .Commit { text: task.clone() }, paint_window, route)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, paint_window)
+    assert s.draft == task
+    press_control(mut scene, mut s, mut host, main.child("controls").child("send"))
+    assert s.sending
+}
+
+test "native scene routes pointer input and committed Chinese through the project picker and send" {
+    let s = Model { ready: true, home: "/tmp/project", cwd: "/tmp/project", model: "group/deepseek-v4.1-flash", effort: "high" }
+    let host = ui.Window.headless(.Light)
+    let scene = ui.Scene.open<Msg>(1024, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    select_and_submit(mut scene, mut s, mut host, "请检查输入。")
+    let frame = decode(s.requests[s.requests.len() - 1].body)
+    assert frame.s("op") == "send"
+    assert frame.s("text") == "请检查输入。" && !frame.yes("standalone")
+    assert frame.get("overrides").s("reasoning_effort") == "high"
+}
+
+test "editor saves the version just reviewed and keeps edits made while saving" {
+    let s = Model { ready: true, chosen: "saved", panel: "context", key: "prompt" }
+    let read = encode_request("context", s.chosen, object([("path", text("prompt"))]), s.generation)
+    receive(mut s, read, object([("text", text("a\r\nb\r\n")), ("hash", text("base"))]))
+    edit_line(mut s, 0, "first")
+    click(mut s, "save", "")
+    assert s.submitting
+    let write = s.requests[0].clone()
+    assert decode(write.body).s("text") == "first\r\nb\r\n"
+    assert decode(write.body).s("hash") == "base"
+    edit_line(mut s, 1, "second")
+    receive(mut s, write, object([("hash", text("new"))]))
+    assert s.modified && s.digest == "new"
+    assert editor_value(s) == "first\r\nsecond\r\n"
+}
+
+priv fn real_desktop(core: str, dir: str) needs { Native } fails { Failure } {
+    let child = connect(core, dir)?
+    defer { child.close_stdin(); let _ = child.close_exit() ?? .Unknown }
+    let s = Model {}
+    let bytes = std.bytes.Bytes.new()
+    let begin = std.sys.Clock.now()
+    request(mut s, "state", Data {})
+    while !s.ready {
+        let _ = pump(mut s, mut child, mut bytes)?
+        if !s.error.is_empty() || std.sys.Clock.now() - begin > 20000000000 { fail failed(first(s.error,"state timeout")) }
+    }
+    assert s.model == "group/deepseek-v4.1-flash" && s.effort == "high"
+    let host = ui.Window.headless(.Light)
+    let scene = ui.Scene.open<Msg>(1024, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    select_and_submit(mut scene, mut s, mut host, "读取当前项目的 input.csv，把所有金额的合计数字写到 desktop-total.txt，只有数字。检查输出。")
+    let processing = false
+    while s.busy || s.sending || s.pending.is_some() || !s.requests.is_empty() {
+        poll(mut s)
+        if pump(mut s, mut child, mut bytes)? {
+            if s.busy { processing = true }
+            if !s.error.is_empty() { fail failed(s.error) }
+            scene.invalidate()
+            let _ = scene.step_with(s, mut host, ui.OutlineText {}, paint_window)
+            if s.menu=="trust-choice" { press_control(mut scene,mut s,mut host,ui.key("app").child("main").child("work").child("trust/deny")) }
+        }
+        if std.sys.Clock.now() - begin > 240000000000 { fail failed("turn timeout") }
+        std.sys.Clock.sleep(std.time.millis(60))
+    }
+    assert processing && !s.chosen.is_empty()
+    assert s.last_result == "replied"
+    assert s.active.get("usage").s("status") == "idle"
+    assert s.active.get("usage").n("tool_calls") > 0
+    let output = std.path.join_in(std.path.host_flavor(), dir, "desktop-total.txt")
+    assert (std.sys.Fs.read_text(output) ?? "").trim() == "75"
+    press_control(mut scene, mut s, mut host, ui.key("app").child("main").child("title").child("popup/work"))
+    assert s.menu == "work"
+    press_control(mut scene, mut s, mut host, ui.key("app").child("main").child("work").child("panel/changes"))
+    assert s.panel == "changes"
+    while s.pending.is_some() || !s.requests.is_empty() { let _ = pump(mut s, mut child, mut bytes)? }
+    assert s.work.s("patch").contains("desktop-total.txt")
+    click(mut s,"mark","unread")
+    finish_requests(mut s,mut child,mut bytes)?
+    click(mut s,"activity","")
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.filter=="unread" && s.state.get("activity").n("unread")>0
+    click(mut s,"mark","review")
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.state.get("activity").n("unread")==0 && s.receipts.get(s.chosen).raw.is_object()
+    click(mut s,"mark","undo")
+    finish_requests(mut s,mut child,mut bytes)?
+    assert s.state.get("activity").n("unread")>0
+    let selected=s.chosen.clone()
+    click(mut s,"open",selected)
+    finish_requests(mut s,mut child,mut bytes)?
+    assert handui.sidebar(s.state.raw,"unread").is_empty()
+}
+
+test "explicit desktop integration uses real Magpie with an isolated project" {
+    provide { std.sys.Host, ui.WindowHost, bloodhand_desktop.native_host.DesktopSys, bloodhand_desktop.native_host.Host.Live } {
+        let core = std.sys.Env.var("BH_DESK_TEST_CORE") ?? ""
+        let folder = std.sys.Env.var("BH_DESK_TEST_CWD") ?? ""
+        let isolated=Model { cwd:folder.clone(),model:"group/deepseek-v4.1-flash",effort:"high",draft:"检查项目",standalone:false,ready:true }
+        submit(mut isolated,false)
+        let body=decode(isolated.requests[0].body)
+        assert body.s("cwd")==folder && body.get("overrides").s("reasoning_effort")=="high" && body.get("overrides").s("model")==isolated.model
+        assert core.is_empty() || !folder.is_empty()
+        if !core.is_empty() && !folder.is_empty() {
+            real_desktop(core, folder) catch { e => { std.sys.Stdio.eprintln(e.reason); assert false } }
+        }
+    }
+}

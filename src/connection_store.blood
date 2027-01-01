@@ -1,0 +1,135 @@
+namespace bloodhand
+
+priv fn valid_model_list(stored:J) -> J {
+    let models=stored.get("models")
+    if !models.raw.is_array() || models.size()==0 {return J {}}
+    for value in models.list() {if value.text().is_empty() {return J {}}}
+    models
+}
+
+priv fn saved_models(app: App, cfg: J) -> J {
+    let stored = app.settings.get("connections").get(cfg.s("connection_id"))
+    let config=stored.get("config")
+    if !config.raw.is_object() || config.get("gateway")!=cfg.get("gateway") {return J {}}
+    if config.get("gateway").size()==0 && !same_endpoint(config,cfg) {return J {}}
+    valid_model_list(stored)
+}
+
+priv fn connection_ready(app: App, config: J) -> bool {
+    !config.s("model").trim().is_empty() || !app.catalog.get("defaults").s(first(config.s("provider"),RESPONSES)).is_empty()
+}
+
+priv fn modify_connection(app: App, request: J) -> J needs { Local } fails { Problem } {
+    let op = first(request.s("operation"),"save")
+    if !member(["save","activate","delete","models","icon"],op) { fail problem("Unknown connection operation.") }
+    for flag in ["default","remove_key","confirm"] {
+        if request.has(flag) && !request.get(flag).raw.is_bool() { fail problem("$flag must be true or false.") }
+    }
+    let cid = request.s("id")
+    if request.has("id") && !request.get("id").raw.is_null() && (!command_chars(cid) || cid.len() > 80) { fail problem("Invalid connection ID.") }
+    let lock = acquire(join(app.home,".settings.lock"),true)?
+    defer close_file(move lock)
+    let path = join(app.home,"config.json")
+    let settings = materialize(app,read_object(path)?)?
+    let profiles = settings.get("connections")
+    let selected = settings.s("active_connection")
+    if !cid.is_empty() && !profiles.has(cid) { fail invalid("connection_missing","Connection not found.") }
+    if cid.is_empty() && op != "save" { fail problem("Choose a connection.") }
+    let previous = profiles.get(cid)
+    let check = false
+    let make_default = false
+    if op == "save" {
+        let config = valid_connection(request.get("config"))?
+        let name = request.s("name").trim()
+        if request.has("preset") {
+            let preset=request.get("preset")
+            let current=previous.get("config")
+            if cid.is_empty() || !preset.raw.is_object() {fail problem("Choose an existing connection and a service preset.")}
+            if !same_endpoint(current,config) {fail invalid("conflict","Connection changed. Reopen Models and try again.")}
+            name=previous.s("name")
+            let merged=current.clone()
+            for field in preset.keys() {if current.get(field)==config.get(field) {merged.put(field,preset.get(field))}}
+            config=valid_connection(merged)?
+            if !same_endpoint(current,config) {fail invalid("conflict","Connection changed. Reopen Models and try again.")}
+        }
+        if name.is_empty() || std.text.char_count(name) > 80 { fail problem("Name the connection (1–80 characters).") }
+        let remove = request.flag("remove_key",false)
+        let key = request.s("key").trim()
+        if !request.get("key").raw.is_null() && (key.is_empty() || key.len() > 20000 || remove) { fail problem("Choose a single valid API key or remove it.") }
+        if cid.is_empty() {
+            if profiles.size() >= 100 { fail problem("At most 100 connections may be saved.") }
+            cid = random_id(6)?
+        }
+        make_default = cid == selected || request.flag("default",false)
+        if make_default && !connection_ready(app,config) { fail problem("Choose a default model for this connection.") }
+        let managed = config.s("auth") == "google" || config.s("provider") == COPILOT
+        if !managed && config.s("api_key_env").is_empty() && !config.has("gateway") && cid != "current" {
+            config.put("api_key_env",js("BLOODHAND_CONNECTION_${std.text.upper(cid).replace("-","_")}_API_KEY"))
+        }
+        check = previous.raw.is_null() || !same_endpoint(previous.get("config"),config) || !key.is_empty() || remove
+        if !key.is_empty() || remove {
+            if managed { fail problem("This connection uses a managed sign-in.") }
+            let variable = first(config.get("gateway").s("api_key_env"),key_name(config))
+            if !valid_env(variable) { fail problem("Name the environment variable for this address.") }
+            set_key(app,variable,key) catch {e=>{
+                if !safe_header(key) {fail e.clone()}
+                fail invalid("connection_storage","Could not save the credential. The connection was not changed.")
+            }}
+        }
+        let profile = obj([("name",js(name)),("config",config)])
+        if handui.valid_connection_icon(previous.get("icon").raw) {profile.put("icon",previous.get("icon"))}
+        let models=valid_model_list(previous)
+        if models.size()>0 {profile.put("models",models)}
+        profiles.put(cid,profile)
+    } else if op=="icon" {
+        let icon=request.get("icon")
+        if !request.has("icon") || !icon.raw.is_null() && !handui.valid_connection_icon(icon.raw) {
+            fail problem("Choose one or two characters and a background color.")
+        }
+        if icon.raw.is_null() {previous=previous.omit(["icon"])} else {previous.put("icon",icon)}
+        profiles.put(cid,previous)
+    } else if op == "delete" {
+        if cid == selected { fail invalid("active_connection","Choose another default connection before deleting this one.") }
+        if !request.flag("confirm",false) { fail problem("Confirm connection removal.") }
+        profiles = profiles.omit([cid.clone()])
+    } else if op == "activate" {
+        let config = previous.get("config")
+        if !request.get("model").raw.is_null() {
+            let model = clean_models(arr([request.get("model")]))?.at(0).text()
+            if model.is_empty() { fail problem("Choose a default model.") }
+            config.put("model",js(model))
+        }
+        if !connection_ready(app,config) { fail problem("Choose a default model for this connection.") }
+        previous.put("config",config)
+        profiles.put(cid,previous)
+        make_default = true
+    } else {
+        let models = clean_models(request.get("models"))?
+        if models.size() == 0 { previous = previous.omit(["models"]) } else { previous.put("models",models) }
+        profiles.put(cid,previous)
+    }
+    settings.put("connections",profiles)
+    if make_default { activate(mut settings,cid)? }
+    save(path,settings) catch {_=>fail invalid("connection_storage","Could not save the connection. A submitted credential change may already be saved. Check disk permissions and try again.")}
+    obj([("ok",jb(true)),("id",js(cid)),("check_required",jb(check))])
+}
+
+priv fn connection_cli(app: App, args: [str]) needs { Local } fails { Problem } {
+    let op = first(arg_at(args,0),"list")
+    if op == "list" {
+        line(connection_overview(app)?.pretty())
+        return
+    }
+    let body = if op == "save" { decode_object(read_all()?,"Connection")? } else { obj([]) }
+    body.put("operation",js(op))
+    let id = arg_at(args,1)
+    if !id.is_empty() && id != "-" { body.put("id",js(id)) }
+    if op == "delete" { body.put("confirm",jb(member(args,"--confirm"))) }
+    if op == "activate" && member(args,"--model") { body.put("model",js(flag_value(args,"--model"))) }
+    if op == "models" { body.put("models",parse(read_all()?)) }
+    if op=="icon" {
+        let input=read_all()?.trim()
+        if input=="null" {body.put("icon",J {})} else {body.put("icon",decode_object(input,"icon")?)}
+    }
+    line(modify_connection(app,body)?.pretty())
+}

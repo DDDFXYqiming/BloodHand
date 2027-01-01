@@ -1,0 +1,66 @@
+namespace bloodhand_desktop
+
+priv fn protect(data: [u8], mut s: Model, name: str) fails { Failure } {
+    if data.len == 0 || data.len > 20000000 { fail failed("图片大小须在 20 MB 以内") }
+    let kind = if data.len >= 8 && data[0..8].eq(b"\x89PNG\r\n\x1a\n") { "png" }
+        else if data.len >= 3 && data[0..3].eq(b"\xff\xd8\xff") { "jpeg" }
+        else if data.len >= 6 && (data[0..6].eq(b"GIF87a") || data[0..6].eq(b"GIF89a")) { "gif" }
+        else if data.len >= 12 && data[8..12].eq(b"WEBP") { "webp" }
+        else { fail failed("支持 PNG、JPEG、GIF 和 WebP") }
+    let url = "data:image/$kind;base64,${std.enc.base64_str(data, .Standard)}"
+    if s.images.contains(url) { return }
+    if s.images.len()>=8 { fail failed("最多附加八张图片") }
+    let _ = s.file_names.put(url.clone(), name.clone())
+    s.images.push(url)
+}
+
+priv fn picker(mut s: Model, action: str) needs { Native } fails { Failure } {
+    if action == "export" {
+        let options = bloodhand_desktop.native_host.SaveFileOptions { title: .Some("导出对话"), default_name: .Some("${s.chosen}.md"), allowed_extensions: ["md"] }
+        let chosen = bloodhand_desktop.native_host.save_file(options) catch { _ => fail failed("无法打开保存窗口，可以复制对话内容") }
+        if chosen is .Some(path) {
+            std.sys.Fs.write_atomic(path, s.display) catch { _ => fail failed("文件无法写入") }
+            s.info = "已导出到 $path"
+        }
+        return
+    }
+    if action == "reveal" {
+        bloodhand_desktop.native_host.reveal_file(s.work.s("path")) catch { _ => fail failed("无法在文件管理器中显示该路径") }
+        return
+    }
+    let paths: Vec<str> = []
+    if action == "paste" {
+        paths = bloodhand_desktop.native_host.clipboard_read_files() ?? []
+        if paths.is_empty() {
+            let png = bloodhand_desktop.native_host.clipboard_read_png() ?? .None
+            if png is .Some(data) { protect(data, mut s, "剪贴板.png")?; s.menu = ""; return }
+            fail failed("剪贴板中没有可用图片")
+        }
+    } else {
+        let project = action == "project"
+        let options = bloodhand_desktop.native_host.OpenFileOptions { title: .Some(if project { "选择项目" } else if action=="insert-path" {"插入可编辑路径"} else if action=="file" { "添加文件" } else { "添加图片" }),
+            directory: .Some(s.cwd.clone()), can_choose_files: !project, can_choose_directories: project, allows_multiple: !project,
+            allowed_extensions: if project || action=="file" || action=="insert-path" { [] } else { ["png", "jpg", "jpeg", "gif", "webp"] } }
+        let chosen = bloodhand_desktop.native_host.open_files(options) catch { _ => fail failed("无法使用系统选择器，可以输入路径") }
+        let .Some(files) = move chosen else { return }
+        if files.is_empty() { return }
+        if project { click(mut s, "project", files[0]); return }
+        paths = files
+    }
+    for path in paths {
+        if action=="insert-path" {handui.insert_reference(mut s.draft,path);continue}
+        if !image_path(path) {
+            let name=filename(path)
+            let doc=if handui.text_name(name) {
+                let data=std.sys.Fs.read_regular_bounded_nofollow(path,200000) catch { _ => fail failed("无法读取 $name，请选择 200 KB 以内的文本文件") }
+                handui.attach_text(name,data.into_str_lossy())
+            } else { handui.attach_path(name,path) }
+            if doc.is_empty() { fail failed("无法作为文本附加 $name") }
+            if !s.files.contains(doc) { s.files.push(doc) }
+            continue
+        }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 20000000) catch { _ => fail failed("无法读取图片 $path") }
+        protect(data.view_of(), mut s, filename(path))?
+    }
+    s.menu = ""
+}

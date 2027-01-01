@@ -1,0 +1,127 @@
+namespace bloodhand
+
+priv fn web_build(app:App,exe:str) -> str needs {std.sys.Env,std.sys.Fs} fails {Problem} {
+    let override=env("BLOODHAND_WEB_BUILD")
+    if !override.is_empty() {return override}
+    let names:Vec<str>=[]
+    for root in ["","vendor"] {
+        for item in entries(join(app.assets,root)) {
+            if item.kind is .File {names.push(if root.is_empty() {item.name.clone()} else {"vendor/${item.name}"})}
+        }
+    }
+    names.sort()
+    let parts:Vec<str>=[]
+    {
+        let binary=std.sys.Fs.read_regular_bounded_nofollow(exe,256000000) catch {_=>fail problem("Cannot identify the running BloodHand binary.")}
+        parts.push(fingerprint(binary.view_of()))
+    }
+    for name in names {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(join(app.assets,name),64000000) catch {_=>fail problem("Cannot identify the installed file $name.")}
+        parts.push("$name:${fingerprint(data.view_of())}")
+    }
+    head(fingerprint(std.text.join(parts,"\n")),16)
+}
+
+priv fn web_state(path:str) -> J needs {std.sys.Fs} fails {Problem} {
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,65536) catch {
+        std.sys.IoError {kind:.NotFound,..}=>return J {}
+        e=>fail invalid(if e.kind is .Denied {"web_denied"} else {"web_state"},"Cannot read $path (${e.kind}).")
+    }
+    let info=parse(raw.to_str() ?? "")
+    if info.n("port")<1 || info.n("port")>65535 || info.s("token").is_empty() {return J {}}
+    info
+}
+
+priv fn retire_web(path:str,pid:u64,token:str,retire:bool) needs {std.sys.Fs,std.sys.Clock} fails {Problem} {
+    let dest=join(parent(path),".web.json.$pid.tmp")
+    for i in 0..40 {
+        let current=web_state(path)?
+        if current.n("pid")!=pid || token.is_empty() || current.s("token")!=token {return}
+        if !retire {erase_file(path);return}
+        std.sys.Fs.rename(path,dest) catch {
+            std.sys.IoError {kind:.NotFound,..}=>return
+            e=>{
+                if i==39 || !(e.kind is .Denied) {fail problem("Cannot retire $path (${e.kind}).")}
+                pause(25)
+                continue
+            }
+        }
+        erase_file(dest)
+        return
+    }
+}
+
+priv fn web_call(app:App,state:J,data:J,timeout:u64) -> J needs {Local} fails {Problem} {
+    let port=state.n("port")
+    if port<1 || port>65535 || state.s("token").is_empty() {fail invalid("no_service","No BloodHand web service running.")}
+    let headers=obj([("Content-Type",js("application/json")),("Authorization",js("Bearer ${state.s("token")}"))])
+    fetch_json_with_timeout(app,"POST","http://127.0.0.1:$port/api",headers,data.json(),timeout)?
+}
+
+priv fn web_ping(app:App,state:J) -> J needs {Local} {
+    let hello=web_call(app,state,obj([("op",js("server-info"))]),3000) ?? J {}
+    let prefix="http://127.0.0.1:${state.n("port")}/?connect="
+    if !hello.flag("ok",false) || !hello.s("url").starts_with(prefix) || hello.s("build").is_empty() ||
+        hello.n("pid")==0 || hello.n("pid")!=state.n("pid") {return J {}}
+    hello
+}
+
+priv fn server_address(info:J,reused:bool,stale:bool) -> J {
+    obj([("url",js(info.s("url"))),("version",js(info.s("version"))),("reused",jb(reused)),("stale",jb(stale))])
+}
+
+priv fn reuse_web(app:App,state:J,hello:J,build:str) -> J needs {Local} fails {Problem} {
+    if !hello.flag("ok",false) {return J {}}
+    if hello.s("build")==build {return server_address(hello,true,false)}
+    if hello.flag("busy",true) {return server_address(hello,true,true)}
+    let request=obj([("op",js("shutdown")),("only_if_idle",jb(true))])
+    let reply=web_call(app,state,request,3000) catch {e=>{
+        if e.code=="http_409" {return server_address(hello,true,true)}
+        if e.code.starts_with("http_") {fail e.clone()}
+        J {}
+    }}
+    if reply.has("ok") && !reply.flag("ok",false) {fail problem("The previous web service refused to stop.")}
+    let until=ticks()+10000
+    while ticks()<until {
+        if (try acquire(join(app.home,"web.lock"),false)) is .Ok(guard) {close_file(move guard);return J {}}
+        pause(100)
+    }
+    fail problem("The previous web service has not exited yet.")
+}
+
+priv fn wait_web(app:App,build:str,pid:u64,end:u64,retry_denied:bool) -> J needs {Local} fails {Problem} {
+    let path=join(app.home,"web.json")
+    loop {
+        let state=web_state(path) catch {e=>{
+            if e.code!="web_denied" || !retry_denied || ticks()+100>=end {fail e.clone()}
+            J {}
+        }}
+        if state.n("pid")==pid && state.s("build")==build {
+            let hello=web_ping(app,state)
+            if hello.s("build")==build {return server_address(hello,false,false)}
+        }
+        if ticks()>=end {break}
+        pause(100)
+    }
+    fail problem("The background server did not start. See ${join(app.home,"web.log")}")
+}
+
+priv fn background_web(app:App,exe:str) -> J needs {Local} fails {Problem} {
+    let guard=acquire(join(app.home,"web-start.lock"),true)?
+    defer close_file(move guard)
+    let build=web_build(app,exe)?
+    let state=web_state(join(app.home,"web.json"))?
+    let reused=reuse_web(app,state,web_ping(app,state),build)?
+    if !reused.s("url").is_empty() {return reused}
+    let guard2=acquire(join(app.home,"web.lock"),false) catch {_=>fail problem("A BloodHand web service is already starting or unreachable.")}
+    close_file(move guard2)
+    let log=join(app.home,"web.log")
+    if (try std.sys.Fs.lstat(log)) is .Ok(st) {
+        if !(st.kind is .File) {fail problem("Cannot open the web log.")}
+        if st.len>5000000 {std.sys.Fs.rename(log,"$log.1") catch {_=>fail problem("Cannot rotate the web log.")}}
+    }
+    if !file(log) {private_write(log,"")?}
+    let cmd=command(exe,["web","--daemon"],app.cwd,0)
+    let pid=detach_logged(cmd,log,true)?
+    wait_web(app,build,pid.to_u64(),ticks()+45000,windows())?
+}

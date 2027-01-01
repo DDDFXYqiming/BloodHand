@@ -1,0 +1,115 @@
+namespace bloodhand_web
+
+priv fn group_end(rows:[Value],start:u64) -> u64 {
+    let end=start
+    let i=start
+    while i<rows.len {
+        let kind=rows[i].s("kind")
+        if kind=="tool_call" {
+            i+=1
+            if i<rows.len && rows[i].s("kind")=="tool_result" {i+=1}
+            end=i
+        } else if kind=="assistant" && !rows[i].has("finished_at") {i+=1}
+        else {break}
+    }
+    end
+}
+
+priv fn work_clock(record:Value) -> f64 {
+    record.get("ts").raw.as_f64() ?? record.get("at").raw.as_f64() ?? 0.0
+}
+
+priv fn work_duration(n:u64) -> str {
+    if n>=3600 {return "${n/3600}h ${n/60%60}m"}
+    if n>=60 {return "${n/60}m ${n%60}s"}
+    "${n}s"
+}
+
+priv fn work_interval(rows:[Value],start:u64,end:u64) -> u64 {
+    let begin=work_clock(rows[start])
+    if start>0 && rows[start-1].s("kind")=="user" {
+        let user=work_clock(rows[start-1])
+        if user>0.0 {begin=user}
+    }
+    let last=work_clock(rows[end-1])
+    if end<rows.len {
+        let next=work_clock(rows[end])
+        if next>last {last=next}
+    }
+    if last>begin && begin>0.0 {(last-begin+0.5).to_u64()} else {0}
+}
+
+priv fn work_section(s:State,mut v:web.View<Msg>,start:u64,end:u64) {
+    let active=s.busy && end==s.records.len()
+    let failures=0u64
+    let stopped=0u64
+    let elapsed=work_interval(s.records,start,end)
+    let hit=if s.reading.index<s.reading.hits.len() {s.reading.hits[s.reading.index].row} else {end}
+    for i in start..end {
+        let item=s.records[i]
+        if item.s("kind")!="tool_call" {continue}
+        let result=if i+1<end && s.records[i+1].s("kind")=="tool_result" {s.records[i+1].s("text")} else {""}
+        let state=command_view(result,item.s("status"),false).0
+        if state=="failed" {failures+=1}
+        if state=="stopped" {stopped+=1}
+    }
+    let label=if active {first(s.tool,page_label(s,"正在思考","Thinking"))}
+        else if elapsed>0 {page_label(s,"已工作 ${work_duration(elapsed)}","Worked for ${work_duration(elapsed)}")}
+        else {page_label(s,"已工作","Worked")}
+    v.details {v=>
+        v.class("work-section")
+        if hit>=start && hit<end {v.attr("open","")}
+        v.summary {v=>
+            if active {v.attr("title",label)}
+            icon(mut v,"down")
+            small_text(mut v,"ellipsis",label)
+            if !active && failures>0 {small_text(mut v,"elapsed",page_label(s,"· $failures 条失败","· $failures failed"))}
+            if stopped>0 {small_text(mut v,"elapsed",page_label(s,"· $stopped 条已停止","· $stopped stopped"))}
+            if active && elapsed>0 {small_text(mut v,"elapsed",work_duration(elapsed))}
+        }
+        v.div {v=>
+            v.class("steps")
+            for i in start..end {
+                let row=s.records[i]
+                let kind=row.s("kind")
+                if kind=="tool_result" {continue}
+                if s.reading.open {
+                    v.div {v=>v.id("entry-$i");v.class("entry-anchor")}
+                    if i+1<end && s.records[i+1].s("kind")=="tool_result" {
+                        let output=i+1
+                        v.div {v=>v.id("entry-$output");v.class("entry-anchor")}
+                    }
+                }
+                if kind=="assistant" {
+                    v.div {v=>v.class("work-report");v.div {v=>v.class("prose");markdown_hit(s,row.n("turn"),mut v,row.s("text"),0,active_line(s.reading,i))}}
+                    continue
+                }
+                let live=active && i+1==end
+                let result=if live {s.tool_output.clone()} else if i+1<end && s.records[i+1].s("kind")=="tool_result" {s.records[i+1].s("text")} else {""}
+                let matched=hit==i || hit==i+1 && hit<end && s.records[hit].s("kind")=="tool_result"
+                if matched {tool_matches(mut v,row,result,live,true,active_line(s.reading,i),active_line(s.reading,i+1))}
+                else {tool_row(mut v,row,result,live,false)}
+            }
+        }
+    }
+}
+
+priv fn error_links(s:State,mut v:web.View<Msg>,text:str) {
+    let i=0u64
+    let from=0u64
+    while i<text.len() {
+        if text.byte(i)=='h' || text.byte(i)=='H' {
+            let end=bare_address(text,i)
+            if end>i {
+                if i>from {v.text(text[from..i].clone())}
+                let path=text[i..end].clone()
+                render_link(s,0,mut v,Piece {kind:"link",label:path.clone(),path})
+                i=end
+                from=end
+                continue
+            }
+        }
+        i+=1
+    }
+    if from<text.len() {v.text(text[from..].clone())}
+}

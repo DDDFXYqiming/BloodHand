@@ -1,0 +1,23 @@
+namespace bloodhand_web
+
+test "release 022 finishing an unconfigured service preserves the saved id and passes the earlier config separately" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    let data=parse(r#"{"presets":[{"id":"provider","name":"One","config":{"provider":"openai-chat","api_base":"https://one.example/v1","model":"latest"}},{"id":"custom","name":"Custom","config":{"provider":"openai-chat"}}],"items":[{"name":"One","id":"other","config":{"provider":"openai-chat","api_base":"https://other.example/v1"}},{"id":"saved","name":"Renamed","config":{"provider":"openai-chat","api_base":"https://one.example/v1","model":"old"}}]}"#)
+    s.form=handui.panel("connections",data.raw)
+    form_clicked(mut s,"form-preset","0",mut cmds)
+    assert s.form.field("finish-profile")=="saved" && s.form.field("name")=="Renamed"
+    form_clicked(mut s,"form-apply","",mut cmds)
+    let sent=workspace_request_body(cmds,s.form_id).get("request")
+    assert sent.s("id")=="saved" && sent.get("config").s("model")=="old" && sent.get("preset").s("model")=="latest"
+    s.form_id=0
+    s.form=handui.panel("connections",data.raw)
+    form_clicked(mut s,"form-preset","1",mut cmds)
+    assert s.form.field("finish-profile").is_empty()
+    form_clicked(mut s,"form-apply","",mut cmds)
+    assert s.form_id==0 && !s.form.notice.is_empty()
+    connection_input(mut s,"api_base","http://localhost:3425/v1",mut cmds)
+    form_clicked(mut s,"form-apply","",mut cmds)
+    let custom=workspace_request_body(cmds,s.form_id).get("request")
+    assert !custom.has("id") && custom.get("config").s("auth")=="none"
+}

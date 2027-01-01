@@ -1,0 +1,53 @@
+namespace bloodhand_desktop
+
+test "desktop save dialog accepts a Unicode leaf name but no directory or control characters" {
+    let name="验收 42.csv"
+    assert suggested_filename(std.enc.base64_str(name,.Standard))==name
+    for invalid in ["C:\\work\\copy.md","../note","..","a:b","a?b.pdf","\r\n","","folder.","a*.txt"] {
+        assert suggested_filename(std.enc.base64_str(invalid,.Standard)).is_empty()
+    }
+    assert suggested_filename("invalid!").is_empty()
+}
+
+test "desktop system dialogs require same origin typed requests and reject path injection" {
+    let host="http://127.0.0.1:13541"
+    let uri="$host/__desktop/project"
+    assert bridge_action(13541,uri,"POST",WindowHeaders {origin:host,marker:"1"})=="project"
+    for source in ["","null","https://example.org","http://127.0.0.1:13542"] {
+        assert bridge_action(13541,uri,"POST",WindowHeaders {origin:source,marker:"1"}).is_empty()
+    }
+    assert bridge_action(13541,uri,"GET",WindowHeaders {origin:host,marker:"1"}).is_empty()
+    assert bridge_action(13541,uri,"POST",WindowHeaders {origin:host,marker:""}).is_empty()
+    assert bridge_action(13541,"$uri?path=/tmp","POST",WindowHeaders {origin:host,marker:"1"}).is_empty()
+    assert bridge_action(13541,"$host/__desktop/shell","POST",WindowHeaders {origin:host,marker:"1"}).is_empty()
+}
+
+test "desktop sends user clicked HTTP links to the browser without executing custom schemes or session tickets" {
+    assert external_address("https://example.org/a?b=2",8080)
+    let resource="http://127.0.0.1:8080/resource/"
+    let grant="${resource}${"a".repeat(48)}"
+    assert external_address(grant,8080)
+    for url in [resource,"$grant?connect=1","$grant#other","${grant}f","${resource}../api"] {assert !external_address(url,8080)}
+    for url in ["file:///a","javascript:bad","http://u:p@foo","https://example.org/a\nbad","http://127.0.0.1:8080/?connect=x","ms-settings:","http://"] {
+        assert !external_address(url,8080)
+    }
+    assert profile_window_name("C:/a/Test")==profile_window_name("c:\\a\\test")
+    assert profile_window_name("C:/a/Test")!=profile_window_name("C:/a/Test2")
+}
+
+test "desktop path insertion never reads a file and native file selection keeps order and per file errors" {
+    provide {std.sys.Host,std.Unsafe} {
+        provide {WebCall,ThumbnailWin} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-system-file")?
+        defer tmp.close_quiet()
+        let input=tmp.join("input.txt")?
+        let bad=tmp.join("missing.txt")?
+        let doc=tmp.join("notes.docx")?
+        std.sys.Fs.write_atomic(input,"hello")?
+        let files=native_batch([input.clone(),bad.clone(),doc.clone()],false).get("items").entries()
+        assert files.len()==3 && files[0].s("text")=="hello" && !files[1].s("error").is_empty() && files[2].s("path")==doc
+        let raw=native_batch([bad.clone()],true).get("items").entries()
+        assert raw.len()==1 && raw[0].s("path")==bad && raw[0].s("error").is_empty()
+        }
+    }
+}

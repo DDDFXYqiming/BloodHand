@@ -1,0 +1,51 @@
+namespace bloodhand_web
+
+priv fn renew_media(mut s:State,mut cmds:web.Cmds<u32>) {
+    if s.hidden || !s.ready || s.auth || s.renewing!=0 || s.chosen.is_empty() {return}
+    let held:Vec<str>=[]
+    let current=s.work.s("url")
+    if current.starts_with("/resource/") {held.push(current)}
+    for tab in s.documents.tabs {
+        let ticket=tab.page.s("url")
+        if held.len()<4096 && ticket.starts_with("/resource/") && !held.contains(ticket) {held.push(ticket)}
+    }
+    for url in s.pic.sources {
+        if url.starts_with("/resource/") && held.len()<4096 {held.push(url.clone())}
+    }
+    for (_,url) in s.media.entries() {
+        if held.len()>=4096 {break}
+        if url.starts_with("/resource/") {held.push(url.clone())}
+    }
+    if held.is_empty() {return}
+    s.renewing=send(mut s,mut cmds,"renew-resources",obj([("held",strings(held))]))
+}
+
+priv fn refreshed_media(mut s:State,data:Value) -> bool {
+    if data.s("id")!=s.chosen {return false}
+    let replacements=data.get("replaced")
+    if !replacements.raw.is_object() || replacements.raw.len()==0 {return false}
+    for (name,url) in s.media.entries() {
+        let next=replacements.s(url)
+        if next.starts_with("/resource/") {let _=s.media.put(name.clone(),next)}
+    }
+    for url in mut s.pic.sources {
+        let next=replacements.s(url)
+        if next.starts_with("/resource/") {url=next}
+    }
+    let picture=replacements.s(s.pic.url)
+    if picture.starts_with("/resource/") {s.pic.url=picture}
+    for tab in mut s.documents.tabs {
+        let next=replacements.s(tab.page.s("url"))
+        if next.starts_with("/resource/") {tab.page=with_field(tab.page,"url",val(next))}
+    }
+    let work=replacements.s(s.work.s("url"))
+    if work.starts_with("/resource/") && s.work.raw is .Object {keys,values} {
+        let fields=std.json.object()
+        for i in 0..keys.len() {
+            let key=keys.get(i)
+            fields.push(key,if key=="url" {val(work).raw} else {values.get(i).clone()})
+        }
+        s.work=Value {raw:fields.finish()}
+    }
+    true
+}

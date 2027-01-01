@@ -1,0 +1,266 @@
+namespace bloodhand
+
+priv fn snapshot_diff(store: Store, commit: str, end: str) -> J needs { Local } fails { Problem } {
+    diff_selection(store, commit, end, "")?
+}
+
+priv fn checkpoint_stats(store:Store,base:[str],only:str,ignore_cr:bool,status:Map<str,str>) -> Vec<J> needs {std.sys.Process} fails {Problem} {
+    let args:Vec<str>=[]
+    for part in base {args.push(part.clone())}
+    if ignore_cr {args.push("--ignore-cr-at-eol")}
+    args.push("--numstat")
+    args.push("-z")
+    if !only.is_empty() {args.push("--");args.push(only.clone())}
+    let rows=snapshot_git(store,args)?
+    let files:Vec<J>=[]
+    for row in rows.split("\0") {
+        if row.is_empty() {continue}
+        let (added,rest)=cut(row,"\t")
+        let (deleted,name)=cut(rest,"\t")
+        let .Ok(kind)=try status.get(name) else {continue}
+        files.push(obj([("path",js(name)),("status",js(kind)),("added",jn(std.num.parse_u64(added) ?? 0)),
+            ("deleted",jn(std.num.parse_u64(deleted) ?? 0)),("binary",jb(added=="-" || deleted=="-"))]))
+    }
+    files
+}
+
+priv fn diff_selection(store:Store,commit:str,end:str,only:str) -> J needs {Local} fails {Problem} {
+    require_oid(commit)?
+    require_oid(end)?
+    if !only.is_empty() && !snapshot_relative(only) {fail problem("Choose a relative path inside the project.")}
+    let base:Vec<str>=["diff","--no-color","--no-renames","--no-ext-diff","--no-textconv",commit.clone(),end.clone()]
+    let names=base.clone()
+    names.push("--name-status")
+    names.push("-z")
+    if !only.is_empty() {names.push("--");names.push(only.clone())}
+    let rows=snapshot_git(store,names)?.split("\0")
+    let before=omitted_at(store,commit)?
+    let after=omitted_at(store,end)?
+    let status:Map<str,str>=Map.new()
+    let filtered=false
+    let i=0u64
+    while i+1<rows.len() {
+        let kind=rows[i]
+        let path=rows[i+1]
+        i+=2
+        if !snapshot_relative(path) {fail problem("Unusable path in Git changes.")}
+        if kind=="A" && is_excluded(before,path) || kind=="D" && is_excluded(after,path) {filtered=true;continue}
+        let _=status.put(path.clone(),kind.clone())
+    }
+    let files=checkpoint_stats(store,base,only,true,status)?
+    if files.len()==status.len() {base.push("--ignore-cr-at-eol")}
+    else {files=checkpoint_stats(store,base,only,false,status)?}
+    let patch=""
+    if !files.is_empty() {
+        if filtered {
+            for row in files {
+                let selected=base.clone()
+                selected.push("--")
+                selected.push(row.s("path"))
+                patch.push(std.text.from_utf8_lossy(git_bytes(store,selected)?.view_of()))
+                if patch.len()>400000 {break}
+            }
+        } else {
+            if !only.is_empty() {base.push("--");base.push(only.clone())}
+            patch=std.text.from_utf8_lossy(git_bytes(store,base)?.view_of())
+        }
+    }
+    let shown=prefix_chars(patch,400000)
+    let truncated=shown.len()!=patch.len()
+    obj([("files",arr(files)),("patch",js(shown)),("truncated",jb(truncated)),("cut",jb(truncated)),("commit",js(commit)),("to",js(end))])
+}
+priv fn changes(app: App, dir: str, body: J) -> J needs { Local } fails { Problem } {
+    let store = snapshot_store(app, dir, read_object(join(dir, "config.json"))?.s("workdir"))?
+    let guard = store_lock(store)?
+    defer close_file(move guard)
+    let entries = snapshot_entries(store)?
+    if entries.is_empty() { return obj([("files", arr([])), ("patch", js("")), ("label", js(""))]) }
+    let default_index = if body.flag("all", false) { 0 } else { entries.len() - 1 }
+    let selected = first(body.s("commit"), entries[default_index].s("commit"))
+    let row = for entry in entries { if entry.s("commit") == selected { break entry.clone() } } else { J {} }
+    if row.s("commit").is_empty() { fail problem("Unknown checkpoint.") }
+    let end = body.s("to")
+    if !end.is_empty() && end != row.s("end") { fail problem("Choose the matching end of this turn.") }
+    if end.is_empty() {
+        let pending=row.s("end").is_empty()
+        let result=bounded_snapshot(store,"Review changes",if pending {row.n("bytes")} else {0u64},false) catch {err=>{
+            if pending && err.code=="snapshot_limit" {
+                let keep:Vec<J>=[]
+                for item in entries {if item.s("commit")!=selected {keep.push(item.clone())}}
+                save_entries(store,keep)?
+            }
+            fail err.clone()
+        }}
+        end=result.s("commit")
+    }
+    let path=body.s("path")
+    if !path.is_empty() && !snapshot_relative(path) {fail problem("Choose a relative path inside the project.")}
+    let result = diff_selection(store,selected,end,path) catch {e=>{
+        fail Problem {code:"checkpoint_read",message:"The saved checkpoint for these changes could not be read, so they cannot be shown here. The Git panel still shows the folder's uncommitted changes.",detail:e.message.clone()}
+    }}
+    result.put("label", row.get("label"))
+    result
+}
+
+priv fn check_overlap(store: Store, rows: [J]) needs { std.sys.Fs } fails { Problem } {
+    let start = rows[0].num("time")
+    let end = rows[rows.len - 1].num("end_time")
+    let root = parent(store.dir)
+    for child in entries(root) {
+        if !(child.kind is .Dir) || !simple_name(child.name) || child.name == leaf(store.dir) { continue }
+        let other = join(root, child.name)
+        let log = join(other, "snapshots.json")
+        if !file(log) || folded(real(load(join(other, "config.json")).s("workdir"))) != folded(store.cwd) { continue }
+        for row in load(log).list() {
+            if row.s("owner") != child.name || row.num("time") >= end || row.has("end_time") && row.num("end_time") <= start { continue }
+            let shared = for record in rows { if record.s("commit") == row.s("commit") { break true } } else { false }
+            if !shared { fail invalid("overlap", "Another session overlapped this turn in the same folder. Review individual changes in Git.") }
+        }
+    }
+}
+
+@derive(Eq)
+priv struct Revision {
+    priv mode: str = ""
+    priv hash: str = ""
+    priv content: Vec<u8> = []
+}
+
+priv fn at_version(tree: Map<str, Revision>, path: str) -> Revision { tree.get(path) ?? Revision {} }
+
+priv fn tree_at(store: Store, commit: str) -> Map<str, Revision> needs { std.sys.Process } fails { Problem } {
+    require_oid(commit)?
+    let map: Map<str, Revision> = Map.new()
+    let list = snapshot_git(store, ["ls-tree", "-r", "-z", commit.clone()])?
+    for row in list.split("\0") {
+        if row.is_empty() { continue }
+        let (info, name) = cut(row, "\t")
+        let fields = info.split(" ")
+        if fields.len() != 3 || !snapshot_relative(name) { fail problem("Invalid snapshot tree.") }
+        if !(fields[1]=="commit" && fields[0]=="160000") && (fields[1] != "blob" || !member(["100644", "100755", "120000"], fields[0])) { continue }
+        require_oid(fields[2])?
+        let _ = map.put(name, Revision { mode: fields[0].clone(), hash: fields[2].clone() })
+    }
+    map
+}
+
+priv fn revision_data(store: Store, v: Revision) -> Vec<u8> needs { std.sys.Process } fails { Problem } {
+    if v.hash.is_empty() { return v.content.clone() }
+    require_oid(v.hash)?
+    git_bytes(store, ["cat-file", "blob", v.hash.clone()])?
+}
+
+priv fn blend_versions(store: Store, current: Revision, after: Revision, before: Revision) -> Option<Revision> needs { Local } fails { Problem } {
+    if current.mode.is_empty() || after.mode.is_empty() || before.mode.is_empty() { return .None }
+    if current.mode=="120000" || after.mode=="120000" || before.mode=="120000" {return .None}
+    let name = "merge-${random_id(10)?}"
+    let folder = safe_folder(store.repo, name)?
+    defer { std.sys.Fs.remove_tree(folder) ?? () }
+    let files: Vec<str> = ["merge-file", "-p"]
+    for pair in [("ours", current.clone()), ("end", after.clone()), ("start", before.clone())] {
+        let bytes = revision_data(store, pair.1)?
+        if bytes.contains(0u8) { return .None }
+        let path = join(folder, pair.0)
+        std.sys.Fs.write_atomic(path, bytes.view_of()) catch { _ => fail problem("Cannot prepare three-way merge.") }
+        files.push(path)
+    }
+    let out = std.sys.run_bytes(git_command(store, files, true), 4194304) catch { _ => fail problem("Could not merge file changes.") }
+    if !(out.status is .Code(0)) || out.timed_out || out.truncated { return .None }
+    .Some(Revision { mode: if current.mode == after.mode { before.mode.clone() } else { current.mode.clone() }, content: out.stdout })
+}
+
+priv struct FileStep {
+    priv name: str
+    priv state: str
+    priv previous: Revision
+    priv result: Revision
+    priv empty_dir:bool=false
+}
+
+priv struct FilePlan {
+    priv current: str
+    priv checkpoint: str
+    priv label: str
+    priv actions: Vec<FileStep> = []
+    priv index: u64
+}
+
+priv fn record_index(entries: [J], commit: str) -> u64 fails { Problem } {
+    if entries.len == 0 { fail problem("Nothing to undo in this session.") }
+    if commit.is_empty() { return entries.len - 1 }
+    for i in 0..entries.len { if entries[i].s("commit") == commit { return i } }
+    fail problem("This checkpoint was already removed.")
+}
+
+priv fn undo_plan(store: Store, entries: [J], commit: str) -> FilePlan needs { Local } fails { Problem } {
+    let at = record_index(entries, commit)?
+    let range = entries[at..entries.len]
+    for entry in range {
+        if entry.s("end").is_empty() { fail problem("These checkpoints have no recorded turn end. Review the files in Git.") }
+    }
+    let plan = FilePlan { current: range[range.len-1].s("end"), checkpoint: range[0].s("commit"), label: range[0].s("label"), index: at }
+    let owned: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for entry in range {
+        let before = entry.s("commit")
+        let after = entry.s("end")
+        if before == after { continue }
+        require_oid(before)?
+        require_oid(after)?
+        let touched = snapshot_git(store, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z", before, after])?
+        for name in touched.split("\0") {
+            if name.is_empty() || owned.contains(name) || is_excluded(entry, name) { continue }
+            if !snapshot_relative(name) { fail problem("Invalid file in checkpoint") }
+            if snapshot_blocked(store,name) {continue}
+            paths.push(name.clone())
+            let _ = owned.insert(name.clone())
+        }
+    }
+    if paths.is_empty() {return plan}
+    check_overlap(store, range)?
+    paths.sort()
+    let live=capture_paths(store,"Before safe restore",0,false,paths)?
+    plan.current=live.s("commit")
+    let trees: Vec<Map<str, Revision>> = []
+    for entry in range {
+        trees.push(tree_at(store,entry.s("commit"))?)
+        trees.push(tree_at(store,entry.s("end"))?)
+    }
+    let saved = tree_at(store, plan.current)?
+    for name in paths {
+        if is_excluded(live,name) {continue}
+        let grew=for i in 0..range.len {
+            if !at_version(trees[i*2],name).mode.is_empty() && at_version(trees[i*2+1],name).mode.is_empty() && is_excluded(range[i],name) {
+                break true
+            }
+        } else {false}
+        if grew {continue}
+        protect_repository(store,name)?
+        for tree in trees {if at_version(tree,name).mode=="160000" {fail nested_problem(name)}}
+        let old = at_version(saved, name)
+        let target = old.clone()
+        let state = "restore"
+        let k = range.len
+        while k > 0 {
+            k -= 1
+            let prior = at_version(trees[k * 2], name)
+            let after = at_version(trees[k * 2 + 1], name)
+            if prior == after || is_excluded(range[k], name) { continue }
+            if target == prior { continue }
+            if target == after { target = prior.clone(); continue }
+            if blend_versions(store, target, after, prior)? is .Some(merged) {
+                target = merged.clone()
+                state = "kept"
+            } else {
+                target = at_version(trees[0], name)
+                state = "conflict"
+                break
+            }
+        }
+        if target == old || target.hash.is_empty() && !target.mode.is_empty() && target.mode == old.mode &&
+            target.content == revision_data(store, old)? { continue }
+        plan.actions.push(FileStep { name: name.clone(), state, previous: old, result: target })
+    }
+    order_restore(store,mut plan)?
+    plan
+}

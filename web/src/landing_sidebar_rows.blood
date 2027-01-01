@@ -1,0 +1,97 @@
+namespace bloodhand_web
+
+priv struct SidebarLine {
+    priv kind:str="session"
+    priv key:str=""
+    priv detail:str=""
+    priv entry:handui.Entry=handui.Entry {key:"",title:""}
+}
+
+priv fn sidebar_item(item:handui.Entry) -> SidebarLine {
+    let kind=if item.project {"project"} else if item.browse {"more"} else {"session"}
+    SidebarLine {kind,key:item.key.clone(),entry:item.clone()}
+}
+
+priv fn sidebar_pins(s:State,mut rows:Vec<SidebarLine>) {
+    let .Some(all)=handui.json_rows(s.state.raw,"sessions") else {return}
+    let any=for row in all {
+        if row.get_view("pinned") is .Some(.Bool(true)) {break true}
+    } else {false}
+    if !any {return}
+    let visible:Map<str,handui.Entry>=Map.new()
+    for item in handui.sidebar(s.state.raw,"") {
+        if item.pinned {let _=visible.put(item.key.clone(),item.clone())}
+    }
+    let first_pin=true
+    for row in all {
+        if !(row.get_view("pinned") is .Some(.Bool(true))) {continue}
+        let item=Value {raw:row.clone()}
+        if !item.yes("pinned") || item.yes("archived") || item.has("interactive") && !item.yes("interactive") {continue}
+        let id=item.s("id")
+        let .Ok(entry)=try visible.get(id) else {continue}
+        if first_pin {
+            rows.push(SidebarLine {kind:"section",key:"pinned"})
+            if s.project_rail.folded.contains("pinned") {return}
+            first_pin=false
+        }
+        let name=item.s("project_name")
+        let detail=if item.s("project").is_empty() {page_label(s,"无项目","No project")} else {first(name,basename(item.s("project")))}
+        rows.push(SidebarLine {key:":pin:$id",detail,entry:entry.clone()})
+    }
+}
+
+priv fn sidebar_rows(s:State) -> Vec<SidebarLine> {
+    let rows:Vec<SidebarLine>=[]
+    let searching=s.filter=="search"
+    let query=std.text.lower(s.query.trim())
+    let filter=if searching && query.is_empty() {""} else {s.filter.clone()}
+    let items=handui.navigation(s.state.raw,filter,s.chosen,project_current(s),s.browse)
+    if !filter.is_empty() || !s.browse.group.is_empty() {
+        if searching {
+            for project in s.state.children("projects") {
+                let path=project.s("path")
+                let name=first(project.s("name"),basename(path))
+                if !project.yes("missing") && quick_matches(query,name,basename(path)) {
+                    rows.push(SidebarLine {kind:"search-project",key:path,detail:name})
+                }
+            }
+        }
+        for item in items {rows.push(sidebar_item(item))}
+        if rows.is_empty() {
+            let text=if searching || !s.browse.query.is_empty() {page_label(s,"没有匹配项","No matches")} else {page_label(s,"这里是空的","Nothing here")}
+            rows.push(SidebarLine {kind:"empty",detail:text})
+        }
+        return rows
+    }
+    sidebar_pins(s,mut rows)
+    let split=if !items.is_empty() && items[0].project {items.len()} else {0u64}
+    for i in 0..items.len() {
+        if items[i].project && items[i].key=="@" {split=i;break}
+    }
+    let loose=if split<items.len() && items[split].project {split+1} else {split}
+    let archived=s.state.get("no_project").n("archived")
+    if loose<items.len() || archived!=0 {
+        rows.push(SidebarLine {kind:"section",key:"conversations"})
+        if !s.project_rail.folded.contains("conversations") {
+            for i in loose..items.len() {rows.push(sidebar_item(items[i]))}
+            if loose==items.len() {rows.push(SidebarLine {kind:"empty",detail:page_label(s,"仅有已归档的对话","Only archived conversations")})}
+        }
+    }
+    rows.push(SidebarLine {kind:"section",key:"projects"})
+    if s.project_rail.folded.contains("projects") {return rows}
+    if split==0 {rows.push(SidebarLine {kind:"empty",detail:page_label(s,"还没有项目","No projects yet")})}
+    let expanded=false
+    for i in 0..split {
+        let item=items[i]
+        if item.project {
+            rows.push(sidebar_item(item))
+            expanded=!s.project_rail.folded.contains("project:${item.key}")
+            if expanded && (i+1==split || items[i+1].project || items[i+1].browse && items[i+1].key=="projects") {
+                let only=project_record(s,item.key).n("archived")>0
+                let label=if only {page_label(s,"仅有已归档的会话","Only archived sessions")} else {page_label(s,"还没有会话","No sessions yet")}
+                rows.push(SidebarLine {kind:"empty",detail:label})
+            }
+        } else if expanded || item.browse && item.key=="projects" {rows.push(sidebar_item(item))}
+    }
+    rows
+}

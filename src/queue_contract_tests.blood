@@ -1,0 +1,93 @@
+namespace bloodhand
+
+priv fn queue_attachment(app:App,id:str,mode:str,name:str,data:str) -> J needs {Local} fails {Problem} {
+    let entry=obj([("name",js(name)),("data",js(data))])
+    api(app,obj([("op",js("send")),("id",js(id)),("text",js("same")),("mode",js(mode)),("images",arr([entry]))]))?
+}
+
+test "queue contract withdraw by id detaches only the selected named payload and stale requests conflict" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-queue-ids")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=opening_session(app)?
+        let id=leaf(s.dir)
+        let first=queue_attachment(app,id,"queue","first.png",PHOTO_PNG)?
+        let other=queue_attachment(app,id,"steer","other.png",TINY_PNG)?
+        let last=queue_attachment(app,id,"queue","last.png",TINY_PNG)?
+        let queued=ui_session(app,s.dir)?.get("queue")
+        assert queued.size()==3 && queued.at(0).s("mode")=="queue" && queued.at(1).s("mode")=="steer"
+        assert first.s("id")!=other.s("id") && other.s("id")!=last.s("id")
+        assert first.get("image_labels")==strings(["first.png"])
+        assert entries(join(s.dir,"images")).is_empty()
+        let remove=obj([("op",js("change_queue")),("id",js(id)),("action",js("remove")),("key",first.get("id")),("restore",jb(true))])
+        let res=api(app,remove)?
+        assert res.get("taken").at(0)==first && res.get("queue").at(0)==other && res.get("queue").at(1)==last
+        let .Err(stale)=try api(app,remove) else {fail problem("Withdrawal replayed")}
+        assert request_status(stale.code)=="409 Conflict"
+        assert deliver_inbox(mut s)? && !deliver_inbox(mut s)?
+        assert inbox(s.out.control).len()==1 && inbox(s.out.control)[0].s("id")==last.s("id")
+        let wire=request_with_images(s.dir,s.cfg,"",s.items,arr([]),"",false)
+        assert wire.contains(TINY_PNG) && !wire.contains(PHOTO_PNG)
+        assert timeline(s.dir)[1].get("image_labels")==strings(["other.png"])
+        let draft=parse(workbench_state(app,obj([]))?.get("data").s("bloodhand.drafts")).get(id)
+        assert draft.s("text")=="same" && draft.get("image_labels")==strings(["first.png"])
+        let restored=transform_url(s.dir,s.cfg,draft.get("images").at(0).text(),true)?
+        assert restored=="data:image/png;base64,$PHOTO_PNG"
+        let again=prepare_message(s.dir,parse(r#"{"pictures":["0001.png"]}"#))?
+        assert again.get("images")==other.get("images")
+        for name in ["../0001.png","0001.jpg","./0001.png","config.json"] {
+            assert (try prepare_message(s.dir,obj([("pictures",strings([name.clone()]))]))).is_err()
+        }
+    }
+}
+
+test "queue contract cancellation and failure restore only undelivered image messages in composer order with no stale next prompt" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-queue-failure")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        for stop in [false,true] {
+            let s=opening_session(app)?
+            let id=leaf(s.dir)
+            s.out.session=id.clone()
+            let job=s.out.control
+            let _=queue_message(job,parse(r#"{"text":"already seen"}"#))?
+            assert deliver_inbox(mut s)?
+            let a=queue_attachment(app,id,"steer","first.png",PHOTO_PNG)?
+            let b=queue_message(job,parse(r#"{"text":"later","queued":true}"#))?
+            let c=queue_attachment(app,id,"steer","second.png",TINY_PNG)?
+            if stop {cancel_job(job)?}
+            assert next_task(app,s.dir,s.out,stop)?.raw.is_null() && inbox(job).is_empty()
+            let events=event_batch(job,0).get("events")
+            let returned=J {}
+            for event in events.list() {if event.s("type")=="returned" {returned=event.clone()}}
+            assert returned.get("messages")==arr([a,b,c]) && !returned.json().contains("already seen")
+            let draft=parse(workbench_state(app,obj([]))?.get("data").s("bloodhand.drafts")).get(id)
+            assert draft.s("text")=="same\n\nlater\n\nsame" && draft.get("image_labels")==strings(["first.png","second.png"])
+            assert entries(join(s.dir,"images")).is_empty()
+            let next=open_session(s.dir,true,Output {})?
+            submit(app,mut next,"new prompt",[])?
+            let sent=arr(next.items).json()
+            assert sent.contains("already seen") && sent.contains("new prompt") && !sent.contains("same") && !sent.contains("input_image")
+        }
+    }
+}
+
+test "queue contract a rejected pending connection returns waiting work without changing the previous endpoint" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-queue-defer")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let s=opening_session(app)?
+        let before=required(join(s.dir,"config.json"))?
+        let job=s.out.control
+        let pending=queue_message(job,parse(r#"{"text":"do not send to old model","queued":true}"#))?
+        defer_settings(app,s.dir,job,parse(r#"{"connection_id":"no-longer-available"}"#))?
+        assert (try next_task(app,s.dir,s.out,true)).is_err()
+        assert required(join(s.dir,"config.json"))?==before && inbox(job).is_empty() && file(join(job,"finishing"))
+        let rows=event_batch(job,0).get("events")
+        let tail=rows.at(rows.size()-1)
+        assert tail.s("type")=="returned" && tail.get("messages").at(0)==pending
+    }
+}

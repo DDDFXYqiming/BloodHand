@@ -1,0 +1,160 @@
+namespace bloodhand
+
+priv struct ModelIcons {
+    priv icons:Vec<str>=[]
+    priv heads:Set<str>=Set.new()
+    priv models:J=J {}
+    priv families:J=J {}
+    priv family_of:J=J {}
+    priv svg:J=J {}
+}
+
+priv fn model_art(data:J) -> ModelIcons {
+    let result=ModelIcons {models:data.get("models"),families:data.get("families"),family_of:data.get("family_of"),svg:data.get("svg")}
+    for name in data.get("heads").list() {let _=result.heads.insert(name.text())}
+    for slug in data.get("icons").list() {result.icons.push(slug.text())}
+    result.icons.sort()
+    result
+}
+
+priv fn load_art(mut index:ModelIcons,assets:str) needs {std.sys.Fs,std.sys.Clock} {
+    if !index.icons.is_empty() {return}
+    if (try state_text(join(assets,"model-icons.json"))) is .Ok(raw) {index=model_art(parse(raw))}
+}
+
+priv fn brand_word(name:str) -> str {
+    let raw=std.text.lower(name)
+    let normalized=""
+    let start=0u64
+    for i in 0..raw.len()+1 {
+        if i<raw.len() {
+            let ch=raw.byte(i)
+            if ch>='a' && ch<='z' || ch>='0' && ch<='9' {continue}
+        }
+        if i>start {
+            if !normalized.is_empty() {normalized.push("-")}
+            normalized.push(raw[start..i])
+        }
+        start=i+1
+    }
+    normalized
+}
+
+priv fn drop_digits(word:str) -> str {
+    let end=word.len()
+    while end>0 && word.byte(end-1)>='0' && word.byte(end-1)<='9' {end-=1}
+    word[0..end].clone()
+}
+
+priv fn brand_letters(word:str,limit:u64) -> bool {
+    let count=0u64
+    for i in 0..word.len() {
+        if word.byte(i)>='a' && word.byte(i)<='z' {count+=1;if count>=limit {return true}} else {count=0}
+    }
+    false
+}
+
+priv fn date_part(word:str,n:u64) -> bool {word.len()==n && drop_digits(word).is_empty()}
+
+priv fn icon_base(raw:str) -> Vec<str> {
+    let words=brand_word(cut(raw,":").0).split("-")
+    while words.len()>1 {
+        let n=words.len()
+        let end=words[n-1]
+        if n>=4 && date_part(end,2) && date_part(words[n-2],2) && date_part(words[n-3],4) {
+            words.truncate(n-3)
+        } else if member(["latest","preview","free","thinking","exp"],end) || date_part(end,8) || date_part(end,4) {
+            words.truncate(n-1)
+        } else {break}
+    }
+    words
+}
+
+priv fn brand_variant(icons:[str],value:str,loose:bool) -> str {
+    let word=brand_word(value)
+    if word.is_empty() {return ""}
+    let squeezed=word.replace("-","")
+    let forms:Vec<str>=[word.clone(),drop_digits(word),squeezed.clone(),cut(word,"-").0.clone()]
+    for i in 0..4 {
+        if forms[i].len()>4 && forms[i].ends_with("ai") {
+            let stem=untrail(forms[i],"ai")
+            forms.push(stem)
+        }
+    }
+    for form in forms {
+        if form.is_empty() {continue}
+        if member(icons,"$form-color") {return "$form-color"}
+        if member(icons,form) {return form.clone()}
+    }
+    if loose && word.len()>=4 {
+        let first=""
+        for slug in icons {
+            if !slug.starts_with(squeezed) {continue}
+            if slug.ends_with("-color") {return slug.clone()}
+            if first.is_empty() {first=slug.clone()}
+        }
+        return first
+    }
+    ""
+}
+
+priv fn family_brand(index:ModelIcons,words:Vec<str>) -> (u64,str,str) {
+    for i in 0..words.len() {
+        let name=std.text.join(words.slice(i,words.len()),"-")
+        if index.models.has(name) {return (i,index.models.s(name),index.family_of.s(name))}
+        let j=std.num.min<u64>(words.len(),i+3)
+        while j>i {
+            let family=std.text.join(words.slice(i,j),"-")
+            if index.families.has(family) {return (i,index.families.s(family),family)}
+            j-=1
+        }
+    }
+    (words.len(),"","")
+}
+
+priv fn model_mark(index:ModelIcons,model:str) -> str {
+    if index.icons.is_empty() || model.is_empty() {return ""}
+    let path=model.split("/")
+    let words=icon_base(path[path.len()-1])
+    let (pos,maker,family)=family_brand(index,words)
+    let known=pos<words.len()
+    let own:Vec<str>=[]
+    if known {own.push(words[pos].clone())}
+    for word in words {if index.heads.contains(drop_digits(word)) {own.push(word.clone())}}
+    if known {own.push(cut(family,"-").0.clone())}
+    else {for word in words {own.push(word.clone())}}
+    for word in own {
+        if !brand_letters(word,if known {2} else {3}) {continue}
+        let slug=brand_variant(index.icons,word,false)
+        if !slug.is_empty() {return slug}
+    }
+    let fallback:Vec<str>=[]
+    if known {fallback.push(index.families.s(family));fallback.push(maker)}
+    for i in 0..path.len()-1 {fallback.push(brand_word(path[i]))}
+    for word in fallback {
+        if known && !brand_letters(word,2) {continue}
+        let slug=brand_variant(index.icons,word,known)
+        if !slug.is_empty() {return slug}
+    }
+    ""
+}
+
+priv fn model_marks(index:ModelIcons,names:J) -> J {
+    let results=obj([])
+    for i in 0..std.num.min<u64>(1000,names.size()) {
+        let name=prefix_chars(names.at(i).text(),200)
+        if name.is_empty() || results.has(name) {continue}
+        results.put(name,js(model_mark(index,name)))
+    }
+    results
+}
+
+priv fn icon_svg(index:ModelIcons,slug:str) -> str {
+    if slug.is_empty() || slug.len()>61 {return ""}
+    for i in 0..slug.len() {
+        let c=slug.byte(i)
+        if c>='a' && c<='z' || c>='0' && c<='9' || i>0 && c=='-' {continue}
+        return ""
+    }
+    index.svg.s(slug)
+}

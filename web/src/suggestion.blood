@@ -1,0 +1,105 @@
+namespace bloodhand_web
+
+test "message path suggestion click never accepts and attachment reads and failed files block the next request" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="one"
+    s.hint.start("turn")
+    s.attaching=11
+    request_hint(mut s,mut cmds,false)
+    assert s.hint_id==0
+    s.attaching=0
+    s.failed_files=["missing"]
+    request_hint(mut s,mut cmds,false)
+    assert s.hint_id==0
+    s.failed_files.clear()
+    request_hint(mut s,mut cmds,false)
+    let id=s.hint_id
+    assert id!=0
+    assert hint_reply(mut s,id,parse(r#"{"turn":"turn","status":"ready","text":"next task"}"#),mut cmds)
+    click(mut s,"suggested","",mut cmds)
+    assert s.composer.is_empty() && s.hint.text=="next task" && s.last_submit==0
+    take_hint(mut s,mut cmds)
+    assert s.composer=="next task" && s.last_submit==0
+}
+
+priv fn can_suggest(s: State) -> bool {
+    !s.input_flow.composing && !s.chosen.is_empty() && !s.busy && !s.sending && s.attaching==0 && s.failed_files.is_empty() &&
+        s.composer.is_empty() && s.attachments.is_empty() && s.files.is_empty() && s.menu.is_empty() && s.modal.is_empty()
+}
+
+priv fn leave_hint(mut s:State,mut cmds:web.Cmds<u32>) {
+    request_hint(mut s,mut cmds,true)
+    if s.chosen.is_empty() {return}
+    if s.hint.text.is_empty() {let _=s.input_flow.hint_cache.remove(s.chosen);return}
+    if !s.input_flow.hint_keys.contains(s.chosen) {
+        if s.input_flow.hint_keys.len()>=40 {
+            let oldest=s.input_flow.hint_keys.remove(0) ?? ""
+            let _=s.input_flow.hint_cache.remove(oldest)
+        }
+        s.input_flow.hint_keys.push(s.chosen.clone())
+    }
+    let _=s.input_flow.hint_cache.put(s.chosen.clone(),std.mem.replace(mut s.hint,handui.Suggestion {}))
+}
+
+priv fn restore_hint(mut s:State,turn:str) {
+    if s.input_flow.hint_cache.remove(s.chosen) is .Some(saved) && saved.turn==turn && !turn.is_empty() {
+        s.hint=saved
+    } else {s.hint.start(turn)}
+}
+
+priv fn drop_hint(mut s:State) {
+    s.hint.text=""
+    s.hint.status="dismissed"
+    let _=s.input_flow.hint_cache.remove(s.chosen)
+}
+
+priv fn request_hint(mut s: State, mut cmds: web.Cmds<u32>, leave: bool) {
+    if !s.hint.watching() { return }
+    let empty=!leave && can_suggest(s)
+    if empty && s.hint_id!=0 { return }
+    let action=s.hint.next(empty)
+    if action.is_empty() { return }
+    if s.hint_id!=0 { let _=s.old_reads.insert(s.hint_id) }
+    let data=obj([("turn",val(s.hint.turn)),("cancel",bit(action=="cancel")),("poll",bit(action=="poll"))])
+    s.hint_id=send(mut s,mut cmds,"suggestion",data)
+    if action=="cancel" { let _=s.old_reads.insert(s.hint_id); s.hint_id=0 }
+}
+
+priv fn hint_reply(mut s: State, id: u32, data: Value, mut cmds: web.Cmds<u32>) -> bool {
+    if id==0 || id!=s.hint_id { return false }
+    s.hint_id=0
+    if data.s("turn")==s.hint.turn { s.hint.received(data.s("turn"),data.s("status"),data.s("text")) }
+    else { s.hint.status="failed" }
+    if s.hint.watching() { cmds.timeout(7,250) }
+    true
+}
+
+priv fn take_hint(mut s: State, mut cmds: web.Cmds<u32>) {
+    if !can_suggest(s) || s.hint.text.is_empty() { return }
+    s.composer=s.hint.text.clone()
+    draft_changed(mut s,mut cmds,true)
+    cmds.focus_sel("#composer")
+}
+
+test "next question only populates an empty draft and ignores cancelled replies" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="A"
+    s.hint.start("turn A")
+    request_hint(mut s,mut cmds,false)
+    let id=s.hint_id
+    assert id>0
+    s.composer="manual"
+    request_hint(mut s,mut cmds,false)
+    assert s.old_reads.contains(id)
+    s.hint.start("turn B")
+    s.composer=""
+    request_hint(mut s,mut cmds,false)
+    let result=obj([("turn",val("turn B")),("status",val("ready")),("text",val("继续吗"))])
+    let next=s.hint_id
+    assert hint_reply(mut s,next,result,mut cmds)
+    assert s.composer.is_empty() && !s.sending
+    take_hint(mut s,mut cmds)
+    assert s.composer=="继续吗" && !s.sending && s.last_submit==0
+}

@@ -1,0 +1,139 @@
+namespace bloodhand
+
+priv fn service_host(cfg:J) -> str {
+    let authority=cut(cut(cfg.s("api_base"),"://").1,"/").0
+    let host=if authority.starts_with("[") {cut(without(authority,"["),"]").0} else {cut(authority,":").0}
+    if host.is_empty() || host.contains("@") {return "the service"}
+    std.text.lower(host)
+}
+
+priv fn local_service(cfg:J) -> bool {
+    let host=service_host(cfg)
+    member(["localhost","::1","0.0.0.0"],host) || host.starts_with("127.")
+}
+
+priv fn detail_line(text:str) -> str {
+    let words:Vec<str>=[]
+    for word in text.replace("\n"," ").replace("\r"," ").replace("\t"," ").split(" ") {
+        if !word.is_empty() {words.push(word.clone())}
+    }
+    prefix_chars(std.text.join(words," "),400)
+}
+
+priv fn nested_detail(message:str) -> J {
+    let .Ok(at)=try message.find("{") else {return J {}}
+    let quoted=false
+    let escaped=false
+    let depth=0u64
+    for i in at..message.len() {
+        let b=message.byte(i)
+        if escaped {escaped=false;continue}
+        if quoted && b==92 {escaped=true;continue}
+        if b==34 {quoted=!quoted;continue}
+        if quoted {continue}
+        if b=='{' {depth+=1}
+        if b=='}' {
+            if depth==0 {break}
+            depth-=1
+            if depth==0 {return parse(message[at..i+1])}
+        }
+    }
+    J {}
+}
+
+priv fn service_error_object(data:J) -> J {
+    let item=if data.raw.is_array() {data.at(0)} else {data.clone()}
+    if item.has("error") {item.get("error")} else {item}
+}
+
+priv fn service_detail(raw:str) -> str {
+    let data=parse(raw)
+    let text=""
+    for _ in 0..6u64 {
+        let inner=service_error_object(data)
+        let message=inner.text()
+        for key in ["message","detail","error_description"] {
+            if message.trim().is_empty() {message=inner.s(key)}
+        }
+        if message.trim().is_empty() {message=data.s("detail")}
+        if message.trim().is_empty() {break}
+        text=message
+        data=nested_detail(text)
+        if !data.raw.is_object() {break}
+    }
+    if !text.is_empty() {return detail_line(text)}
+    let body=raw.trim()
+    let tags=std.bytes.Bytes.new()
+    for i in 0..body.len() {
+        let b=body.byte(i)
+        tags.push_byte(if b>='A' && b<='Z' {b+32} else {b})
+    }
+    let lower=tags.into_str_lossy()
+    if (try lower.find("<title>")) is .Ok(at) {
+        let start=at+7
+        if (try lower[start..].find("</title>")) is .Ok(end) {return prefix_chars(body[start..start+end].trim(),200)}
+    }
+    if body.starts_with("{") || body.starts_with("[") {return "no details"}
+    first(detail_line(reader_text(body)),"no details")
+}
+
+priv fn service_sentence(text:str) -> str {
+    let words=text.split(" ")
+    if text.ends_with(".") || text.ends_with("!") || text.ends_with("?") ||
+        !words.is_empty() && starts(words[words.len()-1],["https://","http://"]) {return text.clone()}
+    "$text."
+}
+
+priv fn service_problem(reply:Reply,cred:Credential) -> Problem needs {std.sys.Clock} {
+    if reply.status>=300 && reply.status<400 {
+        let detail="The API returned a redirect. Configure the final API address instead."
+        return Problem {code:"http_${reply.status}",detail,auth_kind:cred.kind.clone(),status:1,message:"HTTP ${reply.status}: $detail"}
+    }
+    let error=service_error_object(parse(reply.body))
+    let reason=first(error.s("code"),error.s("type"))
+    let safe=if cred.token.is_empty() {reply.body.clone()} else {reply.body.replace(cred.token,"[redacted]")}
+    let raw=service_detail(safe)
+    let message=if cred.token.is_empty() {raw.clone()} else {raw.replace(cred.token,"[redacted]")}
+    Problem {code:"http_${reply.status}",remote:reason,detail:head(safe,4096),advice:retry_after(reply.headers.s("retry-after"),now()),
+        auth_kind:cred.kind.clone(),status:1,message:"HTTP ${reply.status}: $message"}
+}
+
+priv fn connection_detail(error:Problem) -> str {
+    let lower=std.text.lower(error.message)
+    if error.code=="stream_interrupted" {return "the connection was cut before the reply was finished"}
+    if error.code=="stream_timeout" || lower.contains("timed out") {return "the service did not answer in time"}
+    if lower.contains("refused") || lower.contains("transport failed (7)") {return "the connection was refused (is the service running at that address?)"}
+    if lower.contains("transport failed (6)") || lower.contains("resolve host") {return "the service's address could not be found (DNS); check the network or api_base"}
+    detail_line(error.message)
+}
+
+priv fn display_problem(cfg:J,error:Problem,interactive:bool) -> Problem {
+    let result=error.clone()
+    let host=service_host(cfg)
+    let waited=if error.wait_ms>0 {", still after retrying for ${decimal(error.wait_ms.to_f64()/1000.0,0)}s"} else {""}
+    if member(["network","connect","stream_interrupted","stream_timeout","tls_verify"],error.code) {
+        result.message="No answer from $host$waited: ${service_sentence(connection_detail(error))}"
+        return result
+    }
+    let status=if member(["invalid_json","stream_failure","credit_balance_exhausted","insufficient_quota"],error.code) {200u64} else {std.num.parse_u64(without(error.code,"http_")) ?? 0}
+    if status==0 {return result}
+    let detail=service_sentence(without(error.message,"HTTP $status: "))
+    let model=cfg.s("model")
+    if status==401 {
+        let env_name=key_name(cfg)
+        let login=if interactive {"`/login`"} else {"`bloodhand login`"}
+        if cfg.s("provider")==COPILOT {result.message="GitHub Copilot sign-in was not accepted. Run `bloodhand login copilot` to sign in again."}
+        else if error.auth_kind=="chatgpt" {result.message="$host did not accept the ChatGPT sign-in (HTTP 401): $detail Run $login to sign in again."}
+        else if env_name.is_empty() {
+            result.message="$host asked for an API key and none was sent (HTTP 401): $detail Name the variable that holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+        } else {result.message="$host did not accept the API key (HTTP 401): $detail Check the key in $$$env_name, or save a new one with $login."}
+    } else if status==402 || member(["insufficient_quota","credit_balance_exhausted"],error.remote) {result.message="$host says the account has no credit or quota left (HTTP $status): $detail"}
+    else if status==403 {result.message="$host refused the request (HTTP 403): $detail"}
+    else if status==404 {result.message="$host does not know the model $model or the address (HTTP 404): $detail Pick another model with /model, or check api_base."}
+    else if status==413 {result.message="The request is too large for $host (HTTP 413): $detail Earlier images count toward the size limit. Try fewer or smaller attachments, or start a new conversation."}
+    else if status==429 {result.message="$host is limiting requests from this account (HTTP 429)$waited: $detail"}
+    else if status>=500 {result.message="$host is failing (HTTP $status)$waited: $detail"}
+    else if status==200 {result.message="$host sent a reply that could not be read$waited: $detail"}
+    else {result.message="$host answered HTTP $status: $detail"}
+    result
+}

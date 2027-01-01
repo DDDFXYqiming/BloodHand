@@ -1,0 +1,73 @@
+namespace bloodhand
+
+priv struct PictureDownload {
+    priv key:str
+    priv name:str
+    priv expires:u64
+    priv bytes:std.bytes.Bytes
+}
+
+priv fn picture_source(web:WebService,app:App,body:J) -> std.bytes.Bytes needs {Local} fails {Problem} {
+    let url=body.s("url")
+    if url.starts_with("data:image/") {
+        if url.len()>26666720 {fail invalid("image_too_large","Image exceeds the size limit.")}
+        let (kind,encoded)=cut(url,";base64,")
+        let data=std.enc.base64_decode_vec(encoded,.Standard) catch {_=>fail problem("Invalid image data.")}
+        if kind!="data:${image_mime(data)}" {fail problem("Invalid image type.")}
+        let bytes=std.bytes.Bytes.new()
+        bytes.push_bytes(data)
+        return bytes
+    }
+    if url.len()!=58 || !url.starts_with("/resource/") || !std.enc.is_lower_hex(url[10..]) {fail problem("Invalid image source.")}
+    let .Ok(record)=try web.media.get(url[10..]) else {fail problem("Image is no longer available.")}
+    if record.s("op")!="image" || record.s("id")!=body.s("id") || record.n("expires")<=ticks() {fail problem("Image is no longer available.")}
+    let bytes=resource_bytes(app,record)?
+    if fingerprint(bytes.view_of())!=record.s("hash") {fail invalid("conflict","Image changed. Reopen it and try again.")}
+    bytes
+}
+
+priv fn picture_filename(input:str,mime:str) -> str {
+    let ext=if mime=="image/jpeg" {"jpg"} else {without(mime,"image/")}
+    let lower=std.text.lower(input)
+    for i in 0..input.len() {if input.byte(i)<32 || input.byte(i)==127 {return "image.$ext"}}
+    if input.len()<=512 && !input.trim().is_empty() && !input.contains("/") && !input.contains("\\") && !input.contains(":")&&
+        (lower.ends_with(".$ext") || ext=="jpg" && lower.ends_with(".jpeg")) {return input.clone()}
+    "image.$ext"
+}
+
+priv fn picture_transfer(mut web:WebService,app:App,body:J) -> J needs {Local} fails {Problem} {
+    let bytes=picture_source(web,app,body)?
+    if bytes.len()>MAX_IMAGE || !complete_image(bytes.view_of()) {fail problem("Invalid or incomplete image.")}
+    let mime=image_mime(bytes.view_of())
+    let name=picture_filename(body.s("name"),mime)
+    let copy=body.s("op")=="picture-copy"
+    if copy || body.flag("native",false) {
+        if copy && mime!="image/png" {
+            let raw=image.decode(bytes.view_of(),image.Caps {max_pixels:40000000}) catch {_=>fail problem("Could not decode image.")}
+            let png=image.png_encode(orient_image(move raw,orientation_tag(bytes.view_of()))) catch {_=>fail problem("Could not convert image to PNG.")}
+            return obj([("image",js(std.enc.base64_str(png.view_of(),.Standard)))])
+        }
+        return obj([("image",js(std.enc.base64_str(bytes.view_of(),.Standard))),("filename",js(name))])
+    }
+    temporary_download(mut web,name,move bytes)?
+}
+
+priv fn draft_download(mut web:WebService,body:J) -> J needs {Local} fails {Problem} {
+    let payload=body.pick(["text","files","images"])
+    if !payload.get("text").raw.is_str() || !payload.get("files").raw.is_array() || !payload.get("images").raw.is_array() {fail problem("Invalid draft.")}
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str(payload.pretty())
+    temporary_download(mut web,"bloodhand-draft.json",move bytes)?
+}
+
+priv fn temporary_download(mut web:WebService,name:str,move bytes:std.bytes.Bytes) -> J needs {Local} fails {Problem} {
+    let now=ticks()
+    let count=web.pictures.len()
+    let discard=if count>3 {count-3} else {0u64}
+    while discard<count && web.pictures[discard].expires<=now {discard+=1}
+    web.pictures.drop_front(discard)
+    let key=random_id(24)?
+    let result=obj([("url",js("/resource/$key")),("filename",js(name)),("bytes",jn(bytes.len())),("expires_in",jn(60))])
+    web.pictures.push(PictureDownload {key,name:name.clone(),expires:now+60000,bytes:move bytes})
+    result
+}

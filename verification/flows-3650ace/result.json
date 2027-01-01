@@ -1,0 +1,83 @@
+{
+  "baseline": "3650ace04a9d71e786bea5e60e77171f7be65fb5",
+  "compiler": "Blood 0.0.26",
+  "windows": "Windows 11 x64",
+  "version": "bloodhand 0.1.0",
+  "check": "ok: check",
+  "lint": "ok: 0 lint findings",
+  "tests": {
+    "cache": false,
+    "core_first": {
+      "picked": 1060,
+      "executed": 1060,
+      "passed": 1052,
+      "failed": 8,
+      "skipped": 0,
+      "refused": 0
+    },
+    "core_retested": {
+      "picked": 8,
+      "executed": 8,
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "core_retested_names": [
+      "bloodhand.restore layout counts content changes without hiding a pure line ending edit",
+      "bloodhand.restore layout preserves empty directories until force is explicitly requested",
+      "bloodhand.restore layout protects unrelated files and ignored replacements even when forced and restores after they move",
+      "bloodhand.restore layout replaces an agent folder with the original file after checking every descendant",
+      "bloodhand.rewind preview and execution keep Unicode line separators in the original selected message",
+      "bloodhand.rewind preview overlapping changes permit conversation only without replacing the personal edit",
+      "bloodhand.rewind preview reports owned additions deletions text counts and binary markers without mutating state",
+      "bloodhand.rewind preview starts at the chosen message and rejects positions beyond the journal"
+    ],
+    "timeout_seconds": 120,
+    "web_and_shared": {
+      "picked": 401,
+      "executed": 401,
+      "passed": 401,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    },
+    "desktop": {
+      "picked": 73,
+      "executed": 73,
+      "passed": 73,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0
+    }
+  },
+  "browser": {
+    "source": "bench/src/browser_scenarios.blood",
+    "steps_passed": 14,
+    "edge": "headless",
+    "viewport_widths": [
+      1440,
+      1024,
+      390,
+      320
+    ],
+    "profile": "isolated",
+    "model_requests": 0,
+    "extracted_zip": true
+  },
+  "win32": {
+    "evidence": "desktop.json",
+    "shortcut_test": "isolated",
+    "live_test": "local Magpie group/deepseek-v4.1-flash high",
+    "taskbar_retested_live": false,
+    "exited": true
+  },
+  "sha256": {
+    "zip": "d4cd38234389fdea0071d524f2aad2b87ad413ebaac41b6a21f2a157bb3d3d16",
+    "bloodhand.exe": "1daf76df1c25df308a3dd57ae6c4173a478dbb119f7c04bdeb03c6d80cc66a72",
+    "bloodhand-desktop.exe": "c26bff0d0b6fef464701dd4fa1e28ac922138ac611937ea5f4faa431fc3f362f",
+    "assets/app.wasm": "0a7a27e65298c73e48a3d619e042e303f7b5eef9027f0bd78bb1b47f692ce814",
+    "assets/style.css": "3b748702c0d396ce1d560d7485e5719eae9ccb328a0e687feeed8cd780cbcd6b"
+  },
+  "verified_files": 40
+}

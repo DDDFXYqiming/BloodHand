@@ -1,0 +1,100 @@
+namespace bloodhand_web
+
+priv struct Pacing {
+    priv units:u64=0
+    priv consumed:u64=0
+    priv shown:u64=0
+    priv drawn:u64=0
+    priv budget:f64=0.0
+    priv rate:f64=0.0
+    priv due:f64=0.0
+    priv previous:f64=0.0
+    priv painted:bool=false
+    priv waiting:bool=false
+    priv closed:bool=false
+    priv ended:bool=false
+}
+
+priv fn stream_units(delta:str) -> u64 {
+    let n=0u64
+    for i in 0..delta.len() {
+        let b=delta.byte(i)
+        if b<128 || b>=192 {n+=1}
+        if b>=240 {n+=1}
+    }
+    n
+}
+
+priv fn feed_frame(mut p:Pacing,delta:str,buffered:bool,bytes:u64) {
+    if p.consumed==p.units {p.rate=0.0}
+    p.units+=stream_units(delta)
+    p.ended=false
+    p.closed=false
+    if buffered {
+        p.shown=bytes
+        p.drawn=bytes
+        p.consumed=p.units
+    }
+}
+
+priv fn pace_frame(mut p:Pacing,raw:str,now:f64,prior_cost:f64) -> bool {
+    p.waiting=false
+    if p.ended {return false}
+    if p.painted {p.due=p.previous+4.0*prior_cost}
+    let dt=if p.previous>0.0 && now>p.previous {now-p.previous} else {1000.0/60.0}
+    p.previous=now
+    p.painted=false
+    let behind=p.units-p.consumed
+    if behind>0 {
+        p.rate=std.num.max<f64>(p.rate,std.num.max<f64>(45.0,behind.to_f64()/1.5))
+        p.budget+=p.rate*dt/1000.0
+        let step=p.budget.to_u64()
+        p.budget-=step.to_f64()
+        let stop=p.consumed+step
+        while p.consumed<stop && p.shown<raw.len() {
+            let b=raw.byte(p.shown)
+            p.consumed+=if b>=240 {2u64} else {1u64}
+            p.shown+=if b<128 {1u64} else if b<224 {2u64} else if b<240 {3u64} else {4u64}
+        }
+    }
+    if p.closed && p.shown==raw.len() {
+        p.ended=true
+        p.drawn=p.shown
+        return true
+    }
+    if p.drawn!=p.shown && now>=p.due {
+        p.drawn=p.shown
+        p.painted=true
+    }
+    p.waiting=p.drawn<raw.len()
+    p.painted
+}
+
+priv fn feed_reply(mut s:State,delta:str,mut cmds:web.Cmds<u32>) {
+    s.live.push(delta)
+    feed_frame(mut s.pace,delta,s.hidden,s.live.len())
+    if !s.pace.waiting && s.pace.drawn<s.live.len() {
+        s.pace.waiting=true
+        cmds.raf(s.frame_id)
+    }
+}
+
+priv fn clear_reply(mut s:State) {
+    s.live=""
+    s.pace=Pacing {}
+    s.frame_id+=1
+}
+
+priv fn reply_frame(mut s:State,id:u32,frame:web.FrameEvent,mut cmds:web.Cmds<u32>) -> bool {
+    if id!=s.frame_id || !s.pace.waiting {return false}
+    let lag=std.num.max<f64>(0.0,frame.dt_ms-1000.0/60.0)
+    let changed=pace_frame(mut s.pace,s.live,frame.now_ms,lag)
+    if s.pace.waiting {cmds.raf(id)}
+    if changed && s.reading.follow {cmds.scroll_to_sel("#end",false)}
+    changed
+}
+
+priv fn visible_reply(s:State) -> str {
+    if s.pace.units==0 || s.pace.drawn>=s.live.len() {return s.live.clone()}
+    s.live[0..s.pace.drawn].clone()
+}

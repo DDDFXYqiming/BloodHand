@@ -1,0 +1,173 @@
+namespace bloodhand
+
+priv fn snapshot_fixture_app(store:Store) -> App {
+    let app=sample_app()
+    app.cwd=store.cwd.clone()
+    app.home=parent(parent(store.repo))
+    app
+}
+
+priv fn age_snapshot_file(store:Store,path:str) needs {Local} fails {Problem} {
+    let program=if windows() {join(parent(parent(find_bash())),"usr/bin/touch.exe")} else {"/usr/bin/touch"}
+    let out=capture(program,["-t","200101010001",path.clone()],store.repo,10)?
+    if !(out.status is .Code(0)) {fail problem("Cannot age a temporary object.")}
+}
+
+test "snapshot gc retains the latest boundaries expires idle history and keeps a live branch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gc-history")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=snapshot_fixture_app(store)
+        assert store.max_history==100 && SNAPSHOT_DAYS==30
+        store.max_history=2
+        let path=join(store.cwd,"file")
+        for value in ["a","b","c"] {
+            let start=snapshot_begin(store,value,"")?
+            write(path,value)?
+            let _=snapshot_finish(store,start,true)?
+        }
+        let rows=snapshot_entries(store)?
+        assert rows.len()==2 && rows[0].s("label")=="b" && rows[1].s("label")=="c"
+        let branch=store.clone()
+        branch.dir=join(parent(store.dir),"branch")
+        create_layout(branch.dir)?
+        save(join(branch.dir,"config.json"),obj([("workdir",js(store.cwd))]))?
+        save_entries(branch,rows)?
+        let old=now()-31.0*86400.0
+        for i in 0..rows.len() {rows[i].put("time",jf(old));rows[i].put("end_time",jf(old))}
+        save(join(store.dir,"snapshots.json"),arr(rows))?
+        assert snapshot_entries(store)?.is_empty() && snapshot_entries(branch)?.len()==2
+        assert gc_run(app,30.0,false)?.get("skipped").size()==0
+        assert snapshot_entries(store)?.is_empty() && read(path)=="c"
+        assert undo_files(branch,J {})?.get("files").size()==1 && read(path)=="b"
+    }
+}
+
+test "snapshot gc deletes only stale object temporaries and abandoned stage folders" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gc-stale")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=snapshot_fixture_app(store)
+        let _=snapshot_begin(store,"first","")?
+        let objects=safe_folder(join(store.repo,"objects"),"ff")?
+        let stale=join(objects,"tmp_obj_abcd12")
+        let recent=join(objects,"tmp_obj_new123")
+        let other=join(objects,"not_a_git_temp")
+        let abandoned=safe_folder(store.repo,"stage-abandoned")?
+        let active=safe_folder(store.repo,"stage-current")?
+        for path in [stale.clone(),recent.clone(),other.clone()] {write(path,"data")?}
+        for path in [stale.clone(),other.clone(),abandoned.clone()] {age_snapshot_file(store,path)?}
+        let dry=gc_run(app,30.0,true)?
+        assert dry.get("paths").size()==2 && file(stale) && directory(abandoned)
+        let report=gc_run(app,30.0,false)?
+        assert report.get("skipped").size()==0 && !file(stale) && !directory(abandoned)
+        assert file(recent) && file(other) && directory(active)
+    }
+}
+
+test "snapshot gc dry run never clears the index lock or a live reference" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gc-dry")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let start=snapshot_begin(store,"first","")?
+        let path=join(store.repo,"index.lock")
+        write(path,"held")?
+        let _=gc_run(snapshot_fixture_app(store),30.0,true)?
+        assert read(path)=="held" && snapshot_git(store,["rev-parse","$SNAPSHOT_PINS$start"])?.trim()==start
+    }
+}
+
+test "snapshot gc reclaims an old unreferenced blob without losing another session" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gc-reclaim")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=snapshot_fixture_app(store)
+        let path=join(store.cwd,"one")
+        write(path,"gone".repeat(512))?
+        let start=snapshot_begin(store,"gone","")?
+        let oid=snapshot_git(store,["rev-parse","$start:one"])?.trim()
+        let objects=join(store.repo,"objects")
+        for item in entries(objects) {
+            if item.name.len()!=2 || !std.enc.is_lower_hex(item.name) {continue}
+            let dir=join(objects,item.name)
+            for blob in entries(dir) {age_snapshot_file(store,join(dir,blob.name))?}
+        }
+        let other=store.clone()
+        other.dir=join(parent(store.dir),"other")
+        create_layout(other.dir)?
+        save(join(other.dir,"config.json"),obj([("workdir",js(store.cwd))]))?
+        write(path,"keep this")?
+        let live=snapshot_begin(other,"keep","")?
+        save_entries(store,[])?
+        let plan=Cleanup {home:app.home.clone(),dry:false,cutoff:0.0}
+        maintain_snapshots(mut plan,store,now()+2.0*86400.0)?
+        assert (try snapshot_git(store,["cat-file","-t",oid])).is_err()
+        assert snapshot_git(store,["show","$live:one"])?=="keep this" && read(path)=="keep this"
+    }
+}
+
+test "snapshot gc defers for writers and preserves recoverable trash beyond idle expiry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gc-trash")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let app=snapshot_fixture_app(store)
+        write(join(store.cwd,"note"),"recoverable")?
+        let start=snapshot_begin(store,"session","")?
+        save(join(store.dir,"session.json"),obj([]))?
+        move_session(app,leaf(store.dir),false)?
+        let future=now()+32.0*86400.0
+        let plan=Cleanup {home:app.home.clone(),dry:false,cutoff:0.0}
+        let lock=store_lock(store)?
+        let busy=try maintain_snapshots(mut plan,store,future)
+        close_file(move lock)
+        assert busy.is_err()
+        maintain_snapshots(mut plan,store,future)?
+        assert snapshot_git(store,["rev-parse","$SNAPSHOT_PINS$start"])?.trim()==start
+        assert snapshot_git(store,["show","$start:note"])?=="recoverable"
+    }
+}
+
+test "snapshot gc leaves existing pins alone when a history is truncated" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gc-corrupt")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        let start=snapshot_begin(store,"first","")?
+        write(join(store.dir,"snapshots.json"),"truncated")?
+        let app=snapshot_fixture_app(store)
+        let plan=Cleanup {home:app.home.clone(),dry:false,cutoff:0.0}
+        assert (try maintain_snapshots(mut plan,store,now()+32.0*86400.0)).is_err()
+        assert gc_run(app,30.0,false)?.get("skipped").size()==1
+        assert snapshot_git(store,["rev-parse","$SNAPSHOT_PINS$start"])?.trim()==start
+    }
+}
+
+test "snapshot gc migrates a legacy head atomically only when all live anchors can be pinned" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-gc-legacy")?
+        defer tmp.close_quiet()
+        let store=example_store(tmp.path())?
+        write(join(store.cwd,"file"),"old contents")?
+        let start=snapshot_begin(store,"live","")?
+        let _=snapshot_git(store,["update-ref","HEAD",start.clone()])?
+        let _=snapshot_git(store,["update-ref","-d","$SNAPSHOT_PINS$start"])?
+        let _=snapshot_git(store,["commit","--allow-empty","-qm","legacy tip"])?
+        let tip=snapshot_git(store,["rev-parse","HEAD"])?.trim()
+        let plan=Cleanup {home:parent(parent(store.repo)),dry:false,cutoff:0.0}
+        let future=now()+2.0*86400.0
+        let backup=join(store.dir,".state/undo-backup.json")
+        save(backup,obj([("before",js("a".repeat(40)))]))?
+        assert (try maintain_snapshots(mut plan,store,future)).is_err()
+        assert snapshot_git(store,["rev-parse","HEAD"])?.trim()==tip
+        erase_file(backup)
+        maintain_snapshots(mut plan,store,future)?
+        assert (try snapshot_git(store,["rev-parse","-q","--verify","HEAD"])).is_err()
+        assert snapshot_git(store,["rev-parse","$SNAPSHOT_PINS$start"])?.trim()==start
+        assert snapshot_git(store,["show","$start:file"])?=="old contents"
+    }
+}

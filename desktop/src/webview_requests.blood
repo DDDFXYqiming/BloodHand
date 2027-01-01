@@ -1,0 +1,147 @@
+namespace bloodhand_desktop
+
+priv fn external_address(url:str,port:u64) -> bool {
+    if url.is_empty() || url.len()>8192 || !(url.starts_with("https://") || url.starts_with("http://")) {return false}
+    for i in 0..url.len() {
+        let b=url.byte(i)
+        if b<=32 || b==127 || b==34 || b==92 {return false}
+    }
+    let .Ok(parsed)=try std.url.parse_view(url) else {return false}
+    if parsed.host.is_empty() || !parsed.userinfo.is_empty() {return false}
+    let home=web_origin(port)
+    if !url.starts_with(home) {return true}
+    let prefix="${home}resource/"
+    url.starts_with(prefix) && url.len()==prefix.len()+48 && std.enc.is_lower_hex(url[prefix.len()..])
+}
+
+priv fn wv_text(address:u64) -> str needs {std.Unsafe,WebWin} {
+    if address==0 {return ""}
+    defer WebWin.free(address)
+    let ptr=std.ffi.Ptr.from_raw<u16>(address)
+    let data:Vec<u16>=[]
+    for i in 0..16385u64 {
+        let u=ptr.read_at(i)
+        if u==0 {return std.utf16.utf16_to_utf8_strict(data.view_of()) ?? ""}
+        data.push(u)
+    }
+    ""
+}
+
+priv fn wv_string(obj:u64,slot:u64) -> str needs {std.Unsafe,WebWin,WebCall} {
+    let data=0u64
+    if WebCall.get(wv_method(obj,slot),obj,mut data)<0 {return ""}
+    wv_text(data)
+}
+
+priv fn wv_header(headers:u64,key:str) -> str needs {std.Unsafe,WebWin,WebCall} {
+    let data=0u64
+    if WebCall.header(wv_method(headers,3),headers,std.sys.utf8_to_utf16_nul(key),mut data)<0 {return ""}
+    wv_text(data)
+}
+
+@derive(Copy)
+priv struct WindowHeaders {
+    priv origin:view str
+    priv marker:view str
+}
+
+priv fn bridge_action(port:u64,url:str,method:str,headers:WindowHeaders) -> str {
+    let host="http://127.0.0.1:$port"
+    let base="$host/__desktop/"
+    if port==0 || headers.origin!=host || method!="POST" || headers.marker!="1" || !url.starts_with(base) {return ""}
+    let action=url[base.len()..]
+    for allowed in ["ready","finished","file-drop","picture-save","picture-copy","project","files","paths","paste","save","quit","restart","check-update","auto-on","auto-off","install-update"] {
+        if action==allowed {return allowed.clone()}
+    }
+    ""
+}
+
+priv fn suggested_filename(encoded:str) -> str {
+    if encoded.is_empty() || encoded.len()>1024 {return ""}
+    let bytes=std.enc.base64_decode_vec(encoded,.Standard) ?? []
+    let name=std.text.from_utf8(bytes) ?? ""
+    if name.trim().is_empty() || name.ends_with(".") || name.ends_with(" ") {return ""}
+    for byte in bytes {
+        if byte<32 || byte==127 || byte==34 || byte==42 || byte==47 || byte==58 || byte==60 || byte==62 || byte==63 || byte==92 || byte==124 {return ""}
+    }
+    name
+}
+
+priv fn bridge_method(args:u64,port:u64,mut suggested:str) -> str needs {std.Unsafe,WebCall,WebWin} {
+    let request=0u64
+    if WebCall.get(wv_method(args,3),args,mut request)<0 || request==0 {return ""}
+    defer wv_drop(request)
+    let headers=0u64
+    if WebCall.get(wv_method(request,9),request,mut headers)<0 || headers==0 {return ""}
+    defer wv_drop(headers)
+    let action=bridge_action(port,wv_string(request,3),wv_string(request,5),WindowHeaders {origin:wv_header(headers,"Origin"),marker:wv_header(headers,"X-BloodHand-Window")})
+    if action=="finished" {suggested=wv_header(headers,"X-BloodHand-Notice")}
+    if action=="restart" {
+        let id=wv_header(headers,"X-BloodHand-Session")
+        if id.len()<=160 && !id.contains("/") && !id.contains("\\") && !id.contains("..") {suggested=id}
+    }
+    if action=="save" || action=="picture-save" {suggested=suggested_filename(wv_header(headers,"X-BloodHand-Filename"))}
+    action
+}
+
+priv fn release_bridge(bridge:u64) needs {std.Unsafe,WebCall} {
+    if bridge==0 {return}
+    let h=std.ffi.MutPtr.from_raw<u64>(bridge)
+    let pending=h.read_at(10)
+    let args=h.read_at(5)
+    h.write_at(10,0)
+    h.write_at(5,0)
+    if pending!=0 {let _=WebCall.close(wv_method(pending,3),pending)}
+    wv_drop(pending)
+    wv_drop(args)
+}
+
+priv fn bridge_return(env:u64,args:u64,result:Data) needs {WebWin,WebCall,std.Unsafe} {
+    let json=result.raw.encode()
+    let stream=WebWin.stream(json,json.len().to_u32())
+    if stream==0 {return}
+    defer wv_drop(stream)
+    let response=0u64
+    let headers=std.sys.utf8_to_utf16_nul("Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n")
+    if WebCall.response(wv_method(env,4),env,stream,200,std.sys.utf8_to_utf16_nul("OK"),headers,mut response)<0 || response==0 {return}
+    defer wv_drop(response)
+    let _=WebCall.assign(wv_method(args,5),args,response)
+}
+
+priv fn bridge_tick(mut frame:WebFrame,mut s:Model) needs {ThumbnailWin,Native,std.Unsafe,WebCall,WebWin} {
+    if !(std.os.target() is .Windows) || frame.bridge==0 {return}
+    let env=web_handler_value(frame.env) ?? 0
+    if env==0 {return}
+    send_drop(mut frame,env)
+    let h=std.ffi.MutPtr.from_raw<u64>(frame.bridge)
+    let args=h.read_at(5)
+    if args==0 {return}
+    defer release_bridge(frame.bridge)
+    let suggested=""
+    let action=bridge_method(args,h.read_at(3),mut suggested)
+    if action.is_empty() {return}
+    if action=="finished" {
+        let outcome=finish_from_view(mut s,suggested)
+        bridge_return(env,args,outcome)
+        return
+    }
+    if action=="file-drop" {
+        if frame.drop_target==0 {bridge_return(env,args,object([("disabled",flag(true))]));return}
+        finish_wait(frame.drop_wait,frame.drop_args)
+        frame.drop_wait=h.read_at(10)
+        frame.drop_args=args
+        frame.drop_until=std.sys.Clock.now()+15000000000
+        h.write_at(5,0)
+        h.write_at(10,0)
+        send_drop(mut frame,env)
+        return
+    }
+    if action=="picture-save" || action=="picture-copy" {
+        let result=native_picture(args,action,suggested) catch {e=>object([("error",text(e.reason))])}
+        bridge_return(env,args,result)
+        return
+    }
+    let result=window_action(mut s,action,suggested) catch {e=>object([("error",text(e.reason))])}
+    bridge_return(env,args,result)
+    if action=="ready" {frame.handshake=true}
+}

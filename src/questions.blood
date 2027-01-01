@@ -1,0 +1,205 @@
+namespace bloodhand
+
+priv fn permitted_questions(s: Session) -> bool {
+    s.interactive && s.cfg.flag("request_user_input", true) && !member(["acp", "acp-worker"], s.out.mode) &&
+        (!s.out.control.is_empty() || s.out.mode == "interactive")
+}
+
+priv fn check_question_text(text: str) -> bool {
+    if text.trim().is_empty() || characters(text) > 500 { return false }
+    for ch:u32 in text.chars() {
+        if ch<32 || ch>=127 && ch<=160 || ch==173 || ch==65279 || ch!=32 && std.text.is_whitespace(std.text.Char(ch)) ||
+            ch>=0x200b && ch<=0x200f || ch>=0x202a && ch<=0x202e || ch>=0x2060 && ch<=0x206f {return false}
+    }
+    true
+}
+
+priv fn validate_questions(args: J) fails { Problem } {
+    if args.has("request_id") {
+        if !args.flag("wait", false) || args.size() != 2 || !check_question_text(args.s("request_id")) {
+            fail problem("to wait for an existing request, provide only request_id and wait=true")
+        }
+        return
+    }
+    for key in args.keys() {
+        if !member(["questions","append","wait"],key) || key=="wait" && !args.get(key).raw.is_bool() {
+            fail problem("expected questions and an optional boolean wait")
+        }
+    }
+    if args.has("append") && !args.get("append").raw.is_bool() {fail problem("append must be a boolean")}
+    let questions = args.get("questions").list()
+    if questions.is_empty() || questions.len() > 3 { fail problem("provide one to three questions") }
+    for q in questions {
+        if !q.raw.is_object() || !q.omit(["options","title"]).keys().is_empty() {
+            fail problem("each question needs a title and optional options")
+        }
+        let options=q.get("options")
+        if q.has("options") && (!options.raw.is_array() || options.size()>6) {fail problem("provide at most six options per question")}
+        if !check_question_text(q.s("title")) {fail problem("use non-empty, single-line questions and options up to 500 characters each")}
+        for option in options.list() {
+            if !check_question_text(option.text()) {fail problem("use non-empty, single-line questions and options up to 500 characters each")}
+        }
+    }
+}
+
+priv fn pending_questions(requests: J, args: J) -> J {
+    let prior: Vec<J> = []
+    let titles: Set<str> = Set.new()
+    for key in requests.keys() {
+        let names: Vec<str> = []
+        for q in requests.get(key).get("questions").list() {
+            let _ = titles.insert(q.s("title"))
+            names.push(q.s("title"))
+        }
+        prior.push(obj([("request_id", js(key)), ("questions", strings(names))]))
+    }
+    if prior.is_empty() { return J {} }
+    let duplicate = false
+    for q in args.get("questions").list() { if titles.contains(q.s("title")) { duplicate = true } }
+    if !duplicate && args.flag("append", false) { return J {} }
+    obj([("status", js("already_pending")), ("pending", arr(prior)),
+        ("message", js("Nothing added. Wait with request_id and wait=true, or use append=true with only new questions and distinct titles."))])
+}
+
+priv fn reply_question(request: J, answers: J) -> J fails { Problem } {
+    let key = request.s("id")
+    if key.is_empty() { fail problem("Question is no longer pending.") }
+    let result = obj([("request_id", js(key)), ("status", js(if answers.raw.is_null() { "skipped" } else { "answered" }))])
+    if answers.raw.is_null() { return result }
+    let questions = request.get("questions")
+    if !answers.raw.is_array() || questions.size() != answers.size() { fail problem("Answer each question before submitting.") }
+    let replies: Vec<J> = []
+    for i in 0..questions.size() {
+        let value = answers.at(i).text().trim()
+        if value.is_empty() { fail problem("Answer each question before submitting.") }
+        replies.push(obj([("question", questions.at(i).get("title")), ("answer", js(value))]))
+    }
+    result.put("answers", arr(replies))
+    result
+}
+
+priv fn reply_text(result: J) -> str {
+    let text = "Reply to ${result.s("request_id")}:"
+    if result.s("status") == "skipped" { text.push("\nSkipped.") }
+    for row in result.get("answers").list() { text.push("\n${row.s("question")}\n${row.s("answer")}") }
+    text
+}
+
+priv fn question_state(out: Output) -> str { join(out.control, "questions.json") }
+
+priv fn transfer_questions(last:str,control:str,response:J,mut input:J) needs {Local} fails {Problem} {
+    let active=obj([])
+    if !last.is_empty() && file(join(last,"complete")) && !file(join(last,"interrupt")) {
+        let previous=load(join(last,"questions.json"))
+        for key in previous.keys() {
+            let group=previous.get(key)
+            if simple_name(key) && group.s("id")==key && !group.flag("wait",false) {active.put(key,group)}
+        }
+    }
+    if !response.raw.is_null() {
+        let id=response.s("id")
+        let result=reply_question(active.get(id),response.get("answers"))?
+        input.put("text",js(reply_text(result)))
+        active=active.omit([id.clone()])
+    }
+    if active.size()>0 {save(join(control,"questions.json"),active)?}
+}
+
+priv fn clear_questions(out:Output) needs {std.sys.Fs,std.sys.Stdio} fails {Problem} {
+    if load(question_state(out)).size()>0 {publish_questions(out,obj([]))?}
+}
+
+priv fn preserve_questions(out:Output) needs {std.sys.Fs} {
+    for id in load(question_state(out)).keys() {
+        if simple_name(id) {erase_file(join(out.control,"expire-$id"))}
+    }
+}
+
+priv fn publish_questions(out: Output, requests: J) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if !out.control.is_empty() { save(question_state(out), requests)? }
+    let values: Vec<J> = []
+    for key in requests.keys() { values.push(requests.get(key)) }
+    emit(out, "questions", obj([("requests", arr(values))]))
+}
+
+priv fn terminal_answer(request: J) -> J needs { std.sys.Stdio } fails { Problem } {
+    let values: Vec<str> = []
+    for q in request.get("questions").list() {
+        line("\n${q.s("title")}")
+        let options = q.get("options")
+        for i in 0..options.size() { line("  ${i+1}. ${options.at(i).text()}") }
+        let entry = input_line("› ")?.trim()
+        if entry.is_empty() { return reply_question(request, J {})? }
+        let i = std.num.parse_u64(entry) ?? 0
+        values.push(if i > 0 && i <= options.size() { options.at(i - 1).text() } else { entry.clone() })
+    }
+    reply_question(request, strings(values))?
+}
+
+priv fn register_question(out:Output,args:J) -> J needs {Local} fails {Problem} {
+    let guard=inbox_lock(out.control)?
+    defer close_file(move guard)
+    if stopped(out) {fail interrupted()}
+    let key=args.s("request_id")
+    let requests=load(question_state(out))
+    let request=J {}
+    if key.is_empty() {
+        let blocked=pending_questions(requests,args)
+        if !blocked.raw.is_null() {return blocked}
+        let id=random_id(6)?
+        request=obj([("id",js(id)),("wait",jb(args.flag("wait",false))),("questions",args.get("questions"))])
+        if !args.flag("wait",false) {write(join(out.control,"expire-$id"),"")?}
+    } else {
+        if !simple_name(key) || !requests.has(key) {
+            return obj([("status",js("not_pending")),("request_id",js(key)),("message",js("Check for a reply with this ID. Do not infer an answer."))])
+        }
+        request=requests.get(key)
+        request.put("wait",jb(true))
+        erase_file(join(out.control,"expire-$key"))
+    }
+    let id=request.s("id")
+    if request.flag("wait",false) {
+        let ordered=obj([(id.clone(),request.clone())])
+        ordered.merge(requests.omit([id.clone()]))
+        requests=ordered
+    } else {requests.put(id,request.clone())}
+    publish_questions(out,requests)?
+    request
+}
+
+priv fn ask_user(mut s:Session,args:J) -> str needs {Local} fails {Problem} {
+    if (try validate_questions(args)) is .Err(e) {fail invalid("question_argument",e.message)}
+    if s.out.control.is_empty() {
+        let request=obj([("id",js(random_id(6)?)),("questions",args.get("questions"))])
+        sdk_expire(mut s.trace.sdk)
+        return terminal_answer(request)?.json()
+    }
+    let request=register_question(s.out,args)?
+    if request.has("status") {return request.json()}
+    let key=request.s("id")
+    if !request.flag("wait",false) {return obj([("status",js("pending")),("request_id",js(key))]).json()}
+    let response=join(s.out.control,"answer-$key.json")
+    while !file(response) {
+        sdk_idle(mut s.trace.sdk,ticks())
+        if stopped(s.out) {fail interrupted()}
+        pause(60)
+    }
+    if stopped(s.out) {fail interrupted()}
+    let result=read_object(response)?
+    erase_file(response)
+    result.json()
+}
+
+priv fn expire_questions(out:Output) needs {Local} fails {Problem} {
+    if out.control.is_empty() {return}
+    let pending=load(question_state(out))
+    let before=pending.size()
+    for id in pending.keys() {
+        if !simple_name(id) || pending.get(id).flag("wait",false) {continue}
+        let mark=join(out.control,"expire-$id")
+        if !file(mark) {continue}
+        erase_file(mark)
+        if !file(join(out.control,"draft-$id")) {pending=pending.omit([id.clone()])}
+    }
+    if pending.size()!=before {publish_questions(out,pending)?}
+}

@@ -1,0 +1,54 @@
+namespace handui
+
+priv fn limit_label(label:str,limit:u64) -> str {
+    let size=0u64
+    for i in 0..label.len() {
+        if (label.byte(i)&192)!=128 {
+            if size==limit {return label[0..i].clone()}
+            size+=1
+        }
+    }
+    label.clone()
+}
+
+pub fn step_description(args:std.json.Value) -> str {
+    let raw=string(args,"description")
+    let label=""
+    let at=0u64
+    let count=0u64
+    let space=false
+    while at<raw.len() && count<120 {
+        let next=std.text.decode_char_bounded(raw,at,raw.len())
+        if next.len==0 {break}
+        if std.text.is_whitespace(next.c) {space=!label.is_empty()}
+        else {
+            if space {label.push(" ");count+=1;space=false}
+            if count<120 {label.push(raw[at..at+next.len].clone());count+=1}
+        }
+        at+=next.len
+    }
+    label
+}
+
+pub fn step_title(args:std.json.Value) -> str {
+    let text=step_description(args)
+    if !text.is_empty() {return text}
+    let command=string(args,"command").replace("\r","\n").replace("\u{2028}","\n").replace("\u{2029}","\n").replace("\u{85}","\n")
+    for line in command.lines() {
+        if !line.trim().is_empty() {return limit_label(line.trim(),160)}
+    }
+    ""
+}
+
+test "step titles prefer one bounded description and fall back to the first nonempty command line" {
+    for value in ["null","{}","5","\"  \""] {
+        let input=std.json.Value.parse("{\"description\":$value,\"command\":\"\\n  pytest -q\\nmore\"}")?
+        assert step_title(input)=="pytest -q"
+    }
+    let data=std.json.Value.parse(r#"{"description":"  检查\n 回归测试 ","command":"pytest"}"#)?
+    assert step_title(data)=="检查 回归测试"
+    let input=std.json.Value.parse("{\"description\":\"${"🦊".repeat(500)}\"}")?
+    assert step_title(input)=="🦊".repeat(120)
+    let backup=std.json.Value.parse("{\"command\":\"${"文".repeat(500)}\"}")?
+    assert step_title(backup)=="文".repeat(160)
+}

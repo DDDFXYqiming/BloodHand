@@ -1,0 +1,44 @@
+namespace bloodhand_web
+
+priv fn command_view(result:str,status:str,live:bool) -> (str,str) {
+    if live {return ("running",result.clone())}
+    if status=="stopped" || status=="interrupted" || result=="[stopped]" || result.ends_with("[interrupted by the user before this finished]") {
+        return ("stopped",if result=="[stopped]" {""} else {result.clone()})
+    }
+    let end=result.trim_end()
+    let at=end.rfind("\n") ?? end.len()
+    let last=if at==end.len() {end.clone()} else {end[at+1..].clone()}
+    if (last.starts_with("[exit ") || last.starts_with("[killed after ")) && last.ends_with("]") {
+        let ok=last.starts_with("[exit 0,") || last=="[exit 0]"
+        return (if ok {"done"} else {"failed"},if at==end.len() {""} else {end[0..at].clone()})
+    }
+    if status=="error" || status=="failed" || result.starts_with("Error:") {return ("failed",result.clone())}
+    ("",result.clone())
+}
+
+
+priv fn question_row(mut v:web.View<Msg>,entry:Value) {
+    let pairs=entry.get("answers").entries()
+    let skipped=std.text.lower(entry.s("status"))=="skipped"
+    if !pairs.is_empty() || skipped {
+        v.article {v=>
+            v.class("user asked-reply")
+            for pair in pairs {
+                v.div {v=>
+                    v.class("asked-pair")
+                    let title=pair.s("question")
+                    if !title.is_empty() {
+                        v.details {v=>
+                            v.class("asked-question")
+                            v.summary {v=>v.attr("title",title);v.text(title)}
+                        }
+                    }
+                    v.div {v=>v.class("sent-text");v.text(pair.s("answer"))}
+                }
+            }
+            if skipped {v.div {v=>v.class("asked-pair");v.text(first(entry.s("text"),"已跳过"))}}
+        }
+    } else {
+        v.div {v=>v.class("queued");icon(mut v,"chat");v.text(entry.s("text"))}
+    }
+}
