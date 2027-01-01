@@ -31,6 +31,23 @@
 
 [消息界面回归](../web/src/message_footer_tests.blood) · [桌面提醒回归](../desktop/src/notice_behavior_tests.blood) · [时间与记录转换](../src/message_clock.blood) · [命令输出兼容](../src/command_text.blood)
 
+## Windows 后台重复通知回归
+
+在两个隔离的 `BLOODHAND_HOME` 下分别运行 `28c8833` 和本次修复版。对已完成、已读且当前未选中的会话，保持窗口在后台，独占其会话锁 6 秒再释放，不写入任何消息或任务事件。用 `WM_GETICON` 读取主窗口大图标，按进程检查可见的通知窗口，同时核对工作台的未读数。
+
+| 条件 | `28c8833` | 修复版 |
+| --- | --- | --- |
+| 持锁后释放 | 约 0.33 秒后出现通知，任务栏图标改变 | 释放后继续观察 7 秒，未出现通知或角标 |
+| 释放后未读数 | 0 | 0 |
+
+修复版在持锁时返回 `busy=true`、`turn_active=false`，仍保护会话写入。两次只读检查可以同时持有共享锁。网页收到实时结果时记录该轮运行标识，切换会话后迟到的侧栏状态不会再次通知。窗口隐藏时，如果仍有任务在运行，继续请求状态并保持 `reading=false`。
+
+在独立 WebView2 窗口里新建无项目会话，后台发送“你好👋，请只回复「收到」。”，使用本机 Magpie 的 DeepSeek V4.1 Flash、Low。模型回复“收到”。从 `finish` 到桌面记录 `action=card` 约 116 毫秒，到首次测得通知窗口可见约 721 毫秒。回到前台后图标恢复原值，未读为 0。切换到另一会话后回到后台，再对刚读过的会话重复持锁、释放，未触发第二次通知。
+
+另一个离线样本在侧栏显示运行中，最小化测试窗口后写入完成标记，约 2.3 秒后测得通知可见。恢复窗口时图标清零。以上时间均为单次测量。
+
+[锁与运行状态](../src/notification_tests.blood) · [网页提醒和去重](../web/src/reply_alert_tests.blood) · [桌面提醒和本地日志](../desktop/src/notice_behavior_tests.blood)
+
 ## 失败工具和中文输出
 
 [默认折叠](replies-3650ace/tools-closed.png) · [展开命令和输出](replies-3650ace/tools-open.png)

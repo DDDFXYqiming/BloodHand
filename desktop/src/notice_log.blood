@@ -1,0 +1,31 @@
+namespace bloodhand_desktop
+
+priv const NOTICE_LOG_LIMIT:u64=65536
+
+priv fn notice_entry(data:Data,focused:bool,count:u64) -> str {
+    let source=if data.yes("active") {"stream"} else {"sidebar"}
+    let action=if focused {
+        if data.yes("active") || !data.yes("notify") {"silent"} else {"toast"}
+    } else if data.yes("notify") {"card"} else {"badge"}
+    let key=std.enc.hex_32(std.crypto.sha256("${data.s("id")}/${data.s("run")}"))
+    "source=$source task=${key[0..12]} action=$action focused=$focused badge=$count"
+}
+
+priv fn append_notice_log(home:str,event:str) needs {std.sys.Fs,std.sys.Clock} {
+    if !std.path.is_abs_in(std.path.host_flavor(),home) {return}
+    let .Ok(fd)=try std.sys.Fs.open("$home/notifications.log",.ReadWriteCreateNoFollow) else {return}
+    defer std.sys.Fs.close(move fd) ?? ()
+    let .Ok(info)=try std.sys.Fs.stat_fd(fd) else {return}
+    if !(info.kind is .File) {return}
+    let line="${std.time.format_rfc3339(std.sys.Clock.wall())} $event\n"
+    let offset=info.len
+    if offset+line.len()>NOTICE_LOG_LIMIT {
+        if (try std.sys.Fs.truncate(fd,0)).is_err() {return}
+        offset=0
+    }
+    let _=std.sys.Fs.write_at(fd,offset,line) ?? 0
+}
+
+priv fn log_notice(event:str) needs {std.sys.Fs,std.sys.Clock,std.sys.Env} {
+    append_notice_log(std.sys.Env.var("BLOODHAND_HOME") ?? "",event)
+}

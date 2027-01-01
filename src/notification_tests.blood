@@ -1,0 +1,42 @@
+namespace bloodhand
+
+test "notification probes share a read lock and distinguish writers from a running turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bh-notice")?
+        defer tmp.close_quiet()
+        let app=temporary_app(tmp.path())?
+        let dir=new_session(app,app.cwd,true,true,J {})?
+        let id=leaf(dir)
+        write(join(dir,"messages.json"),r#"[{"time":10}]"#)?
+        let row=summary_entry(dir)
+        row.put("status",js("idle"))
+        let rows:Vec<J>=[row]
+        let reader=session_lock(dir)?
+        defer close_file(move reader)
+        std.sys.Fs.lock(reader,.Unlock)?
+        std.sys.Fs.lock(reader,.SharedNonBlocking)?
+        refresh_activity(app,mut rows,false)
+        assert !rows[0].flag("busy",true)
+        session_lock_probe(dir)?
+        std.sys.Fs.lock(reader,.Unlock)?
+        let writer=session_lock(dir)?
+        refresh_activity(app,mut rows,false)
+        assert rows[0].flag("busy",false) && !rows[0].flag("turn_active",true)
+        assert (try session_lock_probe(dir)).is_err()
+        rows[0].put("status",js("running"))
+        refresh_activity(app,mut rows,false)
+        assert rows[0].flag("turn_active",false) && rows[0].s("run").is_empty()
+        close_file(move writer)
+        let job=join(run_folder(app,id),"fresh")
+        mkdir(job)?
+        write(join(run_folder(app,id),"current"),"fresh")?
+        save(join(job,"run.json"),obj([("start",jf(now()))]))?
+        rows[0].put("status",js("idle"))
+        refresh_activity(app,mut rows,false)
+        assert rows[0].flag("turn_active",false) && rows[0].s("run")=="fresh"
+        write(join(job,"complete"),"0")?
+        rows=[summary_entry(dir)]
+        refresh_activity(app,mut rows,false)
+        assert !rows[0].flag("busy",true) && !rows[0].flag("turn_active",false)
+    }
+}

@@ -157,12 +157,16 @@ priv fn guard_path(dir:str,checkpointing:bool) -> str {
     join(dir,if checkpointing {".state/checkpoint.lock"} else {".state/session.lock"})
 }
 
-priv fn guard_session(dir:str,checkpointing:bool,wait:bool) -> std.os.Fd needs {std.sys.Fs} fails {Problem} {
+priv fn checked_guard_path(dir:str,checkpointing:bool) -> str needs {std.sys.Fs} fails {Problem} {
     if !simple_name(leaf(dir)) || !directory(dir) || folded(real(dir))!=folded(join(real(parent(dir)),leaf(dir))) {
         fail invalid("session_not_found","Session not found.")
     }
     let _=if windows() {safe_folder(parent(parent(dir)),"locks")?} else {safe_folder(dir,".state")?}
-    acquire(guard_path(dir,checkpointing),wait)?
+    guard_path(dir,checkpointing)
+}
+
+priv fn guard_session(dir:str,checkpointing:bool,wait:bool) -> std.os.Fd needs {std.sys.Fs} fails {Problem} {
+    acquire(checked_guard_path(dir,checkpointing)?,wait)?
 }
 
 priv fn session_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {

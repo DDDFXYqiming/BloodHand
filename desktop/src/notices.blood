@@ -88,7 +88,7 @@ priv fn observe_sessions(mut s: Model,data: Data) {
     if !notify_on(data.get("settings")) { s.notices.clear() }
     if s.web_host || !s.ready || s.filter=="trash" || s.filter=="search" { return }
     let before:Set<str>=Set.new()
-    for row in s.sessions { if row.yes("busy") { let _=before.insert(row.s("id")) } }
+    for row in s.sessions { if handui.active_turn(row.raw) { let _=before.insert(row.s("id")) } }
     if before.is_empty() { return }
     for row in data.get("sessions").entries() {
         let id=row.s("id")
@@ -163,12 +163,18 @@ priv fn desktop_in_front(hwnd:u64) -> bool needs {Attention,TraySys} {
     front==hwnd || front!=0 && Attention.root(front,3)==hwnd
 }
 
-priv fn finish_from_view(mut s:Model,encoded:str) -> Data {
-    if encoded.is_empty() || encoded.len()>8192 || !s.web_host {return Data {}}
+priv fn notice_payload(encoded:str) -> Data {
+    if encoded.is_empty() || encoded.len()>8192 {return Data {}}
     let raw=std.enc.base64_decode_vec(encoded,.Standard) ?? []
     let data=decode(std.text.from_utf8(raw) ?? "")
     let id=data.s("id")
     if id.is_empty() || id.len()>160 || id.contains("..") || id.contains("/") || id.contains("\\") || id.contains("\0") {return Data {}}
+    data
+}
+
+priv fn finish_from_view(mut s:Model,data:Data) -> Data {
+    let id=data.s("id")
+    if id.is_empty() || !s.web_host {return Data {}}
     let label=data.s("title")
     if s.focused {
         if data.yes("active") || !data.yes("notify") {return Data {}}

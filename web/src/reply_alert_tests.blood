@@ -1,0 +1,64 @@
+namespace bloodhand_web
+
+priv fn notice_fixture() -> State {
+    let s=State.open("local")
+    s.ready=true
+    s.chosen="current"
+    s.window_bridge.enabled=true
+    s
+}
+
+test "notification ignores a lock on an already read session even after an unrelated sidebar refresh" {
+    let s=notice_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.sessions=parse(r#"[{"id":"old","status":"idle","busy":true,"turn_active":false,"updated":11}]"#).entries()
+    let idle=parse(r#"[{"id":"old","status":"replied","busy":false,"unread":false,"updated":11}]"#).entries()
+    other_finished(mut s,idle,mut cmds)
+    assert s.alerts.pending.is_empty()
+}
+
+test "notification reports the result immediately and ignores late completion polls and stale sidebar copies after switching" {
+    let s=notice_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.busy=true
+    s.run="first"
+    s.sessions=parse(r#"[{"id":"current","busy":true,"turn_active":true,"run":"first"}]"#).entries()
+    process_events(mut s,parse(r#"{"done":false,"events":[{"type":"result","status":"replied"}]}"#),mut cmds)
+    assert s.alerts.pending.len()==1 && s.busy
+    process_events(mut s,parse(r#"{"done":true,"events":[]}"#),mut cmds)
+    assert s.alerts.pending.len()==1 && !s.busy
+    s.chosen="another"
+    s.run="second"
+    process_events(mut s,parse(r#"{"done":true,"events":[]}"#),mut cmds)
+    assert s.alerts.pending.len()==2
+    let idle=parse(r#"[{"id":"current","busy":false,"unread":false}]"#).entries()
+    other_finished(mut s,idle,mut cmds)
+    assert s.alerts.pending.len()==2
+    s.sessions=parse(r#"[{"id":"current","busy":true,"turn_active":true,"run":"third"}]"#).entries()
+    other_finished(mut s,idle,mut cmds)
+    assert s.alerts.pending.len()==3
+}
+
+test "notification hidden sidebar follows active work without marking it read or polling while idle" {
+    let s=notice_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.hidden=true
+    s.sessions=parse(r#"[{"id":"other","busy":true,"turn_active":true,"run":"r"}]"#).entries()
+    let _=notify(mut s,.Timeout(9),mut cmds)
+    assert s.last_state!=0 && !workspace_request_body(cmds,s.last_state).yes("reading")
+    let req=s.last_state
+    accept(mut s,req,parse(r#"{"sessions":[{"id":"other","busy":false,"unread":true}]}"#),mut cmds)
+    assert s.alerts.pending.len()==1
+    let _=notify(mut s,.Timeout(9),mut cmds)
+    assert s.last_state==req && s.watching
+}
+
+test "notification does not replay a reply already opened before the sidebar caught up" {
+    let s=notice_fixture()
+    let cmds=web.Cmds.new<u32>()
+    s.sessions=parse(r#"[{"id":"read","busy":true,"run":"done","turn_active":true}]"#).entries()
+    accept_session(mut s,parse(r#"{"info":{"id":"read"},"busy":false,"run":"done","messages":[]}"#),mut cmds)
+    s.chosen="current"
+    other_finished(mut s,parse(r#"[{"id":"read","unread":false}]"#).entries(),mut cmds)
+    assert s.alerts.pending.is_empty()
+}

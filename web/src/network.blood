@@ -541,6 +541,7 @@ priv fn load_session(mut s:State,move data:Value,mut cmds:web.Cmds<u32>) {
     if s.busy && data.yes("stopping") {s.input_flow.stopping=true}
     discard_poll(mut s,mut cmds)
     s.run = data.s("run")
+    if !s.busy && !s.hidden && !s.run.is_empty() {let _=s.alerts.completed.put(s.chosen.clone(),s.run.clone())}
     clear_reply(mut s)
     s.tool_output=data.s("tool_output")
     s.thinking = ""
@@ -584,6 +585,7 @@ priv fn process_events(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
     if data.has("questions") {set_groups(mut s,data.children("questions"))}
     if data.has("pending") {s.deferred=data.get("pending")}
     let events=data.children("events")
+    let ended=false
     for event in events {
         let kind = event.s("type")
         if kind=="title" {refresh(mut s,mut cmds)}
@@ -666,24 +668,15 @@ priv fn process_events(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
             s.thinking=""
             s.tool=if kind=="retry" {"重试 · ${event.s("reason")}"} else {event.s("message")}
         }
-        else if kind == "result" && event.s("status") == "error" { s.error = event.s("summary") }
+        else if kind=="result" || kind=="turn_end" {
+            if kind=="result" && event.s("status")=="error" {s.error=event.s("summary")}
+            current_finished(mut s,event.s("status"),event.s("summary"),mut cmds)
+            ended=true
+        }
     }
     if changed || data.yes("done") {refresh_changes(mut s,mut cmds)}
     if data.yes("done") {
-        if !s.run.is_empty() && s.alerts.run!=s.run {
-            s.alerts.run=s.run.clone()
-            let status=if data.s("exit")=="crashed" {"error"} else {"done"}
-            let summary=""
-            for event in events {
-                if event.s("type")=="result" || event.s("type")=="turn_end" {
-                    status=event.s("status")
-                    summary=event.s("summary")
-                }
-            }
-            let title=shown_title(s)
-            let id=s.chosen.clone()
-            finish_alert(mut s,FinishedReply {id,title,status,reason:summary},mut cmds)
-        }
+        if !ended {current_finished(mut s,if data.s("exit")=="crashed" {"error"} else {"done"},"",mut cmds)}
         s.input_flow.retry=Value {}
         s.busy = false
         finish_stop(mut s)
@@ -1080,9 +1073,15 @@ priv fn can_poll_sidebar(s:State) -> bool {
     s.ready && !s.hidden && !s.auth && !s.recovering && s.modal.is_empty() && s.menu.is_empty() && s.filter!="trash" && s.query.is_empty()
 }
 
+priv fn background_work(s:State) -> bool {
+    if s.busy {return true}
+    for row in s.sessions {if !row.yes("archived") && handui.active_turn(row.raw) {return true}}
+    false
+}
+
 priv fn schedule_overview(mut s:State,mut cmds:web.Cmds<u32>) {
     s.watching=s.ready
-    if s.watching {cmds.timeout(9,if s.panel=="tasks" {3000} else {4000})}
+    if s.watching {cmds.timeout(9,if s.panel=="tasks" || background_work(s) {3000} else {4000})}
 }
 
 pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<u32>) -> bool {
@@ -1228,7 +1227,10 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<u32>) -> bool 
         }
         .Timeout(9) => {
             if s.window_bridge.enabled && !s.hidden && s.window_bridge.request==0 {window_request(mut s,"ready",mut cmds)}
-            if can_poll_sidebar(s) {cmds.measure(87,".recent:focus-within")}
+            if s.hidden && s.ready && !s.auth && !s.recovering && s.filter!="trash" && s.query.is_empty() && background_work(s) {
+                s.watching=false
+                refresh(mut s,mut cmds)
+            } else if can_poll_sidebar(s) {cmds.measure(87,".recent:focus-within")}
             else {schedule_overview(mut s,mut cmds)}
             return false
         }

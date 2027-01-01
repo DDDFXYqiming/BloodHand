@@ -112,7 +112,7 @@ priv fn task_activity(app: App) -> J needs { Local } {
 }
 
 priv fn session_lock_probe(dir: str) needs { std.sys.Fs } fails { Problem } {
-    let lock=session_lock(dir)?
+    let lock=acquire_mode(checked_guard_path(dir,false)?,.SharedNonBlocking)?
     close_file(move lock)
 }
 

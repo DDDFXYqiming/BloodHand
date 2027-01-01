@@ -108,7 +108,12 @@ priv fn desktop(core: str, cwd: str, probe: bool,legacy:bool) -> u8 needs {Thumb
     while runner.next(mut s, declare, draw_shell, update) {
         if s.web_host && frame.hwnd!=0 {
             let was=s.notices.len()
+            if s.tray_ready && TraySys.take(frame.hwnd,activation_key())!=0 {focus_changed(mut s,true)}
             focus_changed(mut s,desktop_in_front(frame.hwnd))
+            if s.badge.shown!=0 && s.badge.count==0 {
+                update_badge(mut s.badge)
+                log_notice("action=clear badge=0")
+            }
             if was!=s.notices.len() {runner.invalidate_all();runner.wake_now()}
         }
         if diagnostics {

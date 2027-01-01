@@ -74,6 +74,7 @@ priv fn drop_tray(tray:Tray) needs {TraySys,Attention} {
     let _=TraySys.notify(2,notification(tray,2,false))
     let _=TraySys.detach(tray.hwnd,TraySys.callback(),TRAY_ID)
     let _=TraySys.take(tray.hwnd,tray_key())
+    let _=TraySys.take(tray.hwnd,activation_key())
     if tray.icon!=0 {let _=Attention.destroy(tray.icon)}
 }
 

@@ -181,9 +181,12 @@ priv fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close(m
 priv fn erase_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
 
 priv fn acquire(path: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    acquire_mode(path,if wait {.Exclusive} else {.ExclusiveNonBlocking})?
+}
+
+priv fn acquire_mode(path:str,mode:std.os.FlockMode) -> std.os.Fd needs {std.sys.Fs} fails {Problem} {
     let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { _ => fail problem("Cannot open lock $path") }
     errdefer close_file(move fd)
-    let mode: std.os.FlockMode = if wait { .Exclusive } else { .ExclusiveNonBlocking }
     std.sys.Fs.lock(fd, mode) catch { _ => fail invalid("session_busy", "Already in use: $path") }
     move fd
 }

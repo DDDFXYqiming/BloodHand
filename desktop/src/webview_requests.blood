@@ -172,8 +172,10 @@ priv fn handle_bridge(mut frame:WebFrame,mut s:Model,env:u64,port:u64,args:u64,p
     defer finish_wait(pending,args)
     if action.is_empty() {return}
     if action=="finished" {
-        let outcome=finish_from_view(mut s,suggested)
+        let data=notice_payload(suggested)
+        let outcome=finish_from_view(mut s,data)
         bridge_return(env,args,outcome)
+        if s.web_host && !data.s("id").is_empty() {log_notice(notice_entry(data,s.focused,s.badge.count))}
         return
     }
     if action=="file-drop" {bridge_return(env,args,object([("disabled",flag(true))]));return}

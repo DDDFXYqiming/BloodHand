@@ -156,6 +156,7 @@ priv struct ActivityIndex {
 }
 
 priv struct ActivityRow {
+    priv run:str
     priv since:f64=0.0
     priv busy:bool
     priv outcome:str
@@ -183,10 +184,11 @@ priv fn inspect_activity(app:App,index:ActivityIndex,items:[J]) -> Vec<ActivityR
         let id=item.s("id")
         let job=if indexed_name(index.runs,id) { current_run(app,id) } else { "" }
         let busy=!index.trash && job_busy(job)
+        let run=if busy {leaf(job)} else {""}
         if !busy && !index.trash && (!windows() || indexed_name(index.locks,"$id.lock")) {
             let guard=guard_path(join(app.home,"sessions/$id"),false)
             if windows() || file(guard) {
-                match try acquire(guard,false) {
+                match try acquire_mode(guard,.SharedNonBlocking) {
                     .Ok(fd)=>close_file(move fd)
                     .Err(_)=>busy=true
                 }
@@ -197,8 +199,8 @@ priv fn inspect_activity(app:App,index:ActivityIndex,items:[J]) -> Vec<ActivityR
             outcome=load(join(app.home,"sessions/$id/.state/workbench.json")).s("outcome")
         }
         let questions:Option<u64>=if job.is_empty() { .None } else { .Some(question_count(load(join(job,"questions.json")))) }
-        let since=if busy && !job.is_empty() {load(join(job,"run.json")).num("start")} else {0.0}
-        rows.push(ActivityRow {busy,outcome,questions,since})
+        let since=if !run.is_empty() {load(join(job,"run.json")).num("start")} else {0.0}
+        rows.push(ActivityRow {busy,run,outcome,questions,since})
     }
     rows
 }
@@ -209,6 +211,10 @@ priv fn apply_activity(mut sessions:Vec<J>,offset:u64,rows:[ActivityRow]) {
         let busy=rows[i].busy
         if rows[i].since>0.0 {item.put("since",jf(rows[i].since))}
         item.put("busy",jb(busy))
+        if busy {
+            item.put("turn_active",jb(!rows[i].run.is_empty() || item.string_view("status")=="running"))
+            if !rows[i].run.is_empty() {item.put("run",js(rows[i].run))}
+        }
         if !rows[i].outcome.is_empty() { item.put("status",js(rows[i].outcome)) }
         if !busy && item.string_view("status")=="running" { item.put("status",js("interrupted")) }
         if rows[i].questions is .Some(count) { item.put("question_count",jn(count)) }
