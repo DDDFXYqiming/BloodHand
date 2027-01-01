@@ -82,7 +82,7 @@ priv fn magpie_audit(root: str, dest: str) needs { Host } fails { Fault } {
         let call = GatewaySample { harness: harness.clone(), target: fields[2].clone(), provider: fields[3].clone(), model: fields[5].clone(),
             served: fields[6].clone(), effort: fields[8].clone(), status: std.num.parse_u64(fields[17]) ?? 0,
             latency_ms: std.num.parse_u64(fields[15]) ?? 0, first_token_ms: std.num.parse_u64(fields[16]) ?? 0 }
-        if call.target != GROUP || call.effort != "high" || std.text.lower(fields[1]) != std.text.lower(harness) {
+        if call.target != GROUP || call.effort != TRIAL_EFFORT || std.text.lower(fields[1]) != std.text.lower(harness) {
             fail bad("Requested model, agent or reasoning effort mismatch.")
         }
         let _ = matched.insert(id.clone())
@@ -105,7 +105,7 @@ priv fn magpie_audit(root: str, dest: str) needs { Host } fails { Fault } {
 }
 
 test "gateway usage parser stops at the session column and respects commas and escaped quotes" {
-    let fields = columns(r#"2026,bloodhand,group,provider,host,model,served,false,high,1,2,3,4,5,0.01,512,330,200,"a ""short"", entry",session,omitted"#)
+    let fields = columns(r#"2026,bloodhand,group,provider,host,model,served,false,low,1,2,3,4,5,0.01,512,330,200,"a ""short"", entry",session,omitted"#)
     assert fields.len() == 20
     assert fields[18] == "a \"short\", entry"
     assert fields[19] == "session"

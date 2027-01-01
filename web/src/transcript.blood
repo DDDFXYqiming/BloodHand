@@ -203,15 +203,17 @@ priv fn conversation(s: State, mut v: web.View<Msg>) {
                 else {small_text(mut v,"muted",locale_text(s,"正在加载更早消息…"))}
             }
             let turn_id: u64 = s.first_turn
+            let active_start=live_begin(s)
             let skip=0u64
             for i in 0..s.records.len() {
                 if i<skip {continue}
                 let item = s.records[i]
                 let kind = item.s("kind")
                 let text = item.s("text")
-                if kind=="tool_call" || kind=="assistant" {
+                if i>=active_start && live_step(kind) {continue}
+                if i<active_start && (kind=="tool_call" || kind=="assistant") {
                     skip=group_end(s.records,i)
-                    if skip>i {work_section(s,mut v,i,skip);continue}
+                    if skip>i {work_section(s,mut v,i,skip,false);continue}
                 }
                 if handui.user_boundary(item.raw) || s.reading.open {
                     v.div {v=>v.id("entry-$i");v.class("entry-anchor")}
@@ -279,17 +281,9 @@ priv fn conversation(s: State, mut v: web.View<Msg>) {
                 if !s.tool_output.is_empty() && (s.records.is_empty() || s.records[s.records.len()-1].s("kind")!="tool_call") {
                     v.pre { v => v.class("tool-output"); v.text(s.tool_output) }
                 }
-                let waiting=for item in s.questions {if item.yes("wait") {break true}} else {false}
-                if !waiting && s.input_flow.retry.raw.is_object() && !s.input_flow.stopping {retry_card(s,mut v)}
-                else {
-                    v.div { v =>
-                        v.class("working")
-                        v.attr("role","status")
-                        small_text(mut v, "pulse", "")
-                        let label=if s.input_flow.stopping {page_label(s,"正在停止…","Stopping…")} else if waiting {page_label(s,"等待你的回答","Waiting for your answer")} else {live_status(s)}
-                        v.span {v=>v.class("ellipsis");v.attr("title",label);v.text(label)}
-                    }
-                }
+                let retry=showing_retry(s)
+                if retry {retry_card(s,mut v)}
+                if !retry || active_start<s.records.len() {work_section(s,mut v,active_start,s.records.len(),true)}
             }
             v.div { v => v.id("end") }
         }

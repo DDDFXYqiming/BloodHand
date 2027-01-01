@@ -91,10 +91,11 @@ priv fn refresh_matches(mut s:State,added:u64) {
     if !s.reading.open || query.is_empty() {s.reading.hits.clear();s.reading.index=0;return}
     let hits:Vec<MatchLine>=[]
     let until=0u64
+    let active_start=live_begin(s)
     for i in 0..s.records.len() {
         let row=s.records[i]
         let kind=row.s("kind")
-        if i>=until && (kind=="assistant" || kind=="tool_call") {until=group_end(s.records,i)}
+        if i<active_start && i>=until && (kind=="assistant" || kind=="tool_call") {until=group_end(s.records,i)}
         let work=i<until || kind=="tool_call" || kind=="tool_result" || kind=="shell" || kind=="shared"
         if work && !s.reading.work {
             if hits.is_empty() && !s.reading.work_hit {

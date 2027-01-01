@@ -64,10 +64,10 @@ test "cli parity local controller restart and update preferences without a relea
 }
 
 test "cli parity check keeps the requested effort and cannot turn into a user prompt" {
-    let cfg=options(["check","--effort","high","--model","group/deepseek-v4.1-flash"])?
+    let cfg=options(["check","--effort","low","--model","group/deepseek-v4.1-flash"])?
     assert cfg.verb=="check" && cfg.prompt.is_empty()
     let changes=provide {std.sys.Host} { diagnostic_options(sample_app(),cfg)? }
-    assert changes.s("reasoning_effort")=="high" && changes.s("model")=="group/deepseek-v4.1-flash" && changes.n("max_turns")==6
+    assert changes.s("reasoning_effort")=="low" && changes.s("model")=="group/deepseek-v4.1-flash" && changes.n("max_turns")==6
     let invalid=options(["check","--effort","invalid"])?
     assert provide {std.sys.Host} { (try diagnostic_options(sample_app(),invalid)).is_err() }
 }

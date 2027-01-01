@@ -39,11 +39,38 @@ priv fn work_interval(rows:[Value],start:u64,end:u64) -> u64 {
     if last>begin && begin>0.0 {(last-begin+0.5).to_u64()} else {0}
 }
 
-priv fn work_section(s:State,mut v:web.View<Msg>,start:u64,end:u64) {
-    let active=s.busy && end==s.records.len()
+priv fn reset_run_clock(mut s:State) {
+    s.run_start=0.0
+    s.run_elapsed=0
+}
+
+priv fn read_run_clock(mut s:State,data:Value) {
+    let start=data.get("run_start").raw.as_f64() ?? 0.0
+    let clock=data.get("clock").raw.as_f64() ?? 0.0
+    if start>0.0 {s.run_start=start}
+    if s.run_start>0.0 && clock>=s.run_start {s.run_elapsed=(clock-s.run_start+0.5).to_u64()}
+}
+
+priv fn live_begin(s:State) -> u64 {
+    let i=s.records.len()
+    if !s.busy {return i}
+    while i>0 {
+        let row=s.records[i-1]
+        let kind=row.s("kind")
+        if kind=="user" || kind=="question" || kind=="shell" || row.has("finished_at") {break}
+        i-=1
+    }
+    i
+}
+
+priv fn live_step(kind:str) -> bool {
+    kind=="tool_call" || kind=="tool_result" || kind=="transcript_edit"
+}
+
+priv fn work_section(s:State,mut v:web.View<Msg>,start:u64,end:u64,active:bool) {
     let failures=0u64
     let stopped=0u64
-    let elapsed=work_interval(s.records,start,end)
+    let elapsed=if active {s.run_elapsed} else {work_interval(s.records,start,end)}
     let hit=if s.reading.index<s.reading.hits.len() {s.reading.hits[s.reading.index].row} else {end}
     for i in start..end {
         let item=s.records[i]
@@ -53,26 +80,29 @@ priv fn work_section(s:State,mut v:web.View<Msg>,start:u64,end:u64) {
         if state=="failed" {failures+=1}
         if state=="stopped" {stopped+=1}
     }
-    let label=if active {first(s.tool,page_label(s,"正在思考","Thinking"))}
+    let retry=active && showing_retry(s)
+    let label=if retry {page_label(s,"工作详情","Work details")} else if active {live_status(s)}
         else if elapsed>0 {page_label(s,"已工作 ${work_duration(elapsed)}","Worked for ${work_duration(elapsed)}")}
         else {page_label(s,"已工作","Worked")}
     v.details {v=>
-        v.class("work-section")
-        if hit>=start && hit<end {v.attr("open","")}
+        v.class(if active {"work-section live"} else {"work-section"})
+        if hit>=start && hit<end && (!active || live_step(s.records[hit].s("kind"))) {v.attr("open","")}
         v.summary {v=>
             if active {v.attr("title",label)}
             icon(mut v,"down")
-            small_text(mut v,"ellipsis",label)
+            if active && !retry {
+                v.span {v=>v.class("ellipsis shimmer");v.role("status");v.text(label)}
+            } else {small_text(mut v,"ellipsis",label)}
             if !active && failures>0 {small_text(mut v,"elapsed",page_label(s,"· $failures 条失败","· $failures failed"))}
             if stopped>0 {small_text(mut v,"elapsed",page_label(s,"· $stopped 条已停止","· $stopped stopped"))}
-            if active && elapsed>0 {small_text(mut v,"elapsed",work_duration(elapsed))}
+            if active {small_text(mut v,"elapsed took",work_duration(elapsed))}
         }
         v.div {v=>
             v.class("steps")
             for i in start..end {
                 let row=s.records[i]
                 let kind=row.s("kind")
-                if kind=="tool_result" {continue}
+                if kind=="tool_result" || active && !live_step(kind) {continue}
                 if s.reading.open {
                     v.div {v=>v.id("entry-$i");v.class("entry-anchor")}
                     if i+1<end && s.records[i+1].s("kind")=="tool_result" {
@@ -80,11 +110,12 @@ priv fn work_section(s:State,mut v:web.View<Msg>,start:u64,end:u64) {
                         v.div {v=>v.id("entry-$output");v.class("entry-anchor")}
                     }
                 }
+                if kind=="transcript_edit" {small_text(mut v,"muted","上下文已更新 ${row.s("text")}");continue}
                 if kind=="assistant" {
                     v.div {v=>v.class("work-report");v.div {v=>v.class("prose");markdown_hit(s,row.n("turn"),mut v,row.s("text"),0,active_line(s.reading,i))}}
                     continue
                 }
-                let live=active && i+1==end
+                let live=active && i+1==end && s.phase=="command"
                 let result=if live {s.tool_output.clone()} else if i+1<end && s.records[i+1].s("kind")=="tool_result" {s.records[i+1].s("text")} else {""}
                 let matched=hit==i || hit==i+1 && hit<end && s.records[hit].s("kind")=="tool_result"
                 if matched {tool_matches(mut v,row,result,live,true,active_line(s.reading,i),active_line(s.reading,i+1))}

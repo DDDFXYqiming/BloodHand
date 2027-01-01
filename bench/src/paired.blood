@@ -1,7 +1,8 @@
 namespace trials
 
 priv const GROUP: str = "group/deepseek-v4.1-flash"
-priv const ROUTE: str = r#"{"provider":"openai-responses","api_base":"http://127.0.0.1:3425/v1","model":"group/deepseek-v4.1-flash","reasoning_effort":"high","auth":"none","request_max_retries":2,"stream_max_retries":2,"unbounded_connection_retries":false,"stream_idle_timeout_ms":60000,"update_check":false,"auto_update":false,"model_catalog_url":null,"shell_environment_policy":{"inherit":"core","ignore_default_excludes":false}}"#
+priv const TRIAL_EFFORT: str = "low"
+priv const ROUTE: str = r#"{"provider":"openai-responses","api_base":"http://127.0.0.1:3425/v1","model":"group/deepseek-v4.1-flash","reasoning_effort":"low","auth":"none","request_max_retries":2,"stream_max_retries":2,"unbounded_connection_retries":false,"stream_idle_timeout_ms":60000,"update_check":false,"auto_update":false,"model_catalog_url":null,"shell_environment_policy":{"inherit":"core","ignore_default_excludes":false}}"#
 
 @derive(std.Json)
 priv struct Sample {
@@ -62,7 +63,7 @@ priv fn sample(edition:Edition,home:str,dir:str,case:Case,trial:u64,first:bool) 
     let profile = join(home, "profile")
     make(profile)?
     write(join(profile, "config.json"), ROUTE)?
-    let cmd=edition_command(edition,profile,dir,["--model", GROUP, "--effort", "high", "--json", "-p", case.prompt.clone()])?
+    let cmd=edition_command(edition,profile,dir,["--model", GROUP, "--effort", TRIAL_EFFORT, "--json", "-p", case.prompt.clone()])?
     print_line("${case.name} / $trial / $harness started")
     let start = std.sys.Clock.now()
     let result = std.sys.Process.run_status(cmd) catch { e => fail bad("$harness: ${e.kind}") }
@@ -96,7 +97,7 @@ priv fn sample(edition:Edition,home:str,dir:str,case:Case,trial:u64,first:bool) 
     let meta = parse(read(join(profile, "sessions/$session/.state/meta.json")))
     let latency = (meta.get("model_latency_s") ?? .Null).as_f64() ?? 0.0
     let (official, extra, hash) = verify(case, dir) catch { e => { print_line(e.text); (false, false, "") } }
-    let item = Sample { task: case.name.clone(), trial, harness, first, status, version, group: GROUP, effort: "high",
+    let item = Sample { task: case.name.clone(), trial, harness, first, status, version, group: GROUP, effort: TRIAL_EFFORT,
         request_hash: digest(case.prompt), input_hash: case.before.clone(), output_hash: hash, official_checks: official,
         extra_checks: extra, model_calls: model, tool_calls: tools, failed_tools: failed, input_tokens: num(usage, "input_tokens"),
         cached_tokens: num(usage, "cached_tokens"), output_tokens: num(usage, "output_tokens"), wall_ms: elapsed,
@@ -132,4 +133,10 @@ priv fn paired(src: str, root: str, cases: [str], repeats: u64) -> u8 needs { Ho
         }
     }
     if failures > 0 { 1 } else { 0 }
+}
+
+test "paired and single trials use DeepSeek Flash Low on the same isolated route" {
+    let cfg=parse(ROUTE)
+    assert field(cfg,"model")==GROUP && GROUP=="group/deepseek-v4.1-flash"
+    assert field(cfg,"reasoning_effort")==TRIAL_EFFORT && TRIAL_EFFORT=="low"
 }

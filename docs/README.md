@@ -1,6 +1,6 @@
 # BloodHand 使用与开发
 
-[中文](../README.md) · [English](i18n/README.en.md) · [Español](i18n/README.es.md) · [Français](i18n/README.fr.md) · [日本語](i18n/README.ja.md) · [한국어](i18n/README.ko.md)
+[简体中文](../README.zh-CN.md) · [English](../README.md) · [Español](../README.es.md) · [Français](../README.fr.md) · [日本語](../README.ja.md) · [한국어](../README.ko.md)
 
 BloodHand 是独立的智能体运行环境，支持命令行、浏览器和 Windows 桌面。三种入口共用本机的会话记录。BloodHand 的版本号与所对齐的 FreeHand 版本一致。当前版本为 `0.2.2`，对应 [Microsoft FreeHand 0.2.2 Preview](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)，由社区独立维护。
 
@@ -29,8 +29,8 @@ GitHub 中的[早期双端验收包](https://github.com/DDDFXYqiming/BloodHand/r
 | 配置模型、凭据、上下文和终端 | [配置说明](config.md) · [JSON Schema](config.schema.json) |
 | 从源码构建，运行测试及对照流程 | [开发与验证](development.md) |
 | 查看对照结果与已知差异 | [验收索引](../verification/README.md) · [双端报告](../verification/paired-3650ace.md) · [离线图册](https://github.com/DDDFXYqiming/BloodHand/raw/main/dist/BloodHand-FreeHand-3650ace-ui-comparison.zip) |
-| 参与开发和发行 | [持续集成](ci.md) · [安装与发行](releasing.md) · [支持](../.github/SUPPORT.md) |
-| 提交问题或改进 | [贡献指南](../.github/CONTRIBUTING.md) · [安全说明](../.github/SECURITY.md) |
+| 参与开发和发行 | [持续集成](ci.md) · [安装与发行](releasing.md) · [支持](../SUPPORT.md) |
+| 提交问题或改进 | [贡献指南](../CONTRIBUTING.md) · [安全说明](../SECURITY.md) |
 | 核实来源与许可 | [MIT](../LICENSE) · [第三方声明](../THIRD_PARTY_NOTICES.md) · [版本锁](../upstream.lock.json) |
 
 默认数据目录为 `~/.bloodhand`。更换机器时，用户配置和会话需另外备份。该目录可能包含密钥、会话正文、附件和命令输出，请勿上传到公开仓库。

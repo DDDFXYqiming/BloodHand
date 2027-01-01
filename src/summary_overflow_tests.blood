@@ -13,7 +13,7 @@ priv fn overflow_source() -> Vec<J> needs {std.sys.Fs,std.sys.Env} fails {Proble
 }
 
 priv fn overflow_recovery(app:App,enabled:bool,source:[J]) needs {Local} fails {Problem} {
-    let cfg=parse(r#"{"api_base":"http://127.0.0.1:3425/v1","provider":"openai-responses","auth":"none","model":"group/deepseek-v4.1-flash","reasoning_effort":"high","mid_turn_steering":"off","compaction":{"threshold_tokens":500000,"keep_recent_tokens":0}}"#)
+    let cfg=parse(r#"{"api_base":"http://127.0.0.1:3425/v1","provider":"openai-responses","auth":"none","model":"group/deepseek-v4.1-flash","reasoning_effort":"low","mid_turn_steering":"off","compaction":{"threshold_tokens":500000,"keep_recent_tokens":0}}"#)
     let options=cfg.get("compaction")
     options.put("enabled",jb(enabled))
     cfg.put("compaction",options)
@@ -36,7 +36,7 @@ priv fn overflow_recovery(app:App,enabled:bool,source:[J]) needs {Local} fails {
     assert plan.reason=="overflow" && plan.fallback==!enabled
     if source.len==0 {return}
     assert s.cfg.s("api_base")=="http://127.0.0.1:3425/v1" && s.cfg.s("auth")=="none"
-    assert s.cfg.s("model")=="group/deepseek-v4.1-flash" && s.cfg.s("reasoning_effort")=="high"
+    assert s.cfg.s("model")=="group/deepseek-v4.1-flash" && s.cfg.s("reasoning_effort")=="low"
     recover_failure(app,mut s,prompt,tools,message)?
     let archive=join(dir,"log/outputs/${s.meta.s("summary_archive")}")
     assert s.meta.n("model_calls")==1 && load(archive).get("items")==previous
@@ -60,14 +60,14 @@ priv fn overflow_recovery(app:App,enabled:bool,source:[J]) needs {Local} fails {
         if rec.s("kind")!="request" {continue}
         trace_apply(mut last,rec)?
         let request=parse(trace_body(rec,blobs,last)?)
-        assert request.s("model")=="group/deepseek-v4.1-flash" && request.get("reasoning").s("effort")=="high"
+        assert request.s("model")=="group/deepseek-v4.1-flash" && request.get("reasoning").s("effort")=="low"
         if rec.n("n")==1 {
             assert request.get("tools").size()==0 && request.s("instructions")==app.catalog.get("summary").s("system")
         } else {
             assert request.get("tools").size()==tools.size() && request.s("instructions")==prompt
         }
     }
-    line("Overflow recovery enabled=$enabled summaries=$summaries billed=$completed answer=ROSE-314 effort=high")
+    line("Overflow recovery enabled=$enabled summaries=$summaries billed=$completed answer=ROSE-314 effort=low")
 }
 
 test "summary overflow enabled selects one summary even below the threshold and resumes the original task" {

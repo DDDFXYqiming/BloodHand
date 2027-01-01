@@ -41,7 +41,7 @@ test "turn lock cancellation keeps exclusive ownership through exactly one inter
             defer std.sys.Net.close_quiet(move listener)
             let port=std.sys.Net.local_port(listener)?
             let cfg=obj([("provider",js(RESPONSES)),("api_base",js("http://127.0.0.1:$port/v1")),("auth",js("none")),
-                ("model",js("group/deepseek-v4.1-flash")),("reasoning_effort",js("high")),("mid_turn_steering",jb(false)),
+                ("model",js("group/deepseek-v4.1-flash")),("reasoning_effort",js("low")),("mid_turn_steering",jb(false)),
                 ("stream_idle_timeout_ms",jn(6000)),("stream_max_retries",jn(0)),("request_max_retries",jn(0))])
             let dir=new_session(app,app.cwd,true,true,cfg)?
             let control=boundary_job(app,dir)?

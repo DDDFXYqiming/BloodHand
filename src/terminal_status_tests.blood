@@ -6,7 +6,7 @@ test "terminal status separates session counts credentials and completion from t
         defer tmp.close_quiet()
         let app=temporary_app(tmp.path())?
         set_key(app,"BH_STATUS_PRIVATE","private-credential")?
-        let cfg=parse(r#"{"api_base":"http://127.0.0.1:3425/v1","model":"group/deepseek-v4.1-flash","reasoning_effort":"high","auth":"none","progress_updates":true}"#)
+        let cfg=parse(r#"{"api_base":"http://127.0.0.1:3425/v1","model":"group/deepseek-v4.1-flash","reasoning_effort":"low","auth":"none","progress_updates":true}"#)
         let dir=new_session(app,app.cwd,true,false,cfg)?
         let s=open_session(dir,true,Output {})?
         begin_turn_input(app,mut s,"hello there",[],.None)?
@@ -14,7 +14,7 @@ test "terminal status separates session counts credentials and completion from t
         let body=parse(request_body(s.cfg,prompt,s.items,model_tools(app,RESPONSES,true,permitted_questions(s)),"wire",false))
         let task=content_text(body.get("input").at(0).get("content"))
         assert task.starts_with("<context>\n<environment>") && task.ends_with("</context>\n\nhello there")
-        assert body.s("instructions")==prompt && body.get("reasoning").s("summary")=="auto" && body.get("reasoning").s("effort")=="high"
+        assert body.s("instructions")==prompt && body.get("reasoning").s("summary")=="auto" && body.get("reasoning").s("effort")=="low"
         s.meta.put("model_calls",jn(1))
         s.meta.put("tool_calls",jn(2))
         s.meta.put("transcript_edits",jn(3))

@@ -1,7 +1,7 @@
 namespace bloodhand
 
 priv fn terminal_fixture() -> Console {
-    Console { app: sample_app(), overrides: obj([]), config: obj([("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("high"))]) }
+    Console { app: sample_app(), overrides: obj([]), config: obj([("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("low"))]) }
 }
 
 priv fn terminal_feed(mut c: Console, mut screen: terminal.Screen, input: [u8]) needs { Local } fails { Problem } {

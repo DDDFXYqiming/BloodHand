@@ -14,14 +14,14 @@ Linux 和 macOS 上需 Bash、Git。`bloodhand web` 使用浏览器，`bloodhand
 
 ## 使用脚本
 
-可选用版本标签中的脚本安装便携版。先检查脚本，在仓库根目录执行以下适合本机的一条命令。默认目录是 Windows 的 `%LOCALAPPDATA%\Programs\BloodHand-Portable\0.2.2` 或 Unix 的 `~/.local/opt/bloodhand/0.2.2`。安装器不会修改 PATH，不覆盖已有目录。
+可选用源码根目录中的脚本安装便携版（早期 `v0.2.2` 标签的脚本位于 `tools/`）。先检查脚本，在仓库根目录执行以下适合本机的一条命令。默认目录是 Windows 的 `%LOCALAPPDATA%\Programs\BloodHand-Portable\0.2.2` 或 Unix 的 `~/.local/opt/bloodhand/0.2.2`。安装器不会修改 PATH，不覆盖已有目录。
 
 ```powershell
-.\tools\install.ps1
+.\install.ps1
 ```
 
 ```bash
-bash tools/install.sh
+bash install.sh
 ```
 
 离线时，把便携包和校验清单放入同一目录，Windows 使用 `-Archives`，Unix 使用 `BLOODHAND_ARCHIVES` 指向该目录。脚本拒绝缺失、重复或不匹配的摘要。在可信来源下载清单，防止文件与清单被一起替换。

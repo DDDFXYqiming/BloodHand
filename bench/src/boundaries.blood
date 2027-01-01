@@ -31,7 +31,7 @@ priv fn check_progress_frames(home:str,id:str,first_end:u64) needs {std.sys.Fs,s
     for line in read(join(folder,"blobs.jsonl")).lines() {
         let row=parse(line)
         let frame=row.get("v") ?? .Null
-        if field(frame,"model")!=GROUP || field(frame.get("reasoning") ?? .Null,"effort")!="high" {continue}
+        if field(frame,"model")!=GROUP || field(frame.get("reasoning") ?? .Null,"effort")!=TRIAL_EFFORT {continue}
         let prompt=field(frame,"instructions")
         if prompt.is_empty() {fail bad("Missing model instructions.")}
         let _=frames.put(field(row,"h"),prompt.contains("## Progress updates"))
@@ -76,7 +76,7 @@ priv fn boundary_trial(root:str) needs {Host} fails {Fault} {
     if !((session.get("progress_updates") ?? .Null).as_bool() ?? false) {fail bad("Session preference was rewritten.")}
     check_progress_frames(box.home,id,first_end)?
     for cfg in [global,session] {
-        if field(cfg,"reasoning_effort")!="high" || field(cfg,"model")!=GROUP {fail bad("Model or effort changed.")}
+        if field(cfg,"reasoning_effort")!=TRIAL_EFFORT || field(cfg,"model")!=GROUP {fail bad("Model or effort changed.")}
     }
     print_line("Three separate turns, 75 / 4 / 31, and a global setting applied at the next turn passed.")
     let wait=live_send(box,id,"请在前台执行 sleep 20，结束后回复完成。")?

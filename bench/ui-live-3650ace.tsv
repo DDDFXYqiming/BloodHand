@@ -4,17 +4,22 @@ click	focus	#input	#composer
 input	请立即使用 request_user_input 工具让我二选一，标题为“方向”，两个选项依次为 east 和 west，等待我选择后只回复选项原文。
 click	submit	#send	.send
 check	1	#send.stop	.send.stop
+check	1	.turn.live>summary>.shimmer	#conversation-log .work-section.live>summary>.shimmer
+check	1	.turn.live>summary>.took	#conversation-log .work-section.live>summary>.took
+check	0	#log>.working	#conversation-log .working
 wait	13000
 check	1	.question-card	#questions
 check	2	.answer-choice:not(.custom)
 check	1	.question-actions button[type=submit]:disabled	.question-actions .solid:disabled
 box	question.first	.answer-choice[title=east]
+same-text	waiting	.turn.live>summary>.shimmer	#conversation-log .work-section.live>summary>.shimmer
 snap	question
 click	choose	.answer-choice[title=east]
 check	1	.question-actions button[type=submit]:enabled	.question-actions .solid:enabled
 click	answer	.question-actions button[type=submit]	.question-actions .solid
 wait	10000
 check	1	#send.empty:enabled	.send.empty:enabled
+check	0	.turn.live	#conversation-log .work-section.live
 check	1	.foot time[datetime]	.reply-actions time[datetime]
 snap	answered
 pass	E01 E09 E10 Real question, answer and return to idle
@@ -22,11 +27,17 @@ click	focus	#input	#composer
 input	请在前台运行 sleep 25，完成后只回复“已完成”。
 click	submit	#send	.send
 check	1	#send.stop	.send.stop
+check	1	.turn.live>summary>.shimmer	#conversation-log .work-section.live>summary>.shimmer
+check	1	.turn.live>summary>.took	#conversation-log .work-section.live>summary>.took
+check	0	#log>.working	#conversation-log .working
 wait	1500
 click	focus	#input	#composer
 input	排队验收
 key	Enter	13,2
 check	1	.note.queued[data-mode=queue]	.queued:has(.toolbtn)
+check	1	.turn.live>summary>.shimmer	#conversation-log .work-section.live>summary>.shimmer
+check	1	.turn.live>summary>.took	#conversation-log .work-section.live>summary>.took
+check	0	#log>.working	#conversation-log .working
 snap	queue
 click	take-back	.note.queued[data-mode=queue] .link:last-child	.queued .iconbtn
 value	排队验收	#input	#composer

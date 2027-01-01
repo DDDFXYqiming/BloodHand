@@ -1,6 +1,6 @@
 # 开发与验证
 
-[安装和配置](README.md) · [使用手册](usage.md) · [贡献指南](../.github/CONTRIBUTING.md)
+[安装和配置](README.md) · [使用手册](usage.md) · [贡献指南](../CONTRIBUTING.md)
 
 ## 从源码运行
 
@@ -45,6 +45,8 @@ blood test --engine native -k bloodhand. -k bloodhand_web. -k handui. -k trials.
 
 ## 可选集成测试
 
+BloodHand 单端和与 FreeHand 的双端实测统一使用本机 Magpie 的 `group/deepseek-v4.1-flash`，`reasoning_effort` 设为 `low`。请在独立测试配置中指定这两个值，不要沿用日常配置。历史 High 数据仅用于复现原记录，不能直接与 Low 耗时比较。
+
 下述检查需要单独的 `BLOODHAND_HOME` 和临时测试项目。真实模型会发起计费请求，也可能执行本地命令。只使用为验收准备的配置，不要提交生成的会话、凭据或访问网址。
 
 设置 `BLOODHAND_TEST_ENGINE` 指向刚构建的核心程序，才能执行更新器回滚、控制进程、ACP 和 MCP 的子进程检查。原生客户端真实终端验收使用 `BH_DESK_TTY_ENGINE`，真实模型验收使用 `BH_DESK_TEST_CORE`。两种验收均需另设隔离的 `BLOODHAND_HOME` 和 `BH_DESK_TEST_CWD`，并为模型验收准备合计 75 的 `input.csv`。未指定时仅运行离线分支。
@@ -55,13 +57,13 @@ blood test --engine native -k bloodhand. -k bloodhand_web. -k handui. -k trials.
 
 Blood UI 在 Windows 上等到首个非空绘制帧才显示窗口，原生绘制层位于 WebView2 子窗口上方。因此宿主只在角落绘制一个几乎透明的点。验收时还需从桌面快捷方式打开并确认能看到、操作聊天页，避免原生背景覆盖网页。
 
-`blood run trials.main -- continuation` 在独立的测试配置里生成含 `ROSE-314` 的多轮记录。只把该次试验产生的 `sessions/<会话>/log/outputs/compaction-*.json` 设为 `BLOODHAND_OVERFLOW_ARCHIVE`，再用 `blood test --engine native -k "bloodhand.summary overflow" --timeout 200 --show-output` 验收。此选项会将该归档交给本机 Magpie 的 `group/deepseek-v4.1-flash` High，使用真实模型生成摘要并继续答题。不要指向私人会话。未设置时只检查是否应当压缩，不发请求。测试输入直接调用溢出恢复分支，不要求供应商真的拒绝超长请求。
+`blood run trials.main -- continuation` 在独立的测试配置里生成含 `ROSE-314` 的多轮记录。只把该次试验产生的 `sessions/<会话>/log/outputs/compaction-*.json` 设为 `BLOODHAND_OVERFLOW_ARCHIVE`，再用 `blood test --engine native -k "bloodhand.summary overflow" --timeout 200 --show-output` 验收。此选项会将该归档交给本机 Magpie 的 `group/deepseek-v4.1-flash` Low，使用真实模型生成摘要并继续答题。不要指向私人会话。未设置时只检查是否应当压缩，不发请求。测试输入直接调用溢出恢复分支，不要求供应商真的拒绝超长请求。
 
 在 `bench/` 分别运行 `blood run trials.main -- editor`、`editor-parallel`、`editor-interrupt` 和 `mcp`。前三项会请求真实模型。`BH_CANDIDATE` 指向核心，`TRIAL_HOME` 指向独立验收目录，`TB_ROOT` 指向题库，`BLOODHAND_ASSETS` 指向资源目录。前三项分别将运行目录打印到终端。将这三个目录依次设为 `BLOODHAND_EDITOR_SESSION`、`BLOODHAND_EDITOR_PAIR` 和 `BLOODHAND_EDITOR_CANCEL`，再跑第一组原生测试即可复核实际消息顺序和输出文件。原始记录可能包含命令、消息与私有路径，保存在本机。
 
 在 `bench/` 运行 `blood run trials.main -- handoff <输出 JSON 路径>`，让两个框架各自用 Web 和命令行交替继续同一对话。设置 `BH_REFERENCE` 和 `BH_CANDIDATE` 等对照环境变量。将本轮 `handoff-…` 所在完整目录设为 `BLOODHAND_HANDOFF` 可在原生测试中复核两个会话。WSL 下可将 `BLOODHAND_WSL_FIXTURE` 设为测试专用的 Windows 挂载目录，覆盖盘符及 WSL 共享路径。
 
-双端浏览器驱动和五份固定操作清单的运行步骤见[双端验收](../verification/paired-3650ace.md#边界与复现)。
+双端浏览器驱动和前五份固定操作清单的运行步骤见[双端验收](../verification/paired-3650ace.md#边界与复现)。另有 [关于页](../bench/ui-about-3650ace.tsv) 和 [Bash 转流式回复](../bench/ui-status-3650ace.tsv) 两份清单。后者与 [实时问答](../bench/ui-live-3650ace.tsv) 会发起真实请求，使用相同的 Low 配置。检查运行中的状态行时，同时核对行数、工具展开、正文顺序和最终状态。
 
 本机对照结果与已知差异见[验收记录](../verification/README.md)。[核心循环对照](../verification/README.md#如何判断主循环是否对齐)单列模型输入、工具回传、续聊和结束条件。使用独立对照记录进行可选的在线建议测试时，需同时提供 `BLOODHAND_HANDOFF` 和 `BLOODHAND_LIVE_HINT=1`。
 

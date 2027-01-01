@@ -1,0 +1,27 @@
+scheme	light
+wait	900
+click	focus	#input	#composer
+input	请直接调用一次 Bash，前台执行 sleep 3 && printf 'ORBIT'。工具返回前不要输出正文。然后直接用中文写一篇约 600 字的天文科普短文，第一行写出命令的输出。不要再调用其他工具。
+click	submit	#send	.send
+check	1	#send.stop	.send.stop
+check	1	.turn.live>summary>.shimmer	#conversation-log .work-section.live>summary>.shimmer
+wait	1200
+check	1	.turn.live .step.running	#conversation-log .work-section.live .command.running
+click	work	.turn.live>summary	#conversation-log .work-section.live>summary
+check	1	.turn.live[open] .step.running	#conversation-log .work-section.live[open] .command.running
+snap	command
+click	fold	.turn.live>summary	#conversation-log .work-section.live>summary
+check	0	.turn.live .step.running	#conversation-log .work-section.live .command.running
+check	1	.say:has(p)~.turn.live	#conversation-log .live-answer:has(p)~.work-section.live
+check	1	.turn.live>summary>.shimmer	#conversation-log .work-section.live>summary>.shimmer
+check	0	#log>.working	#conversation-log .working
+same-text	writing	.turn.live>summary>.shimmer	#conversation-log .work-section.live>summary>.shimmer
+snap	writing
+pass	E09 One live status follows the streamed response after a Bash step
+wait	14000
+check	1	#send.empty:enabled	.send.empty:enabled
+check	0	.turn.live	#conversation-log .work-section.live
+check	1	.turn:not(.live) .step[data-kind=tool]	#conversation-log .work-section:not(.live) [data-kind=tool]
+check	1	.foot time[datetime]	.reply-actions time[datetime]
+snap	complete
+pass	E09 Work remains inspectable after the live status is removed

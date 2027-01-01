@@ -528,7 +528,9 @@ priv fn load_session(mut s:State,move data:Value,mut cmds:web.Cmds<u32>) {
     }
     s.records=receive_rows(mut s,move incoming,mut cmds)
     s.busy = data.yes("busy")
-    s.phase=if data.yes("resuming") {"retrying"} else {"thinking"}
+    s.phase=if data.yes("resuming") {"retrying"} else {first(data.s("phase"),"thinking")}
+    reset_run_clock(mut s)
+    read_run_clock(mut s,data)
     retry_notice(mut s,if data.yes("busy") {data.get("retry")} else {Value {}},mut cmds)
     if !s.busy || s.run!=data.s("run") {finish_stop(mut s)}
     if s.busy && data.yes("stopping") {s.input_flow.stopping=true}
@@ -549,6 +551,7 @@ priv fn load_session(mut s:State,move data:Value,mut cmds:web.Cmds<u32>) {
     if s.busy {
         drop_hint(mut s)
         s.live = data.s("live")
+        if !data.has("phase") && !s.live.is_empty() {s.phase="writing"}
         feed_frame(mut s.pace,s.live,true,s.live.len())
         if data.n("said_turn") > 0 { s.turn = data.n("said_turn") }
         let live = s.live.clone()
@@ -570,6 +573,7 @@ priv fn load_session(mut s:State,move data:Value,mut cmds:web.Cmds<u32>) {
 priv fn process_events(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
     let changed=false
     s.last_poll=0
+    read_run_clock(mut s,data)
     s.offset = data.n("next")
     if data.has("queue") {s.queue=visible_queue(s,data.children("queue"))}
     if data.has("questions") {set_groups(mut s,data.children("questions"))}
@@ -579,11 +583,8 @@ priv fn process_events(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
         let kind = event.s("type")
         if kind=="title" {refresh(mut s,mut cmds)}
         if kind=="stopping" {s.input_flow.stopping=true}
-        if kind=="turn_resume" || kind=="retry" {s.phase="retrying";s.tool=""}
-        else if kind=="text" {s.phase="writing"}
-        else if kind=="tool_start" {s.phase="command"}
-        else if kind=="compaction_start" {s.phase="compacting"}
-        else if kind=="reasoning" && s.phase!="command" || kind=="tool_end" || kind=="retry_end" || kind=="result" || kind=="model_call" && s.phase!="retrying" {s.phase="thinking";s.tool=""}
+        s.phase=handui.run_phase(s.phase,kind)
+        if kind=="turn_resume" || kind=="retry" || kind=="retry_end" || kind=="result" || kind=="reasoning" && s.phase!="command" {s.tool=""}
         if kind=="retry" {retry_notice(mut s,event,mut cmds)}
         else if kind=="text" || kind=="tool_start" || kind=="retry_end" || kind=="model_call" || kind=="result" || kind=="transport_fallback" || kind=="reasoning" {
             s.input_flow.retry=Value {}
@@ -704,6 +705,7 @@ priv fn submitted(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
         s.run=data.s("run")
         s.offset=0
         s.busy=true
+        reset_run_clock(mut s)
         s.phase="retrying"
         s.tool=""
         s.error=""
@@ -772,6 +774,8 @@ priv fn submitted(mut s: State, data: Value, mut cmds: web.Cmds<u32>) {
     s.run = data.s("run")
     s.offset = 0
     s.busy = true
+    reset_run_clock(mut s)
+    s.phase="thinking"
     drop_hint(mut s)
     s.thinking = ""
     clear_reply(mut s)
@@ -1005,6 +1009,9 @@ priv fn receive_payload(mut s:State,id:u32,move data:Value,mut cmds:web.Cmds<u32
         set_groups(mut s,move remaining)
         if !data.s("run").is_empty() {
             s.run=data.s("run")
+            reset_run_clock(mut s)
+            s.phase="thinking"
+            s.tool=""
             s.busy=true
             s.offset=0
         }

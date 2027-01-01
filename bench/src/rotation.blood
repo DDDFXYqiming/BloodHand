@@ -41,7 +41,7 @@ priv struct Rotation {
 priv fn rotation(src:str,root:str,dest:str) needs {Host} fails {Fault} {
     sources(src)?
     let tasks=[FIX_GIT,LOGS,SCHEDULE,RECOVER]
-    let result=Rotation {source:REVISION,model:GROUP,reasoning:"high"}
+    let result=Rotation {source:REVISION,model:GROUP,reasoning:TRIAL_EFFORT}
     let files:Map<str,str>=Map.new()
     let prompts:Map<str,str>=Map.new()
     let contracts:Map<str,str>=Map.new()

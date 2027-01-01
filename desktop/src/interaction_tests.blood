@@ -47,7 +47,7 @@ priv fn select_and_submit(mut scene: ui.Scene<Msg>, mut s: Model, mut host: ui.W
 }
 
 test "native scene routes pointer input and committed Chinese through the project picker and send" {
-    let s = Model { ready: true, home: "/tmp/project", cwd: "/tmp/project", model: "group/deepseek-v4.1-flash", effort: "high" }
+    let s = Model { ready: true, home: "/tmp/project", cwd: "/tmp/project", model: "group/deepseek-v4.1-flash", effort: "low" }
     let host = ui.Window.headless(.Light)
     let scene = ui.Scene.open<Msg>(1024, 1120.0, 760.0)
     scene.prefer(.Instant)
@@ -55,7 +55,7 @@ test "native scene routes pointer input and committed Chinese through the projec
     let frame = decode(s.requests[s.requests.len() - 1].body)
     assert frame.s("op") == "send"
     assert frame.s("text") == "请检查输入。" && !frame.yes("standalone")
-    assert frame.get("overrides").s("reasoning_effort") == "high"
+    assert frame.get("overrides").s("reasoning_effort") == "low"
 }
 
 test "editor saves the version just reviewed and keeps edits made while saving" {
@@ -85,7 +85,7 @@ priv fn real_desktop(core: str, dir: str) needs { Native } fails { Failure } {
         let _ = pump(mut s, mut child, mut bytes)?
         if !s.error.is_empty() || std.sys.Clock.now() - begin > 20000000000 { fail failed(first(s.error,"state timeout")) }
     }
-    assert s.model == "group/deepseek-v4.1-flash" && s.effort == "high"
+    assert s.model == "group/deepseek-v4.1-flash" && s.effort == "low"
     let host = ui.Window.headless(.Light)
     let scene = ui.Scene.open<Msg>(1024, 1120.0, 760.0)
     scene.prefer(.Instant)
@@ -136,10 +136,10 @@ test "explicit desktop integration uses real Magpie with an isolated project" {
     provide { std.sys.Host, ui.WindowHost, bloodhand_desktop.native_host.DesktopSys, bloodhand_desktop.native_host.Host.Live } {
         let core = std.sys.Env.var("BH_DESK_TEST_CORE") ?? ""
         let folder = std.sys.Env.var("BH_DESK_TEST_CWD") ?? ""
-        let isolated=Model { cwd:folder.clone(),model:"group/deepseek-v4.1-flash",effort:"high",draft:"检查项目",standalone:false,ready:true }
+        let isolated=Model { cwd:folder.clone(),model:"group/deepseek-v4.1-flash",effort:"low",draft:"检查项目",standalone:false,ready:true }
         submit(mut isolated,false)
         let body=decode(isolated.requests[0].body)
-        assert body.s("cwd")==folder && body.get("overrides").s("reasoning_effort")=="high" && body.get("overrides").s("model")==isolated.model
+        assert body.s("cwd")==folder && body.get("overrides").s("reasoning_effort")=="low" && body.get("overrides").s("model")==isolated.model
         assert core.is_empty() || !folder.is_empty()
         if !core.is_empty() && !folder.is_empty() {
             real_desktop(core, folder) catch { e => { std.sys.Stdio.eprintln(e.reason); assert false } }

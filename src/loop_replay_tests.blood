@@ -12,6 +12,8 @@ priv struct CapturedLoop {
 priv fn captured_loop(profile: str, id: str) -> CapturedLoop needs { Local } fails { Problem } {
     let dir=join(profile,"trace/$id")
     let tape=CapturedLoop {dir:join(profile,"sessions/$id")}
+    let effort=read_object(join(tape.dir,"config.json"))?.s("reasoning_effort")
+    if effort!="low" && effort!="high" {fail problem("Unexpected recorded effort")}
     let blobs=trace_blobs(dir)?
     let keys:Vec<str>=[]
     for line in required(join(dir,"requests.jsonl"))?.lines() {
@@ -21,7 +23,7 @@ priv fn captured_loop(profile: str, id: str) -> CapturedLoop needs { Local } fai
             if n!=tape.requests.len()+1 || n!=tape.responses.len()+1 { fail problem("Unpaired request $n") }
             trace_apply(mut keys,event)?
             let request=parse(trace_body(event,blobs,keys)?)
-            if request.s("model")!="group/deepseek-v4.1-flash" || request.get("reasoning").s("effort")!="high" {
+            if request.s("model")!="group/deepseek-v4.1-flash" || request.get("reasoning").s("effort")!=effort {
                 fail problem("Unexpected deployment in request $n")
             }
             tape.requests.push(move request)
@@ -162,7 +164,7 @@ priv fn compare_capture(app: App, profile: str) -> J needs { Local } fails { Pro
     if read(join(dir,"prompt.md"))!="REPLACEMENT PROMPT" || load(join(dir,"config.json")).s("model")!="replacement-model" {
         fail problem("Replay did not exercise the session file edits.")
     }
-    if s.cfg.s("model")!=config.s("model") || s.cfg.s("reasoning_effort")!="high" || s.meta.n("config_reloads")!=0 || s.meta.n("prompt_reloads")!=0 {
+    if s.cfg.s("model")!=config.s("model") || s.cfg.s("reasoning_effort")!=config.s("reasoning_effort") || s.meta.n("config_reloads")!=0 || s.meta.n("prompt_reloads")!=0 {
         fail problem("A command changed the active model or prompt.")
     }
     if s.meta.n("turn")!=steps || expected.s("status")!="done" { fail problem("Different stopping turn.") }
@@ -175,7 +177,7 @@ priv fn compare_capture(app: App, profile: str) -> J needs { Local } fails { Pro
     for key in ["model_calls","tool_calls","input_tokens","output_tokens","cached_tokens","reasoning_tokens","cache_write_tokens"] {
         if expected.n(key)!=s.meta.n(key) { fail problem("Different $key") }
     }
-    obj([("requests",jn(steps)),("followups",jn(steps-1)),("bash",s.meta.get("tool_calls")),("same_stop",jb(true)),("same_reply",jb(true)),
+    obj([("effort",config.get("reasoning_effort")),("requests",jn(steps)),("followups",jn(steps-1)),("bash",s.meta.get("tool_calls")),("same_stop",jb(true)),("same_reply",jb(true)),
         ("same_transcript",jb(true)),("same_token_totals",jb(true)),("summary_events",jn(summaries.len())),("rejected_wrong_call_id",jb(true)),
         ("ignored_mid_turn_config_and_prompt_edits",jb(true))])
 }
@@ -199,7 +201,7 @@ test "ordered request comparison and optional recorded FreeHand calls through th
                 } }
                 results.put(task,move result)
             }
-            let document=obj([("source",js("FreeHand 0.2.1")),("input",js("recorded Responses replies and Bash logs, DeepSeek-V4.1 Flash High")),
+            let document=obj([("source",js("FreeHand 0.2.1")),("input",js("recorded Responses replies and Bash logs, DeepSeek-V4.1 Flash")),
                 ("scope",js("completed single-user headless tasks with prompt and config replaced during first Bash result in the isolated replay, no transcript edits or compaction, transport retries excluded")),("tasks",results)])
             write(report,document.pretty())?
         }

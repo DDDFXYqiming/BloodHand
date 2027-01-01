@@ -136,11 +136,7 @@ priv fn task_clock(seconds:u64) -> str {
 
 priv fn task_status(s:State,row:Value) -> str {
     if task_busy(s,row) {
-        if row.s("id")==s.chosen {
-            if !s.tool.is_empty() {return s.tool.clone()}
-            if !s.live.is_empty() {return page_label(s,"正在写作","Writing")}
-            if s.input_flow.stopping {return page_label(s,"正在停止…","Stopping…")}
-        }
+        if row.s("id")==s.chosen {return live_status(s)}
         if !row.s("doing").is_empty() {return row.s("doing")}
         return match row.s("phase") {
             "writing"=>page_label(s,"正在写作","Writing")

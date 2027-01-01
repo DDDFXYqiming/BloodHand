@@ -99,6 +99,7 @@ priv fn session_snapshot(app:App,dir:str,request:J,control:str,busy:bool,size:u6
             let data = complete_events(events_path)
             let response = ""
             let active = ""
+            let phase="thinking"
             let resuming=false
             let retrying=false
             let retry=J {}
@@ -110,6 +111,7 @@ priv fn session_snapshot(app:App,dir:str,request:J,control:str,busy:bool,size:u6
                 if !event.has("type") {continue}
                 let kind = event.s("type")
                 resuming=resume_phase(resuming,kind)
+                phase=handui.run_phase(phase,kind)
                 if kind=="retry" || kind=="transport_fallback" {
                     retry=if kind=="retry" {event.pick(["reason","attempt","max_retries","wait_s","status","layer","retry_at","waiting_for_network"])} else {J {}}
                     response=""
@@ -133,6 +135,9 @@ priv fn session_snapshot(app:App,dir:str,request:J,control:str,busy:bool,size:u6
             }
             if !response.is_empty() && reply_at is .Some(start) && written_reply(dir,start,size) {response=""}
             payload.put("resuming",jb(resuming))
+            payload.put("phase",js(phase))
+            payload.put("run_start",load(join(control,"run.json")).get("start"))
+            payload.put("clock",jf(now()))
             payload.put("cursor",jn(data.len()))
             payload.put("live", js(response))
             payload.put("said_turn",jn(live_turn))
@@ -468,6 +473,10 @@ priv fn api_dispatch(app:App,body:J) -> J needs {Local} fails {Problem} {
     if op == "poll" {
         if !body.s("run").is_empty() && body.s("run") != leaf(job) { fail invalid("superseded", "A newer turn started.") }
         let batch=event_batch(job, body.n("offset"))
+        if !batch.flag("done",false) {
+            if body.n("offset")==0 {batch.put("run_start",load(join(job,"run.json")).get("start"))}
+            batch.put("clock",jf(now()))
+        }
         let pending=batch.get("pending")
         if pending.has("model") || pending.has("connection_id") {batch.put("pending",pending_view(app,dir,pending))}
         return batch

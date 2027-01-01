@@ -1,6 +1,6 @@
 # 获取帮助
 
-先看[安装说明](../docs/README.md)、[使用手册](../docs/usage.md)、[配置参考](../docs/config.md)和[已有问题](https://github.com/DDDFXYqiming/BloodHand/issues)。
+先看[安装说明](docs/README.md)、[使用手册](docs/usage.md)、[配置参考](docs/config.md)和[已有问题](https://github.com/DDDFXYqiming/BloodHand/issues)。
 
 - 用法与配置问题请选择[使用咨询](https://github.com/DDDFXYqiming/BloodHand/issues/new?template=question.yml)。
 - 软件异常请选择[问题反馈](https://github.com/DDDFXYqiming/BloodHand/issues/new?template=bug.yml)，附上 `bloodhand --version`、操作系统、使用入口、复现步骤、期望和实际结果。

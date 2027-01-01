@@ -37,7 +37,7 @@ jobs:
             full=false
             while IFS= read -r -d '' file; do
               case "$file" in
-                README*.md|CHANGELOG.md|AGENTS.md|docs/*.md|.github/*.md|.github/ISSUE_TEMPLATE/*) ;;
+                README*.md|CHANGELOG.md|AGENTS.md|CONTRIBUTING.md|SECURITY.md|SUPPORT.md|CODE_OF_CONDUCT.md|docs/*.md|.github/*.md|.github/ISSUE_TEMPLATE/*) ;;
                 *) full=true; break ;;
               esac
             done < "$RUNNER_TEMP/changes"

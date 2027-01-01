@@ -75,7 +75,7 @@ priv fn summarize_run(data:Rotation,task:str,harness:str) -> RotationSummary {
 
 priv fn rotation_summary(source:str,dest:str) needs {std.sys.Fs} fails {Fault} {
     let data=std.json.decode<Rotation>(read(source)) catch {_=>fail bad("Invalid rotation report")}
-    if data.source!=REVISION || data.model!=GROUP || data.reasoning!="high" || data.samples.len()!=36 {fail bad("Unexpected rotation report")}
+    if data.source!=REVISION || data.model!=GROUP || data.reasoning!=TRIAL_EFFORT || data.samples.len()!=36 {fail bad("Unexpected rotation report")}
     let records:Vec<RotationSummary>=[]
     for name in ["all",FIX_GIT,LOGS,SCHEDULE,RECOVER] {
         for edition in [Edition.Reference,Edition.Previous,Edition.Candidate] {

@@ -26,6 +26,7 @@ test "opening history preserves a live prefix until the journal owns it and repl
             append(s.out.path,"{\"type\":\"text\",\"delta\":\"另一")?
             let first=ui_session_window(app,s.dir,req)?
             assert first.flag("busy",false) && first.n("said_turn")==1 && first.s("live")=="先写一半"
+            assert first.s("phase")=="writing" && first.num("clock")>=first.num("run_start") && first.num("run_start")>0.0
             assert first.n("cursor")==data.len()
             assert event_batch(s.out.control,first.n("cursor")).get("events").size()==0
             append(s.out.path,"半\"}\n")?

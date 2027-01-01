@@ -3,7 +3,7 @@
 BloodHand 是独立的 Blood 智能体运行环境。以 `upstream.lock.json` 锁定的 FreeHand 版本为行为参照。只在独立目录获取上游源码。不得访问原版私有资料、复用令牌、运行原版来实现产品功能或混用安装标识。
 
 - 应用、工具、测试、性能基准和更新逻辑用 Blood。仅保留声明式资源、官方桥接、系统接口、必要的启动与构建脚本。代码不加注释。
-- 使用清单固定的编译器和同版标准库。开发时执行 `blood check`、`blood test`、`blood lint` 和 `blood run bloodhand.main -- --version`。单元测试离线。端到端验收用独立的 `BLOODHAND_HOME` 和临时项目，按授权使用真实模型。对照双方保持同一路由、思考等级、工作流和初始文件。不要记录密钥。
+- 使用清单固定的编译器和同版标准库。开发时执行 `blood check`、`blood test`、`blood lint` 和 `blood run bloodhand.main -- --version`。单元测试离线。端到端验收用独立的 `BLOODHAND_HOME` 和临时项目，按授权使用真实模型。真实模型单端验收与双端对照统一使用 Magpie 的 `group/deepseek-v4.1-flash`，思考等级 `low`。对照双方保持同一路由、思考等级、工作流和初始文件。不要记录密钥。
 - 默认让模型决定步骤和上下文。保留 Bash、用量计量、可编辑的原生协议记录和无工具调用时结束的语义。遵循参考版本对交互提问、可选压缩、项目指令和 MCP 的限制。
 - 验收对齐的是相同输入状态下框架的处理规则及任务交付物。模型自选命令、请求次数和措辞允许变化，仅用于解释资源消耗或诊断，不用来判定工作流一致性。
 - 用户指令和项目规范与 `assets/prompt.md` 分离。避免把开发约定或开发技能写入运行时提示词。
@@ -28,7 +28,7 @@ blood test --engine native -k 'bloodhand.product version' --timeout 120
 
 - `src/agent.blood` 负责循环，`src/` 还包含命令行、模型协议、服务和工具。MCP 由 Bash 调用 CLI，不能直接向模型注册额外工具。
 - `client/` 是共享状态，`web/` 输出 WebAssembly，`desktop/` 管理原生宿主。`assets/` 保存提示词、翻译和界面资源。
-- `*_tests.blood` 与对应代码放在一起。`bench/` 存放验收工具，`tools/` 存放必要的启动和构建脚本。
+- `*_tests.blood` 与对应代码放在一起。`bench/` 存放验收工具，`tools/` 存放必要的启动和构建脚本。根目录的 `install.ps1` 和 `install.sh` 安装便携版。
 
 ## 修改与协作
 

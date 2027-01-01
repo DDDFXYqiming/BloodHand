@@ -28,3 +28,53 @@ test "error references only make HTTP addresses clickable and keep punctuation a
     assert html.contains("href=\"https://example.org/credits\"") && html.contains("[oops](bad.exe)") && html.ends_with(".")
     assert !html.contains("<script>") && !html.contains("data-file=")
 }
+
+test "live status follows tools and writing once below the streaming reply" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="here"
+    s.busy=true
+    s.records=[parse(r#"{"kind":"user","text":"检查"}"#)]
+    let initial=message_screen(s)
+    assert initial.split("role=\"status\"").len()==2 && initial.contains(">思考中</span>")
+    process_events(mut s,parse(r#"{"run_start":100,"clock":101,"events":[{"type":"text","delta":"先检查一下。"},{"type":"tool_start","name":"bash","args":{"command":"pwd","description":"核实目录"}},{"type":"tool_output","delta":"project"}]}"#),mut cmds)
+    let tool=message_screen(s)
+    assert tool.split("role=\"status\"").len()==2 && tool.contains(">核实目录</span>")
+    assert tool.find("先检查一下。")?<tool.find("work-section live")? && tool.contains("project")
+    search_log(mut s,"先检查",mut cmds)
+    assert s.reading.hits.len()==1 && !message_screen(s).contains("work-section live\" open")
+    click(mut s,"log-close","",mut cmds)
+    process_events(mut s,parse(r#"{"clock":105,"events":[{"type":"tool_end","name":"bash","result":"project\n[exit 0, 0.2s]"},{"type":"model_call","turn":2},{"type":"reasoning"}]}"#),mut cmds)
+    let thinking=message_screen(s)
+    assert thinking.split(">思考中</span>").len()==2 && thinking.split("role=\"status\"").len()==2
+    assert thinking.contains(">5s</span>") && !thinking.contains(">正在回复</span>")
+    process_events(mut s,parse(r#"{"clock":166,"events":[{"type":"text","delta":"检查完了。"}]}"#),mut cmds)
+    feed_frame(mut s.pace,"",true,s.live.len())
+    let writing=message_screen(s)
+    assert writing.find("检查完了。")?<writing.find("work-section live")?
+    assert writing.split("role=\"status\"").len()==2 && writing.contains(">正在回复</span>") && writing.contains(">1m 6s</span>")
+    assert !writing.contains("思考中") && !writing.contains("正在思考") && writing.contains("pwd") && writing.contains("project")
+    assert task_status(s,parse(r#"{"id":"here","doing":"stale"}"#))=="正在回复"
+    process_events(mut s,parse(r#"{"done":true,"events":[{"type":"result","status":"replied"}]}"#),mut cmds)
+    let done=message_screen(s)
+    assert !done.contains("work-section live") && !done.contains("role=\"status\"") && done.contains("已工作")
+}
+
+test "live status restores a writing turn separately from earlier work and prioritizes waiting and stopping" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    accept_session(mut s,parse(r#"{"info":{"id":"a"},"busy":true,"run":"next","run_start":100,"clock":123,"messages":[{"kind":"user","text":"old"},{"kind":"tool_call","text":"ls"},{"kind":"tool_result","text":"done"},{"kind":"user","text":"new"},{"kind":"tool_call","text":"pwd"},{"kind":"tool_result","text":"ok"}],"live":"已经确认"}"#),mut cmds)
+    let html=message_screen(s)
+    assert html.contains("已工作") && html.contains(">正在回复</span>") && html.contains(">23s</span>")
+    assert html.split("work-section live").len()==2 && html.split("role=\"status\"").len()==2
+    assert html.find("已工作")?<html.find("new</")? && html.find("已经确认")?<html.find("work-section live")?
+    s.questions=[parse(r#"{"wait":true}"#)]
+    assert live_status(s)=="等待你的回答"
+    s.input_flow.stopping=true
+    assert live_status(s)=="正在停止…" && !message_screen(s).contains("等待你的回答")
+    s.input_flow.stopping=false
+    s.questions=[]
+    process_events(mut s,parse(r#"{"events":[{"type":"retry","reason":"network","attempt":1,"max_retries":4,"wait_s":3}]}"#),mut cmds)
+    let retry=message_screen(s)
+    assert retry.contains("retry-status") && retry.split("role=\"status\"").len()==2 && !retry.contains("思考中") && retry.contains("pwd")
+}

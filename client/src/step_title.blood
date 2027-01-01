@@ -52,3 +52,16 @@ test "step titles prefer one bounded description and fall back to the first none
     let backup=std.json.Value.parse("{\"command\":\"${"文".repeat(500)}\"}")?
     assert step_title(backup)=="文".repeat(160)
 }
+
+pub fn run_phase(previous:str,kind:str) -> str {
+    match kind {
+        "retry" | "turn_resume"=>"retrying"
+        "text"=>"writing"
+        "tool_start"=>"command"
+        "compaction_start"=>"compacting"
+        "model_call" if previous=="retrying"=>"retrying"
+        "reasoning" if previous=="command"=>"command"
+        "model_call" | "reasoning" | "tool_end" | "retry_end" | "result" | "compaction" | "compaction_end" | "user"=>"thinking"
+        _=>previous.clone()
+    }
+}

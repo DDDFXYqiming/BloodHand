@@ -133,7 +133,7 @@ test "suggestion lifecycle validation is boolean scoped and live suggestions nev
         let (dir,turn,folder)=hint_fixture(app)?
         let session=join(source,ids[0])
         let cfg=read_object(join(session,"config.json"))?
-        assert cfg.s("api_base")=="http://127.0.0.1:3425/v1" && cfg.s("model")=="group/deepseek-v4.1-flash" && cfg.s("reasoning_effort")=="high"
+        assert cfg.s("api_base")=="http://127.0.0.1:3425/v1" && cfg.s("model")=="group/deepseek-v4.1-flash" && cfg.s("reasoning_effort")=="low"
         let safe=cfg.pick(["model","api_base","provider","auth","reasoning_effort","stream"])
         safe.put("workdir",js(app.cwd))
         save(join(dir,"config.json"),safe)?

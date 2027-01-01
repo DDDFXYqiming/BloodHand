@@ -64,7 +64,7 @@ priv fn first_request(profile: str, id: str, surface: str) -> (str, u64) needs {
     if work.is_empty() || key.is_empty() || item.is_null() || !instructions.contains(path) { fail bad("Incomplete request or unexpected transcript path.") }
     let normalized = canonical(frame).replace(std.json.encode(key), "\"<session>\"").replace(escaped(path), "<transcript>")
     let input = canonical(item).replace(escaped(work), "<workspace>")
-    let protocol = field(frame, "model") == GROUP && field(frame.get("reasoning") ?? .Null, "effort") == "high"
+    let protocol = field(frame, "model") == GROUP && field(frame.get("reasoning") ?? .Null, "effort") == TRIAL_EFFORT
     let tools = frame.get("tools") ?? .Null
     let questions = surface == "web" || surface == "terminal"
     if !protocol || tools.len() != (if questions { 2 } else { 1 }) || field(tools.at(0) ?? .Null, "name") != "bash"
@@ -291,7 +291,7 @@ priv fn report(src: str, root: str, dest: str) needs { Host } fails { Fault } {
         pairs.push(Pair { task: name, trial, input_hash: raw, prompt_hash: hash, same_request: same, reference, candidate })
     }
     if pairs.is_empty() || pairs.len() * 2 != records.len() { fail bad("Incomplete pairs.") }
-    let result = Report { suite: "Terminal-Bench legacy (Windows Git Bash, Blood validators)", model: GROUP, effort: "high",
+    let result = Report { suite: "Terminal-Bench legacy (Windows Git Bash, Blood validators)", model: GROUP, effort: TRIAL_EFFORT,
         revision: REVISION, matched, candidate_faster: faster, median_paired_saving_ms: median(differences),
         reference: aggregate(pairs, true), candidate: aggregate(pairs, false), per_task:by_task(pairs)?, pairs }
     print_line(std.json.encode(result.reference))

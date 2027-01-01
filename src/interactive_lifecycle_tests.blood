@@ -171,7 +171,7 @@ test "interactive parity four alternating Web and print mode turns share context
                 assert list.len()==1
                 let path=join(folder,list[0].name)
                 let cfg=read_object(join(path,"config.json"))?
-                assert cfg.s("model")=="group/deepseek-v4.1-flash" && cfg.s("reasoning_effort")=="high"
+                assert cfg.s("model")=="group/deepseek-v4.1-flash" && cfg.s("reasoning_effort")=="low"
                 let items=transcript_data(required(join(path,"transcript.json"))?)?.0
                 let users:Vec<str>=[]
                 for item in items {if item.s("role")=="user" {users.push(content_text(item.get("content")))}}

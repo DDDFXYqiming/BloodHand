@@ -175,6 +175,8 @@ pub enum Msg {
 
 pub struct State {
     priv phase:str="thinking"
+    priv run_start:f64=0.0
+    priv run_elapsed:u64=0
     priv downloads:DownloadState=DownloadState {}
     priv sync_drafts:DraftSync=DraftSync {}
     priv prefs:Preferences=Preferences {}

@@ -12,7 +12,7 @@ priv fn sample_dialog(size: u64) -> Vec<J> {
 }
 
 priv fn context_workload(mut b: std.perf.Bencher, size: u64) -> u64 {
-    let cfg = obj([("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("high"))])
+    let cfg = obj([("model", js("group/deepseek-v4.1-flash")), ("reasoning_effort", js("low"))])
     let history = sample_dialog(size)
     let bytes: u64 = 0
     while b.step() {

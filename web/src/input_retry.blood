@@ -96,15 +96,33 @@ test "input global suggestion consent only changes preferences after explicit co
     assert s.modal=="settings" && s.last_config!=0 && s.chosen=="existing"
 }
 
+priv fn waiting_for_reply(s:State) -> bool {
+    for item in s.questions {if item.yes("wait") {return true}}
+    false
+}
+
+priv fn showing_retry(s:State) -> bool {
+    s.input_flow.retry.raw.is_object() && !s.input_flow.stopping && !waiting_for_reply(s)
+}
+
 priv fn live_status(s:State) -> str {
-    if !s.tool.is_empty() {return s.tool.clone()}
-    match s.phase {
-        "retrying"=>page_label(s,"正在重试…","Retrying…")
-        "writing"=>page_label(s,"正在回复","Writing")
-        "command"=>page_label(s,"执行中","Working")
-        "compacting"=>page_label(s,"正在压缩上下文…","Compacting the context…")
-        _=>page_label(s,"正在思考","Thinking")
+    if s.input_flow.stopping {return page_label(s,"正在停止…","Stopping…")}
+    if waiting_for_reply(s) {return page_label(s,"等待你的回答","Waiting for your answer")}
+    if s.phase=="compacting" {return page_label(s,"正在压缩上下文…","Compacting the context…")}
+    if s.phase=="command" {
+        let n=s.records.len()
+        if n>0 && s.records[n-1].s("kind")=="tool_call" {
+            let description=s.records[n-1].s("description")
+            if !description.is_empty() {return description}
+        }
+        return page_label(s,"工作中","Working")
     }
+    if s.phase=="writing" {return page_label(s,"正在回复","Writing")}
+    if s.phase=="retrying" {return page_label(s,"正在重试…","Retrying…")}
+    if !s.tool.is_empty() {return s.tool.clone()}
+    if locale_code(s)=="en" {return "Thinking"}
+    if (try s.locale.words.get("Thinking (status)")) is .Ok(label) {return label.clone()}
+    page_label(s,"思考中","Thinking")
 }
 
 test "release 022 retry remains visible until the first event then follows the live model and tool" {

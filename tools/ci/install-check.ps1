@@ -16,8 +16,8 @@ Copy-Item -LiteralPath $package[0].FullName -Destination $test
 $env:BLOODHAND_VERSION = $version
 $env:BLOODHAND_ARCHIVES = $test
 function Invoke-Installer {
-    if ($IsWindows) { & ./tools/install.ps1 -Archives $test -Destination $destination }
-    else { bash tools/install.sh $destination }
+    if ($IsWindows) { & ./install.ps1 -Archives $test -Destination $destination }
+    else { bash install.sh $destination }
 }
 try {
     foreach ($invalid in @('',"$sha  $name`n$sha  $name",(('0' * 64) + "  $name"))) {
