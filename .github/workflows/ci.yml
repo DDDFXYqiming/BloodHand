@@ -9,18 +9,55 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow == 'CI') }}
 env:
   BLOOD_NO_VERDICT_CACHE: '1'
   BLOODHAND_NO_UPDATE_CHECK: '1'
   BLOOD_JOBS: '2'
-  BLOOD_CPU: generic
 jobs:
+  scope:
+    name: Change scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}"; then
+            git diff --no-renames --name-only -z "$BASE...HEAD" > "$RUNNER_TEMP/changes"
+            full=false
+            while IFS= read -r -d '' file; do
+              case "$file" in
+                README*.md|CHANGELOG.md|AGENTS.md|docs/*.md|.github/*.md|.github/ISSUE_TEMPLATE/*) ;;
+                *) full=true; break ;;
+              esac
+            done < "$RUNNER_TEMP/changes"
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+      - name: Validate Actions and bridge syntax
+        shell: bash
+        run: |
+          node --check assets/vendor/blood-dom.min.js
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c
+          tar -xzf actionlint.tar.gz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" -shellcheck= .github/workflows/*.yml
   quality:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
@@ -41,14 +78,16 @@ jobs:
           blood run bloodhand.main -- --version
           blood run bloodhand.main -- upstream check --source "$ref"
   test:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, windows-2025, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
@@ -94,10 +133,16 @@ jobs:
   required:
     name: CI result
     if: always()
-    needs: [quality, test]
+    needs: [scope, quality, test]
     runs-on: ubuntu-24.04
     steps:
-      - run: test "$QUALITY" = success && test "$TEST" = success
+      - shell: bash
+        run: |
+          test "$SCOPE" = success
+          test "$QUALITY" = success
+          if [[ "$FULL" == true ]]; then test "$TEST" = success; else test "$TEST" = skipped; fi
         env:
+          SCOPE: ${{ needs.scope.result }}
+          FULL: ${{ needs.scope.outputs.full }}
           QUALITY: ${{ needs.quality.result }}
           TEST: ${{ needs.test.result }}
