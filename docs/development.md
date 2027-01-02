@@ -16,6 +16,12 @@
 
 在 Bash 下，可以分别运行 `./bloodhand`、`./bloodhand web --no-open` 或 `./bloodhand desktop`。`./bloodhand build-web` 强制重建 WebAssembly。Windows 默认使用 O3 和 ThinLTO。快速调试可用 `BLOODHAND_BUILD=dev ./bloodhand desktop`。启动器按源码、依赖、编译模式和处理器目标在 `.local/bin/` 下隔离产物，已有任务可以继续使用原程序。
 
+## 应用图标
+
+网页与 Linux 使用 [B01 的 SVG](../assets/mark.svg)。Blood 0.0.26 的 `svg` 包尚不支持径向渐变，桌面开发资源中保留了用 Chromium 从该 SVG 导出的 [1024 × 1024 透明 PNG](../desktop/mark.png)。更新图形时，先替换 SVG，再用透明背景、1 倍缩放、1024 × 1024 的方形视口导出同稿 PNG。两者都不加底色或额外边距。
+
+在仓库根目录运行 `blood run bloodhand.main -- upstream icons`。Blood 从母图生成两份内容相同的 Windows ICO 和 macOS 应用的 ICNS。桌面端直接使用 ICO 内的 64 像素 PNG 绘制角标。运行 `blood test --frozen --engine native -k 'bloodhand.workbench administration application icon' --timeout 120` 检查一致性。Windows 启动器根据两个图标的内容分别重建核心和桌面程序。
+
 ## 代码目录
 
 | 目录 | 责任 |

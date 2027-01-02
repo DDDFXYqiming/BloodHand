@@ -1,11 +1,33 @@
 namespace bloodhand
 
-priv fn render_mark(art: [u8], size: u64) -> image.Image fails { Problem } {
-    let surface = svg.render(art,size,size) catch { _ => fail problem("Cannot render the application mark.") }
-    image.Image { w:size.to_u32(),h:size.to_u32(),pixels:move surface.pixels }
+priv fn icon_source(project:str) -> image.Image needs {std.sys.Fs} fails {Problem} {
+    let data=release_read(join(project,"desktop/mark.png"))?
+    let art=image.decode(data.view_of(),image.Caps {max_pixels:1024*1024}) catch {_=>fail problem("Cannot read the desktop icon master.")}
+    if art.w!=1024 || art.h!=1024 {fail problem("Expected a 1024 × 1024 desktop icon.")}
+    art
 }
 
-priv fn windows_icon(art: [u8]) -> std.bytes.Bytes fails { Problem } {
+priv fn icon_png(art:image.Image,size:u32) -> Vec<u8> fails {Problem} {
+    let frame=image.resize(art,size,size) catch {_=>fail problem("Cannot resize the desktop icon.")}
+    image.png_encode(frame) catch {_=>fail problem("Cannot encode the desktop icon.")}
+}
+
+priv fn mac_icon(art:image.Image) -> std.bytes.Bytes fails {Problem} {
+    let frames=std.bytes.Bytes.new()
+    for (kind,size) in [("icp4",16u32),("icp5",32),("icp6",64),("ic07",128),("ic08",256),("ic09",512),("ic10",1024)] {
+        let png=icon_png(art,size)?
+        frames.push_str(kind)
+        frames.push_u32_be(8+png.len().to_u32())
+        frames.push_bytes(png.view_of())
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("icns")
+    out.push_u32_be(8+frames.len().to_u32())
+    out.push_bytes(frames.view_of())
+    out
+}
+
+priv fn windows_icon(art: image.Image) -> std.bytes.Bytes fails { Problem } {
     let sizes: Vec<u64> = [16,20,24,32,40,48,64,96,128,256]
     let out = std.bytes.Bytes.new()
     out.push_u16_le(0)
@@ -13,7 +35,7 @@ priv fn windows_icon(art: [u8]) -> std.bytes.Bytes fails { Problem } {
     out.push_u16_le(sizes.len().to_u16())
     let frames = std.bytes.Bytes.new()
     for size in sizes {
-        let data = image.png_encode(render_mark(art,size)?) catch { _ => fail problem("Could not encode icon frame.") }
+        let data = icon_png(art,size.to_u32())?
         let edge = if size == 256 { 0u8 } else { size.to_u8() }
         out.push_byte(edge)
         out.push_byte(edge)
@@ -31,16 +53,35 @@ priv fn windows_icon(art: [u8]) -> std.bytes.Bytes fails { Problem } {
 priv fn refresh_icon(app: App) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
     let project=parent(app.assets)
     if !file(join(project,"workspace.blood")) { fail problem("Use a BloodHand development checkout.") }
-    let art=release_read(join(app.assets,"mark.svg"))?
-    let icon=windows_icon(art.view_of())?
+    let art=icon_source(project)?
+    let icon=windows_icon(art)?
+    let mac=mac_icon(art)?
     let dest=join(app.assets,"bloodhand.ico")
     install_file(dest,icon.view_of(),false)?
     install_file(join(project,"desktop/bloodhand.ico"),icon.view_of(),false)?
+    install_file(join(project,"tools/release/BloodHand.icns"),mac.view_of(),false)?
     line("$dest · 10 sizes · ${icon.len()} bytes")
+    line("BloodHand.icns · 7 sizes · ${mac.len()} bytes")
+}
+
+priv fn desktop_mark(data:[u8]) -> image.Image fails {Problem} {
+    if data.len()<6 || std.bytes.load_u32_le(data,0)!=65536 {fail problem("Invalid desktop icon.")}
+    let count=std.bytes.load_u16_le(data,4).to_u64()
+    if data.len()<6+count*16 {fail problem("Incomplete desktop icon.")}
+    for i in 0..count {
+        let at=6+i*16
+        if data[at]!=64 || data[at+1]!=64 {continue}
+        let size=std.bytes.load_u32_le(data,at+8).to_u64()
+        let offset=std.bytes.load_u32_le(data,at+12).to_u64()
+        if offset+size>data.len() {break}
+        let frame=image.decode(data[offset..offset+size],image.Caps {max_pixels:4096}) catch {_=>fail problem("Cannot decode the 64 × 64 desktop icon.")}
+        if frame.w==64 && frame.h==64 {return frame}
+    }
+    fail problem("Missing 64 × 64 desktop icon.")
 }
 
 priv fn mark_pixels(app: App) -> str needs { std.sys.Fs } fails { Problem } {
-    let art=release_read(join(app.assets,"mark.svg"))?
-    let image=render_mark(art.view_of(),64)?
-    std.enc.base64_str(image.pixels,.Standard)
+    let icon=release_read(join(app.assets,"bloodhand.ico"))?
+    let frame=desktop_mark(icon.view_of())?
+    std.enc.base64_str(frame.pixels,.Standard)
 }

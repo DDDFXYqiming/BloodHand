@@ -115,8 +115,14 @@ test "workbench administration refuses stale scripts and multiline commands" {
 test "workbench administration application icon and desktop resource match the source mark" {
     provide { std.sys.Host,std.tasks.PoolTasks } {
         let assets=resources()?
-        let art=release_read(join(assets,"mark.svg"))?
-        let bytes=windows_icon(art.view_of())?
+        let project=parent(assets)
+        let art=icon_source(project)?
+        let bytes=windows_icon(art)?
+        let mac=mac_icon(art)?
+        assert mac.view_of().eq(release_read(join(project,"tools/release/BloodHand.icns"))?.view_of())
+        let pixels=desktop_mark(bytes.view_of())?
+        assert pixels.w==64 && pixels.h==64 && pixels.pixels[3]==0
+        assert (try desktop_mark(bytes.view_range(0,165))).is_err()
         assert bytes.view_of().eq(release_read(join(assets,"bloodhand.ico"))?.view_of())
         assert bytes.view_of().eq(release_read(join(parent(assets),"desktop/bloodhand.ico"))?.view_of())
         assert std.bytes.load_u16_le(bytes.view_of(),4)==10

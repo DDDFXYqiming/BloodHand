@@ -8,7 +8,7 @@
 
 [FreeHand 对标志的说明](https://github.com/microsoft/FreeHand/blob/3650ace04a9d71e786bea5e60e77171f7be65fb5/src/freehand/brand.py#L1-L6)描述了手写 f 的行笔顺序。从左侧起笔，绕过上环后沿主干下行，兜过下环再向右收笔。BloodHand 取大写 B，把两道弧线放到斜主干右侧，收紧上弧、放宽下弧，给血滴下半部留出更大的字形空间。白色笔画均以独立的矢量轮廓绘制。
 
-- **B01 回锋**是当前主稿。左侧起笔，收笔在左下角折回主干，形成小回环。
+- **B01 回锋**已选为 BloodHand 正式图标。左侧起笔，收笔在左下角折回主干，形成小回环。
 - **B02 连尾**把下弧的回笔继续带向右侧，保留签名末端的长尾。
 - **B03 上挑**将主干向上提，露出圆头，左下角以短钩结束。
 
@@ -29,4 +29,4 @@
 
 血滴形状与色值参考 [Anomaly 的 Blood 图标](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/site/public/favicon.svg)和 [Blood 字标](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/docs/assets/blood.svg)。手写 f 和渐变参考 [Microsoft FreeHand 图标](https://github.com/microsoft/FreeHand/blob/3650ace04a9d71e786bea5e60e77171f7be65fb5/src/freehand/web/favicon.svg)和 [FreeHand 字标](https://github.com/microsoft/FreeHand/blob/3650ace04a9d71e786bea5e60e77171f7be65fb5/src/freehand/web/logo-on-light.svg)。
 
-这些是 BloodHand 独立项目的设计稿，应用和安装包仍使用原图标。上游许可见 [Anomaly 的 MIT 许可](../../../desktop/vendor/ui-desktop/LICENSE)和 [Microsoft 的 MIT 许可](../../../LICENSE)。
+BloodHand 是独立项目。[网页标志](../../../assets/mark.svg)与[桌面图标母图](../../../desktop/mark.png)均采用 B01。其他方案保留为设计记录。上游许可见 [Anomaly 的 MIT 许可](../../../desktop/vendor/ui-desktop/LICENSE)和 [Microsoft 的 MIT 许可](../../../LICENSE)。
