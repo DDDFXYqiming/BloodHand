@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="BloodHand · B03">
+  <defs>
+    <linearGradient id="s" x1=".25" y1="0" x2=".64" y2="1">
+      <stop stop-color="#dc1f3a"/><stop offset=".34" stop-color="#ff4d7d"/><stop offset=".60" stop-color="#cb41c4"/><stop offset="1" stop-color="#674dff"/>
+    </linearGradient>
+    <radialGradient id="sun" cx=".83" cy=".47" r=".56"><stop stop-color="#ff9929"/><stop offset=".45" stop-color="#ff6c39" stop-opacity=".87"/><stop offset="1" stop-color="#ff4934" stop-opacity="0"/></radialGradient>
+    <radialGradient id="sky" cx=".24" cy="1" r=".56"><stop stop-color="#22c3f3"/><stop offset=".58" stop-color="#3a78ff" stop-opacity=".92"/><stop offset="1" stop-color="#3a78ff" stop-opacity="0"/></radialGradient>
+    <path id="drop" d="M238.06 31.95a20.8 20.8 0 0 1 35.88 0l123.75 210.73a164.32 164.32 0 1 1-283.38 0Z"/>
+  </defs>
+  <use href="#drop" fill="url(#s)"/><use href="#drop" fill="url(#sun)"/><use href="#drop" fill="url(#sky)"/>
+  <path fill="#fff" d="M152 248C172 215 199 188 216 177L225 149C234 120 269 129 262 155C269 153 276 152 283 152C319 152 339 174 334 205C329 236 305 257 274 274C326 258 369 276 368 315C366 372 290 425 204 425C155 425 127 401 135 369C139 352 156 351 162 366C172 320 189 263 198 237C189 247 181 258 175 266C165 280 143 265 152 248 Z M252 184C242 213 232 248 223 279C261 255 294 219 294 195C294 178 278 172 252 184 Z M214 306C205 340 198 370 196 394C257 401 324 354 324 317C324 289 274 283 214 306Z"/>
+</svg>
