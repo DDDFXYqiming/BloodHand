@@ -102,10 +102,10 @@ test "shell context sharing is explicit and never sends a turn" {
             assert c.log[c.log.len() - 1].s("text").contains("private-value")
             assert !read(join(c.dir, "transcript.json")).contains("private-value")
             assert !read(join(c.dir, "log/journal.jsonl")).contains("private-value")
-            run_input(mut c, "!printf hello; printf stderr >&2; exit 3", false)?
+            run_input(mut c, "!printf hello; printf stderr >&2; (exit 3)", false)?
             let items = load(join(c.dir, "transcript.json")).get("items")
             assert items.size() == 1
-            assert content_text(items.at(0).get("content")) == "I ran this command myself:\n$ printf hello; printf stderr >&2; exit 3\nhellostderr\n[exit 3]"
+            assert content_text(items.at(0).get("content")) == "I ran this command myself:\n$ printf hello; printf stderr >&2; (exit 3)\nhellostderr\n[exit 3]"
             assert c.job.is_empty()
             assert (try run_input(mut c, "/resum", false)).is_err()
             assert c.job.is_empty()

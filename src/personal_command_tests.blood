@@ -74,8 +74,11 @@ test "personal hook foreground completion never waits for a child background com
             assert ticks()-start<3000 && file(join(app.cwd,"$event-ready")) && !file(join(app.cwd,"$event-finished"))
         }
         let until=ticks()+6000
-        while !file(join(app.cwd,"post_turn-finished")) && ticks()<until {pause(40)}
-        for event in ["pre_bash","post_turn"] {assert read(join(app.cwd,"$event-finished")).trim()=="finished"}
+        for event in ["pre_bash","post_turn"] {
+            let path=join(app.cwd,"$event-finished")
+            while read(path).trim()!="finished" && ticks()<until {pause(40)}
+            assert read(path).trim()=="finished"
+        }
     }
 }
 
