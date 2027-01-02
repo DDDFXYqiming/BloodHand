@@ -9,7 +9,7 @@ priv fn preference_parent(tab:str) -> str {
     match tab {
         "advanced"=>"account"
         "limits" | "tasks"=>"usage"
-        "search-dirs"=>"workspaces"
+        "search-dirs"=>"defaults"
         _=>tab.clone()
     }
 }
@@ -29,7 +29,7 @@ priv fn preference_intro(tab:str) -> str {
         "mcp"=>"模型通过 Bash 中的 bloodhand mcp 使用这些服务提供的工具。"
         "skills"=>"为特定任务保存的指令。任务匹配时，模型会读取相应技能。"
         "usage"=>"根据用量估算的会话花费。"
-        "workspaces"=>"在独立目录中处理任务，避免影响原有项目。"
+        "workspaces"=>"BloodHand 为会话单独创建的工作目录，与你的检出互不干扰。"
         "trash"=>"已删除的会话和历史记录会保留在这里，直到你永久删除。"
         "advanced"=>"更改默认设置。已打开的会话保留原有配置。"
         _=>""
@@ -126,6 +126,23 @@ priv fn general_settings(s:State,mut v:web.View<Msg>) {
         }
     }
     runtime_controls(s,mut v)
+    v.details {v=>
+        v.class("preferences-extra")
+        v.summary {v=>v.text(page_label(s,"项目与文件搜索","Project and file search"))}
+        settings_section(mut v,page_label(s,"项目","Project"),"")
+        if !s.standalone {
+            let trusted=s.state.s("trust")=="trusted"
+            v.div {v=>
+                v.class("settings-cards")
+                v.div {v=>
+                    v.class("card")
+                    settings_label(mut v,page_label(s,"项目指令","Project instructions"),s.cwd)
+                    button(mut v,"soft",binding("trust",if trusted {"deny"} else {"allow"}),"",if trusted {page_label(s,"取消信任","Revoke trust")} else {page_label(s,"信任当前项目","Trust this project")})
+                }
+            }
+        }
+        settings_link(mut v,"search-dirs",page_label(s,"文件搜索目录","File search folders"))
+    }
 }
 
 priv fn appearance_settings(s:State,mut v:web.View<Msg>) {
@@ -354,29 +371,11 @@ priv fn preferences_contents(s:State,mut v:web.View<Msg>) {
     if preferences_pending(s,mut v) {return}
     if tab=="workspaces" && s.form.mode.is_empty() {
         workspace_settings(s,mut v)
-        v.details {v=>
-            v.class("preferences-extra")
-            v.summary {v=>v.text(page_label(s,"项目与文件搜索","Project and file search"))}
-            settings_section(mut v,page_label(s,"项目","Project"),"")
-            if !s.standalone {
-                let trusted=s.state.s("trust")=="trusted"
-                v.div {v=>
-                    v.class("settings-cards")
-                    v.div {v=>
-                        v.class("card")
-                        settings_label(mut v,page_label(s,"项目指令","Project instructions"),s.cwd)
-                        button(mut v,"soft",binding("trust",if trusted {"deny"} else {"allow"}),"",if trusted {page_label(s,"取消信任","Revoke trust")} else {page_label(s,"信任当前项目","Trust this project")})
-                    }
-                }
-            }
-            settings_link(mut v,"search-dirs",page_label(s,"文件搜索目录","File search folders"))
-        }
         return
     }
     if (tab=="skills" || tab=="mcp") && s.form.mode!="remove" {settings_tools(s,mut v);return}
     if tab=="usage" {
         settings_usage_view(s,s.prefs.usage,mut v)
-        settings_link(mut v,"tasks",page_label(s,"查看活动","Activity"))
     } else if tab=="account" && (s.form.mode.is_empty() || s.form.mode=="templates") && !s.form.waiting {connection_list(s,mut v)}
     else if s.prefs.uses_form {form_view(s,mut v)}
     if tab=="account" && s.form.mode.is_empty() {settings_link(mut v,"advanced",page_label(s,"高级设置与处理档位","Advanced settings"))}

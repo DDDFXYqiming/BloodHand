@@ -9,12 +9,12 @@ test "settings usage separates the current plan from other connections and retai
     let data=parse(r#"{"current_service":"main","periods":{"week":{"from":70,"earlier":0,"stop":70}},"items":[{"updated":90,"service":"other","cost":4},{"updated":90,"service":"main","plan":true,"cost":6}]}"#)
     accept(mut s,request,data,mut cmds)
     let plan=rendered_preferences(s)
-    assert plan.contains("USD 6.00") && !plan.contains("USD 10.00") && plan.contains("折算")
+    assert plan.contains(r#"$6.00"#) && !plan.contains(r#"$10.00"#) && plan.contains("折算")
     assert preference_input(mut s,"settings-usage-service","other",mut cmds)
     let paid=rendered_preferences(s)
-    assert paid.contains("USD 4.00") && !paid.contains("USD 6.00") && !paid.contains("折算")
+    assert paid.contains(r#"$4.00"#) && !paid.contains(r#"$6.00"#) && !paid.contains("折算")
     assert preference_input(mut s,"settings-usage-service","",mut cmds)
-    assert rendered_preferences(s).contains("USD 10.00") && s.prefs.usage.count==2 && !s.prefs.usage.plan
+    assert rendered_preferences(s).contains(r#"$10.00"#) && s.prefs.usage.count==2 && !s.prefs.usage.plan
 }
 
 priv fn rendered_preferences(s:State) -> str {
@@ -176,7 +176,7 @@ test "settings calendar period and service changes reuse one snapshot with model
     click(mut s,"settings-period","month",mut cmds)
     let month=rendered_preferences(s)
     assert s.prefs.usage.count==3 && s.prefs.usage.cost==6.0 && s.prefs.usage.previous==3.0
-    assert month.contains("↑ 100%") && month.contains("16K") && month.contains("暂无价格") && month.contains("01-02")
+    assert month.contains("较上月同期上升 100%") && month.contains("16K") && month.contains("无价格") && month.contains("1月2日")
     assert s.prefs.usage.models[0].name=="two" && s.prefs.usage.bars[0].cost==4.0 && s.prefs.usage.bars[1].total==6.0
     click(mut s,"settings-period","year",mut cmds)
     assert s.prefs.usage.count==6 && s.prefs.usage.cost==20.0 && s.prefs.usage.previous==10.0
@@ -212,4 +212,43 @@ test "about separates local paths and draft export from safe diagnostic fields" 
     assert s.saving_draft.contains(id) && s.info.is_empty()
     accept(mut s,id,parse("{}"),mut cmds)
     assert s.info=="草稿已保存" && s.composer=="保留草稿"
+}
+
+test "workspace cards use owner names, file counts and one action only for unambiguous folders" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","workspaces",mut cmds)
+    let data=parse(r#"{"free":267140000000,"items":[{"id":"a","path":"/work/a","bytes":14500,"files":2,"owners":[{"id":"one","title":"整理记录"},{"id":"past","trash":true}]},{"id":"b","path":"/work/b","files":0,"owners":[{"id":"two"},{"id":"three"}]},{"id":"c","path":"/work/c","files":1,"owners":[{"id":"deleted","trash":true}]},{"id":"d","path":"/work/d","files":99,"partial":true,"owners":[]}]}"#)
+    accept(mut s,s.prefs.load,data,mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains("磁盘剩余 267.14 GB") && html.contains("14.5 KB")
+    assert html.contains("整理记录, past") && html.contains("two, three") && html.contains("未被会话使用")
+    assert html.contains("/work/a · 2 个文件") && html.contains("/work/d · 99+ 个文件")
+    assert !html.contains("复制路径") && !html.contains("项目与文件搜索")
+    assert html.split(">打开<").len()==2 && html.split(">清理…<").len()==2
+    click(mut s,"form-cleanup","d",mut cmds)
+    assert s.form.mode=="cleanup" && s.form.target=="d" && !s.form.waiting
+    click(mut s,"form-cancel","",mut cmds)
+    assert s.form.mode.is_empty() && rendered_preferences(s).contains("整理记录")
+}
+
+test "opening workspace owners switches behind settings and never reopens dismissed settings" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    s.chosen="previous"
+    s.composer="保存这段草稿"
+    click(mut s,"settings-tab","workspaces",mut cmds)
+    let data=parse(r#"{"items":[{"id":"a","path":"/work/a","owners":[{"id":"a","title":"会话甲"}]},{"id":"b","path":"/work/b","owners":[{"id":"b"}]}]}"#)
+    accept(mut s,s.prefs.load,data,mut cmds)
+    click(mut s,"form-open","a",mut cmds)
+    let request=s.navigation.history
+    assert request!=0 && s.modal=="settings"
+    accept(mut s,request,parse(r#"{"info":{"id":"a","cwd":"/work/a"},"messages":[]}"#),mut cmds)
+    assert s.chosen=="a" && s.modal=="settings" && rendered_preferences(s).contains("会话甲")
+    assert stored_draft(s,"previous").s("text")=="保存这段草稿"
+    click(mut s,"form-open","b",mut cmds)
+    let late=s.navigation.history
+    click(mut s,"close-layers","settings",mut cmds)
+    accept(mut s,late,parse(r#"{"info":{"id":"b","cwd":"/work/b"},"messages":[]}"#),mut cmds)
+    assert s.chosen=="b" && s.modal.is_empty() && !s.prefs.uses_form && s.form.screen.is_empty()
 }

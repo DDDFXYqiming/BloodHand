@@ -50,3 +50,30 @@ priv fn photo_fixture(folder:str,wide:bool) -> str needs {Host} fails {Fault} {
     std.sys.Fs.write_atomic(target,data.view_of()) catch {_=>fail bad("Cannot write test picture")}
     std.json.encode(target)
 }
+
+priv fn browser_data_pages(box:Sandbox) needs {Host} fails {Fault} {
+    let days=[6i64,5,4,2,1,0,10]
+    let costs=[278.10f64,322.15,0.002,42.23,12.34,379.65,900.0]
+    let names=["整理会议记录","整理构建结果","核对数据","任务列表","导出报表","预算明细","上周的笔记"]
+    let now=std.sys.Clock.wall()
+    for i in 0..days.len() {
+        let id="20261230-14150$i-abc12$i"
+        let path=join(box.home,"workspaces/$id")
+        make(path)?
+        if i==1 {write(join(path,"notes.md"),"One file")?}
+        let cwd=std.json.encode(path)
+        let root=join(box.home,"sessions/$id")
+        make(join(root,".state"))?
+        let cfg=ROUTE[0..ROUTE.len()-1]
+        let model=if i==2 || i==3 {cfg.replace(GROUP,"sample/other-model")} else {cfg.clone()}
+        write(join(root,"config.json"),"$model,\"workdir\":$cwd}")?
+        write(join(root,"session.json"),"{\"id\":\"$id\",\"cwd\":$cwd,\"project\":null,\"title\":\"${names[i]}\",\"interactive\":true,\"created\":\"2026-12-30T14:15:00+0800\"}")?
+        let meta=join(root,".state/meta.json")
+        let stamp=std.time.Timestamp {ns:now.ns-days[i]*86400000000000}
+        write(meta,"{\"turn\":1,\"model_calls\":1,\"status\":\"idle\",\"input_tokens\":665000000,\"output_tokens\":1550000,\"cost_usd\":${costs[i]}}")?
+        std.sys.Fs.set_times(meta,.Omit,.At {value:stamp}) catch {e=>fail bad(e.kind.message())}
+        write(join(root,"messages.json"),"[{\"items\":0,\"text\":\"OK\",\"time\":${stamp.ns/1000000000}}]")?
+        write(join(root,"transcript.json"),r#"{"items":[{"role":"user","content":"OK"},{"role":"assistant","content":"OK"}]}"#)?
+    }
+    make(join(box.home,"workspaces/unused"))?
+}

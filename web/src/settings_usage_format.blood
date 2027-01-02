@@ -1,0 +1,87 @@
+namespace bloodhand_web
+
+priv fn usage_grouped(lang:str,n:u64) -> str {
+    if n<1000 || (n<10000 && (lang=="es" || lang=="pl")) {return "$n"}
+    let sep=match lang {
+        "es" | "de" | "it" | "pt-BR" | "id" | "tr" | "vi"=>"."
+        "fr"=>" "
+        "pl" | "ru" | "uk"=>" "
+        _=>","
+    }
+    let digits="$n"
+    let first=(digits.len()-1)%3+1
+    let out=digits[0..first].clone()
+    let i=first
+    while i<digits.len() {
+        out.push(sep)
+        out.push(digits[i..i+3])
+        i+=3
+    }
+    out
+}
+
+priv fn usage_money(s:State,cost:f64) -> str {
+    if cost>0.0 && cost<0.01 {return r#"<$0.01"#}
+    let lang=locale_code(s)
+    let sep=match lang {"en" | "zh-CN" | "zh-TW" | "ja" | "ko"=>".",_=>","}
+    let cents=(cost*100.0+0.5).to_u64()
+    let part=cents%100
+    let pad=if part<10 {"0"} else {""}
+    let currency=r#"$"#
+    "$currency${usage_grouped(lang,cents/100)}$sep$pad$part"
+}
+
+priv fn usage_date(s:State,raw:str,year:bool) -> str {
+    let parts=raw.split("-")
+    if parts.len()!=2 {return raw.clone()}
+    let m=std.num.parse_u64(if year {parts[1]} else {parts[0]}) ?? 0
+    let d=std.num.parse_u64(parts[1]) ?? 0
+    if m==0 || m>12 || d==0 || d>31 {return raw.clone()}
+    let lang=locale_code(s)
+    if lang.starts_with("zh") || lang=="ja" {return if year {"${m}月"} else {"${m}月${d}日"}}
+    if lang=="ko" {return if year {"${m}월"} else {"${m}월 ${d}일"}}
+    if lang=="vi" {return if year {"Thg $m"} else {"$d thg $m"}}
+    let months=match lang {
+        "fr"=>"janv. févr. mars avr. mai juin juil. août sept. oct. nov. déc."
+        "es"=>"ene feb mar abr may jun jul ago sept oct nov dic"
+        "de"=>"Jan. Feb. März Apr. Mai Juni Juli Aug. Sept. Okt. Nov. Dez."
+        "it"=>"gen feb mar apr mag giu lug ago set ott nov dic"
+        "pt-BR"=>"jan. fev. mar. abr. mai. jun. jul. ago. set. out. nov. dez."
+        "ru"=>"янв. февр. мар. апр. мая июн. июл. авг. сент. окт. нояб. дек."
+        "tr"=>"Oca Şub Mar Nis May Haz Tem Ağu Eyl Eki Kas Ara"
+        "id"=>"Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des"
+        "pl"=>"sty lut mar kwi maj cze lip sie wrz paź lis gru"
+        "uk"=>"січ. лют. бер. квіт. трав. черв. лип. серп. вер. жовт. лист. груд."
+        _=>"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"
+    }
+    let month=months.split(" ")[m-1]
+    if year {return month.clone()}
+    match lang {"en"=>"$month $d","de"=>"$d. $month","pt-BR"=>"$d de $month",_=>"$d $month"}
+}
+
+priv fn usage_caption(s:State,report:SettingsUsage) -> str {
+    if report.plan {
+        return match report.period {
+            "year"=>page_label(s,"今年由订阅承担（按 API 价格折算）","Covered by your plan this year, at API prices")
+            "month"=>page_label(s,"本月由订阅承担（按 API 价格折算）","Covered by your plan this month, at API prices")
+            _=>page_label(s,"最近 7 天由订阅承担（按 API 价格折算）","Covered by your plan in the last 7 days, at API prices")
+        }
+    }
+    match report.period {
+        "year"=>page_label(s,"今年花费","Spent this year")
+        "month"=>page_label(s,"本月花费","Spent this month")
+        _=>page_label(s,"最近 7 天花费","Spent in the last 7 days")
+    }
+}
+
+priv fn usage_change(s:State,report:SettingsUsage) -> str {
+    let delta=report.cost/report.previous-1.0
+    let pct=if delta<0.0 {"${std.f64.ceil(-delta*100.0-0.5).to_u64()}%"} else {"${(0.5+delta*100.0).to_u64()}%"}
+    let was=match report.period {
+        "month"=>page_label(s,"上月同期","the same days last month")
+        "year"=>page_label(s,"去年同期","the same days last year")
+        _=>page_label(s,"前 7 天","the 7 days before")
+    }
+    let change=if delta<0.0 {page_label(s,r#"较$2下降 $1"#,r#"↓ $1 on $2"#)} else {page_label(s,r#"较$2上升 $1"#,r#"↑ $1 on $2"#)}
+    change.replace(r#"$1"#,pct).replace(r#"$2"#,was)
+}

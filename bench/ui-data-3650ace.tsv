@@ -1,0 +1,97 @@
+fixture	data-pages
+scheme	light
+wait	900
+click	settings	#settings	.rail footer .navitem
+check	11	#dialog nav button[data-tab]	.settings-window nav button[data-tab]
+click	usage	nav button[data-tab=usage]
+check	6	.usage-chart .bar
+check	2	.usage-model
+wait	450
+snap	light-usage
+exact	light-usage-nav	nav button[data-tab=usage]
+exact	light-usage-head	.settings-page .page-head
+exact	light-filter	.usage-filter
+exact	light-week	.usage-overview
+hover	last	.usage-chart .hits>div:last-child
+wait	240
+exact	light-hover	.usage-overview
+snap	light-tip
+click	month	.usage-head .seg button:nth-child(2)
+check	1	.usage-head .seg button:nth-child(2).on
+wait	240
+exact	light-month	.usage-overview
+click	year	.usage-head .seg button:last-child
+check	12	.usage-chart .hits>div
+wait	240
+exact	light-year	.usage-overview
+click	week	.usage-head .seg button:first-child
+check	7	.usage-chart .hits>div
+hover	legend	.usage-model:first-child
+wait	280
+snap	light-legend
+exact	light-ring-hover	.usage-models
+hover	centre	.usage-ring
+wait	240
+exact	light-ring	.usage-models
+pass	Usage for seven days, current month, year, hover and linked models
+click	spaces	nav button[data-tab=workspaces]
+check	7	.pane[data-tab=workspaces] .card .btn:not(.danger)	.space-row .soft:not(.warn)
+check	1	.pane[data-tab=workspaces] .card .btn.danger	.space-row .soft.warn
+wait	450
+snap	light-spaces
+exact	light-spaces-nav	nav button[data-tab=workspaces]
+exact	light-space-heading	.settings-page h3	.settings-body h3
+exact	light-space-title	.pane .card:nth-of-type(2) .what b	.space-row:nth-of-type(2) .what strong
+exact	light-space-open	.pane .card:nth-of-type(2) button	.space-row:nth-of-type(2) button
+box	light-spaces-meter	.pane .card:first-of-type	.space-meter
+box	light-space-first	.pane .card:nth-of-type(2)	.space-row:nth-of-type(2)
+scheme	dark
+wait	450
+snap	dark-spaces
+exact	dark-spaces-nav	nav button[data-tab=workspaces]
+exact	dark-space-open	.pane .card:nth-of-type(2) button	.space-row:nth-of-type(2) button
+pass	Folder owners, file counts and actions
+click	usage	nav button[data-tab=usage]
+check	6	.usage-chart .bar
+wait	480
+snap	dark-usage
+exact	dark-filter	.usage-filter
+exact	dark-week	.usage-overview
+hover	first	.usage-chart .hits>div:first-child
+wait	240
+exact	dark-hover	.usage-overview
+hover	legend	.usage-model:last-child
+wait	240
+exact	dark-ring-hover	.usage-models
+hover	middle	.usage-ring
+wait	240
+exact	dark-ring	.usage-models
+pass	Dark usage card, hover and linked models
+click	spaces	nav button[data-tab=workspaces]
+check	7	.pane[data-tab=workspaces] .card .btn:not(.danger)	.space-row .soft:not(.warn)
+size	390	844
+wait	360
+snap	narrow-spaces
+box	narrow-meter	.pane .card:first-of-type	.space-meter
+box	narrow-folder	.pane .card:nth-of-type(2)	.space-row:nth-of-type(2)
+size	1440	900
+wait	260
+click	usage	nav button[data-tab=usage]
+check	6	.usage-chart .bar
+size	390	844
+wait	360
+hover	narrow-last	.usage-chart .hits>div:last-child
+wait	240
+snap	narrow-usage
+exact	narrow-card	.usage-overview
+size	1440	900
+wait	350
+click	spaces	nav button[data-tab=workspaces]
+check	7	.pane[data-tab=workspaces] .card .btn:not(.danger)	.space-row .soft:not(.warn)
+click	open-workspace	.pane .card:nth-of-type(2) button	.space-row:nth-of-type(2) button
+wait	700
+check	1	#dialog[open] .pane[data-tab=workspaces]	.settings-window .settings-body[data-tab=workspaces]
+click	close	.settings-close
+check	0	#dialog[open]	.settings-window
+same-text	opened-title	#title	.head-context .conversation-title>span
+pass	Narrow layout and open the conversation from its workspace

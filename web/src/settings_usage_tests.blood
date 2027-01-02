@@ -8,15 +8,15 @@ test "usage chart legend and ring select the same model and reset with a differe
     let data=parse(r#"{"items":[{"model":"a/glm-4","cost":3},{"model":"b/glm-4","cost":1},{"model":"unknown","cost_known":false}]}"#)
     accept(mut s,id,data,mut cmds)
     let html=rendered_preferences(s)
-    assert html.contains("3 个模型") && html.contains("75%") && html.contains("暂无价格")
-    assert html.contains("a/glm-4 · 1 次会话") && html.contains("b/glm-4 · 1 次会话")
-    assert html.split("class=\"prefs-arc\"").len()==3
+    assert html.contains("3 个模型") && html.contains("75%") && html.contains("无价格")
+    assert html.contains("a/glm-4 · 1 个会话") && html.contains("b/glm-4 · 1 个会话")
+    assert html.split("class=\"usage-arc\"").len()==3
     click(mut s,"usage-focus","1",mut cmds)
     let focused=rendered_preferences(s)
-    assert focused.contains("prefs-arc faint") && focused.contains("prefs-legend-row selected")
-    assert focused.contains("prefs-wheel-centre\"><strong>USD 1.00")
+    assert focused.contains("usage-models reading") && focused.contains("usage-model on")
+    assert focused.contains("middle\"><strong>25%")
     click(mut s,"settings-period","year",mut cmds)
-    assert !rendered_preferences(s).contains("prefs-arc faint") && s.prefs.usage.focus.is_empty()
+    assert !rendered_preferences(s).contains("usage-models reading") && s.prefs.usage.focus.is_empty()
 }
 
 test "plan limits render after costs arrive and respect the active service and reset time" {
@@ -28,12 +28,12 @@ test "plan limits render after costs arrive and respect the active service and r
     assert limits>0 && limits!=costs
     let report=parse(r#"{"current_service":"One","as_of":1000,"items":[{"model":"m","service":"One","cost":1},{"model":"n","service":"Two","cost":2}]}"#)
     accept(mut s,costs,report,mut cmds)
-    assert rendered_preferences(s).contains("USD 1.00") && s.prefs.quota.read==limits
+    assert rendered_preferences(s).contains(r#"$1.00"#) && s.prefs.quota.read==limits
     let data=parse(r#"{"items":[{"service":"One","name":"Service One","source":"CLI","state":"ok","plan":"pro","windows":[{"used_percent":91.6,"minutes":300,"resets_at":4600},{"used_percent":17.5,"minutes":10080}]},{"service":"Two","name":"Service Two","state":"signed_out","source":"Account CLI","login":"acct login"}]}"#)
     accept(mut s,limits,data,mut cmds)
     let plan=rendered_preferences(s)
     assert plan.contains("Service One") && !plan.contains("Service Two") && plan.contains("剩余 8%")
-    assert plan.contains("每周限额") && plan.contains("剩余 83%") && plan.contains("1 小时 0 分钟后重置")
+    assert plan.contains("每周限额") && plan.contains("剩余 83%") && plan.contains("1 小时 0 分钟 后重置")
     assert preference_input(mut s,"settings-usage-service","Two",mut cmds)
     let other=rendered_preferences(s)
     assert other.contains("acct login") && other.contains("Service Two") && !other.contains("Service One")
@@ -65,4 +65,34 @@ test "quota installation requires the visible missing service and a separate exp
     assert write>costs && s.prefs.quota.confirm.is_empty()
     accept(mut s,write,parse(r#"{"ok":false,"detail":"offline"}"#),mut cmds)
     assert s.prefs.quota.read>write && rendered_preferences(s).contains("offline")
+}
+
+test "usage amount, calendar axis, cumulative readings and empty dates match the settings chart" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","usage",mut cmds)
+    let data=parse(r#"{"periods":{"week":{"from":10,"earlier":0,"stop":10,"bars":[{"start":10,"label":"12-31"},{"start":20,"label":"01-01"},{"start":30,"label":"01-02"}]}},"items":[{"updated":5,"cost":2000},{"updated":15,"model":"a","cost":1034.47},{"updated":30,"model":"b","cost":0.001}]}"#)
+    accept(mut s,s.prefs.load,data,mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains(r#"$1,034<small>.47</small>"#) && html.contains("较前 7 天下降 48%")
+    assert html.split("class=\"bar\"").len()==3 && html.split("class=\"usage-tip\"").len()==4
+    assert html.contains("12月31日") && html.contains("1月1日") && html.contains("1月2日")
+    assert html.contains(r#"累计 $1,034.47"#) && usage_money(s,0.001)==r#"<$0.01"#
+    assert usage_date(s,"2027-01",true)=="1月" && usage_money(s,0.0)==r#"$0.00"#
+    s.locale.language="en"
+    assert usage_date(s,"2027-01",true)=="Jan" && usage_date(s,"12-31",false)=="Dec 31"
+    assert usage_change(s,s.prefs.usage)=="↓ 48% on the 7 days before"
+    s.locale.language="de"
+    assert usage_money(s,1034.47)==r#"$1.034,47"#
+}
+
+test "zero usage shows the empty sentence and no priced arc even when the legend has focus" {
+    let s=State.open("local")
+    let cmds=web.Cmds.new<u32>()
+    click(mut s,"settings-tab","usage",mut cmds)
+    accept(mut s,s.prefs.load,parse(r#"{"items":[{"cost_known":false}]}"#),mut cmds)
+    click(mut s,"usage-focus","0",mut cmds)
+    let html=rendered_preferences(s)
+    assert html.contains("这段时间没有花费。") && html.contains("1 个模型") && html.contains("无价格")
+    assert !html.contains("usage-chart") && !html.contains("usage-arc") && !html.contains("usage-filter")
 }

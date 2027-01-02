@@ -101,11 +101,16 @@ priv fn usage_tokens(n:u64) -> str {
     "${tenths/10}.${tenths%10}$unit"
 }
 
+priv fn usage_position(i:u64,n:u64) -> str {
+    let at=(i.to_f64()+0.5)*100.0/n.to_f64()
+    "left:$at%;transform:translateX(-$at%)"
+}
+
 priv fn settings_usage_chart(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
     if report.cost==0.0 {
-        v.p {v=>
-            v.class("section-note zero-spend")
-            v.text(if report.plan {page_label(s,"本期未使用此订阅。","Nothing used on this plan in this period.")}
+        v.div {v=>
+            v.class("usage-empty")
+            v.text(if report.plan {page_label(s,"这段时间没有使用该订阅。","Nothing used on this plan in this period.")}
                 else {page_label(s,"这段时间没有花费。","Nothing spent in this period.")})
         }
         return
@@ -113,23 +118,77 @@ priv fn settings_usage_chart(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
     let n=report.bars.len()
     if n==0 {return}
     v.div {v=>
-        v.class("prefs-chart")
+        v.class("usage-chart")
         v.role("img")
         v.attr("aria-label",page_label(s,"预估费用趋势","Estimated cost over time"))
-        for i in 0..n {
-            let bar=report.bars[i]
-            let height=if bar.cost>0.0 {std.num.max<u64>(1,(100.0*bar.cost/report.peak+0.5).to_u64())} else {0u64}
-            let at=(i*100+50)/n
-            let amount=usage_dollars(bar.cost)
-            let total=usage_dollars(bar.total)
-            let tip=page_label(s,"${bar.label} · $amount · 累计 $total","${bar.label} · $amount · $total to date")
+        v.div {v=>
+            v.class("plot")
             v.div {v=>
-                v.class("prefs-sample")
-                v.attr("style","--height:$height%;--at:$at%")
-                v.attr("data-tip",tip)
-                v.span {v=>v.class("prefs-bar")}
+                v.class("hits")
+                for i in 0..n {
+                    let bar=report.bars[i]
+                    let height=bar.cost/report.peak*100.0
+                    let label=usage_date(s,bar.label,report.period=="year")
+                    let total=page_label(s,r#"累计 $1"#,r#"$1 to date"#).replace(r#"$1"#,usage_money(s,bar.total))
+                    v.div {v=>
+                        if bar.cost>0.0 {
+                            v.div {v=>
+                                v.class("bar")
+                                v.attr("style","height:$height%;animation-delay:${std.num.min<u64>(i*12,300)}ms")
+                            }
+                        }
+                        v.div {v=>
+                            v.class("usage-tip")
+                            v.attr("style","${usage_position(i,n)};bottom:calc($height% + 12px)")
+                            v.span {v=>v.text(label)}
+                            v.strong {v=>v.text(usage_money(s,bar.cost))}
+                            v.span {v=>v.text(total)}
+                        }
+                    }
+                }
+            }
+        }
+        v.div {v=>
+            v.class("axis")
+            for i in 0..n {
                 if i==0 || i==n-1 || i==(n-1)/2 {
-                    v.span {v=>v.class("prefs-date");v.text(bar.label)}
+                    v.span {v=>
+                        v.attr("style",usage_position(i,n))
+                        v.text(usage_date(s,report.bars[i].label,report.period=="year"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn usage_header(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
+    let periods:Vec<(str,str)>=[("week",page_label(s,"7 天","7 days")),("month",page_label(s,"本月","This month")),("year",page_label(s,"本年","This year"))]
+    v.div {v=>
+        v.class("usage-head")
+        v.div {v=>
+            v.class("usage-total")
+            v.span {v=>v.class("label");v.text(usage_caption(s,report))}
+            v.strong {v=>
+                let amount=usage_money(s,report.cost)
+                if amount.starts_with(r#"$"#) && amount.byte(amount.len()-3)=='.' {
+                    v.text(amount[0..amount.len()-3].clone())
+                    v.small {v=>v.text(amount[amount.len()-3..].clone())}
+                } else {v.text(amount)}
+            }
+            if report.previous>0.0 {v.span {v=>v.class("change");v.text(usage_change(s,report))}}
+        }
+        v.div {v=>
+            v.class("seg")
+            v.role("group")
+            v.attr("aria-label",page_label(s,"时间范围","Period"))
+            for (key,label) in periods {
+                v.button {v=>
+                    v.type_attr("button")
+                    if key==report.period {v.class("on")}
+                    v.attr("aria-pressed",if key==report.period {"true"} else {"false"})
+                    v.on_click(.Click("settings-period",key.clone()))
+                    v.text(label)
                 }
             }
         }
@@ -137,58 +196,35 @@ priv fn settings_usage_chart(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
 }
 
 priv fn settings_usage_view(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
-    let services:Vec<(str,str)>=[("",page_label(s,"全部服务","All services"))]
-    for service in report.choices {services.push((service.clone(),service.clone()))}
     if !report.choices.is_empty() {
-        v.div {v=>
-            v.class("usage-service")
-            appearance_options(s,mut v,"settings-usage-service",page_label(s,"服务","Service"),"",services,report.service)
+        let services:Vec<(str,str)>=[("",page_label(s,"全部服务","All services"))]
+        for service in report.choices {services.push((service.clone(),service.clone()))}
+        v.label {v=>
+            v.class("usage-filter")
+            v.span {v=>v.text(page_label(s,"服务","Service"))}
+            v.select {v=>
+                v.on_change(.Input("settings-usage-service"))
+                for (code,title) in services {
+                    v.option {v=>
+                        v.attr("value",code)
+                        if code==report.service {v.attr("selected","")}
+                        v.text(title)
+                    }
+                }
+            }
         }
     }
-    quota_cards(s,report.service,mut v)
-    let periods:Vec<(str,str)>=[("week",page_label(s,"7 天","7 days")),("month",page_label(s,"本月","This month")),("year",page_label(s,"本年","This year"))]
+    v.div {v=>v.class("usage-limits-slot");quota_cards(s,report.service,mut v)}
     v.div {v=>
-        v.class("prefs-spending settings-cards")
-        v.div {v=>
-            v.class("prefs-period")
-            v.div {v=>
-                v.class("prefs-cost")
-                v.span {v=>v.text(if report.plan {page_label(s,"订阅用量折算（按 API 价格）","Covered by your plan, at API prices")} else {match report.period {"year"=>page_label(s,"本年花费","This year"),"month"=>page_label(s,"本月花费","This month"),_=>page_label(s,"最近 7 天花费","Last 7 days")}})}
-                v.strong {v=>v.text(usage_dollars(report.cost))}
-                if report.previous>0.0 {
-                    let delta=report.cost/report.previous-1.0
-                    let change=if delta<0.0 {"↓ ${(0.5-delta*100.0).to_u64()}%"} else {"↑ ${(0.5+delta*100.0).to_u64()}%"}
-                    let was=match report.period {
-                        "month"=>page_label(s,"较上月同期","vs. the same days last month")
-                        "year"=>page_label(s,"较去年同期","vs. the same days last year")
-                        _=>page_label(s,"较前 7 天","vs. the 7 days before")
-                    }
-                    v.span {v=>v.text("$change $was")}
-                }
-            }
-            v.div {v=>
-                v.class("model-list-mode")
-                v.role("group")
-                v.attr("aria-label",page_label(s,"统计周期","Period"))
-                for (key,label) in periods {
-                    let selected=key==report.period
-                    v.button {v=>
-                        v.type_attr("button")
-                        if selected {v.class("on")}
-                        v.attr("aria-pressed",if selected {"true"} else {"false"})
-                        v.on_click(.Click("settings-period",key.clone()))
-                        v.text(label)
-                    }
-                }
-            }
-        }
+        v.class("usage-overview")
+        usage_header(s,report,mut v)
         settings_usage_chart(s,report,mut v)
-        let average=if report.count==0 {"—"} else {usage_dollars(report.cost/report.count.to_f64())}
+        let average=if report.count==0 {"—"} else {usage_money(s,report.cost/report.count.to_f64())}
         v.div {v=>
-            v.class("prefs-metrics")
-            for (label,value) in [(page_label(s,"会话数","Conversations"),"${report.count}"),(page_label(s,"平均每个会话","Per conversation"),average.clone()),
+            v.class("usage-figures")
+            for (label,value) in [(page_label(s,"会话","Conversations"),usage_grouped(locale_code(s),report.count)),(page_label(s,"平均每个会话","Per conversation"),average.clone()),
                 (page_label(s,"输入 tokens","Input tokens"),usage_tokens(report.input)),(page_label(s,"输出 tokens","Output tokens"),usage_tokens(report.output))] {
-                v.div {v=>v.span {v=>v.text(label)};v.strong {v=>v.text(value)}}
+                v.div {v=>v.class("usage-stat");v.span {v=>v.text(label)};v.strong {v=>v.text(value)}}
             }
         }
     }
@@ -196,6 +232,8 @@ priv fn settings_usage_view(s:State,report:SettingsUsage,mut v:web.View<Msg>) {
         settings_section(mut v,page_label(s,"按模型","By model"),"")
         usage_ring(s,report,mut v)
     }
-    if report.unpriced {small_text(mut v,"section-note",page_label(s,"部分模型暂无价格，未计入预估费用。","Some models have no known price, so the totals leave them out."))}
-    small_text(mut v,"section-note",page_label(s,"按会话最后使用时间整段计入相应周期。费用为本地估算，不代表账单或订阅剩余额度。","A conversation counts in the period it was last used in, whole. These are local estimates, not an invoice or remaining quota."))
+    if report.unpriced {small_text(mut v,"section-note",page_label(s,"部分模型没有已知价格，总计未包含它们。","Some models have no known price, so the totals leave them out."))}
+    let note=s.prefs.page.s("note")
+    if !note.is_empty() {small_text(mut v,"section-note fine-print",page_label(s,"本机会话的估算用量，不是服务商账单或订阅剩余额度。",note))}
+    small_text(mut v,"section-note fine-print",page_label(s,"会话按最后使用时间整体计入；这不是账单。并非所有服务都会报告额度，这里不会编造。","A conversation counts in the period it was last used in, whole; this is not an invoice. Not every service reports its quota, and none is made up here."))
 }

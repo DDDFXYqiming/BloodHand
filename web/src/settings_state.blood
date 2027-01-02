@@ -10,6 +10,7 @@ priv struct Preferences {
     priv source:str=""
     priv service:str=""
     priv load:u32=0
+    priv workspace_open:u32=0
     priv page:Value=Value {}
     priv previous:handui.Form=handui.Form {}
     priv uses_form:bool=false
@@ -66,6 +67,7 @@ priv fn end_preferences(mut s:State) {
         s.prefs.uses_form=false
     }
     s.prefs.load=0
+    s.prefs.workspace_open=0
     s.prefs.page=Value {}
     s.prefs.source=""
     s.prefs.service=""
@@ -79,6 +81,7 @@ priv fn end_preferences(mut s:State) {
 }
 
 priv fn start_preferences(mut s:State,tab:str,mut cmds:web.Cmds<u32>) {
+    let opening=s.modal!="settings"
     let name=tab.clone()
     let parent=if name=="advanced" && s.modal=="settings" && (s.prefs.tab=="defaults" || s.prefs.tab=="advanced" && s.prefs.parent=="defaults") {"defaults"} else {preference_parent(name)}
     let source=preference_source(name)
@@ -104,7 +107,7 @@ priv fn start_preferences(mut s:State,tab:str,mut cmds:web.Cmds<u32>) {
         if source=="usage" {request_quota(mut s,false,mut cmds)}
         s.prefs.load=send(mut s,mut cmds,source,request)
     }
-    cmds.focus_sel(".bh-settings .settings-page")
+    if opening {cmds.focus_sel(".bh-settings .settings-page")}
 }
 
 priv fn received_preferences(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool {
@@ -202,6 +205,18 @@ priv fn preference_click(mut s:State,name:str,arg:str,mut cmds:web.Cmds<u32>) ->
         s.panel=panel
         end_preferences(mut s)
         s.modal=""
+        return true
+    }
+    if name=="form-open" && s.modal=="settings" && s.prefs.tab=="workspaces" {
+        if arg.is_empty() || s.form.waiting || s.form_id!=0 || s.navigation.target==arg {return true}
+        cancel_history(mut s,mut cmds)
+        if arg==s.chosen {
+            reload_current(mut s,mut cmds)
+            s.reopen=s.last_open
+        } else {
+            read_session_history(mut s,arg,mut cmds)
+            s.prefs.workspace_open=s.navigation.history
+        }
         return true
     }
     if name=="form-project" || name=="form-open" {

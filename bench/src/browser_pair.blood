@@ -30,7 +30,7 @@ priv fn service_address(mut child:std.sys.IoChild,expected:str) -> str needs {Ho
 
 priv fn paired_run(path:str,plan:ComparisonPage) needs {BrowserIO,std.sys.TlsRoots,http.HostLookup} fails {Fault} {
     let box=surface_fixture(path)?
-    browser_records(box)?
+    if read(plan.file).starts_with("fixture\tdata-pages\n") {browser_data_pages(box)?} else {browser_records(box)?}
     if plan.profile_load {browser_load_data(box)?}
     let settings=read(join(box.home,"config.json")).trim()
     if !settings.ends_with("}") {fail bad("Missing local settings")}
@@ -80,7 +80,7 @@ priv fn paired_steps(mut page:BrowserPage,mut link:http.WsConn,box:Sandbox) need
     let i=0u64
     for line in script.lines() {
         i+=1
-        if line.trim().is_empty() {continue}
+        if line.trim().is_empty() || i==1 && line=="fixture\tdata-pages" {continue}
         let row=line.split("\t")
         if row.len()<2 {fail bad("Malformed scenario at line $i")}
         let op=row[0]

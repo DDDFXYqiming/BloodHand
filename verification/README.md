@@ -6,6 +6,7 @@
 
 | 需要查证的内容 | 记录 |
 | --- | --- |
+| 设置中的用量和工作空间 | [明暗主题、窄屏、会话跳转和逐像素对照](settings-3650ace/README.md) |
 | 侧栏菜单、归档撤销、首页控件与逐像素比较 | [Windows 实测和差异记录](pixels-3650ace/README.md) · [复测方法](../docs/development.md#前端逐像素对照) |
 | 0.2.2 版本对齐 | [关于页版本](about-3650ace/version-0.2.2.png) · [成品校验](about-3650ace/version-0.2.2.json) |
 | 设置中的关于页、健康状态、帮助和桌面操作 | [专项验证与桌面截图](about-3650ace/README.md) · [控件测量](about-3650ace/geometry.tsv) |

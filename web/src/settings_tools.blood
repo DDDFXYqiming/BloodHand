@@ -288,36 +288,38 @@ priv fn workspace_settings(s:State,mut v:web.View<Msg>) {
     let data=Value {raw:s.form.data.clone()}
     let rows=data.children("items")
     let used=0u64
-    let partial=false
-    for item in rows {used+=item.n("bytes");partial=partial || item.yes("partial")}
-    let free=if data.get("free").raw.is_null() {""} else {page_label(s,"磁盘剩余 ${file_bytes(data.n("free"))}","${file_bytes(data.n("free"))} free on disk")}
+    for item in rows {used+=item.n("bytes")}
+    let free=page_label(s,r#"磁盘剩余 $1"#,r#"$1 free on this disk"#).replace(r#"$1"#,file_bytes(data.n("free")))
     v.div {v=>
         v.class("card space-meter")
-        settings_label(mut v,page_label(s,"已用空间","Space used"),free)
-        v.text(if partial {"≥ ${file_bytes(used)}"} else {file_bytes(used)})
+        settings_label(mut v,page_label(s,"已用空间","Space used"),if data.get("free").raw.is_null() {""} else {free})
+        v.span {v=>v.class("space-value");v.text(file_bytes(used))}
     }
     settings_section(mut v,page_label(s,"目录","Folders"),"")
-    v.div {v=>
-        v.class("settings-cards")
-        if rows.is_empty() {v.div {v=>v.class("card tool-empty");v.text(page_label(s,"还没有工作空间。","No workspaces yet."))}}
-        for item in rows {
-            let owners=item.children("owners")
-            let path=item.s("path")
-            v.div {v=>
-                v.class("card space-row")
-                settings_label(mut v,item.s("id"),path)
-                let amount=file_bytes(item.n("bytes"))
-                v.text(if item.yes("partial") {"≥ $amount"} else {amount})
-                button(mut v,"soft",binding("copy",path),"copy",page_label(s,"复制路径","Copy path"))
-                if owners.is_empty() {button(mut v,"soft warn",binding("form-cleanup",item.s("id")),"",page_label(s,"清理…","Clean up…"))}
-                for owner in owners {
-                    let name=first(owner.s("title"),owner.s("id"))
-                    if owner.yes("trash") {small_text(mut v,"muted",page_label(s,"废纸篓 · $name","Trash · $name"))}
-                    else {button(mut v,"soft",binding("form-open",owner.s("id")),"",name)}
-                }
-            }
+    if rows.is_empty() {v.div {v=>v.class("card space-empty");v.text(page_label(s,"还没有工作空间。","No workspaces yet."))}}
+    for item in rows {
+        let owners=item.children("owners")
+        let titles:Vec<str>=[]
+        let live:Vec<str>=[]
+        for owner in owners {
+            titles.push(first(owner.s("title"),owner.s("id")))
+            if !owner.yes("trash") {live.push(owner.s("id"))}
+        }
+        let title=if titles.is_empty() {page_label(s,"未被会话使用","Not used by a conversation")} else {std.text.join(titles,", ")}
+        let path=item.s("path")
+        let home=s.state.s("home")
+        let shown=if !home.is_empty() && path.starts_with(home) {"~${path[home.len()..]}"} else {path.clone()}
+        let n=item.n("files")
+        let suffix=if item.yes("partial") {"+"} else {""}
+        let unit=page_label(s,"个文件",if n==1 {"file"} else {"files"})
+        v.div {v=>
+            v.class("card space-row")
+            settings_label(mut v,title,"$shown · $n$suffix $unit")
+            v.span {v=>v.class("space-value");v.text(file_bytes(item.n("bytes")))}
+            if live.len()==1 {button(mut v,"soft",binding("form-open",live[0]),"",page_label(s,"打开","Open"))}
+            if owners.is_empty() {button(mut v,"soft warn",binding("form-cleanup",item.s("id")),"",page_label(s,"清理…","Clean up…"))}
         }
     }
-    small_text(mut v,"section-note",page_label(s,"项目目录属于你，这里不会清理。废纸篓中会话的工作空间会保留，直到永久删除会话。","Project folders are yours and are never cleaned here. Conversations in Trash keep their workspaces until permanently deleted."))
+    small_text(mut v,"section-note",page_label(s,"项目目录属于你，这里不会清理。废纸篓中会话的工作空间会保留，直到该会话被永久删除。","A project folder is yours and is never cleaned up here. A workspace of a conversation in the Trash stays until that conversation is deleted for good."))
     if !s.form.notice.is_empty() {small_text(mut v,"muted",s.form.notice)}
 }

@@ -42,6 +42,10 @@ priv fn browse_session(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
     }
     s.menu=""
     s.modal=""
+    read_session_history(mut s,id,mut cmds)
+}
+
+priv fn read_session_history(mut s:State,id:str,mut cmds:web.Cmds<u32>) {
     s.error=""
     s.navigation.target=id.clone()
     s.navigation.history=send_to(mut s,mut cmds,"open",obj([("history",val("recent"))]),id)
@@ -92,8 +96,20 @@ priv fn navigated(mut s:State,id:u32,data:Value,mut cmds:web.Cmds<u32>) -> bool 
         s.queue.clear()
         s.questions.clear()
         s.error=""
-        accept_session(mut s,data,mut cmds)
-        focus_session_input(s,mut cmds)
+        if s.modal=="settings" && s.prefs.tab=="workspaces" && s.prefs.workspace_open==id {
+            let folders=std.mem.replace(mut s.form,handui.Form {})
+            let page=std.mem.replace(mut s.prefs.page,Value {})
+            accept_session(mut s,data,mut cmds)
+            s.modal="settings"
+            s.prefs.tab="workspaces"
+            s.prefs.source="workspaces"
+            s.prefs.uses_form=true
+            s.prefs.page=move page
+            s.form=move folders
+        } else {
+            accept_session(mut s,data,mut cmds)
+            focus_session_input(s,mut cmds)
+        }
         activity_request(mut s,mut cmds,"open","")
         return true
     }
