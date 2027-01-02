@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="BloodHand F">
+  <defs>
+    <linearGradient id="ink" x1=".25" y1="0" x2=".75" y2="1">
+      <stop stop-color="#dc1f3a"/><stop offset=".42" stop-color="#ff414f"/><stop offset=".73" stop-color="#cb32ae"/><stop offset="1" stop-color="#6a4dfb"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ink)" d="M238.06 31.95a20.8 20.8 0 0 1 35.88 0l123.75 210.73a164.32 164.32 0 1 1-283.38 0Z"/>
+  <g transform="rotate(-13 256 300)">
+    <path fill="#fff" d="M174 323V228a15 15 0 0 1 30 0v59a6 6 0 0 0 12 0V186a16 16 0 0 1 32 0v101a6 6 0 0 0 12 0V165a16 16 0 0 1 32 0v126a6 6 0 0 0 12 0v-78a15 15 0 0 1 30 0v122c0 67-39 99-92 99-37 0-70-19-93-57l-32-56c-10-19 13-33 28-20l29 27Z"/>
+    <path fill="#da3696" d="M241 313c6 27 13 35 39 40-26 5-33 13-39 40-5-27-12-35-38-40 26-5 33-13 38-40Z"/>
+  </g>
+</svg>
